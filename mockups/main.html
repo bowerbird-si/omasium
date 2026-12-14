@@ -19,7 +19,7 @@ svg{display:block;flex:none}.ico{width:16px;height:16px;vertical-align:middle;di
 .row>*{min-width:0}.row .ico{flex:none}.grow{flex:1;min-width:0}.end{margin-left:auto}.wrap{flex-wrap:wrap}
 .clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .dim,small{color:var(--dim)}.sub{color:var(--sub)}.a{color:var(--a)}.green{color:var(--green)}.gold{color:var(--gold)}.red{color:var(--red)}.pink{color:var(--pink)}.orange{color:var(--orange)}
-small,.tiny{font-size:11px}.over{font-size:10.5px;line-height:1.6;text-transform:uppercase;letter-spacing:1.4px;font-weight:bold;color:var(--dim)}
+small,.tiny{font-size:11px}.over{font-size:11px;line-height:1.6;color:var(--dim)}
 kbd{font:11px/1.5 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5px;border:1px solid var(--sel);border-radius:4px;background:var(--deep)}
 .btn,.icoBtn{border:1px solid var(--line);border-radius:5px;min-height:32px;justify-content:center;padding:5px 11px;font-size:12px;white-space:nowrap}
 .btn:hover,.icoBtn:hover,.bare:hover{background:var(--raised);color:var(--fg)}.btn.hot,.btn.hot:hover{background:var(--a);border-color:var(--a);color:var(--ink);font-weight:bold}.btn.hot:hover{filter:brightness(1.09)}
@@ -49,7 +49,7 @@ kbd{font:11px/1.5 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5p
 .tab.op{align-items:flex-start;line-height:1.6;margin:1px 0}.tab.op .ico{margin-top:3px}.op .state{font-size:14px;font-weight:bold;flex:none}.op small{font-size:11px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .railfoot{margin-top:auto;padding-top:20px}.bot{width:100%;color:var(--sub);min-height:31px;font-size:12px}.bot small{margin-left:auto}
 .center{display:flex;flex:1;min-height:0;min-width:0;flex-direction:column;position:relative}.page{flex:1;min-height:0;overflow:auto;position:relative}
-body.fold .rail{display:none}.peek{display:none;padding:4px 8px;font-size:12px;color:var(--a);border-bottom:1px solid var(--line)}
+body.fold .rail{display:none}.peek{display:none;padding:4px 8px;font-size:12px;color:var(--sub);border-bottom:1px solid var(--line)}
 body.fold .peek{display:flex}
 .strip{display:flex;align-items:center;gap:9px;padding:7px 12px;background:var(--wash);border-bottom:1px solid var(--a);font-size:12px;flex-wrap:wrap}
 .strip .btn{min-height:28px;padding:3px 8px}.strip.caution{border-color:var(--gold);background:var(--ember)}
@@ -58,7 +58,7 @@ body.fold .peek{display:flex}
 .side h3{font-size:14px;margin:9px 0}.side>.row{padding:9px 12px}
 .log{display:grid;grid-template-columns:42px 1fr;gap:14px 8px;margin:13px 0 0}.log time{color:var(--dim);font-size:11px}
 .veil{position:absolute;inset:0;background:#100e0c99;z-index:4;display:flex;align-items:flex-start;justify-content:center;padding:clamp(20px,11vh,124px) 14px 14px;overflow:auto}
-.light .veil{background:#38332852}.box{background:var(--bg);border:1px solid var(--a);border-radius:8px;box-shadow:0 22px 65px #0006;overflow:hidden;width:min(670px,100%);margin:0 auto}
+.light .veil{background:#1c1b1a2e}.box{background:var(--bg);border:1px solid var(--a);border-radius:8px;box-shadow:0 22px 65px #0006;overflow:hidden;width:min(670px,100%);margin:0 auto}
 .heading{padding:16px 19px;border-bottom:1px solid var(--line);gap:10px}.heading .ico{width:19px;height:19px}.heading input{font-size:17px;width:100%}.heading h2{font-size:16px}
 .note{padding:12px 17px;border-top:1px solid var(--line);background:var(--deep);font-size:11px;color:var(--sub);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 .items{padding:6px}.option{display:flex;align-items:center;gap:12px;width:100%;border-radius:4px;padding:10px 12px;min-height:38px}.option small{display:block}.option .action{color:var(--dim);font-size:11px;white-space:nowrap}.option.sel .action{color:var(--a)}
@@ -70,7 +70,7 @@ body.fold .peek{display:flex}
 dialog{background:var(--bg);color:var(--fg);padding:0;border-radius:8px;border:1px solid var(--a);width:min(440px,93%);box-shadow:0 20px 65px #0006}dialog::backdrop{background:#100e0c99}
 @media(max-width:1050px){:root{--rail:215px}.bar .tails{display:none}.side{position:absolute;inset:0 0 0 auto;box-shadow:-8px 0 18px var(--shadow);width:min(306px,91vw)}.strip{gap:6px}.strip kbd{display:none}}
 @media(max-width:780px){:root{--gutter:4px;--rail:200px}.bar .extras,.bar .date{display:none}.bar{padding:0 7px}.bar>div{gap:8px}.slots a{width:20px}.op small{font-size:10px}.veil{padding:24px 8px 12px}.option{gap:8px}.bar .chip{gap:6px}.strip .clip{min-width:120px}.hideSm{display:none!important}}
-@media(max-width:600px){.rail{width:min(235px,79%);position:absolute;inset:0 auto 0 0;z-index:3;box-shadow:5px 0 18px var(--shadow)}.peek{display:flex}.bar .chip .words,.bar .slots a:nth-child(n+5),.bar .stat,.bar .sound{display:none}.bar{font-size:11px}.bar .chip{font-size:10px;padding:2px 4px}.note{gap:8px;padding:10px 12px}.heading{padding:13px}.paper{padding:14px}.option .action{max-width:92px;text-align:right;white-space:normal}.side{z-index:3}.strip{padding:6px}.strip .btn{font-size:11px}.spec{gap:6px 12px}}
+@media(max-width:600px){.rail{width:min(235px,79%);position:absolute;inset:0 auto 0 0;z-index:3;box-shadow:5px 0 18px var(--shadow)}.peek{display:flex}.bar .chip .words,.bar .slots a:nth-child(n+5),.bar .stat,.bar .sound{display:none}.bar{font-size:11px}.bar .chip{font-size:10px;padding:2px 4px}.note{gap:8px;padding:10px 12px}.heading{padding:13px}.paper{padding:14px}.side{z-index:3}.strip{padding:6px}.strip .btn{font-size:11px}.spec{gap:6px 12px}}
 @media(max-height:700px){.veil{padding-top:14px}.railfoot{padding-top:5px}.tab{padding-block:5px;min-height:30px}}
 
 /* The native edge and operator controls stay reachable in short tiles. */
@@ -133,7 +133,7 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 body.ended .docs{display:none}.ended .strip{display:none}.ended .side{display:none}.stopped{display:grid;place-content:center;height:100%;padding:18px;text-align:center;gap:12px}
 
 #assignment{display:block;width:100%;border:1px solid var(--line);border-radius:4px;padding:6px 8px;margin:9px 0;background:var(--deep)}
-.ordinary .site{margin-top:4px;gap:6px}.ordinary .site .icoBtn{width:26px}
+.assign{margin-top:12px}.assign p{margin-bottom:0}
 
 
 /* Browser-owned labels keep the terminal face. Titles use the page font. */
@@ -141,9 +141,10 @@ body.ended .docs{display:none}.ended .strip{display:none}.ended .side{display:no
 .tab:not(.op){min-height:29px;font-size:13px;padding-block:5px}.op{position:relative}
 .railfoot{display:flex;align-items:center;gap:2px;flex:none;padding:9px 0}
 .railfoot .icoBtn{color:var(--dim)}.railfoot .icoBtn:hover{color:var(--fg)}.railfoot [data-do="side"]{margin-left:auto}
-.site{position:sticky;top:0;background:var(--deep);display:flex;flex:none;min-height:32px;border-radius:4px;box-shadow:0 0 0 7px var(--bg);z-index:2;align-items:center;margin-bottom:12px;padding-left:8px;font-size:12px;color:var(--sub);gap:9px}
-.site .ico{width:14px;height:14px}.site>.icoBtn{color:var(--sub)}
-.origin{font-weight:500}.origin:hover{text-decoration:underline}
+.site{position:sticky;top:0;display:flex;flex:none;align-items:center;gap:3px;background:var(--bg);box-shadow:0 0 0 7px var(--bg);z-index:2;margin-bottom:12px;font-size:12px;color:var(--sub)}
+.field{display:flex;flex:1;min-width:0;align-items:center;gap:9px;min-height:32px;padding-left:8px;border-radius:4px;background:var(--deep)}
+.field .ico{width:14px;height:14px}.site .icoBtn{color:var(--sub)}.ordinary .site{margin-top:4px}
+.origin{font-weight:500;color:var(--fg)}.origin:hover{text-decoration:underline}.origin .dim{font-weight:400}
 .signal{width:13px!important;height:13px!important;display:inline-block;vertical-align:-2px;fill:currentColor;flex:none}.op .signal{width:16px!important;height:16px!important}.state{display:grid;place-items:center;min-height:21px}
 .bar .chip b{display:flex;gap:3px;align-items:center}.side p,.side section p,.paper p{font-size:13px;line-height:1.55}.log{gap:9px}
 .lend select{background:var(--deep);border:1px solid var(--line);padding:6px;border-radius:4px;color:var(--fg);width:100%;font-size:12px}.lend .note .btn{flex-grow:0}.lend .note{justify-content:flex-end}.lend .note .btn:first-child{margin-right:auto}.lend .paper p{font-size:13px}.lend .paper .over{margin-top:8px}.lend .spec{grid-template-columns:48px minmax(0,1fr);align-items:center}
@@ -162,7 +163,7 @@ body[data-screen="switcher"] .option{min-height:31px;padding-block:5px}
 body[data-screen="switcher"] .option .grow{display:flex;align-items:center;gap:12px}
 body[data-screen="switcher"] .veil{padding-top:clamp(35px,18vh,170px)}
 .recentTop{padding:7px 13px;font-size:11px;color:var(--sub)}.recentTop a{color:var(--a)}
-@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}.chooser .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
+@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}body[data-screen="switcher"] .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
 
 
 body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
@@ -172,6 +173,14 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 .flyout .option .choiceTitle{font-family:var(--mono)}
 #deskBody{font-family:var(--sans);font-size:14px}
 @media(max-width:600px){.rail .site{font-size:11px}.notice .note .btn{font-size:11px}.notice .note .btn kbd{display:none}.chips{gap:5px}}
+
+/* Hold Ctrl: tab numbers and the keys of the rail controls appear in place. */
+[data-key]{position:relative}.showKeys [data-key]>.ico{visibility:hidden}
+.showKeys [data-key]::after{content:attr(data-key);position:absolute;inset:0;display:grid;place-items:center;font:11px/1 var(--mono);color:var(--a)}
+/* Tab details: one tight sheet. The full address wraps and keeps the host readable. */
+.side section{padding:13px 16px 15px}.side h3{margin:2px 0 6px;line-height:1.35}.side .row.sub+.row.sub{margin-top:3px}
+.side section>a.row{margin-top:10px;width:fit-content;gap:7px}.side section>a.row .ico{width:13px;height:13px}
+.addr{align-items:flex-start}.addr .ico{margin-top:2px}.addr span{overflow-wrap:anywhere}.addr b{color:var(--fg);font-weight:500}
 
 </style>
 </head>
@@ -187,8 +196,8 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <div class="stage">
 <main class="frame"><aside class="rail" aria-label="Browser tabs">
 <div class="row railHead"><a href="workspaces.html" class="grow project" title="Switch workspace · Ctrl+Shift+J"><b>shell <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></svg></b><small>@ruttydm · Main</small></a>
-<a class="icoBtn" href="palette.html" aria-label="New tab" title="New tab · Ctrl+T"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
-<div class="site"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><a class="grow clip origin" href="palette.html?address" title="https://github.com · Edit address">github.com</a><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a></div>
+<a class="icoBtn" href="palette.html" aria-label="New tab" title="New tab · Ctrl+T" data-key="T"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
+<div class="site"><div class="field"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><a class="grow clip origin" href="palette.html?address" title="https://github.com · Edit address · Ctrl+L">github.com</a><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette" data-key="K"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a></div></div>
 <a class="tab active" href="main.html" title="#482 · Keep workspace names on hotplug · Ctrl+1"><span class="no" aria-hidden="true">1</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span class="clip">#482 · Keep workspace names on hotplug</span></a>
 <a class="tab " href="handoff.html" title="Review monitor events · Ctrl+2"><span class="no" aria-hidden="true">2</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 6h9M6 6v13m8-13h8l-5 6q6-1 5 4t-8 1"/></svg><span class="clip">Review monitor events</span></a>
 <a class="tab " href="main.html?tab=3" title="QScreen Class · Ctrl+3"><span class="no" aria-hidden="true">3</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM12 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM10 14l3 3m3-9v7l2 1m-4-5h5"/></svg><span class="clip">QScreen Class</span></a>
@@ -199,12 +208,12 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <a class="tab op " href="agent.html" title="Codex · CLI · local · doc.qt.io · Reading"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow">Codex <small style="display:inline">· T3</small><small>doc.qt.io</small></span><span class="green state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg></span></a>
 <a class="tab op " href="bar.html" title="Grok · CLI · local · ci.shell.dev · Offline"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM12 3v4M8 12v2m8-2v2M1 11v4m22-4v4M10 17h4"/></svg><span class="grow">Grok <small style="display:inline">· Terminal</small><small>ci.shell.dev</small></span><span class="red state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg></span></a>
 <div class="railfoot">
-<a class="icoBtn" href="history.html" title="Memory · Ctrl+H" aria-label="Memory · Ctrl+H"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg></a><a class="icoBtn" href="switcher.html" title="Recent tabs · Ctrl+Tab" aria-label="Recent tabs · Ctrl+Tab"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></a><a class="icoBtn" href="keys.html" title="Shortcuts · Ctrl+?" aria-label="Shortcuts · Ctrl+?"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg></a>
-<button class="icoBtn" title="Tab details · Ctrl+Shift+." aria-label="Tab details · Ctrl+Shift+." data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button><button class="icoBtn" title="Hide rail · Ctrl+Shift+B" aria-label="Hide rail · Ctrl+Shift+B" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
+<a class="icoBtn" href="history.html" title="Memory · Ctrl+H" aria-label="Memory · Ctrl+H" data-key="H"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg></a><a class="icoBtn" href="switcher.html" title="Recent tabs · Ctrl+Tab" aria-label="Recent tabs · Ctrl+Tab" data-key="Tab"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></a><a class="icoBtn" href="keys.html" title="Shortcuts · Ctrl+?" aria-label="Shortcuts · Ctrl+?" data-key="?"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg></a>
+<button class="icoBtn" title="Tab details · Ctrl+Shift+." aria-label="Tab details · Ctrl+Shift+." data-do="side" data-key="⇧."><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button><button class="icoBtn" title="Hide rail · Ctrl+Shift+B" aria-label="Hide rail · Ctrl+Shift+B" data-do="rail" data-key="⇧B"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
 </div>
 </aside>
 <div class="center">
-<div class="row peek"><button class="icoBtn" title="Show rail" aria-label="Show rail" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><a class="grow clip origin" href="palette.html?address" title="https://github.com · Edit address">https://github.com</a><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a><button class="icoBtn" title="Tab details" aria-label="Tab details" data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button></div>
+<div class="row peek"><button class="icoBtn" title="Show rail · Ctrl+Shift+B" aria-label="Show rail · Ctrl+Shift+B" data-do="rail" data-key="⇧B"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><a class="grow clip origin" href="palette.html?address" title="https://github.com · Edit address · Ctrl+L"><span class="dim">https://</span>github.com</a><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette" data-key="K"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a><button class="icoBtn" title="Tab details · Ctrl+Shift+." aria-label="Tab details · Ctrl+Shift+." data-do="side" data-key="⇧."><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button></div>
 <div class="page"><article class="github">
 <div class="ghTop"><div class="row"><span class="ghBtn"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18M3 12h18M3 19h18"/></svg></span><svg class="ico ghlogo" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span>omarchy</span><span class="mut">/</span><b>shell</b><div class="grow"></div>
 <span class="ghBtn ghWide" style="width:236px;font-weight:400"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg> Type &nbsp;/&nbsp; to search</span>
@@ -233,11 +242,14 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <div class="lines"><div class="add"><span></span><span>76</span><b>+</b><code>    }</code></div><div class=""><span>72</span><span>77</span><b></b><code>}</code></div></div>
 </div></div></article></div></div><aside class="side" id="side" aria-label="Tab details" hidden><div class="row"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg><b class="grow">Tab details</b><button class="icoBtn" title="Close tab details" aria-label="Close tab details" data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></svg></button></div>
 <section><div class="over">Current page</div><h3 id="pageName">Keep workspace names on hotplug · #482</h3>
-<div class="row sub"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg> https://github.com</div></section>
+<div class="row sub addr"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span id="address"><span class="dim">https://</span><b>github.com</b><span class="dim">/omarchy/<wbr>shell/<wbr>pull/<wbr>482</span></span></div></section>
 <section><div class="over">Profile</div><h3>Main</h3><div class="row sub">Default profile</div></section>
-<section class="workspaceInfo"><div class="over">Workspace</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> omarchy/shell</div><p>Laptop display · Hyprland 2</p><a class="row a" href="workspaces.html">Switch workspace <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
+<section class="workspaceInfo"><div class="over">Workspace</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> omarchy/shell</div><div class="row sub">Laptop display · Hyprland 2</div><a class="row a" href="workspaces.html">Switch workspace <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
 <section class="share"><div class="over">Sharing</div><h3 id="access">Only you</h3><p>This tab is private to your Main profile.</p><a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section></aside></main>
-<template id="example3" data-host="doc.qt.io"><div class="docs"><nav class="row"><b>Qt</b> Documentation</nav><main>
+<template id="example2" data-host="t3.local" data-route="/shell/review-monitor-events"><div class="paper" style="max-width:740px;margin:6% auto">
+<div class="over">T3 Code &nbsp; / &nbsp; shell</div><h1>Review monitor events</h1><p>Compare the staging preview with Qt’s monitor events.</p>
+<div class="block"><span class="dim">Branch</span> &nbsp;&nbsp; fix/workspace-hotplug<br><span class="dim">Browser</span> &nbsp; No omasium session</div></div></template>
+<template id="example3" data-host="doc.qt.io" data-route="/qt-6/qscreen.html"><div class="docs"><nav class="row"><b>Qt</b> Documentation</nav><main>
 <div class="crumb">Qt 6 &nbsp; / &nbsp; Qt GUI &nbsp; / &nbsp; C++ Classes</div>
 <h1>QScreen Class</h1><p>Information about a screen attached to the window system.</p>
 <dl><dt>Header</dt><dd>#include &lt;QScreen&gt;</dd><dt>Module</dt><dd>Qt6::Gui</dd></dl>
@@ -245,18 +257,18 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <p>When available, the screen's serial number can distinguish two displays that report the same model.</p>
 <h3><code>model : const QString</code></h3><p>The model name reported by the display.</p>
 </main></div></template>
-<template id="example4" data-host="github.com"><article class="github">
+<template id="example4" data-host="github.com" data-route="/omarchy/shell/issues/467"><article class="github">
 <div class="ghTop row" style="padding-bottom:14px"><svg class="ico ghlogo" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg> omarchy / <b>shell</b> / Issues</div><div class="pr">
 <h1>Release checklist <span class="mut">#467</span></h1><div class="prdesc row"><span class="pill">Open</span> 6 of 8 tasks complete</div>
 <div class="discussion"><div class="row"><svg viewBox="0 0 10 10" class="avatar " aria-hidden="true"><path fill="#382744" d="M2 1h6v2h1v5H7v2H3V8H1V3h1Z"/><path fill="#f3d9ac" d="M2 4h6v3H2z"/><path d="M3 4h1v2H3zm3 0h1v2H6z"/></svg> <b>mira</b> opened this issue yesterday</div>
 <p>☑ &nbsp; Verify the laptop display after resume</p><p>☑ &nbsp; Check output scaling on Wayland</p><p>☐ &nbsp; Test hotplug on two identical USB-C docks</p><p>☐ &nbsp; Recheck profile selection after moving windows</p></div></div></article></template>
-<template id="example5" data-host="stage.shell.dev"><div class="paper" style="max-width:740px;margin:6% auto">
+<template id="example5" data-host="stage.shell.dev" data-route="/preview/482"><div class="paper" style="max-width:740px;margin:6% auto">
 <div class="over">shell &nbsp; / &nbsp; Staging</div><h1>Preview 482</h1><p>Keep workspace names on hotplug</p>
-<div class="block"><div class="row green"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5 11-11"/></svg> Build succeeded · 14:26</div><br><span class="dim">Branch</span> &nbsp; fix/workspace-hotplug<br><span class="dim">Commit</span> &nbsp; 019c34f</div><p>Ready to test on the laptop display.</p></div></template><template id="profileSettings"><section>
-<label for="assignment" class="sub">New tabs in shell</label>
+<div class="block"><div class="row green"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5 11-11"/></svg> Build succeeded · 14:26</div><br><span class="dim">Branch</span> &nbsp; fix/workspace-hotplug<br><span class="dim">Commit</span> &nbsp; 019c34f</div><p>Ready to test on the laptop display.</p></div></template><template id="profileSettings"><div class="assign">
+<label for="assignment" class="sub">New tabs in shell use</label>
 <select id="assignment"><option value="Main">Main (default)</option><option>Studio</option><option>Ops</option><option>Lab</option></select>
 <p role="status" id="assignmentNote">Shares Main’s site logins. Existing tabs keep their profile.</p>
-</section></template>
+</div></template>
 </div>
 <div role="status" id="toast" class="toaster" hidden></div>
 <script>
@@ -265,7 +277,17 @@ const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll
 const root=document.documentElement, here=document.body.dataset.screen, query=new URLSearchParams(location.search);
 const light=()=>root.classList.contains('light');
 root.classList.toggle('light',query.get('theme')==='light');
-const dest=path=>path+(light()?(path.includes('?')?'&':'?')+'theme=light':'');
+// The theme and the example context travel with every link. The guide starts over.
+const ctx={workspace:query.get('workspace')==='shell',connected:query.has('connected')||['agent','permission','handoff','bar'].includes(here)};
+const dest=path=>{
+ const extra=[];
+ if(!path.startsWith('index.html')){
+  if(ctx.workspace&&!path.includes('workspace='))extra.push('workspace=shell');
+  if(ctx.connected&&!/[?&]connected\b/.test(path))extra.push('connected');
+ }
+ if(light())extra.push('theme=light');
+ return extra.length?path+(path.includes('?')?'&':'?')+extra.join('&'):path
+};
 function go(path){location.href=dest(path)}
 let clock;
 function toast(message){$('#toast').textContent=message;$('#toast').hidden=false;clearTimeout(clock);clock=setTimeout(()=>$('#toast').hidden=true,2800)}
@@ -282,9 +304,12 @@ if($('.veil')){$('.frame')?.setAttribute('inert','');$('.veil :is(input,button,a
 document.addEventListener('click',event=>{const el=event.target.closest('[data-do]');if(el&&actions[el.dataset.do])actions[el.dataset.do](el)});
 let onkey=()=>false;
 if($('.rail')){
- const clearKeys=()=>root.classList.remove('showKeys');
+ // Holding Ctrl shows tab numbers and control keys in place. A quick chord shows nothing.
+ let hold;const clearKeys=()=>{clearTimeout(hold);hold=0;root.classList.remove('showKeys')};
  document.addEventListener('keydown',e=>{
-  if(e.key==='Control'&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open]'))root.classList.add('showKeys');
+  if(e.key==='Shift')return;
+  if(e.key!=='Control'){clearKeys();return}
+  if(!hold&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open]'))hold=setTimeout(()=>root.classList.add('showKeys'),180);
  });
  document.addEventListener('keyup',e=>{if(!e.ctrlKey)clearKeys()});
  window.addEventListener('blur',clearKeys);
@@ -305,8 +330,8 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(c&&s&&k==='s'&&here==='main'&&query.has('connected')&&!query.has('tab')){e.preventDefault();go('permission.html');return}
- if(here==='main'&&!query.has('connected')&&((a&&['arrowdown','arrowup'].includes(k))||(c&&s&&k==='s'))){e.preventDefault();toast('No connected CLI sessions');return}
+ if(c&&s&&k==='s'&&here==='main'&&ctx.connected&&!query.has('tab')){e.preventDefault();go('permission.html');return}
+ if(!ctx.connected&&((a&&['arrowdown','arrowup'].includes(k))||(c&&s&&k==='s'))){e.preventDefault();toast('No connected CLI sessions');return}
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
@@ -345,47 +370,44 @@ function setCounts(working,waiting){
  $('.chip .gold svg').nextSibling.textContent=' '+waiting;
  $('#chip').setAttribute('aria-label','CLI connections, '+working+' working, '+waiting+' waiting, 1 problem')
 }
-const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
+const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({2:'t3',3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
 $$('.origin').forEach(el=>el.dataset.path='palette.html?address='+addressKey);
+syncLinks();
+
+// Every screen starts as an ordinary Main window. ?workspace=shell adds the workspace,
+// ?connected or a CLI access screen adds CLI tabs and the bar chip.
+function setOrigin(host){$$('.origin').forEach(el=>{el.title='https://'+host+' · Edit address · Ctrl+L';
+ if(el.closest('.peek'))el.innerHTML='<span class="dim">https://</span>'+host;else el.textContent=host})}
+if(!ctx.workspace){
+ if($('.railHead')){document.body.classList.add('ordinary');$('.site').append($('.railHead .icoBtn'));$('.railHead').remove()}
+ $$('.workspaceInfo').forEach(el=>el.innerHTML='<div class="over">Workspace</div><h3>None</h3><div class="row sub">Ordinary window</div><a class="row a" href="workspaces.html">Workspaces <kbd>Ctrl ⇧ J</kbd></a>');
+ $$('[data-needs="workspace"]').forEach(el=>el.hidden=true);
+}
+if(!ctx.connected){
+ $$('.op,.cliLabel,#chip,#side .share,[data-needs="cli"]').forEach(el=>el.hidden=true);
+ if(here!=='index')$$('a').forEach(el=>{if(el.dataset.path?.startsWith('handoff.html'))el.dataset.path='main.html?tab=2'});
+}
 syncLinks();
 
 
 // Static examples for the human tabs. No external page requests.
 const tabNumber=Number(query.get('tab')||1);
-if([3,4,5].includes(tabNumber)){
- const example=$('#example'+tabNumber);
+if([2,3,4,5].includes(tabNumber)){
+ const example=$('#example'+tabNumber),host=example.dataset.host;
  $('.page').replaceChildren(example.content.cloneNode(true));
  $$('.rail .tab:not(.op)').forEach((el,j)=>el.classList.toggle('active',j===tabNumber-1));
- const host=example.dataset.host;
- $('.site .origin').textContent=host;$('.site .origin').title='https://'+host;
- $('.peek .origin').textContent='https://'+host;
- $('#side .row.sub').lastChild.textContent=' '+host;
+ setOrigin(host);
+ $('#address').innerHTML='<span class="dim">https://</span><b>'+host+'</b><span class="dim">'+example.dataset.route.replaceAll('/','/<wbr>')+'</span>';
  $('#pageName').textContent=$('.tab.active .clip').textContent;
  $('#side .share').hidden=true;
 }
-const workspace=query.get('workspace')==='shell';
-if(!workspace){
- document.body.classList.add('ordinary');
- $('.site').append($('.railHead .icoBtn'));
- $('.railHead').remove();
- $('.workspaceInfo').remove();
- const link=document.createElement('a');
- link.href='workspaces.html';link.className='row a';link.textContent='Workspaces →';link.style.marginTop='12px';
- $('#side section:nth-of-type(2)').append(link);
-}else{
- $('.workspaceInfo').after($('#profileSettings').content.cloneNode(true));
+if(ctx.workspace){
+ $('.workspaceInfo a').before($('#profileSettings').content.cloneNode(true));
  $('#assignment').onchange=()=>{
   const selected=$('#assignment').value;
   $('#assignmentNote').textContent=selected==='Main'?'Shares Main’s site logins. Existing tabs keep their profile.':'New tabs will use '+selected+'. This tab stays in Main.';
  };
 }
-if(!query.has("connected")){
- $$('.op,.cliLabel,#chip,#side .share').forEach(el=>el.hidden=true);
-}
-for(const option of [workspace?'workspace=shell':'',query.has('connected')?'connected':''].filter(Boolean)){
- $$('.tab:not(.op)').forEach(el=>{if(el.dataset.path.startsWith('main.html'))el.dataset.path+=(el.dataset.path.includes('?')?'&':'?')+option});
-}
-syncLinks();
 if(query.has("panel"))actions.side();
 if(query.has("fold"))actions.rail();
 

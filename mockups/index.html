@@ -19,7 +19,7 @@ svg{display:block;flex:none}.ico{width:16px;height:16px;vertical-align:middle;di
 .row>*{min-width:0}.row .ico{flex:none}.grow{flex:1;min-width:0}.end{margin-left:auto}.wrap{flex-wrap:wrap}
 .clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
 .dim,small{color:var(--dim)}.sub{color:var(--sub)}.a{color:var(--a)}.green{color:var(--green)}.gold{color:var(--gold)}.red{color:var(--red)}.pink{color:var(--pink)}.orange{color:var(--orange)}
-small,.tiny{font-size:11px}.over{font-size:10.5px;line-height:1.6;text-transform:uppercase;letter-spacing:1.4px;font-weight:bold;color:var(--dim)}
+small,.tiny{font-size:11px}.over{font-size:11px;line-height:1.6;color:var(--dim)}
 kbd{font:11px/1.5 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5px;border:1px solid var(--sel);border-radius:4px;background:var(--deep)}
 .btn,.icoBtn{border:1px solid var(--line);border-radius:5px;min-height:32px;justify-content:center;padding:5px 11px;font-size:12px;white-space:nowrap}
 .btn:hover,.icoBtn:hover,.bare:hover{background:var(--raised);color:var(--fg)}.btn.hot,.btn.hot:hover{background:var(--a);border-color:var(--a);color:var(--ink);font-weight:bold}.btn.hot:hover{filter:brightness(1.09)}
@@ -49,7 +49,7 @@ kbd{font:11px/1.5 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5p
 .tab.op{align-items:flex-start;line-height:1.6;margin:1px 0}.tab.op .ico{margin-top:3px}.op .state{font-size:14px;font-weight:bold;flex:none}.op small{font-size:11px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .railfoot{margin-top:auto;padding-top:20px}.bot{width:100%;color:var(--sub);min-height:31px;font-size:12px}.bot small{margin-left:auto}
 .center{display:flex;flex:1;min-height:0;min-width:0;flex-direction:column;position:relative}.page{flex:1;min-height:0;overflow:auto;position:relative}
-body.fold .rail{display:none}.peek{display:none;padding:4px 8px;font-size:12px;color:var(--a);border-bottom:1px solid var(--line)}
+body.fold .rail{display:none}.peek{display:none;padding:4px 8px;font-size:12px;color:var(--sub);border-bottom:1px solid var(--line)}
 body.fold .peek{display:flex}
 .strip{display:flex;align-items:center;gap:9px;padding:7px 12px;background:var(--wash);border-bottom:1px solid var(--a);font-size:12px;flex-wrap:wrap}
 .strip .btn{min-height:28px;padding:3px 8px}.strip.caution{border-color:var(--gold);background:var(--ember)}
@@ -58,7 +58,7 @@ body.fold .peek{display:flex}
 .side h3{font-size:14px;margin:9px 0}.side>.row{padding:9px 12px}
 .log{display:grid;grid-template-columns:42px 1fr;gap:14px 8px;margin:13px 0 0}.log time{color:var(--dim);font-size:11px}
 .veil{position:absolute;inset:0;background:#100e0c99;z-index:4;display:flex;align-items:flex-start;justify-content:center;padding:clamp(20px,11vh,124px) 14px 14px;overflow:auto}
-.light .veil{background:#38332852}.box{background:var(--bg);border:1px solid var(--a);border-radius:8px;box-shadow:0 22px 65px #0006;overflow:hidden;width:min(670px,100%);margin:0 auto}
+.light .veil{background:#1c1b1a2e}.box{background:var(--bg);border:1px solid var(--a);border-radius:8px;box-shadow:0 22px 65px #0006;overflow:hidden;width:min(670px,100%);margin:0 auto}
 .heading{padding:16px 19px;border-bottom:1px solid var(--line);gap:10px}.heading .ico{width:19px;height:19px}.heading input{font-size:17px;width:100%}.heading h2{font-size:16px}
 .note{padding:12px 17px;border-top:1px solid var(--line);background:var(--deep);font-size:11px;color:var(--sub);display:flex;gap:14px;align-items:center;flex-wrap:wrap}
 .items{padding:6px}.option{display:flex;align-items:center;gap:12px;width:100%;border-radius:4px;padding:10px 12px;min-height:38px}.option small{display:block}.option .action{color:var(--dim);font-size:11px;white-space:nowrap}.option.sel .action{color:var(--a)}
@@ -70,7 +70,7 @@ body.fold .peek{display:flex}
 dialog{background:var(--bg);color:var(--fg);padding:0;border-radius:8px;border:1px solid var(--a);width:min(440px,93%);box-shadow:0 20px 65px #0006}dialog::backdrop{background:#100e0c99}
 @media(max-width:1050px){:root{--rail:215px}.bar .tails{display:none}.side{position:absolute;inset:0 0 0 auto;box-shadow:-8px 0 18px var(--shadow);width:min(306px,91vw)}.strip{gap:6px}.strip kbd{display:none}}
 @media(max-width:780px){:root{--gutter:4px;--rail:200px}.bar .extras,.bar .date{display:none}.bar{padding:0 7px}.bar>div{gap:8px}.slots a{width:20px}.op small{font-size:10px}.veil{padding:24px 8px 12px}.option{gap:8px}.bar .chip{gap:6px}.strip .clip{min-width:120px}.hideSm{display:none!important}}
-@media(max-width:600px){.rail{width:min(235px,79%);position:absolute;inset:0 auto 0 0;z-index:3;box-shadow:5px 0 18px var(--shadow)}.peek{display:flex}.bar .chip .words,.bar .slots a:nth-child(n+5),.bar .stat,.bar .sound{display:none}.bar{font-size:11px}.bar .chip{font-size:10px;padding:2px 4px}.note{gap:8px;padding:10px 12px}.heading{padding:13px}.paper{padding:14px}.option .action{max-width:92px;text-align:right;white-space:normal}.side{z-index:3}.strip{padding:6px}.strip .btn{font-size:11px}.spec{gap:6px 12px}}
+@media(max-width:600px){.rail{width:min(235px,79%);position:absolute;inset:0 auto 0 0;z-index:3;box-shadow:5px 0 18px var(--shadow)}.peek{display:flex}.bar .chip .words,.bar .slots a:nth-child(n+5),.bar .stat,.bar .sound{display:none}.bar{font-size:11px}.bar .chip{font-size:10px;padding:2px 4px}.note{gap:8px;padding:10px 12px}.heading{padding:13px}.paper{padding:14px}.side{z-index:3}.strip{padding:6px}.strip .btn{font-size:11px}.spec{gap:6px 12px}}
 @media(max-height:700px){.veil{padding-top:14px}.railfoot{padding-top:5px}.tab{padding-block:5px;min-height:30px}}
 
 /* The native edge and operator controls stay reachable in short tiles. */
@@ -96,11 +96,12 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 
 .light .land{filter:brightness(1.3) saturate(.77)}
 .guide{max-width:1060px;width:calc(100% - 40px);margin:clamp(16px,5vh,58px) auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow:hidden;box-shadow:0 12px 40px var(--shadow)}
-.hero{isolation:isolate;position:relative;height:clamp(130px,24vh,240px);color:#ffebbe;display:flex;align-items:flex-end;justify-content:space-between;padding:27px 32px;background:#1e1e1e}
+.hero{isolation:isolate;position:relative;height:clamp(118px,19vh,176px);color:#ffebbe;display:flex;align-items:flex-end;justify-content:space-between;padding:27px 32px;background:#1e1e1e}
 .hero .land{height:100%;object-fit:cover}.hero:after{content:'';position:absolute;inset:0;background:linear-gradient(0deg,#121d20d9,transparent 65%);z-index:-1}
-.title{display:flex;align-items:center;gap:15px}.title .ico{width:53px;height:53px;stroke-width:1.55}.title h1{font:600 clamp(38px,5vw,63px)/1 var(--mono);letter-spacing:-4px}.stamp{font-size:11px;letter-spacing:1.5px}
-.grid{display:grid;grid-template-columns:1fr 1fr}.grid section{padding:21px 19px 24px}.grid section+section{border-left:1px solid var(--line)}.grid .over{padding:0 11px 12px;color:var(--a)}
+.title{display:flex;align-items:center;gap:12px}.title .ico{width:38px;height:38px;stroke-width:1.6}.title h1{font:600 clamp(32px,4vw,46px)/1 var(--mono);letter-spacing:-2.5px}.stamp{font-size:11px}
+.grid{display:grid;grid-template-columns:1fr 1fr}.grid section{padding:21px 19px 24px}.grid section+section{border-left:1px solid var(--line)}.grid .over{padding:0 11px 12px}
 .item{display:flex;align-items:center;gap:14px;padding:12px 10px;border-top:1px solid var(--line)}.item:hover,.item:focus{background:var(--wash);color:var(--a)}.item .num{color:var(--dim);font-size:11px}.item .ico{color:var(--a);width:19px;height:19px}.item b{font-size:14px}.item small{display:block;font:13px/1.5 var(--sans);color:var(--sub);margin-top:3px}.item .chevron{width:14px;color:var(--dim)}.guide footer{padding:13px 26px}.guide footer .ico{width:14px}
+.also{display:flex;flex-wrap:wrap;gap:2px 16px;padding:0 10px 12px 64px;margin-top:-6px;font-size:11px}.also a{color:var(--a)}.also a:hover,.also a:focus{text-decoration:underline}
 @media(max-width:850px){.guide{width:calc(100% - 20px);margin:10px auto}.grid section{padding:16px 10px}.item{gap:9px;padding:10px 6px}.item .chevron{display:none}.stamp{font-size:9px}.hero{padding:20px}.guide .note .end{margin:0}}
 @media(max-width:680px){.grid{grid-template-columns:1fr}.stamp{display:none}.grid section+section{border:0}.grid section{padding:16px 14px 0}.title .ico{width:36px;height:36px}.hero{height:128px}.item .chevron{display:block}.guide footer{padding:12px}}
 
@@ -110,9 +111,10 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 .tab:not(.op){min-height:29px;font-size:13px;padding-block:5px}.op{position:relative}
 .railfoot{display:flex;align-items:center;gap:2px;flex:none;padding:9px 0}
 .railfoot .icoBtn{color:var(--dim)}.railfoot .icoBtn:hover{color:var(--fg)}.railfoot [data-do="side"]{margin-left:auto}
-.site{position:sticky;top:0;background:var(--deep);display:flex;flex:none;min-height:32px;border-radius:4px;box-shadow:0 0 0 7px var(--bg);z-index:2;align-items:center;margin-bottom:12px;padding-left:8px;font-size:12px;color:var(--sub);gap:9px}
-.site .ico{width:14px;height:14px}.site>.icoBtn{color:var(--sub)}
-.origin{font-weight:500}.origin:hover{text-decoration:underline}
+.site{position:sticky;top:0;display:flex;flex:none;align-items:center;gap:3px;background:var(--bg);box-shadow:0 0 0 7px var(--bg);z-index:2;margin-bottom:12px;font-size:12px;color:var(--sub)}
+.field{display:flex;flex:1;min-width:0;align-items:center;gap:9px;min-height:32px;padding-left:8px;border-radius:4px;background:var(--deep)}
+.field .ico{width:14px;height:14px}.site .icoBtn{color:var(--sub)}.ordinary .site{margin-top:4px}
+.origin{font-weight:500;color:var(--fg)}.origin:hover{text-decoration:underline}.origin .dim{font-weight:400}
 .signal{width:13px!important;height:13px!important;display:inline-block;vertical-align:-2px;fill:currentColor;flex:none}.op .signal{width:16px!important;height:16px!important}.state{display:grid;place-items:center;min-height:21px}
 .bar .chip b{display:flex;gap:3px;align-items:center}.side p,.side section p,.paper p{font-size:13px;line-height:1.55}.log{gap:9px}
 .lend select{background:var(--deep);border:1px solid var(--line);padding:6px;border-radius:4px;color:var(--fg);width:100%;font-size:12px}.lend .note .btn{flex-grow:0}.lend .note{justify-content:flex-end}.lend .note .btn:first-child{margin-right:auto}.lend .paper p{font-size:13px}.lend .paper .over{margin-top:8px}.lend .spec{grid-template-columns:48px minmax(0,1fr);align-items:center}
@@ -131,7 +133,7 @@ body[data-screen="switcher"] .option{min-height:31px;padding-block:5px}
 body[data-screen="switcher"] .option .grow{display:flex;align-items:center;gap:12px}
 body[data-screen="switcher"] .veil{padding-top:clamp(35px,18vh,170px)}
 .recentTop{padding:7px 13px;font-size:11px;color:var(--sub)}.recentTop a{color:var(--a)}
-@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}.chooser .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
+@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}body[data-screen="switcher"] .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
 
 
 body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
@@ -141,6 +143,14 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 .flyout .option .choiceTitle{font-family:var(--mono)}
 #deskBody{font-family:var(--sans);font-size:14px}
 @media(max-width:600px){.rail .site{font-size:11px}.notice .note .btn{font-size:11px}.notice .note .btn kbd{display:none}.chips{gap:5px}}
+
+/* Hold Ctrl: tab numbers and the keys of the rail controls appear in place. */
+[data-key]{position:relative}.showKeys [data-key]>.ico{visibility:hidden}
+.showKeys [data-key]::after{content:attr(data-key);position:absolute;inset:0;display:grid;place-items:center;font:11px/1 var(--mono);color:var(--a)}
+/* Tab details: one tight sheet. The full address wraps and keeps the host readable. */
+.side section{padding:13px 16px 15px}.side h3{margin:2px 0 6px;line-height:1.35}.side .row.sub+.row.sub{margin-top:3px}
+.side section>a.row{margin-top:10px;width:fit-content;gap:7px}.side section>a.row .ico{width:13px;height:13px}
+.addr{align-items:flex-start}.addr .ico{margin-top:2px}.addr span{overflow-wrap:anywhere}.addr b{color:var(--fg);font-weight:500}
 
 </style>
 </head>
@@ -177,30 +187,29 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <g fill="#141f22"><path d="M0 258 145 336l90 21 90 43H0ZM720 250 620 281 505 311 460 330 370 350 220 400H720Z"/>
 <use href="#pine" transform="translate(0 284)scale(2.2)"/><use href="#pine" transform="translate(12 289)scale(1.5)"/><use href="#pine" transform="translate(24 295)scale(5)"/><use href="#pine" transform="translate(36 300)scale(1.4)"/><use href="#pine" transform="translate(48 306)scale(2.6)"/><use href="#pine" transform="translate(60 311)scale(2.9)"/><use href="#pine" transform="translate(72 317)scale(2.7)"/><use href="#pine" transform="translate(84 322)scale(2.4)"/><use href="#pine" transform="translate(96 328)scale(1.3)"/><use href="#pine" transform="translate(108 333)scale(4.5)"/><use href="#pine" transform="translate(120 339)scale(4)"/><use href="#pine" transform="translate(132 344)scale(4.7)"/><use href="#pine" transform="translate(144 350)scale(3.8)"/><use href="#pine" transform="translate(156 355)scale(4.6)"/><use href="#pine" transform="translate(168 361)scale(1.9)"/><use href="#pine" transform="translate(180 366)scale(2.1)"/><use href="#pine" transform="translate(192 372)scale(3)"/><use href="#pine" transform="translate(374 374)scale(1.5)"/><use href="#pine" transform="translate(388 369)scale(1.9)"/><use href="#pine" transform="translate(402 364)scale(3.6)"/><use href="#pine" transform="translate(416 359)scale(3.4)"/><use href="#pine" transform="translate(430 354)scale(3.7)"/><use href="#pine" transform="translate(444 350)scale(2.3)"/><use href="#pine" transform="translate(458 345)scale(5)"/><use href="#pine" transform="translate(472 340)scale(4.8)"/><use href="#pine" transform="translate(486 335)scale(4.6)"/><use href="#pine" transform="translate(500 331)scale(4.2)"/><use href="#pine" transform="translate(514 326)scale(1.6)"/><use href="#pine" transform="translate(528 321)scale(4.9)"/><use href="#pine" transform="translate(542 316)scale(3.6)"/><use href="#pine" transform="translate(556 312)scale(2.6)"/><use href="#pine" transform="translate(570 307)scale(3.1)"/><use href="#pine" transform="translate(584 302)scale(3)"/><use href="#pine" transform="translate(598 297)scale(1.8)"/><use href="#pine" transform="translate(612 293)scale(1.9)"/><use href="#pine" transform="translate(626 288)scale(3.9)"/><use href="#pine" transform="translate(640 283)scale(3.5)"/><use href="#pine" transform="translate(654 278)scale(4.5)"/><use href="#pine" transform="translate(668 274)scale(4.3)"/><use href="#pine" transform="translate(682 269)scale(4.2)"/><use href="#pine" transform="translate(696 264)scale(2)"/><use href="#pine" transform="translate(710 259)scale(4.9)"/><use href="#pine" transform="translate(724 255)scale(4.5)"/></g>
 <g fill="#11191a"><use href="#pine" transform="translate(57 330)scale(9)"/><use href="#pine" transform="translate(680 323)scale(10)"/><use href="#pine" transform="translate(598 364)scale(7)"/><use href="#pine" transform="translate(111 371)scale(6)"/></g></svg><div class="title"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><h1>omasium</h1></div>
-<span class="stamp">OMARCHY &nbsp; / &nbsp; BROWSER STUDIES</span></div>
-<div class="grid"><section><div class="over">Browse &nbsp; / &nbsp; Navigate</div>
+<span class="stamp">Offline mockups for Omarchy</span></div>
+<div class="grid"><section><div class="over">Everyday browsing</div>
 <a class="item" href="main.html"><span class="num">1</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg>
-<span class="grow"><b>Main window</b><small>Review a GitHub PR in a regular Main window.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
+<span class="grow"><b>Main window</b><small>Read a pull request in an ordinary Main window.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a><div class="also"><a href="main.html?panel">Tab details</a><a href="main.html?workspace=shell&amp;panel">Project profile</a><a href="main.html?connected">With CLI tabs</a></div>
 <a class="item" href="palette.html"><span class="num">2</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg>
 <span class="grow"><b>Command palette</b><small>Search tabs, commands, history and CLI connections.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="switcher.html"><span class="num">3</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
-<span class="grow"><b>Recent tabs</b><small>Preview a recent tab before switching to it.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
+<span class="grow"><b>Recent tabs</b><small>Cycle recent tabs. Release Ctrl to switch.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="workspaces.html"><span class="num">4</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg>
 <span class="grow"><b>Workspaces</b><small>Compare a shared Main profile with a separate client login.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="history.html"><span class="num">5</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg>
-<span class="grow"><b>Local memory</b><small>Search local visits by reader and text.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section><section><div class="over">Optional &nbsp; / &nbsp; CLI access</div>
+<span class="grow"><b>Local memory</b><small>Search local visits by reader and text.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section><section><div class="over">Optional · CLI access</div>
 <a class="item" href="agent.html"><span class="num">6</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12Q12-3 22 12 12 27 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 1 1 6 0"/></svg>
 <span class="grow"><b>Watch a CLI tab</b><small>Inspect a CLI request from T3 and take control.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="permission.html"><span class="num">7</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 2 9 4v5q0 7-9 11Q3 18 3 11V6zM8 12l3 3 5-6"/></svg>
-<span class="grow"><b>Lend this tab</b><small>Preview, share once or revoke a ten-minute loan.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
+<span class="grow"><b>Lend this tab</b><small>Preview, share once or revoke a ten-minute loan.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a><div class="also"><a href="permission.html?site">Site request</a></div>
 <a class="item" href="handoff.html"><span class="num">8</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
 <span class="grow"><b>Human hand-off</b><small>Open a 2FA request and choose whether to resume.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="bar.html"><span class="num">9</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 4h20v13H2zM12 17v4m-5 0h10"/></svg>
 <span class="grow"><b>Omarchy bar</b><small>Check browser requests from external tools.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a>
 <a class="item" href="keys.html"><span class="num">0</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg>
-<span class="grow"><b>Direct shortcuts</b><small>See the Herdr Desktop and Omarchy bindings.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section></div>
-<footer class="note"><span><kbd>0–9</kbd> Open screen</span><button class="row" data-do="theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg> <kbd>D</kbd> Day / night</button>
-<a class="a" href="main.html?workspace=shell&amp;panel">Project profile ↗</a><a class="a" href="main.html?connected">With CLI tabs ↗</a><a class="a" href="permission.html?site">Site request ↗</a><a class="a" href="main.html?panel">Tab details ↗</a><span class="end">Offline mockups · Some keys may be reserved</span></footer>
+<span class="grow"><b>Direct shortcuts</b><small>Single chords for the browser and the desktop. No prefix key.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section></div>
+<footer class="note"><span><kbd>0–9</kbd> Open screen</span><button class="row" data-do="theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg> <kbd>D</kbd> Day / night</button><span><kbd>Esc</kbd> Back from a screen</span><span class="end">Your browser may keep some chords</span></footer>
 </main>
 </div>
 <div role="status" id="toast" class="toaster" hidden></div>
@@ -210,7 +219,17 @@ const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll
 const root=document.documentElement, here=document.body.dataset.screen, query=new URLSearchParams(location.search);
 const light=()=>root.classList.contains('light');
 root.classList.toggle('light',query.get('theme')==='light');
-const dest=path=>path+(light()?(path.includes('?')?'&':'?')+'theme=light':'');
+// The theme and the example context travel with every link. The guide starts over.
+const ctx={workspace:query.get('workspace')==='shell',connected:query.has('connected')||['agent','permission','handoff','bar'].includes(here)};
+const dest=path=>{
+ const extra=[];
+ if(!path.startsWith('index.html')){
+  if(ctx.workspace&&!path.includes('workspace='))extra.push('workspace=shell');
+  if(ctx.connected&&!/[?&]connected\b/.test(path))extra.push('connected');
+ }
+ if(light())extra.push('theme=light');
+ return extra.length?path+(path.includes('?')?'&':'?')+extra.join('&'):path
+};
 function go(path){location.href=dest(path)}
 let clock;
 function toast(message){$('#toast').textContent=message;$('#toast').hidden=false;clearTimeout(clock);clock=setTimeout(()=>$('#toast').hidden=true,2800)}
@@ -227,9 +246,12 @@ if($('.veil')){$('.frame')?.setAttribute('inert','');$('.veil :is(input,button,a
 document.addEventListener('click',event=>{const el=event.target.closest('[data-do]');if(el&&actions[el.dataset.do])actions[el.dataset.do](el)});
 let onkey=()=>false;
 if($('.rail')){
- const clearKeys=()=>root.classList.remove('showKeys');
+ // Holding Ctrl shows tab numbers and control keys in place. A quick chord shows nothing.
+ let hold;const clearKeys=()=>{clearTimeout(hold);hold=0;root.classList.remove('showKeys')};
  document.addEventListener('keydown',e=>{
-  if(e.key==='Control'&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open]'))root.classList.add('showKeys');
+  if(e.key==='Shift')return;
+  if(e.key!=='Control'){clearKeys();return}
+  if(!hold&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open]'))hold=setTimeout(()=>root.classList.add('showKeys'),180);
  });
  document.addEventListener('keyup',e=>{if(!e.ctrlKey)clearKeys()});
  window.addEventListener('blur',clearKeys);
@@ -250,8 +272,8 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(c&&s&&k==='s'&&here==='main'&&query.has('connected')&&!query.has('tab')){e.preventDefault();go('permission.html');return}
- if(here==='main'&&!query.has('connected')&&((a&&['arrowdown','arrowup'].includes(k))||(c&&s&&k==='s'))){e.preventDefault();toast('No connected CLI sessions');return}
+ if(c&&s&&k==='s'&&here==='main'&&ctx.connected&&!query.has('tab')){e.preventDefault();go('permission.html');return}
+ if(!ctx.connected&&((a&&['arrowdown','arrowup'].includes(k))||(c&&s&&k==='s'))){e.preventDefault();toast('No connected CLI sessions');return}
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
@@ -290,8 +312,23 @@ function setCounts(working,waiting){
  $('.chip .gold svg').nextSibling.textContent=' '+waiting;
  $('#chip').setAttribute('aria-label','CLI connections, '+working+' working, '+waiting+' waiting, 1 problem')
 }
-const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
+const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({2:'t3',3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
 $$('.origin').forEach(el=>el.dataset.path='palette.html?address='+addressKey);
+syncLinks();
+
+// Every screen starts as an ordinary Main window. ?workspace=shell adds the workspace,
+// ?connected or a CLI access screen adds CLI tabs and the bar chip.
+function setOrigin(host){$$('.origin').forEach(el=>{el.title='https://'+host+' · Edit address · Ctrl+L';
+ if(el.closest('.peek'))el.innerHTML='<span class="dim">https://</span>'+host;else el.textContent=host})}
+if(!ctx.workspace){
+ if($('.railHead')){document.body.classList.add('ordinary');$('.site').append($('.railHead .icoBtn'));$('.railHead').remove()}
+ $$('.workspaceInfo').forEach(el=>el.innerHTML='<div class="over">Workspace</div><h3>None</h3><div class="row sub">Ordinary window</div><a class="row a" href="workspaces.html">Workspaces <kbd>Ctrl ⇧ J</kbd></a>');
+ $$('[data-needs="workspace"]').forEach(el=>el.hidden=true);
+}
+if(!ctx.connected){
+ $$('.op,.cliLabel,#chip,#side .share,[data-needs="cli"]').forEach(el=>el.hidden=true);
+ if(here!=='index')$$('a').forEach(el=>{if(el.dataset.path?.startsWith('handoff.html'))el.dataset.path='main.html?tab=2'});
+}
 syncLinks();
 
 
