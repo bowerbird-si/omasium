@@ -36,7 +36,7 @@ Press Super+2 on the laptop to return to the shell project. The right GitHub acc
 
 | Pillar | First usable release | Later |
 | --- | --- | --- |
-| Desktop | Qt Quick window, live theme, hideable numbered rail, persistent origin, command/address palette, find, navigation, downloads for people, session restore, private windows, detach, launcher search, bar status. Test named passkey and extension combinations before release. | Overview plugin showing individual tab results, live previews with private content suppressed, extension management beyond the tested set. |
+| Desktop | Qt Quick window, live theme, collapsible tab rail, persistent origin, command/address palette, find, navigation, downloads for people, session restore, private windows, detach, launcher search, bar status. Test named passkey and extension combinations before release. | Overview plugin showing individual tab results, live previews with private content suppressed, extension management beyond the tested set. |
 | Projects | Explicit repo, T3 project or box association, pinned PRs, tracker and deploy/staging links, persistent human profile per project by default, display-aware Hyprland mappings, recent-tab and project switchers. | Suggested pins from approved integrations, opt-in shared accounts, worktree discovery and project templates. |
 | Agents | External clients use `ob` for scoped reads and individually approved input in isolated tabs. Watch, take over, disconnect, handle a private step or lend content. The inspector shows the caller, grants and recent CLI requests. MCP clients can use an optional adapter over `ob`. | Paired remote sessions, repeated action grants only after audit, richer accessibility extraction where supported. No implied trust from tailnet membership. |
 | Memory | Local full-text search of titles, cleaned URLs and optional excerpts, separated by project, actor and site. Forget, exclude site, clear project. Agent search is a separate grant. | Explicit cross-project searches for humans, selected longer retention and opt-in on-device semantic ranking. |
@@ -58,7 +58,7 @@ A launch gate can narrow a feature. Publish exactly which combinations passed. K
 
 The normal frame has one vertical rail with the current origin at the top. Hiding it leaves a slim origin strip. Internal surfaces identify themselves locally without a network lock icon. The shell draws the origin, operator label, grant sheet and emergency controls outside page content. Keep the full scheme, host and unusual port inspectable, use unambiguous host spelling and make insecure connections conspicuous. In watch, hand-off and lending states keep a trusted horizontal strip, including in compact layouts. Suppress page-initiated fullscreen during a decision. A narrow tile shows one side panel at a time as an overlay. Escape closes the frontmost surface and restores prior focus.
 
-Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Give each selected row one accent edge.
+Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Keep the tab list unlabelled under the origin. Put the new-tab button beside the project name. Use muted icons and a thin accent edge for the active tab.
 
 The optional right panel shows details for the selected tab. On a CLI-controlled tab, show the external caller, originating client, machine, browser session, target, grant and recent `ob` operations. Only show a task label or a link back to the external client when available. Keep prompts, model output and task controls in that client. Take over and Disconnect remain reachable with the panel closed.
 
@@ -69,7 +69,7 @@ Use [Herdr Desktop's Linux map](https://github.com/herdrdev/herdr-app/blob/main/
 | Keys | Result |
 | --- | --- |
 | Super+Shift+B · Super+1–9 | Omarchy launches the default browser or focuses a display-local Hyprland workspace. Existing bindings stay intact. |
-| Alt+1–9 · Ctrl+1–9 | Focus a project by stable slot, or a human tab by its visible number. Agent rows never renumber human tabs. |
+| Alt+1–9 · Ctrl+1–9 | Focus a project by stable slot, or a human tab by position. Hold Ctrl to see numbers in place of favicons. CLI tabs never change that order. |
 | Ctrl+Tab / Ctrl+Shift+Tab | Tap for the last tab. Hold Ctrl and cycle a T3-style recent list, release to select, Escape to cancel. Freeze order during the gesture. |
 | Ctrl+PageUp / PageDown · Ctrl+Shift+PageUp / PageDown | Previous/next tab in rail order, or project in slot order. |
 | Alt+↑ / ↓ · Super+, | Previous/next CLI-controlled tab, or act on the latest Omarchy notification. The default action inspects a request. Dismissing a notification leaves the request pending in the chip. |
