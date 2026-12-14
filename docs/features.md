@@ -1,0 +1,167 @@
+# omasium feature tree
+
+[Product plan](plan.md) · [Arc research](arc-research.md) · [Decisions](decisions.md) · [Offline mockups](../mockups/index.html)
+
+omasium opens straight into a browser window using **Main**. You can keep using it that way indefinitely. Workspaces organize tabs, projects add context, and profiles decide which sites share a login. External agents can request browser access through the CLI.
+
+This is a product specification. The first release is the design target. **Optional** features require a user choice, **Gated** features require compatibility or isolation tests, and **Later** items sit outside the first release. The HTML examples simulate these interactions.
+
+## 1. Everyday browsing
+
+- [Main window](../mockups/main.html)
+  - Start with a page and a collapsible vertical rail. No setup, project picker or agent controls on first launch.
+  - Keep the current site visible when the rail collapses. Show the full address on demand.
+  - Show tab titles and muted icons. Hold Ctrl to reveal numbers in place of icons.
+  - Open [tab details](../mockups/main.html?panel) on the right to inspect the page, profile and any workspace association.
+- Pages and tabs
+  - Open, close, switch, navigate back and forward, reload and find text on the page.
+  - Download files, open private windows and restore ordinary tabs after restart.
+  - Detach a tab into a real Hyprland window. Keep its profile and workspace.
+  - Open a clean URL in another browser by explicit choice.
+- [Recent tabs](../mockups/switcher.html)
+  - Tap Ctrl+Tab to return to the last tab. Hold Ctrl to cycle a stable list and release to select.
+  - Use Ctrl+PageUp or Ctrl+PageDown for rail order. CLI tabs never change human tab numbers.
+
+## 2. Search and keyboard control
+
+- [One palette](../mockups/palette.html)
+  - Ctrl+L selects the full URL. Ctrl+K searches addresses, tabs, commands, history and connected clients.
+  - Ctrl+Shift+P or `>` narrows to commands. `@` finds external clients and their tabs.
+  - Label the Enter action on every result. Distinguish navigation from web search and keep destructive actions out of the default selection.
+  - Keep local suggestions on the device.
+- [Direct shortcuts](../mockups/keys.html)
+  - Ctrl+1–9 selects a tab. Alt+1–9 selects a configured workspace. Super+1–9 stays with Hyprland.
+  - Ctrl+Shift+B toggles the rail. Ctrl+Shift+. toggles details. Ctrl+Shift+O detaches the tab.
+  - Ctrl+? opens the shortcut guide. Support remapping, keyboard layouts, IME input and per-site passthrough.
+  - Use single chords. Leave Ctrl+Space available to the page and input method.
+
+## 3. Workspaces and projects · Optional
+
+- Browser workspaces
+  - Group tabs and pins without selecting a repo, account or desktop workspace.
+  - Use the [workspace switcher](../mockups/workspaces.html) to preview recent tabs, profile and any desktop destination before switching.
+  - Keep ordinary windows available alongside named workspaces.
+- Project links
+  - Link a workspace to a Git repository, T3 project or development machine when useful.
+  - Pin pull requests, issues, docs, deployments and staging pages alongside ordinary tabs.
+  - Remove the link without losing tabs, logins or history.
+- Hyprland mapping
+  - Optionally associate a browser workspace with a display and desktop slot.
+  - Focus an existing window or use the mapping on explicit launch. Switching desktops alone never creates a window.
+  - Keep the same profile through window moves, docking and workspace renumbering.
+- **Later** — suggested pins, worktree discovery and reusable workspace templates.
+
+## 4. Profiles and accounts
+
+- **Main by default**
+  - Ordinary windows, new workspaces and linked projects use Main unless explicitly assigned another profile.
+  - Windows using Main share cookies and site logins. A project link alone creates no account separation.
+- **Optional** profile assignment
+  - Choose an existing profile or create one for a project. Multiple projects can use the same profile.
+  - Preview the destination profile before opening. A separate profile has its own site data and sign-ins.
+  - Changing the assignment applies to new tabs. Keep existing tabs in their original profile unless the user chooses to reopen them.
+  - Choose Main again to remove the override. Retain the other profile and its data.
+- Separate modes
+  - Private browsing stays outside regular history and session restore.
+  - Every external CLI session starts in an empty, isolated browser profile, even when working on a project that uses Main.
+
+| Example | Project link | Human profile | Result |
+| --- | --- | --- | --- |
+| Ordinary window | None | Main | Browse immediately. |
+| Reading workspace | None | Main | Separate tab list, same sign-ins. |
+| shell workspace | Git repo | Main | Project pins, same sign-ins. |
+| ginger workspace | T3 project | Studio, explicitly assigned | Separate client account. |
+
+## 5. Omarchy desktop
+
+- Appearance
+  - Follow the active Omarchy theme, desktop font and light or dark mode live.
+  - Use Gruvbox dark in the mockups. Keep site colors independent of browser chrome.
+- Window management
+  - Let Hyprland handle placement, splits, focus and detached windows.
+  - Find eligible tabs from the desktop launcher. Exclude private and sensitive tabs.
+  - Expose global shortcuts in Which Key and keep bindings in one user-owned Lua file.
+- [Bar and notifications](../mockups/bar.html)
+  - Hide the browser chip when idle. Show working ▸, waiting ⏸ and problem ● with counts and text.
+  - Inspect connections across windows and jump to a request. Dismissing a notification leaves it pending.
+  - Hide sensitive details when locked.
+- **Later** — individual tabs in the desktop overview with privacy-aware previews.
+
+## 6. External control · Optional, gated on isolation
+
+- Client integration
+  - Agents stay in T3, a terminal, Codex Desktop or another client. That client owns the conversation, task and process.
+  - Use **`omasium`** as the proposed command name. Running it alone opens the browser. Subcommands use an approved local session.
+  - Offer an external MCP adapter over the same commands and permissions.
+- Proposed CLI
+  - `omasium tabs` — list the caller's tabs and active loans.
+  - `omasium open <url>` — request an isolated tab for an approved site.
+  - `omasium read <tab>` — return readable Markdown and available accessibility information.
+  - `omasium click <tab> <target>` and `omasium fill <tab> <target> …` — request one precisely scoped interaction.
+  - `omasium history <query>` — search only the separately approved slice of local history.
+- Session permissions
+  - Identify the client, machine, session and requested site. Show workspace context when present.
+  - Start with look-only access. Require fresh approval for another origin or a specific input action.
+  - Keep human profiles, unrelated tabs, other clients, arbitrary scripts and device access outside the CLI.
+  - Report approval required, paused, denied and disconnected states to the caller. Never replay a pending action on resume.
+- **Later** — paired remote clients, richer page extraction and narrowly scoped repeated actions after review.
+
+## 7. Sharing and human control
+
+- [Watch a CLI tab](../mockups/agent.html)
+  - Label tabs by external caller. Show the site, access level and recent requests in the inspector.
+  - Watch without sending page input. Take over to suspend commands, then explicitly hand control back.
+  - Disconnect to revoke that session's grants and close its isolated tabs. The external agent and human tabs keep running.
+- [Lend this tab](../mockups/permission.html)
+  - Choose a recipient and preview exactly which text they will receive. Redaction is best effort.
+  - Send once for a snapshot, or lend the selected region for up to ten minutes of fresh reads.
+  - End the loan on revoke, expiry, navigation or loss of the selected region. Previously shared text cannot be recalled.
+- [Private hand-off](../mockups/handoff.html)
+  - Pause browser access for a captcha, payment, passkey or two-factor challenge.
+  - Inspect the requester and destination. Complete the private step directly on the site or decline.
+  - Require a separate resume decision. Show the resulting account, duration and revoke control.
+  - Decline after five minutes without a decision. Limit resumed signed-in reads to ten minutes or session end, whichever comes first.
+
+## 8. Local history and memory
+
+- [Find a visit](../mockups/history.html)
+  - Search titles, cleaned URLs and opt-in excerpts locally. Filter by site, time, reader and optional workspace.
+  - Show who visited a page and when. Distinguish human visits from approved CLI activity.
+  - Keep ordinary browsing searchable without a project. Sharing a profile never expands a client's history grant.
+- Control retention
+  - Keep 30 days by default. Omit private visits, form values, loans and private challenges.
+  - Forget a visit, exclude a site or clear the selected scope, including search suggestions.
+  - Keep CLI history access off until the user selects its scope and duration.
+- **Later** — explicit searches across workspaces, longer retention by choice and optional on-device semantic search.
+
+## 9. Compatibility and accessibility
+
+- First target
+  - Qt Quick with Chromium through Qt WebEngine on Omarchy, with native Wayland input, scaling and keyboard navigation.
+  - Test screen-reader focus across the rail, page, dialogs and inspector.
+  - Support x86_64 and aarch64 after testing on real Asahi hardware with 16 KiB pages.
+- **Gated** capabilities
+  - Verify extensions, password-manager integration, passkeys and hardware keys against named workflows.
+  - Test PDF, media, WebGL and screen sharing. Publish the combinations that work.
+  - Require worker isolation and revocation tests before enabling external access.
+- **Later** experiments
+  - Evaluate Ladybird and Firefox/Gecko behind the engine boundary if viable desktop embedding becomes available.
+  - Keep GPUI with CEF as an alternative shell design. See the [toolkit comparison](plan.md#qt-quick-versus-gpui).
+
+## 10. Ideas from Arc to test
+
+These are research candidates, separate from the planned release. The [Arc research notes](arc-research.md) link the user accounts and describe the prototype tests.
+
+- Try first
+  - Reset a pin to its saved address after navigating elsewhere.
+  - Preview a link, dismiss it without losing your place, or keep it as a tab.
+  - Copy the current URL in one chord with the rail hidden.
+- Explore later
+  - Open external links in a temporary floating window by choice.
+  - Reopen a pair of related pages side by side through Hyprland.
+  - Route a site to a chosen workspace and profile by explicit rule.
+  - Archive selected tabs as a restorable group. Keep automatic cleanup off.
+
+## Outside the product
+
+No built-in agent runtime, AI chat, sync service, password vault or news feed. The browser manages browsing and access. External tools own agent execution.
