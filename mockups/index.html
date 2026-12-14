@@ -86,6 +86,10 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @media(max-width:420px){.bar .slots a:nth-child(n+4){display:none}.bar .slots a.on{display:flex}.bar .chip .words{display:none}.bar .chip{gap:4px}.bar>div{gap:6px}.strip #take{margin-left:0}.side{width:min(270px,90%)}}
 
 
+@media(max-width:600px){#watch .watchOrigin,#watch>.icoBtn{display:none}#watch #scope{font-size:11px}#watch .clip{min-width:55px}#watch{gap:5px}}
+@media(max-width:410px){#watch{display:grid;grid-template-columns:1fr auto auto}#watch .clip{grid-row:2;grid-column:1}#watch #take,#watch [data-do=kill]{grid-row:1/3}}
+@media(max-width:330px){#watch #owner{font-size:11px}.chip .ico{display:none}}
+
 .light .land{filter:brightness(1.3) saturate(.77)}
 .guide{max-width:1060px;width:calc(100% - 40px);margin:clamp(16px,5vh,58px) auto;background:var(--bg);border:1px solid var(--line);border-radius:8px;overflow:hidden;box-shadow:0 12px 40px var(--shadow)}
 .hero{isolation:isolate;position:relative;height:clamp(130px,24vh,240px);color:#ffebbe;display:flex;align-items:flex-end;justify-content:space-between;padding:27px 32px;background:#1e1e1e}
@@ -154,7 +158,7 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 <a class="item" href="keys.html"><span class="num">0</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg>
 <span class="grow"><b>Direct shortcuts</b><small>See the Herdr Desktop and Omarchy bindings.</small></span><svg class="ico chevron" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section></div>
 <footer class="note"><span><kbd>0–9</kbd> Open screen</span><button class="row" data-do="theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg> <kbd>D</kbd> Day / night</button>
-<span class="end">Offline mockups · Host browser may reserve keys</span></footer>
+<a class="a" href="permission.html?site">Site request ↗</a><a class="a" href="main.html?panel">Task panel ↗</a><span class="end">Offline mockups · Some keys may be reserved</span></footer>
 </main>
 </div>
 <div role="status" id="toast" class="toaster" hidden></div>

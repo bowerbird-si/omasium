@@ -86,6 +86,10 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @media(max-width:420px){.bar .slots a:nth-child(n+4){display:none}.bar .slots a.on{display:flex}.bar .chip .words{display:none}.bar .chip{gap:4px}.bar>div{gap:6px}.strip #take{margin-left:0}.side{width:min(270px,90%)}}
 
 
+@media(max-width:600px){#watch .watchOrigin,#watch>.icoBtn{display:none}#watch #scope{font-size:11px}#watch .clip{min-width:55px}#watch{gap:5px}}
+@media(max-width:410px){#watch{display:grid;grid-template-columns:1fr auto auto}#watch .clip{grid-row:2;grid-column:1}#watch #take,#watch [data-do=kill]{grid-row:1/3}}
+@media(max-width:330px){#watch #owner{font-size:11px}.chip .ico{display:none}}
+
 .light .land{filter:brightness(1.3) saturate(.77)}.flyout{position:absolute;top:8px;right:clamp(8px,6.6vw,120px);width:min(485px,96%)}.flyout .heading{padding:10px 15px}.flyout .option{padding-block:14px}.flyout .option small{margin-top:3px}.flyout .option:first-child .action{color:var(--gold)}.flyout .option:nth-child(2) .action{color:var(--green)}.flyout .option:nth-child(3) .action{color:var(--red)}.flyout .option:first-child{background:var(--ember)}@media(max-width:600px){.flyout{right:2%}.flyout .option small{white-space:normal}}
 </style>
 </head>
