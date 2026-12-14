@@ -1,0 +1,3 @@
+[env]
+# Share the versioned CEF download between debug and release builds.
+CEF_PATH = { value = "target/cef", relative = true }

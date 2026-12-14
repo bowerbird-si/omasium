@@ -9,3 +9,7 @@ rust-version = "1.100"
 [profile.dev]
 # Keep local GPUI builds small on the 16 GiB Asahi development machine.
 debug = 0
+
+# The CEF build script decompresses several GiB on a cold build.
+[profile.dev.package.libbz2-rs-sys]
+opt-level = 3

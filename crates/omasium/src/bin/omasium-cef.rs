@@ -1,0 +1,184 @@
+//! The package probe doubles as CEF's Linux subprocess executable. Keep the
+//! window out of this process so a loader or initialization failure is visible.
+use std::ffi::CStr;
+use std::path::Path;
+use std::{env, fs, ptr};
+
+use anyhow::{Context, Result, ensure};
+use cef::{CefString, ImplBinaryValue, ImplResourceBundle, sys};
+
+// From the pinned Linux include/cef_api_versions.h and include/cef_version.h.
+const API_HASH: &CStr = c"8897ebe542a667ae7611766e9f5be0d6d3d4d471";
+const REVISION: &CStr = c"89004482e7003e635a6178275ac8c294c1512103";
+
+const MAPPED_FILES: [&str; 7] = [
+    "libcef.so",
+    "icudtl.dat",
+    "v8_context_snapshot.bin",
+    "resources.pak",
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "locales/en-US.pak",
+];
+
+// The upstream Rust bindings omit include/cef_version_info.h.
+unsafe extern "C" {
+    fn cef_version_info(entry: i32) -> i32;
+}
+
+fn runtime_version() -> Result<String> {
+    for (entry, expected) in [(0, API_HASH), (2, REVISION)] {
+        let hash = cef::api_hash(sys::CEF_API_VERSION_LAST, entry);
+        ensure!(
+            !hash.is_null(),
+            "libcef rejected API {}",
+            sys::CEF_API_VERSION_LAST
+        );
+        // SAFETY: for these entries CEF owns a static, NUL-terminated string.
+        let actual = unsafe { CStr::from_ptr(hash) };
+        ensure!(
+            actual == expected,
+            "libcef hash mismatch: {actual:?}, expected {expected:?}"
+        );
+    }
+    // SAFETY: entries 0..=7 are the integer version fields in cef_version_info.h.
+    let [a, b, c, _, w, x, y, z] = std::array::from_fn(|i| unsafe { cef_version_info(i as i32) });
+    ensure!(
+        [a, b, c, w, x, y, z]
+            == [
+                sys::CEF_VERSION_MAJOR,
+                sys::CEF_VERSION_MINOR,
+                sys::CEF_VERSION_PATCH,
+                sys::CHROME_VERSION_MAJOR,
+                sys::CHROME_VERSION_MINOR,
+                sys::CHROME_VERSION_BUILD,
+                sys::CHROME_VERSION_PATCH,
+            ],
+        "libcef version does not match the Rust bindings"
+    );
+    Ok(format!("Chromium {w}.{x}.{y}.{z} · CEF {a}.{b}.{c}"))
+}
+
+fn check_files(dir: &Path) -> Result<()> {
+    for file in MAPPED_FILES.into_iter().chain([
+        "libvk_swiftshader.so",
+        "libvulkan.so.1",
+        "vk_swiftshader_icd.json",
+        "chrome-sandbox",
+    ]) {
+        let path = dir.join(file);
+        let meta = fs::metadata(&path).with_context(|| format!("missing {}", path.display()))?;
+        ensure!(
+            meta.is_file() && meta.len() > 0,
+            "invalid {}",
+            path.display()
+        );
+    }
+    let output = std::process::Command::new(dir.join("chrome-sandbox"))
+        .arg("--get-api")
+        .output()
+        .context("cannot run chrome-sandbox")?;
+    ensure!(
+        output.status.success() && output.stdout.trim_ascii() == b"1",
+        "chrome-sandbox API check failed"
+    );
+    println!("chrome-sandbox: API 1");
+    Ok(())
+}
+
+// Check the actual mappings because CEF can fall back to a different scale
+// or language and still return a resource.
+fn check_zygote(exe: &Path, dir: &Path) -> Result<()> {
+    let children = fs::read_to_string(format!("/proc/self/task/{}/children", std::process::id()))?;
+    for pid in children.split_ascii_whitespace() {
+        let child = Path::new("/proc").join(pid);
+        if fs::read_link(child.join("exe")).ok().as_deref() != Some(exe) {
+            continue;
+        }
+        let args = fs::read(child.join("cmdline"))?;
+        if !args
+            .split(|byte| *byte == 0)
+            .any(|arg| arg == b"--type=zygote")
+        {
+            continue;
+        }
+        let maps = fs::read(child.join("maps"))?;
+        for file in MAPPED_FILES {
+            let path = dir.join(file);
+            ensure!(
+                maps.split(|byte| *byte == b'\n')
+                    .any(|line| line.ends_with(path.as_os_str().as_encoded_bytes())),
+                "Chromium helper did not map {}",
+                path.display()
+            );
+        }
+        println!("Zygote: libcef, V8 snapshot, ICU, resources, 100% and 200% packs, en-US");
+        return Ok(());
+    }
+    anyhow::bail!("no Chromium zygote running from {}", exe.display())
+}
+
+fn check_resources() -> Result<()> {
+    let bundle = cef::resource_bundle_get_global().context("missing CEF resource bundle")?;
+    let text = CefString::from(&bundle.localized_string(sys::IDS_CANCEL)).to_string();
+    ensure!(text == "Cancel", "unexpected en-US translation {text:?}");
+    let license = bundle
+        .data_resource(sys::IDR_CEF_LICENSE_TXT)
+        .context("missing CEF license")?;
+    ensure!(license.size() > 0, "empty CEF license");
+    println!(
+        "en-US: {text}, resources.pak: {} bytes of license text",
+        license.size()
+    );
+    Ok(())
+}
+
+fn main() -> Result<()> {
+    let version = runtime_version()?;
+    if env::args().nth(1).as_deref() == Some("--version") {
+        println!("{version}");
+        return Ok(());
+    }
+    let argv = cef::args::Args::new();
+    let args = Some(argv.as_main_args());
+    let code = cef::execute_process(args, None, ptr::null_mut());
+    if code >= 0 {
+        std::process::exit(code);
+    }
+    ensure!(
+        env::args().nth(1).as_deref() == Some("--probe"),
+        "use omasium --check-engine"
+    );
+    println!("{version} · API {}", cef::api_version());
+    let exe = env::current_exe()?;
+    let dir = exe.parent().context("missing executable directory")?;
+    check_files(dir)?;
+    let temp = tempfile::Builder::new().prefix("omasium-cef-").tempdir()?;
+    let settings = cef::Settings {
+        browser_subprocess_path: exe.to_string_lossy().as_ref().into(),
+        resources_dir_path: dir.to_string_lossy().as_ref().into(),
+        locales_dir_path: dir.join("locales").to_string_lossy().as_ref().into(),
+        root_cache_path: temp.path().to_string_lossy().as_ref().into(),
+        log_file: temp
+            .path()
+            .join("cef.log")
+            .to_string_lossy()
+            .as_ref()
+            .into(),
+        locale: "en-US".into(),
+        windowless_rendering_enabled: 1,
+        ..Default::default()
+    };
+    ensure!(
+        cef::initialize(args, Some(&settings), None, ptr::null_mut()) == 1,
+        "CEF initialization failed with code {}",
+        cef::get_exit_code()
+    );
+    // Drop every CEF handle before shutdown, including on a failed check.
+    let result = check_resources().and_then(|_| check_zygote(&exe, dir));
+    cef::shutdown();
+    result?;
+    temp.close()?;
+    println!("CEF shut down cleanly");
+    Ok(())
+}

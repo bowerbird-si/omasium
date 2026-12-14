@@ -1,3 +1,4 @@
+mod engine;
 mod theme;
 
 use gpui::{
@@ -37,6 +38,7 @@ struct Shell {
     focus: FocusHandle,
     address: Entity<InputState>,
     invalid: bool,
+    engine: Option<String>,
 }
 
 impl Shell {
@@ -72,16 +74,35 @@ impl Shell {
         )
         .detach();
 
-        Self {
+        let mut shell = Self {
             page,
             focus,
             address,
             invalid: false,
+            engine: None,
+        };
+        shell.load_details(cx);
+        shell
+    }
+
+    fn load_details(&mut self, cx: &mut Context<Self>) {
+        if self.page != Page::About || self.engine.is_some() {
+            return;
         }
+        self.engine = Some("Checking…".into());
+        cx.spawn(async move |this, cx| {
+            let version = cx.background_spawn(async { engine::version() }).await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.engine = Some(version);
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page;
+        self.load_details(cx);
         self.invalid = false;
         self.address.update(cx, |input, cx| {
             input.set_value(page.address(), window, cx);
@@ -122,7 +143,8 @@ impl Shell {
             },
         );
         let rows = [
-            ("Renderer", renderer),
+            ("Engine", self.engine.clone().unwrap_or_default()),
+            ("GPUI", renderer),
             (
                 "Window",
                 format!(
@@ -161,7 +183,7 @@ impl Render for Shell {
         let editing = self.address.focus_handle(cx).is_focused(window);
         let font = theme.size;
         let compact = window.viewport_size().width < px(37. * font);
-        let short = self.page == Page::About && window.viewport_size().height < px(25. * font);
+        let short = self.page == Page::About && window.viewport_size().height < px(27. * font);
         let (target, link) = match self.page {
             Page::Start => (Page::About, "Window details"),
             Page::About => (Page::Start, "Start page"),
@@ -312,10 +334,17 @@ fn emblem(theme: &Theme) -> impl IntoElement + use<> {
 }
 
 fn main() {
-    let usage = "Usage: omasium [omasium://start | omasium://about]";
+    let usage = "Usage: omasium [omasium://start | omasium://about | --check-engine]";
     let mut args = std::env::args_os().skip(1);
     let page = match (args.next(), args.next()) {
         (None, _) => Some(Page::Start),
+        (Some(arg), None) if arg == "--check-engine" => {
+            if let Err(error) = engine::check() {
+                eprintln!("omasium: {error}");
+                std::process::exit(1);
+            }
+            return;
+        }
         (Some(arg), None) if arg == "--help" || arg == "-h" => {
             println!("{usage}");
             return;
