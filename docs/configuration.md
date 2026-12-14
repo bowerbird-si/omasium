@@ -1,6 +1,6 @@
 # Configuring omasium in Lua
 
-[Feature tree](features.md) · [CLI design](cli.md) · [Product plan](plan.md)
+[Feature tree](features.md) · [CLI design](cli.md) · [Product plan](plan.md) · [Implementation plan](implementation.md)
 
 **Lua is the primary configuration format.** The proposed entry point is `$XDG_CONFIG_HOME/omasium/config.lua`, normally `~/.config/omasium/config.lua`. No file is required. With no configuration, omasium follows the desktop theme, opens a plain Main window and waits for you to opt into workspaces or external control.
 

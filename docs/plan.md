@@ -2,7 +2,7 @@
 
 **Product plan · Omarchy 4.6 · Rust and GPUI · design stage**
 
-[Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
+[Implementation plan](implementation.md) · [Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
 A browser that fits into the desktop you already have. Keep the web page in front. Know which profile you are using, who can see the page and who has control. Hand work back and forth without handing over your browser profile.
 
@@ -50,7 +50,7 @@ With a mapping configured, press Super+2 on the laptop to return to the shell wo
 
 | Pillar | First usable release | Later |
 | --- | --- | --- |
-| Browsing | Reset a pin, preview and keep a link, copy the address and open pages side by side through Hyprland. | Optional reversible archiving, off by default. Explore floating external links, saved pairs and per-site routing. |
+| Browsing | Reset a pin, preview and keep a link, copy the address and open pages side by side through Hyprland. Include the [proposed daily-use basics](features.md#1-everyday-browsing) in the alpha plan. | Optional reversible archiving, off by default. Explore floating external links, saved pairs and per-site routing. |
 | Desktop | GPUI window, live theme, collapsible tab rail, persistent origin, command/address palette, find, navigation, downloads for people, session restore, private windows, detach, launcher search, bar status. Test named passkey and extension combinations before release. | Overview plugin showing individual tab results, live previews with private content suppressed, extension management beyond the tested set. |
 | Workspaces and profiles | Ordinary windows use Main. Optional tab groups, pins, project links, profile overrides, display-aware Hyprland mappings and a workspace switcher. | Suggested pins from approved integrations, worktree discovery and workspace templates. |
 | CLI and configuration | One action catalog for the UI, CLI, Lua and external MCP adapter. Discover and invoke actions, run workflows, subscribe to events, inspect and reload Lua settings. Test page automation against Playwright. | Recording, replay, network fixtures, richer tracing, emulation and automatic config reload. |
@@ -238,11 +238,16 @@ Define the engine contract in Rust with no toolkit types. The core asks an engin
 
 ## Milestones and exit tests
 
-1. **Design review, now.** Walk the linked HTML in both themes. Browse without a workspace, compare shared and assigned profiles, revoke a loan and decline a hand-off by keyboard. No engine implementation in this phase.
-2. **Feasibility.** Prove the GPUI and CEF path on both targets, including the Chromium sandbox, accelerated frames, text input, accessibility and lifecycle. Test named extensions, passkeys, isolated workers and CLI coverage before promising compatibility.
-3. **Daily human use.** Browse in Main with no workspace. Run the [pin, preview and copy checks](arc-research.md#three-everyday-browsing-checks) and open a reference beside a draft. Verify a plain workspace and a linked repo share its login. Assign another profile to a client project, restart, detach and dock without changing accounts. Verify existing tabs keep their actual profile through reassignment. Confirm live theming, launcher focus, direct bindings and accessibility. Run the [Lua reload checks](configuration.md#acceptance-checks).
-4. **CLI and external sessions.** Pass the [CLI coverage checks](cli.md#release-checks) including an owner workflow and a custom script. Two independently running clients can use `omasium` to read separate sites and request input. Take over a tab, then restore access explicitly. Disconnect one session and verify its next command fails while its external task, the other client and human tabs remain available. Verify the chip and panel agree through cancellation and failure.
-5. **Recall and release.** Re-find the PR by agent and date. Prove excluded data stays absent and deletion propagates. Publish measured costs and a compatibility matrix for each architecture. Decide whether to proceed to remote pairing.
+The [implementation plan](implementation.md#release-sequence) is the source of truth for dependencies and acceptance tests. The current checkout contains planning and mockups only.
+
+| Milestone | Exit test |
+| --- | --- |
+| [0–3 · Engine feasibility](implementation.md#phase-0-build-and-test-baseline) | Prove sandboxed CEF rendering in GPUI on both targets. Exercise input, accessibility, extensions, passkeys, workers and automation. Document blockers by target. |
+| [4–5 · Browsing alpha](implementation.md#phase-4-browser-state-and-actions) | Use the same Rust action from GPUI, Lua and the CLI. Browse Main without setup. Pass the [pin, preview and copy checks](arc-research.md#three-everyday-browsing-checks) and restore a session. Core work can start alongside graphics tests. |
+| [6–8 · Human beta](implementation.md#phase-6-omarchy-desktop) | Switch theme, dock and detach, keep accounts stable, run the [Lua checks](configuration.md#acceptance-checks), find and forget a visit, and pass the daily-use compatibility tests. |
+| [9–11 · Automation](implementation.md#phase-9-programmable-browser) | Pass the [CLI coverage checks](cli.md#release-checks) on visible tabs. Exercise two isolated clients, takeover, lending, private hand-off, notifications, revocation and MCP. |
+| [12 · Release](implementation.md#phase-12-release-and-maintenance) | Verify packaged installation, recovery and update on each supported target. Publish measured costs and a compatibility matrix. |
+| [13 · Later](implementation.md#phase-13-after-10) | Evaluate additional engines, remote clients and optional enhancements independently. |
 
 ## Name
 

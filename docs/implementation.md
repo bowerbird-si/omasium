@@ -1,0 +1,253 @@
+# omasium implementation plan
+
+[Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
+
+**Status · Planned.** The product specification and offline mockups exist. The first implementation task is Phase 0. No native build, engine test, benchmark or release is complete. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+
+## What we are building
+
+A keyboard-first Wayland browser that opens on **Main**, ready to browse. A developer can keep a review queue pinned, preview a reference without losing a draft, and open it beside the draft in a real Hyprland window. A project can add a tab list, pins and an optional account. Everything works without a project.
+
+A person can run the same actions from the UI, shell or Lua. A tool such as Codex running in T3 can separately ask to use an isolated browser session. Its tabs appear only while connected. The person can watch, pause, take over, lend selected text, complete a private step or disconnect. Omasium owns browser access. The external tool owns the conversation and the task.
+
+| Product surface | First release behavior |
+| --- | --- |
+| Window | Page first, collapsible rail without a tabs heading, persistent site identity, right-hand tab inspector, private windows, drag and detach, session recovery. |
+| Navigation | Direct Herdr Desktop chords, address and command palette, T3-style recent tabs, compact project dropdown, pins, previews and one-chord address copy. |
+| Organization | Optional browser workspaces, independent project and Hyprland links, Main by default and explicit per-workspace profile assignment. |
+| Desktop | Live Omarchy appearance, native windows, launcher results, Which Key integration, notifications and a quiet bar chip. |
+| Automation | A discoverable command for every action, programmable page control, event streams, explicit grants and optional external MCP. |
+| Recall | Local search by page, site, time, profile, workspace and reader. User-controlled retention, exclusion and deletion. |
+
+The [feature tree](features.md) defines the first release and its optional features. No built-in agent runtime, chat, cloud sync, password vault or news feed. No second engine is required to ship.
+
+## Architecture and ownership
+
+Build the application in **Rust with Cargo and [GPUI](https://github.com/zed-industries/gpui)**. Test **Chromium** first through [CEF](https://github.com/chromiumembedded/cef) and [cef-rs](https://github.com/tauri-apps/cef-rs). GPUI draws the browser interface. CEF renders sites into surfaces the browser can display. The Rust core owns browser state and policy. Keep every dependency replaceable behind the smallest boundary its job requires.
+
+```text
+Human keyboard / pointer ──→ GPUI controls and trusted prompts
+                                      │
+External clients → omasium CLI ──→ Rust action catalog and broker ← Lua commands
+   via optional MCP or directly       │
+                 ┌────────────────────┼──────────────────────────┐
+          State and history     Engine contract           Omarchy adapter
+          SQLite and FTS5       ├─ human contexts         Hyprland, launcher
+                                └─ isolated workers       Quickshell status
+                                      │
+                           CEF and Chromium processes
+                                      │
+                  Owned page frames and events → GPUI
+```
+
+A browser action carries an actor, target, typed arguments and a request ID. The broker decides what the caller may do. The engine reports support independently. Ordinary typing and scrolling go through the focused view’s input path. Never put frame pixels or every keystroke through the public CLI protocol.
+
+### Suggested Cargo workspace
+
+These are proposed responsibilities. Split crates where that keeps a dependency out of a binary or makes a boundary independently testable.
+
+| Unit | Owns | Dependency rule |
+| --- | --- | --- |
+| `omasium-core` | Window, tab, profile and workspace state, pins, focus order, grants and transitions | Pure Rust. Test with simulated time, desktop events and engine events. |
+| `omasium-protocol` | Versioned actions, argument and result definitions, capabilities, errors and events | Shared by the UI, CLI, broker, Lua host and MCP adapter. No graphics. |
+| `omasium-engine` | Contexts, views, navigation, document identity, input, accessible reads, surfaces and teardown | Typed Rust interface plus a deterministic fake. No CEF handles in the public types. |
+| `omasium-cef` | CEF lifecycle, request contexts, host calls, callbacks, Chromium subprocess dispatch and native buffers | Pin the binding and runtime together. Confine native calls and document any handwritten native shim. |
+| `omasium-ui` | GPUI views, shortcuts, scene composition, focus, accessible controls and trusted prompts | Receives state and owned surfaces. No database or policy decisions in view code. |
+| `omasium-omarchy` | Appearance, Hyprland, launcher, shortcut export, notifications and bar messages | Works with no mapping and tolerates missing shell services. Keep any Quickshell plugin small. |
+| `omasium-store` and `omasium-config` | SQLite migrations, crash recovery, search, Lua evaluation and validation | Configuration, persistent state and engine-owned site data have separate lifetimes. |
+| `omasium-broker` | Caller identity, local IPC, pending decisions, session lifetime and worker supervision | Recheck authority before dispatch and on asynchronous delivery. No public engine transport. |
+| `omasium`, desktop host and worker entry points | One public launcher and CLI, graphical application, disposable external-session workers | Keep the short-lived CLI independent of graphics libraries. The optional MCP adapter invokes the CLI. |
+
+Use one desktop process for human browsing with GPUI, the broker and CEF’s browser-side event handling. Give each persistent profile a single writer and a dedicated storage location. Give each private session a temporary context. Keep Chromium’s own process separation. Each external session adds a separately confined worker with its own CEF root and subprocesses. Process identities, profile IDs and workspace names are different things.
+
+### Release sequence
+
+| Phase | Requires | Deliverable |
+| --- | --- | --- |
+| [0](#phase-0-build-and-test-baseline) | Design | Repeatable builds and a hardware test matrix. |
+| [1](#phase-1-one-live-page) | 0 | A page accepts input inside one GPUI window. |
+| [2](#phase-2-wayland-composition-and-input) | 1 | Accelerated page, popups, input methods and accessibility. |
+| [3](#phase-3-compatibility-decisions) | 1, verified again on 2 | Evidence for extensions, passkeys, workers and automation. |
+| [4](#phase-4-browser-state-and-actions) | 0, can overlap 1–3 | Shared core, state, actions, owner CLI and Lua. |
+| [5](#phase-5-browsing-alpha) | 2, 4 and basic compatibility from 3 | First human browsing alpha. |
+| [6](#phase-6-omarchy-desktop) | 5 | A browser that follows the desktop. |
+| [7](#phase-7-workspaces-and-accounts) | 5 and desktop events from 6 | Optional projects, profiles and workspace mapping. |
+| [8](#phase-8-history-and-daily-use) | 5–7 and daily-use tests from 3 | Human daily-use beta. |
+| [9](#phase-9-programmable-browser) | 3–5, expands through 8 | Full owner automation on the displayed tab. |
+| [10](#phase-10-external-sessions) | 3, 6, 8, 9 | Supervised local clients with isolated tabs. |
+| [11](#phase-11-sharing-and-private-steps) | 10 | Safe sharing, private hand-off and optional MCP. |
+| [12](#phase-12-release-and-maintenance) | 8–11 | Packaged 1.0 and a tested update process. |
+| [13](#phase-13-after-10) | Released baseline | Independent follow-up projects. |
+
+**Critical path.** Prove the native page before investing heavily in chrome. Build the state model and CLI against fixtures in parallel. Start distribution and update trials in Phase 0. A failed worker test blocks external sessions while human browsing can proceed. A failed rendering or sandbox test blocks daily use on that target.
+
+## Phase 0. Build and test baseline
+
+Establish the Cargo workspace, formatter, lints, headless test job and a dependency record for Rust, GPUI, CEF, Chromium and the Rust binding. Record checksums, licenses, update source and whether each dependency is distributed or built. Keep CEF artifacts in a project build cache.
+
+1. Define the two targets, x86_64 on native Wayland and real aarch64 Asahi with 16 KiB pages. Record the compositor, GPU, drivers, scale and page size for each run. Include a clean Omarchy install with no configuration overrides.
+2. Build the GPUI window and validate packaging of the CEF library, helper executables, resources and locales. Verify native binaries load on the actual machines. [Asahi’s notes](https://asahilinux.org/docs/sw/broken-software/) explain why a successful ARM64 compile is insufficient.
+3. Prepare deterministic local fixtures for a pull request, long article, multilingual editor, rerendering form, iframe, popup, file transfer, media, permission request and simulated private step. Use disposable profiles and synthetic data.
+4. Define a result record per run with dependency revisions, hardware, fixture, expected result, actual result, timing, memory and failures. Give untested cases a distinct status.
+
+Prioritize three small changes for review. First build a GPUI window with a fake page. Then package the Chromium helper and print the engine version in a diagnostics view. Finally run a smoke test for the fixtures on both machines.
+
+**Done when** a second clean checkout can reproduce the build and fixture tests. Each target has evidence for loading the binaries or an explicit blocker. An incompatible Asahi binary triggers a compatible build investigation before UI expansion.
+
+## Phase 1. One live page
+
+1. Open a GPUI window with a browser-owned origin field. Integrate CEF initialization, subprocess entry, message scheduling and orderly shutdown. Avoid a busy polling loop.
+2. Create a windowless browser for a temporary context. Paint the local article from software buffers, navigate to the form, type, scroll, resize, go back and close. Keep the CPU path available for diagnostics.
+3. Report committed origin, title, loading, failure and renderer exit events. Track the tab and document generation. Handle navigation during close and a renderer crash without losing the host.
+4. Verify the [Chromium Linux sandbox](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md) with the packaged helper arrangement. Use controlled fixtures until that is verified.
+
+**Done when** the same window opens and closes repeatedly on both targets, input goes to the visible page, the origin follows committed navigation and no child process survives a clean exit. Capture the first performance baseline. Software frames alone do not qualify for daily use.
+
+## Phase 2. Wayland composition and input
+
+1. Probe accelerated CEF callbacks on each real GPU. Record buffer format, planes, offsets, strides, modifiers, synchronization and GPU identity. Validate the output of the [CEF Linux implementation](https://github.com/chromiumembedded/cef/blob/master/libcef/browser/osr/video_consumer_osr.cc) against the pinned GPUI renderer.
+2. Import supported DMA-BUF frames and copy into owned GPU resources within the [CEF paint callback lifetime](https://cef-builds.spotifycdn.com/docs/148.0/classCefRenderHandler.html). Prove synchronization before reuse. Bound queued frames, discard superseded frames and throttle hidden tabs. Test popup and main surfaces independently.
+3. Keep web content clipped to its slot. Draw the rail, command palette, origin and trusted dialogs above it. Test resize, scroll, fullscreen, menus, overlay dismissal and moving between mixed-scale displays at 100%, 125% and 200%.
+4. Route wheel, pointer, gestures, drag and drop, cursor, selection, clipboard, keyboard layouts and input methods exactly once. Verify composition, cancellation and candidate positioning with a real IME. Exercise page shortcuts and browser focus changes.
+5. Connect [GPUI accessibility](https://gpui.rs/) and [CEF tree updates](https://cef-builds.spotifycdn.com/docs/148.0/classCefAccessibilityHandler.html). Prove Orca can traverse the rail, page, a browser dialog and back, including activating controls.
+
+**Done when** a long page and video scroll under an open overlay without stale frames, misdirected clicks or sustained full-frame CPU copies. Repeat after monitor changes, sleep and GPU recovery. Log input latency, missed frames and retained buffers. If the graphics path fails, isolate the missing import or synchronization step and test one bounded renderer change. Reopen the embedding decision before taking on a permanent graphics fork.
+
+## Phase 3. Compatibility decisions
+
+Run the expensive uncertainty checks early. Carry the results into packaging and regression tests. Run each workflow against the exact windowless build intended for release.
+
+| Question | Evidence required | If it fails |
+| --- | --- | --- |
+| Can people use passkeys? | Test registration, sign-in, cancellation, retry and account choice with a hardware key, a platform provider and phone QR. Use a controlled origin, then an opt-in real-world service. | Publish individual results. Without a working Linux path, keep daily-use status blocked. |
+| Can essential extensions work? | Test uBlock Origin Lite and a password manager requiring native messaging. Exercise installation, permissions, action popups, restart, updates, disable and removal. [CEF’s Alloy UI limits](https://github.com/chromiumembedded/cef/issues/3859) make loading alone inconclusive. | Record exact unsupported functions. Revisit the embedder if a required workflow cannot run. Keep the original day-one goal visible in release decisions. |
+| Can the visible page support the CLI? | On a local fixture, identify a control by role, handle a dynamic frame and popup, cancel a wait and verify that the watched page changed. | Report the missing operation. Test the binding separately from the native host before changing engine. |
+| Can a separate worker display safely? | Prototype a disposable worker’s owned frames, focus changes and shutdown with synthetic data. Keep prompts and takeover in the desktop process. | Try a separately supervised window with the same trusted controls. Defer external access if both fail. |
+| Will everyday sites work? | Test GitHub, documentation, a T3 page, PDF, video, audio, WebGL, camera, microphone, screen sharing and desktop file pickers. Record codec and DRM limits. | Track each combination. Do not promise support for unverified media or proprietary components. |
+
+**Done when** both targets have a written pass, failure or explicit deferral for each workflow and a named consequence for each failure. A limited human alpha can proceed with known gaps. Never promote a partial result to full extension or automation compatibility.
+
+## Phase 4. Browser state and actions
+
+Start against a fake engine after Phase 0. Integrate with the live page as soon as Phase 1 works.
+
+1. Model windows, ordered tabs, recent order, navigations, pins, profiles, workspaces and optional project links. Keep stable IDs separate from visible positions. A navigation gets a fresh document identity even when the URL is unchanged.
+2. Define action IDs, typed inputs and outputs, targets, permissions, availability, confirmation rules, cancellation and emitted events. Implement opening, activating and closing a tab end to end. Enforce one registration for the keyboard, palette, CLI and Lua. Require each subsequent feature to extend that catalog and its tests.
+3. Build the public launcher and local command client. Bare `omasium` opens or focuses a human window. Use a versioned protocol over a local Unix socket. Pair owner controllers explicitly. Return approval-required, pending, unsupported, denied, stale-target, timeout and disconnected outcomes. A denied command cannot open a human window as a fallback.
+4. Implement a versioned SQLite schema for human state, ordered restore, transactional migrations and recovery after interruption. Keep browser site data under its owning engine profile. Do not persist private tabs, loan contents or active grants in restore records.
+5. Host the [Lua configuration](configuration.md) in Rust. Validate the candidate before applying it, identify field errors, retain last good settings and make effective values inspectable. Separate loading settings from running workflows. Start without a file. Never load a repository’s Lua automatically.
+
+**Done when** a shortcut, palette action, authorized CLI request and Lua command produce the same state transition. A delayed result for a closed tab is ignored. Corrupt settings and an interrupted migration preserve existing data or open a clear recovery path. Headless tests run without GPUI or CEF.
+
+## Phase 5. Browsing alpha
+
+**Target screens** · [Main](../mockups/main.html) · [Tab details](../mockups/main.html?panel) · [Palette](../mockups/palette.html) · [Recent tabs](../mockups/switcher.html) · [Keys](../mockups/keys.html)
+
+1. Launch straight into Main. Draw the quiet vertical rail, page, origin and optional right inspector. Keep site identity visible when folded and the full address inspectable. Hide disconnected CLI surfaces completely.
+2. Implement URL entry, explicit search, back, forward, stop, reload, zoom, find, links, new windows, tab creation, reordering, duplication, closing and reopening. Handle popups, page dialogs, errors, expired pages, loading and renderer recovery. Prevent restore loops.
+3. Implement the [direct key map](plan.md#direct-keys). Ctrl+L selects the URL. Ctrl+K searches locally. Ctrl+Shift+P narrows to commands. Freeze Ctrl+Tab order until release. Use Ctrl+digits for human tabs and Ctrl+PageUp/Down for visual order. Reveal hints on a held Ctrl, preserve Ctrl+Space and respect IME, layout and site overrides.
+4. Add persistent pins with independent home URLs, reset, temporary link previews, keep-as-tab, one-chord address copy and open beside. Preserve drafts, focus and scroll on dismissal. Follow the [Arc workflow tests](arc-research.md#three-everyday-browsing-checks).
+5. Add private windows, ordinary session restore, uploads, downloads with cancellation, PDF viewing, printing and media controls. Implement site controls for camera, microphone, location, notifications, clipboard and screen sharing. Connect permission decisions to the requesting site and profile. Show transport errors and handle external protocols explicitly.
+6. Make it practical to try the browser. Add desktop launch, URL and file opening, an opt-in default-browser path, a clean external-open action, and inspectable settings for search, startup, downloads, site permissions and clearing browsing data.
+7. Cover the everyday controls outside the visual mockups. Add per-tab audio mute and playback indication, page source and developer tools for the human owner, bookmark import and export using HTML, and a way to manage saved pages independently of currently open pins. Preserve browser-owned prompts during fullscreen and when a popup asks to open another application.
+
+**Done when** a user can review a pull request, preview documentation, keep a second tab, download a report, restart and return to the same ordinary session. A private window leaves no restorable session or history. Test the folded rail, a narrow tile, page fullscreen, keyboard-only operation and crash recovery. Ship this as an opt-in alpha with the compatibility report.
+
+## Phase 6. Omarchy desktop
+
+1. Build the Rust appearance adapter against fixture copies of the [desktop theme inputs](configuration.md#configuration-model). Observe the current theme directory and generation. Merge palette, surface values and user overrides. Resolve fontconfig aliases, text scale, spacing and Hyprland rounding. Keep theme changes independent of page navigation.
+2. Apply semantic roles to controls, active rows, popups, focus, errors and waiting states. Retain shape or text alongside color. Test Gruvbox, Tokyo Night and Flexoki Light, user overrides and transitions through temporarily missing files.
+3. Make detaching and opening beside create real Wayland windows. Preserve actual profile, page, draft and tab identity when moving views. Use Hyprland for tiling, output placement and focus. Resolve the display and local workspace slot at focus time.
+4. Offer an opt-in launcher index and labelled global shortcut export for Which Key. Publish only eligible human titles, safe origins and focus IDs. Keep Super+digits with the compositor. Handle unavailable shell integrations gracefully. Prepare the notification and [bar chip](../mockups/bar.html) contract with synthetic events. Keep the chip absent during normal browsing.
+
+**Done when** a theme and font change during a draft preserves focus and text. Unplugging a monitor and switching desktops cannot switch the account, duplicate a window or open a browser unexpectedly. The launcher can focus the correct existing tab and never lists private content.
+
+## Phase 7. Workspaces and accounts
+
+**Target screens** · [Dropdown](../mockups/workspaces.html) · [Assignment](../mockups/main.html?workspace=shell&panel)
+
+1. Support plain windows, optional named workspaces, pins and independent links to a Git repo, T3 project or development machine. Links are labels and destinations. Adding a link grants no access to the project or browser.
+2. Create and manage profiles, default to Main, and allow several workspaces to share one profile. Resolve the profile before creating each view. Show actual and assigned profiles when they differ. Reassignment affects new tabs. Reopening an existing tab elsewhere requires an explicit choice.
+3. Anchor the project dropdown to the rail. Show a check on the current workspace, the profile and Alt shortcut on each row, and the focused account and display below. Use Ctrl+Shift+J, arrows, first letter, Enter, Escape and Alt+digits. Keep search in the palette.
+4. Map a workspace to an optional display and desktop slot. Handle ambiguous external links with an account choice. Persist stable identities across rename, unlink, restore and hotplug. Require confirmation and a recovery plan for profile deletion.
+
+**Done when** Reading and shell share Main, ginger uses Studio, and both accounts stay distinct after a restart. Change ginger’s assignment during editing. Only new tabs follow it. Repeat with no mapping and no project. Run the [Lua acceptance checks](configuration.md#acceptance-checks).
+
+## Phase 8. History and daily use
+
+1. Record ordinary visits by actual profile, optional workspace, reader, time, site, title and cleaned location. Exclude sensitive paths and query data. Store short page excerpts only by site opt-in. Exclude private visits, form values, loans and private steps.
+2. Build the SQLite FTS5 index, [memory view](../mockups/history.html) and palette results. Apply visibility filters before ranking, result counts, snippets or suggestions. Provide keyboard filters, reopen, forget, site exclusion and clear-scope confirmation. Use a 30-day default. Test deletion and index rebuild.
+3. Complete the human workflow for each verified extension and passkey combination. Surface capabilities and unsupported cases clearly. Recheck media, file handling, permission revocation, per-profile site data clearing and recovery from a missing profile.
+4. Run the complete human browser without any automation client attached. Measure startup, scrolling, input latency, idle CPU, memory, battery impact and recovery after suspend. Tune background view creation, throttling and restore without discarding drafts or pinned state.
+
+**Done when** the user can work through a normal day, find yesterday’s review, forget it and verify that suggestions no longer reveal it. Restore after an unclean exit and verify private exclusions. Require the sandbox, accelerated rendering, accessibility and a functioning Linux passkey path on every target labelled daily-use. Resolve essential extension failures explicitly before promoting the beta.
+
+## Phase 9. Programmable browser
+
+Start the page automation work once the core controls a real page. Finish catalog coverage as the desktop, workspace and memory actions land.
+
+1. Complete [CLI discovery](cli.md#coverage-by-release), direct verbs, `omasium call`, typed help and stable errors. Expose supported operations separately from grants. Generate a report of shipped actions missing an owner invocation or an explicit human decision step.
+2. Connect the [CEF host](https://cef-builds.spotifycdn.com/docs/148.0/classCefBrowserHost.html) to typed actions on the actual displayed tab. Support navigation, frames, popups, dialogs, readable Markdown, scoped accessibility snapshots, locators, input, assertions and approved file transfers. Identify incomplete or ambiguous results. Invalidate document references on navigation.
+3. Add condition-based waits, deadlines, cancellation, batches, JSON results, JSON Lines events, binary capture output and persistent stdio. Subscribe before triggering a change. Never blindly retry a submission. Keep raw engine debugging interfaces internal.
+4. Implement `omasium run` with Lua files or stdin for branching, loops, waits and structured results. Keep custom page logic and advanced diagnostics in explicitly authorized, disposable development contexts. Limit each workflow to the caller’s authority.
+5. Exercise the same controlled tasks through Playwright and omasium. Record equivalent, partial, missing and intentionally human-only operations per engine. Include dynamic frames, a rerendered form, an ambiguous control, a popup, a download, screenshot, PDF output and cancellation.
+
+**Done when** an approved owner can run the complete [CLI release checks](cli.md#release-checks) applicable to local control, then add a new workflow without modifying the browser. The screen and CLI agree on the tab, document and result. A separate test browser never substitutes for the visible tab.
+
+## Phase 10. External sessions
+
+**Target screens** · [Connected window](../mockups/main.html?connected) · [Watch and take over](../mockups/agent.html) · [Desktop chip](../mockups/bar.html)
+
+1. Implement explicit local pairing and a browser-issued session identity. Show caller, machine, requested sites, operation and expiry. A short-lived CLI process may exit while its approved owning connection remains active. Never infer authority from a label or tab number.
+2. Start a separately confined worker for each session with an empty profile, no human profile directories and no extensions. Validate files, network scope, desktop access and IPC boundaries independently of Chromium’s own sandbox. Keep untrusted web content outside the trusted prompt surface.
+3. Start with look-only access to the approved origin. Ask separately for actions, approved workflow scope, captures, files or history. Apply the [permission contract](plan.md#default-contract-for-external-agents) to redirects, frames, popups, pending operations, event streams and late responses. Never grant a broader scope automatically.
+4. Label connected tabs without renumbering human tabs. Show recent browser requests and grants in the right inspector. Keep watch inert. Takeover suspends dispatch and delivery before human input is enabled. Hand back explicitly. Disconnect revokes access and ends only that browser session.
+5. Connect notifications, launcher focus and the global bar chip. Distinguish working ▸, waiting ⏸, problem ● and human control. Hide idle state and suppress details when locked. Add scoped search for separately approved client history. A past visit opens a page, never a live connection.
+
+**Done when** two clients can work on different sites while a person browses Main. Revoke one in the middle of input, capture and a wait. No later result or input crosses that boundary. The other session and human tabs survive. Repeat for lock, crash, expiry, navigation and disconnect. If any boundary fails, keep external control disabled.
+
+## Phase 11. Sharing and private steps
+
+1. Build [Lend this tab](../mockups/permission.html). Pick the recipient, account, origin and selected text. Preview the exact filtered output and label redaction best effort. Default to denial and distinguish a one-shot copy from a live loan.
+2. Tie live reads to the selected region and document for at most ten minutes. End on ambiguity, replacement, navigation, timeout, revoke or receiver loss. A loan supplies no page control or access to the source profile. If region tracking is unreliable, ship send-once only and disclose the limitation.
+3. Implement the [private hand-off](../mockups/handoff.html) on the real site. Suspend outside reads, commands, streams, captures and indexing before prompting. Show requester, committed origin, route and grant in trusted browser UI. Escape dismisses the notice and keeps the decision pending. Decline after five minutes without a decision.
+4. Keep completion and resume separate. Require a clear account and destination. Show exactly what access will return. A resumed signed-in read lasts at most ten minutes or until the session ends. Show persistent identity, countdown and revoke. Never replay a queued action.
+5. Offer an optional external MCP stdio adapter over the same CLI catalog. Reuse the same prompts, cancellation and result filtering. It cannot grant permissions or talk directly to the renderer.
+
+**Done when** a controlled hand-off fixture proves private fields and events never reach clients or history. Change the selected region during a loan and the destination during a hand-off. Both must stop safely. Repeat the CLI interruption checks via MCP. Disconnect leaves the external tool’s process running.
+
+## Phase 12. Release and maintenance
+
+1. Produce Arch packages for each passing architecture. Include desktop entries, icons, URL handlers, CLI help and completion, optional desktop integration, required CEF resources and dependency notices. Test clean install, upgrade, removal and a recovery path that preserves user data. Keep default-browser registration opt-in.
+2. Run the release matrix below on the distributed artifacts. Record exact GPUI, Rust binding, CEF and Chromium revisions. Recheck renderer sandboxing, isolation, profile separation, passkeys, extensions, desktop integration and accessibility after dependency changes.
+3. Rehearse a Chromium security update from upstream release through rebuild, testing and distribution. Assign an owner to monitor upstream releases. Document a supported update window, how to notify users of blocked builds and how to disable an affected capability while a fix is pending.
+4. Publish keyboard help, a first-run guide, Lua reference, CLI examples, data locations, retention policy, permission semantics, known compatibility gaps and recovery instructions. Explain how to export settings and remove browsing data.
+
+**Done when** a fresh install and an upgrade from the beta pass the same human and automation journeys. An independent tester can reproduce the package, identify the engine version and recover after an interrupted upgrade. Publish only tested platform and feature combinations. A human-only preview remains available when automation is gated. It does not complete the full 1.0 specification.
+
+### Release matrix
+
+| Run | Required evidence |
+| --- | --- |
+| Every change | Rust checks and tests, state transitions under fake time, catalog completeness, policy outcomes, Lua validation, migrations and deletion. |
+| Engine or UI changes | Local fixtures in an actual GPUI window, keyboard and pointer tests, render comparisons in both modes, narrow and wide tiles, dynamic scales, focus and crash recovery. |
+| Each target and graphics change | Native Wayland on x86_64 and real Asahi aarch64 with 16 KiB pages. Exercise GPU buffers, popups, IME, Orca, hotplug, suspend, video, sandbox and subprocess cleanup. |
+| Performance baseline | Record 20 cold and 20 warm starts, first usable page, p50/p95 input latency, dropped frames, idle CPU, process-tree PSS and GPU memory. Test 1 and 20 tabs, then two workers. Set regression budgets from measured results and hold unexplained regressions. |
+| Each candidate | Publish named extension, passkey, media, CLI and isolation outcomes. Restore a real session after a forced exit, verify privacy exclusions and rehearse the update. |
+
+### End-to-end acceptance run
+
+Start with no config. Open a PR, pin the queue, preview a reference, open it beside the draft and switch theme mid-edit. Create a workspace sharing Main and one using Studio. Dock, detach, restart and verify the accounts. Find the PR with the palette. Run an owner workflow. Approve two isolated clients. Send one the PR description, take over the other, complete a synthetic private step and decline resume. Disconnect both, forget the visit, restart and check the palette, launcher, chip and history. Repeat on each supported target.
+
+## Phase 13. After 1.0
+
+Each experiment gets a separate go or stop decision. Ship it only if the workflow improves on the baseline, the relevant release tests pass and the new behavior is reversible.
+
+| Follow-up | Entry condition and first experiment |
+| --- | --- |
+| Tab organization | Trial undoable manual archive and ordered group restore. Automatic archiving stays opt-in and protects pins, drafts and active tasks. Test saved pairs, floating external links, site routing and templates separately. |
+| Projects and desktop | Test optional worktree discovery, suggested pins and a privacy-filtered overview provider against a stable desktop integration. |
+| Automation | Extend the same catalog with recording, replay, tracing, network fixtures, richer extraction, media capture, clock and device emulation. Re-run the Playwright comparison for each addition. |
+| Configuration and recall | Try config reload on save, explicit cross-workspace search, longer retention and opt-in local semantic indexing. Carry deletion and scope tests through every index. |
+| Remote control | Keep remote T3 clients out of 1.0. Require a separate trust review, machine pairing, clear local consent and verified revocation on connection loss before any pilot. |
+| Additional engines | Evaluate Servo, Ladybird or Firefox/Gecko in a disposable test profile when a maintainable desktop embedding exists. Reuse the [engine contract](plan.md#engine-modularity) and release fixtures. Publish capability gaps. Switching an engine must never transfer sign-ins, grants or pending forms. |

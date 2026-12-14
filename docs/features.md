@@ -1,6 +1,6 @@
 # omasium feature tree
 
-[Product plan](plan.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Decisions](decisions.md) · [Offline mockups](../mockups/index.html)
+[Product plan](plan.md) · [Implementation plan](implementation.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Decisions](decisions.md) · [Offline mockups](../mockups/index.html)
 
 omasium opens straight into a browser window using **Main**. You can keep using it that way indefinitely. Workspaces organize tabs, projects add context, and profiles decide which sites share a login. External agents can request browser access through the CLI.
 
@@ -16,6 +16,7 @@ This is a product specification. The first release is the design target. **Optio
 - Pages and tabs
   - Open, close, switch, navigate back and forward, reload and find text on the page.
   - Download files, open private windows and restore ordinary tabs after restart.
+  - **Proposed daily-use basics** — bookmark management and HTML import/export, page zoom, print, PDF viewing, per-tab audio controls, site permissions, clearing browsing data, page source and owner developer tools.
   - Detach a tab into a real Hyprland window. Keep its profile and workspace.
   - Open a clean URL in another browser by explicit choice.
 - Pins and previews

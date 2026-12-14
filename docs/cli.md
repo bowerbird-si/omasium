@@ -1,6 +1,6 @@
 # The omasium CLI
 
-[Feature tree](features.md) · [Lua configuration](configuration.md) · [Product plan](plan.md) · [Decisions](decisions.md)
+[Feature tree](features.md) · [Lua configuration](configuration.md) · [Product plan](plan.md) · [Implementation plan](implementation.md) · [Decisions](decisions.md)
 
 **Design target** — anything you can do in omasium should have a command. An unusual page interaction should be scriptable without waiting for a new browser release. This is a specification. The commands below illustrate the proposed syntax.
 
@@ -45,8 +45,8 @@ The first release includes the action catalog and scripting model. Additional br
 
 | Area | First release target | Gated or later |
 | --- | --- | --- |
-| Browser shell | Launch, list, activate, create, move, resize, detach and close windows or tabs. Control rail, inspector, palette, zoom, find, pins, previews, split placement, restore and copy address. | Saved window pairs and optional archive rules. |
-| Organization | Inspect and edit workspaces, project links, pins, profile assignments, desktop mappings, commands and preferences. Search and manage scoped history. | Site routing, worktree discovery and suggested pins. |
+| Browser shell | Launch, list, activate, create, move, resize, detach and close windows or tabs. Control rail, inspector, palette, zoom, find, audio mute, pins, previews, split placement, restore and copy address. Request owner-only tools as a human decision. | Saved window pairs and optional archive rules. |
+| Organization | Inspect and edit workspaces, project links, pins, profile assignments, desktop mappings, commands and preferences. Search and manage scoped history. Offer owner-authorized bookmark management, import and export. Route sensitive site settings and data removal through human confirmation. | Site routing, worktree discovery and suggested pins. |
 | Navigation | Open, navigate, reload, back, forward, stop, follow redirects, select a frame, switch to a popup and handle ordinary page dialogs. | Engine-specific frame and worker controls. |
 | Inspection | Read Markdown, text, visible DOM and accessibility snapshots. Query roles, labels, text, test IDs, CSS, attributes, values, geometry and computed styles within scope. | Full composed trees, including complex frames and shadow roots where supported. |
 | Interaction | Click, double-click, hover, focus, fill, type, press chords, check, select, scroll and drag. Support pointer coordinates for canvas content. | Touch, pen, multi-touch and virtual devices. |
