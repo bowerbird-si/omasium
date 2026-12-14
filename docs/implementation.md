@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Phase 0.1 complete on Asahi.** The [native GPUI window](../README.md#run-the-window) renders two local pages. Phase 0.2 will test the CEF package. The x86_64 run and clean-checkout comparison are pending. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+**Status · Phase 0.2 complete on Asahi.** The [native GPUI window](../README.md#run-the-window) renders two local pages. The [CEF check](../README.md#check-chromium) starts and stops Chromium on this machine. Phase 0.3 covers clean builds and the x86_64 comparison. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
 
 ## What we are building
 
@@ -92,17 +92,17 @@ Establish the Cargo workspace, formatter, lints, headless test job and a depende
 
 ### First machine inventory
 
-Recorded on 2026-12-14. The first run covers the shell on the existing Asahi desktop.
+Recorded on 2026-12-14. The existing Asahi desktop has passed shell and CEF startup checks.
 
 | Target | Observed environment | Still to prove |
 | --- | --- | --- |
-| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | CEF library and helper compatibility, GPU page frame import and sandboxed startup. |
+| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | Clean build, page rendering, GPU page frame import and sandbox verification. |
 | x86_64 | No test machine measured yet. | Record the same inventory and run the same checks from a clean checkout. |
 
 ### First three changes
 
 1. **0.1 · GPUI window, verified on Asahi.** Pin the Rust and GPUI versions. Open one native Wayland window with a focusable address field and a local placeholder. Verify keyboard focus, resize, 2× text clarity, redraw and clean exit on Asahi. Include a headless state test and run formatting and lint checks. Keep this first build independent of CEF.
-2. **0.2 · CEF package.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
+2. **0.2 · CEF package, verified on Asahi.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
 3. **0.3 · Repeatability.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
 
 **Done when** a second clean checkout can reproduce the build and fixture tests. Each target has evidence for loading the binaries or an explicit blocker. An incompatible Asahi binary triggers a compatible build investigation before UI expansion.
@@ -118,7 +118,27 @@ Built locally on 2026-12-14 with Rust and Cargo 1.100.1, GPUI and `gpui_platform
 | Isolated Sway with temporary XDG directories | Resize down to 320 × 280, change scale between 1×, 1.5× and 2×, replace the theme and change font size while editing. | The window redrew, kept the draft and fit the details at 15 px. Gruvbox and Flexoki Light loaded live. A malformed palette preserved the last valid theme. |
 | No display | Run the [build checks](../README.md#check-the-build) with display variables unset for the tests. | Formatting, Clippy and five tests passed. Launching the GUI without a display exits with a Wayland diagnostic. |
 
-These are functional checks. Startup timing, memory measurements, x86_64, clean-install behavior and all Chromium tests remain unmeasured.
+### Phase 0.2 verification
+
+On 2026-12-14 the [engine check](../README.md#check-chromium) passed on the same Asahi machine. No 16 KiB startup blocker was found for this build. The GPUI window remains independent of the optional engine download.
+
+| Component | Pinned input | Source and handling |
+| --- | --- | --- |
+| Rust binding | `cef` and `cef-dll-sys` 158.1.1+158.0.7, `download-cef` 3.0.1 | [cef-rs](https://github.com/tauri-apps/cef-rs), MIT or Apache-2.0. Cargo builds these locally and [locks their checksums](../Cargo.lock). |
+| CEF | 158.0.7+g8900448, API 15800, [revision 8900448](https://github.com/chromiumembedded/cef/tree/89004482e7003e635a6178275ac8c294c1512103) | Prebuilt Linux ARM64 minimal package from the [CEF build index](https://cef-builds.spotifycdn.com/index.html). CEF uses the BSD license in the archive. |
+| Chromium | 158.0.8127.108, [revision 5ff9b21](https://chromium.googlesource.com/chromium/src/+/5ff9b21a37fbc784561076fb23670ae4694bb605) | Included in CEF. Retain the archive's `LICENSE.txt` and `CREDITS.html` with the third-party notices for distribution. No binaries ship in this repository. |
+
+The verified archive is `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_linuxarm64_minimal.tar.bz2` (435,642,106 bytes). The upstream SHA-1 is `3631929f252895b585ed044fa4c3ee26d1d6727d`. The measured SHA-256 is `db98ffce22dc76d5cadc4a5ca3df0b861a17515d597d05112c7966511352e405`. Cargo extracted the verified archive under `target/cef/158.0.7` and staged the runtime next to the executable. All ten runtime files and 220 locale packs matched the extraction byte for byte.
+
+| Check | Observed result |
+| --- | --- |
+| Native loader and diagnostics | All ELF load segments in the helper, sandbox executable, libcef, bundled Vulkan loader and SwiftShader library had 64 KiB alignment. The helper checked the loaded library's API hash, commit and version numbers against the binding and headers. `omasium://about` showed both runtime versions at 2× on Hyprland. |
+| Chromium startup | Six Wayland runs with X11 unset and six headless runs passed. Each used a fresh temporary home and profile. The bundled `chrome-sandbox --get-api` returned 1. No sandbox-disabling flag or system permission change was needed. |
+| Resource loading | The Chromium zygote (child process launcher) mapped the staged libcef, ICU data, V8 snapshot, both scale packs, main resource pack and en-US pack. CEF returned the English Cancel label and 1,662 bytes of license text. Other languages were checked as files only. |
+| Failure handling and shutdown | Missing-helper and missing-locale tests failed as expected. A long temporary directory originally exceeded Chromium's socket path limit. A short private directory under `/tmp` fixed it. The launcher removes it after the check. No helper processes remained after the runs. |
+| One warm diagnostic run | Wall time 214 ms. Linux reported 215,248 KiB peak RSS for the largest child via `RUSAGE_CHILDREN`. This includes startup, checks and shutdown. It gives no estimate of whole-browser memory or page load time. |
+
+The [probe](../crates/omasium/src/bin/omasium-cef.rs) checks Linux procfs mappings to catch silent resource fallback. Headless checks disable the GPU. The native run leaves GPU selection to Chromium. No web page or renderer was exercised. Hardware frame sharing, sandbox enforcement, x86_64 and a clean checkout remain unverified.
 
 ## Phase 1. One live page
 
