@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Build a locked Omasium snapshot and record the same Linux checks on either CPU."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = "target/debug/omasium"
+DISPLAY_KEYS = ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET")
+STEPS = ("build", "format", "lint", "tests", "headless", "wayland")
+
+
+def sha256(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def run(work, dest, revision, clean):
+    env = os.environ.copy()
+    # Never pick up the engine or binaries of a previous checkout.
+    env["CARGO_TARGET_DIR"] = str(work / "target")
+    env["CEF_PATH"] = str(work / "target/cef")
+    if clean:
+        for key in ("RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "NIX_CEF_BINARY", "FLATPAK"):
+            env.pop(key, None)
+    headless = {k: v for k, v in env.items() if k not in DISPLAY_KEYS}
+    lock = tomllib.loads((work / "Cargo.lock").read_text())
+    steps = {name: {"status": "untested"} for name in STEPS}
+    report = {
+        "utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "revision": revision,
+        "clean_export": clean,
+        "empty_target": not (work / "target/debug").exists(),
+        "arch": platform.machine(),
+        "os": platform.freedesktop_os_release().get("PRETTY_NAME"),
+        "kernel": platform.release(),
+        "page_bytes": os.sysconf("SC_PAGE_SIZE"),
+        "desktop": env.get("XDG_CURRENT_DESKTOP"),
+        "rustc": subprocess.check_output(["rustc", "-V"], cwd=work, text=True).strip(),
+        "dependencies": {p["name"]: p["version"] for p in lock["package"]
+                         if p["name"] in ("gpui", "cef", "cef-dll-sys")},
+        "lock_sha256": sha256(work / "Cargo.lock"),
+        "fixture_sha256": sha256(work / "fixtures/review.html"),
+        "checks": steps,
+    }
+
+    def check(name, cmd, environment=env):
+        log = dest / (name + ".log")
+        print(f"{name} …", flush=True)
+        started = time.monotonic()
+        with log.open("wb") as stream:
+            with subprocess.Popen(cmd, cwd=work, stdout=stream, stderr=subprocess.STDOUT,
+                                  env=environment) as child:
+                _, status, usage = os.wait4(child.pid, 0)
+                child.returncode = os.waitstatus_to_exitcode(status)
+        steps[name] = {
+            "status": "passed" if child.returncode == 0 else "failed",
+            "exit": child.returncode,
+            "wall_ms": round((time.monotonic() - started) * 1000),
+            "max_rss_kib": usage.ru_maxrss,
+        }
+        if child.returncode:
+            print("\n".join(log.read_text(errors="replace").splitlines()[-25:]), file=sys.stderr)
+        return child.returncode == 0
+
+    try:
+        if not check("build", ["cargo", "build", "--locked", "--features", "cef"]):
+            return False
+        report["archives"] = {p.name: sha256(p) for p in (work / "target/cef").glob("*/*.tar.bz2")}
+        flags = ["--workspace", "--locked", "--features", "cef"]
+        ok = check("format", ["cargo", "fmt", "--all", "--", "--check"])
+        ok &= check("lint", ["cargo", "clippy", *flags, "--all-targets", "--", "-D", "warnings"])
+        ok &= check("tests", ["cargo", "test", *flags], headless)
+        fixture = ["timeout", "-k", "3s", "30s", APP, "--check-fixture"]
+        ok &= check("headless", fixture, headless)
+        if env.get("WAYLAND_DISPLAY"):
+            ok &= check("wayland", fixture)
+        else:
+            steps["wayland"]["reason"] = "No WAYLAND_DISPLAY"
+        return ok
+    finally:
+        (dest / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(", ".join(f"{k} {v['status']}" for k, v in steps.items()))
+        print(dest / "report.json")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--clean", action="store_true",
+                        help="build committed HEAD in an empty temporary directory")
+    args = parser.parse_args()
+    os.chdir(ROOT)
+    revision = None
+    if (ROOT / ".git").exists():
+        revision = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    elif args.clean:
+        parser.error("--clean requires a Git checkout")
+
+    out = ROOT / "target/smoke"
+    out.mkdir(parents=True, exist_ok=True)
+    dest = Path(tempfile.mkdtemp(prefix=platform.machine() + "-", dir=out))
+    if not args.clean:
+        if revision and subprocess.check_output(["git", "status", "--porcelain"]):
+            revision += "-dirty"
+        return run(ROOT, dest, revision, False)
+    with tempfile.TemporaryDirectory(dir=out) as folder:
+        work = Path(folder)
+        # Export the commit without a remote, Git history or untracked build artifacts.
+        with subprocess.Popen(["git", "archive", revision], stdout=subprocess.PIPE) as archive:
+            subprocess.run(["tar", "-x", "-C", folder], stdin=archive.stdout, check=True)
+            if archive.wait():
+                raise SystemExit("git archive failed")
+        return run(work, dest, revision, True)
+
+
+if __name__ == "__main__":
+    sys.exit(0 if main() else 1)
