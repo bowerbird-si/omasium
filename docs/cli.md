@@ -4,6 +4,8 @@
 
 **Design target** — anything you can do in omasium should have a command. An unusual page interaction should be scriptable without waiting for a new browser release. This is a specification. The commands below illustrate the proposed syntax.
 
+Build the CLI in Rust. Share action definitions, request types and event types with the [browser core](plan.md#rust-first). A short-lived command can talk to the running browser without loading Qt or Chromium. The browser checks permissions on every request.
+
 ## One command, three ways to work
 
 1. **Direct verbs** for short tasks in a terminal, T3 or another client. Bare `omasium` launches a normal window. An approved client can open a page, inspect it and act across separate invocations.

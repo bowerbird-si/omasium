@@ -156,7 +156,8 @@ This is a product specification. The first release is the design target. **Optio
 ## 9. Compatibility and accessibility
 
 - First target
-  - Qt Quick with Chromium through Qt WebEngine on Omarchy, with native Wayland input, scaling and keyboard navigation.
+  - Share a [Rust core](plan.md#rust-first) across the UI, CLI and Lua actions. Keep the engine interface independent of the toolkit.
+  - Use Qt Quick and QML through CXX-Qt, with Chromium through Qt WebEngine on Omarchy. Test native Wayland input, scaling and keyboard navigation.
   - Test screen-reader focus across the rail, page, dialogs and inspector.
   - Support x86_64 and aarch64 after testing on real Asahi hardware with 16 KiB pages.
 - **Gated** capabilities

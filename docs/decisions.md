@@ -5,6 +5,7 @@
 ## Owner decisions
 
 - **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise.
+- **Language** — the owner wants as much of omasium as practical written in Rust. This supersedes the original C++ core proposal. Keep Lua as the user configuration and scripting language.
 - **CLI name** — replace the original brief’s `ob` with `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.
 - **CLI scope** — the owner wants Playwright-level flexibility and control of the browser itself. The early list of six commands is a starting point. Every shipped action needs an owner-callable command or an explicit human decision step. Include scripting, discovery and event streams from the start. Report real engine limitations and validate against the [CLI release checks](cli.md#release-checks).
 - **Authority** — replace the initial blanket exclusions with explicit capabilities. Separate owner automation, isolated external clients, development scripting and narrow loans. A granted workflow can perform repeated actions within its scope. A private step still belongs to the human.
@@ -18,6 +19,12 @@
 - **External agents** — the owner clarified that agents control omasium through the CLI. Earlier wording such as “Stop Codex” conflated the browser session with the agent process. The terminal or T3 runs the agent. Omasium can suspend access to a tab or disconnect a browser session. Only the external client can stop its agent. MCP remains an optional external adapter that calls the same CLI.
 - **Right panel** — a collapsible tab inspector. In ordinary use it shows the current page, profile and any linked workspace. A CLI-controlled tab adds the caller, browser grants and recent requests. Open it for [watching](../mockups/agent.html), close it for [ordinary work](../mockups/main.html). Leave the conversation with the agent's existing client.
 - **Modularity** — evaluate GPUI and design for more than one rendering engine. No engine implementation, scaffolding or packages in this phase.
+
+## Rust and the shell
+
+The [implementation plan](plan.md#rust-first) puts the core, engine contract, desktop integration, permissions, CLI and optional MCP adapter in one Rust workspace. Start with Cargo and [CXX-Qt](https://github.com/KDAB/cxx-qt) so Rust can expose models to QML. Use Qt Quick for presentation and Qt WebEngine for the first Chromium view. Aim to maintain no handwritten C++ beyond unavoidable binding gaps.
+
+This keeps Fable’s recommendation on page composition and input while changing who owns application state. GPUI would extend Rust into the view layer. Reconsider it if the Qt bridge grows into a second implementation of application logic or if GPUI and CEF prove easier to maintain under the [same release tests](plan.md#qt-quick-versus-gpui). The Rust preference came after the reviews.
 
 ## Arc workflows
 
