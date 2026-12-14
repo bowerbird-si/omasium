@@ -24,3 +24,6 @@ toml = { version = "1", default-features = false, features = ["parse", "std", "s
 anyhow = { version = "1", optional = true }
 cef = { version = "=158.1.1", default-features = false, features = ["sandbox"], optional = true }
 tempfile = "3"
+image = { version = "0.25", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

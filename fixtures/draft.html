@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Write a note · Low Tide</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0 auto;width:min(100% - 44px,800px);background:#f6f3eb;color:#213b35;font:16px/1.5 system-ui}
+header{display:flex;align-items:center;justify-content:space-between;padding:18px 0;border-bottom:1px solid #b0b6aa}
+strong{font:bold italic 25px Georgia,serif;letter-spacing:-1px}
+a{color:#175b51;text-underline-offset:4px;font:600 14px system-ui}
+main{max-width:570px;margin:36px auto}
+small{font:12px monospace;color:#965234}
+h1{font:normal clamp(36px,6vw,50px)/1.12 Georgia,serif;letter-spacing:-.05em;margin:9px 0 28px}
+label{font-weight:600;font-size:14px}
+input,textarea{display:block;padding:11px 13px;width:100%;margin:6px 0 20px;font:17px/1.45 Georgia,serif;color:inherit;background:#fffdf6;border:1px solid #a7ad9e;border-radius:4px}
+textarea{resize:vertical}
+:focus-visible{outline:2px solid #227464;outline-offset:2px}
+button{background:#21594c;color:white;border:0;border-radius:4px;padding:11px 18px;font:600 14px system-ui;cursor:pointer}
+output{font:13px system-ui;display:block;margin-top:13px;color:#516458}
+</style>
+<header><strong>Low Tide</strong><a href="omasium://journal/">← Back to journal</a></header>
+<main>
+<small>Following the Scheldt &nbsp; / &nbsp; Personal notebook</small>
+<h1>Write a note</h1>
+<form>
+<label>Heading<input autofocus required maxlength="90" placeholder="The ferry at Schellebelle"></label>
+<label>Note<textarea rows="4" placeholder="What would you like to remember?"></textarea></label>
+<button>Keep on this page</button>
+<output aria-live="polite">Notes disappear when you leave this page.</output>
+</form>
+</main>
+<script>
+const form = document.querySelector('form');
+const statusLine = form.querySelector('output');
+form.addEventListener('submit', event => {
+  event.preventDefault();
+  statusLine.textContent = 'Kept here · ' + form.querySelector('input').value;
+});
+form.addEventListener('input', () => statusLine.textContent = 'Editing · Only on this page');
+</script>
+</html>

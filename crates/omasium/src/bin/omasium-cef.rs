@@ -2,6 +2,10 @@
 //! window out of this process so a loader or initialization failure is visible.
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
+#[path = "omasium-cef/live.rs"]
+mod live;
+#[path = "omasium-cef/pages.rs"]
+mod pages;
 
 use std::ffi::CStr;
 use std::path::Path;
@@ -144,15 +148,16 @@ fn main() -> Result<()> {
     }
     let argv = cef::args::Args::new();
     let args = Some(argv.as_main_args());
-    let code = cef::execute_process(args, None, ptr::null_mut());
+    let mut app = pages::LocalApp::new();
+    let code = cef::execute_process(args, Some(&mut app), ptr::null_mut());
     if code >= 0 {
         std::process::exit(code);
     }
-    let fixture = match env::args().nth(1).as_deref() {
-        Some("--probe") => false,
-        Some("--fixture") => true,
-        _ => anyhow::bail!("use omasium --check-engine or --check-fixture"),
-    };
+    let mode = env::args().nth(1).context("missing helper mode")?;
+    ensure!(
+        matches!(mode.as_str(), "--probe" | "--fixture" | "--live"),
+        "unknown helper mode"
+    );
     println!("{version} · API {}", cef::api_version());
     let exe = env::current_exe()?;
     let dir = exe.parent().context("missing executable directory")?;
@@ -174,14 +179,18 @@ fn main() -> Result<()> {
         ..Default::default()
     };
     ensure!(
-        cef::initialize(args, Some(&settings), None, ptr::null_mut()) == 1,
+        cef::initialize(args, Some(&settings), Some(&mut app), ptr::null_mut()) == 1,
         "CEF initialization failed with code {}",
         cef::get_exit_code()
     );
     // Drop every CEF handle before shutdown, including on a failed check.
     let result = check_resources()
         .and_then(|_| check_zygote(&exe, dir))
-        .and_then(|_| if fixture { fixture::run() } else { Ok(()) });
+        .and_then(|_| match mode.as_str() {
+            "--fixture" => fixture::run(),
+            "--live" => live::run(),
+            _ => Ok(()),
+        });
     cef::shutdown();
     result?;
     temp.close()?;
