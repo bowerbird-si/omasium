@@ -142,6 +142,25 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 .side section>a.row{margin-top:10px;width:fit-content;gap:7px}.side section>a.row .ico{width:13px;height:13px}
 .addr{align-items:flex-start}.addr .ico{margin-top:2px}.addr span{overflow-wrap:anywhere}.addr b{color:var(--fg);font-weight:500}
 
+/* A compact workspace menu stays attached to its trigger, without a backdrop. */
+.railHead .project{padding:3px 7px;margin:-3px -7px;border-radius:4px}
+.railHead .project:is(:hover,[aria-expanded=true]){background:var(--raised);color:var(--fg)}
+.railHead .project b{display:flex;align-items:center;gap:7px}
+.railHead .project[aria-expanded=true] .ico{transform:rotate(180deg);color:var(--a)}
+#workspaceMenu{position:fixed;z-index:10;margin:0;padding:4px;width:min(232px,calc(100% - 16px));overflow:auto;
+ background:var(--bg);border:1px solid var(--sel);border-radius:6px;box-shadow:0 6px 20px var(--shadow)}
+#workspaceMenu a{display:grid;grid-template-columns:14px minmax(0,1fr) 52px auto;align-items:center;gap:6px;min-height:32px;
+ padding:5px 8px;border-radius:3px;outline-offset:-1px;color:var(--fg);line-height:1.35}
+#workspaceMenu .tick{visibility:hidden;color:var(--a);width:14px;height:14px}
+#workspaceMenu [aria-checked=true] .tick{visibility:visible}
+#workspaceMenu [aria-checked=true] .name{color:var(--a);font-weight:600}
+#workspaceMenu small{color:var(--sub)}
+#workspaceMenu .place{display:flex;justify-content:space-between;margin:4px 4px 0;padding:7px 4px 4px;
+ border-top:1px solid var(--line);font-size:11px;color:var(--dim);line-height:1.4}
+#workspaceMenu .binding{font-size:11px;color:var(--dim);white-space:nowrap}
+#workspaceMenu a:focus{background:var(--raised);outline:none}
+#workspaceMenu a:focus-visible{box-shadow:inset 2px 0 var(--a)}
+.slots a.pointed:not(.on){color:var(--fg);border-color:var(--sub)}
 </style>
 </head>
 <body data-screen="history">
@@ -155,7 +174,7 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <button data-do="theme" title="Toggle day / night · D" aria-label="Toggle day or night theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg></button></div></header>
 <div class="stage">
 <main class="frame"><aside class="rail" aria-label="Browser tabs">
-<div class="row railHead"><a href="workspaces.html" class="grow project" title="Switch workspace · Ctrl+Shift+J"><b>shell <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></svg></b><small>@ruttydm · Main</small></a>
+<div class="row railHead"><button type="button" class="grow project" title="Switch workspace · Ctrl+Shift+J"><b>shell <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m6 9 6 6 6-6"/></svg></b><small>@ruttydm · Main</small></button>
 <a class="icoBtn" href="palette.html" aria-label="New tab" title="New tab · Ctrl+T" data-key="T"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
 <div class="site"><div class="field"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg><span class="grow">Memory · local</span><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette" data-key="K"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a></div></div>
 <a class="tab " href="main.html" title="#482 · Keep workspace names on hotplug · Ctrl+1"><span class="no" aria-hidden="true">1</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span class="clip">#482 · Keep workspace names on hotplug</span></a>
@@ -200,6 +219,23 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <section class="workspaceInfo"><div class="over">Workspace</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> omarchy/shell</div><div class="row sub">Laptop display · Hyprland 2</div><a class="row a" href="workspaces.html">Switch workspace <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
 </aside></main>
 </div>
+<div id="workspaceMenu" role="menu" aria-label="Switch workspace" hidden>
+<a role="menuitemradio" data-account="@ruttydm" aria-label="Reading, Main profile, @ruttydm, laptop workspace 1" tabindex="-1" aria-keyshortcuts="Alt+1" href="workspaces.html?slot=1" title="No project · Laptop display · Hyprland 1">
+<svg class="tick" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 4 4 8-8"/></svg>
+<span class="name">Reading</span><small>Main</small><span class="binding">Alt 1</span></a>
+<a role="menuitemradio" data-account="@ruttydm" aria-label="shell, Main profile, @ruttydm, laptop workspace 2" tabindex="-1" aria-keyshortcuts="Alt+2" href="main.html?workspace=shell" title="Local repository · Laptop display · Hyprland 2">
+<svg class="tick" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 4 4 8-8"/></svg>
+<span class="name">shell</span><small>Main</small><span class="binding">Alt 2</span></a>
+<a role="menuitemradio" data-account="@ginger-studio" aria-label="ginger, Studio profile, @ginger-studio, laptop workspace 3" tabindex="-1" aria-keyshortcuts="Alt+3" href="workspaces.html?slot=3" title="T3 project · Laptop display · Hyprland 3">
+<svg class="tick" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 4 4 8-8"/></svg>
+<span class="name">ginger</span><small>Studio</small><span class="binding">Alt 3</span></a>
+<a role="menuitemradio" data-account="@ops-rz" aria-label="infra, Ops profile, @ops-rz, laptop workspace 4" tabindex="-1" aria-keyshortcuts="Alt+4" href="workspaces.html?slot=4" title="Development box rz · Laptop display · Hyprland 4">
+<svg class="tick" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 4 4 8-8"/></svg>
+<span class="name">infra</span><small>Ops</small><span class="binding">Alt 4</span></a>
+<a role="menuitemradio" data-account="@lab-pi" aria-label="lab, Lab profile, @lab-pi, laptop workspace 5" tabindex="-1" aria-keyshortcuts="Alt+5" href="workspaces.html?slot=5" title="Development box pi · Laptop display · Hyprland 5">
+<svg class="tick" aria-hidden="true" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 8 4 4 8-8"/></svg>
+<span class="name">lab</span><small>Lab</small><span class="binding">Alt 5</span></a>
+<div class="place" aria-hidden="true"><span id="placeAccount"></span><span id="placeSlot"></span></div></div>
 <div role="status" id="toast" class="toaster" hidden></div>
 <script>
 // Local mockup state only. Navigation stays within the screen collection.
@@ -212,7 +248,7 @@ const ctx={workspace:query.get('workspace')==='shell',connected:query.has('conne
 const dest=path=>{
  const extra=[];
  if(!path.startsWith('index.html')){
-  if(ctx.workspace&&!path.includes('workspace='))extra.push('workspace=shell');
+  if(ctx.workspace&&!path.includes('workspace=')&&!path.includes('?slot='))extra.push('workspace=shell');
   if(ctx.connected&&!/[?&]connected\b/.test(path))extra.push('connected');
  }
  if(light())extra.push('theme=light');
@@ -239,7 +275,7 @@ if($('.rail')){
  document.addEventListener('keydown',e=>{
   if(e.key==='Shift')return;
   if(e.key!=='Control'){clearKeys();return}
-  if(!hold&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open]'))hold=setTimeout(()=>root.classList.add('showKeys'),180);
+  if(!hold&&!e.altKey&&!e.metaKey&&!$('.veil:not([hidden]),dialog[open],#workspaceMenu:not([hidden])'))hold=setTimeout(()=>root.classList.add('showKeys'),180);
  });
  document.addEventListener('keyup',e=>{if(!e.ctrlKey)clearKeys()});
  window.addEventListener('blur',clearKeys);
@@ -248,6 +284,7 @@ document.addEventListener('keydown',e=>{
  if(e.isComposing||e.getModifierState('AltGraph')||e.metaKey||e.defaultPrevented||$('dialog[open]'))return;
  const k=e.key.toLowerCase(),editing=e.target.matches('input,textarea,select'), c=e.ctrlKey, a=e.altKey, s=e.shiftKey;
  const modal=$('.veil:not([hidden])');
+ if(!modal&&workspaceKey(e,k)){e.preventDefault();return}
  if(k==='tab'&&modal&&!c&&!a){
   const stops=Array.from(modal.querySelectorAll('a,button,input,select')).filter(n=>n.getClientRects().length&&!n.disabled);
   if(stops.length&&((s&&e.target===stops[0])||(!s&&e.target===stops.at(-1)))){e.preventDefault();stops[s?stops.length-1:0].focus()}return
@@ -266,7 +303,7 @@ document.addEventListener('keydown',e=>{
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
  if(c&&s&&(e.code==='Period'||k==='.')){e.preventDefault();actions.side();return}
- if(c&&!a)path=({'k':'palette.html','l':$('.origin')?.dataset.path||'palette.html','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
+ if(c&&!a)path=({'k':'palette.html','l':$('.origin')?.dataset.path||'palette.html','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands'}:{})})[k];
  if(c&&!a&&/^[1-5]$/.test(k)&&$('.rail .tab')){e.preventDefault();$$('.rail .tab')[+k-1].click();return}
  if(c&&!a&&['pageup','pagedown'].includes(k)){
  const delta=k==='pagedown'?1:-1,tabs=$$('.rail .tab:not(.op)');
@@ -369,5 +406,83 @@ onkey=(e,k)=>{
  shown()[pos].scrollIntoView({block:'nearest'});return true
 };
 
+// Same in-window menu for the project name, the inspector and Ctrl+Shift+J.
+const workspaceMenu=$('#workspaceMenu');
+const choices=$$('#workspaceMenu a');
+const triggers=$$('.railHead .project,.workspaceInfo a[href^="workspaces.html"]');
+const slot=Number(document.body.dataset.slot||(ctx.workspace?2:0));
+let anchor,previous;
+function positionMenu(){
+ const r=anchor.getBoundingClientRect(), gap=5, width=workspaceMenu.offsetWidth;
+ const above=r.top-8-gap, below=innerHeight-r.bottom-8-gap;
+ const up=below<workspaceMenu.scrollHeight+2&&above>below;
+ workspaceMenu.style.maxHeight=Math.max(0,up?above:below)+'px';
+ workspaceMenu.style.top=(up?r.top-gap-workspaceMenu.offsetHeight:r.bottom+gap)+'px';
+ workspaceMenu.style.left=Math.max(8,Math.min(r.left,innerWidth-width-8))+'px';
+}
+function dismissMenu(restore=true){
+ workspaceMenu.hidden=true;
+ triggers.forEach(t=>t.setAttribute('aria-expanded','false'));
+ $$('.slots a.pointed').forEach(el=>el.classList.remove('pointed'));
+ if(restore)previous?.focus({preventScroll:true});
+}
+function openMenu(trigger){
+ if(!workspaceMenu.hidden){dismissMenu();return}
+ previous=trigger||(document.activeElement!==document.body?document.activeElement:null);
+ anchor=trigger||$('.railHead .project')||$('.site .field');
+ if(!anchor?.getClientRects().length)anchor=$('.peek [data-do="rail"]');
+ if(!anchor?.getClientRects().length)return;
+ if(triggers.includes(anchor))anchor.setAttribute('aria-expanded','true');
+ previous??=anchor.closest('button,a')||anchor.querySelector('a');
+ workspaceMenu.hidden=false;
+ (choices[slot-1]||choices[0]).focus({preventScroll:true});
+ positionMenu();
+ document.activeElement.scrollIntoView({block:'nearest'});
+}
+triggers.forEach(t=>{
+ t.setAttribute('aria-haspopup','menu');
+ t.setAttribute('aria-expanded','false');
+ t.setAttribute('aria-controls',workspaceMenu.id);
+ t.addEventListener('click',e=>{e.preventDefault();openMenu(t)});
+});
+choices.forEach((item,i)=>{
+ const current=slot===i+1;
+ const point=()=>{
+  $('#placeAccount').textContent=item.dataset.account;
+  $('#placeSlot').textContent='Laptop · '+(i+1);
+  $$('.slots a').forEach((a,n)=>a.classList.toggle('pointed',n===i));
+ };
+ item.setAttribute('aria-checked',String(current));
+ if(current)item.addEventListener('click',e=>{e.preventDefault();dismissMenu()});
+ item.addEventListener('focus',point);
+ item.addEventListener('pointermove',()=>{if(document.activeElement!==item)item.focus({preventScroll:true})});
+});
+document.addEventListener('pointerdown',e=>{
+ if(!workspaceMenu.hidden&&!workspaceMenu.contains(e.target)&&!triggers.some(t=>t.contains(e.target)))dismissMenu(false);
+});
+window.addEventListener('resize',()=>{if(!workspaceMenu.hidden)positionMenu()});
+window.addEventListener('blur',()=>{if(!workspaceMenu.hidden)dismissMenu(false)});
+document.addEventListener('scroll',e=>{
+ if(!workspaceMenu.hidden&&!workspaceMenu.contains(e.target))dismissMenu(false);
+},true);
+function workspaceKey(e,k){
+ if(e.ctrlKey&&e.shiftKey&&!e.altKey&&k==='j'){openMenu();return true}
+ if(workspaceMenu.hidden){
+  if(triggers.includes(e.target)&&['arrowdown','arrowup'].includes(k)){openMenu(e.target);return true}
+  return false
+ }
+ if(['control','shift','alt'].includes(k))return true;
+ if(k==='escape'){dismissMenu();return true}
+ if(k==='d'&&!e.altKey&&!e.ctrlKey){actions.theme();return true}
+ if(k==='tab'){dismissMenu();return false}
+ if(e.altKey&&!e.ctrlKey&&/^[1-5]$/.test(k)){choices[+k-1].click();return true}
+ if(e.ctrlKey||e.altKey){dismissMenu();return false}
+ const n=choices.indexOf(document.activeElement),count=choices.length;
+ if(k==='enter'||k===' '){choices[n]?.click();return true}
+ const move={arrowdown:(n+1)%count,arrowup:(n+count-1)%count,home:0,end:count-1};
+ if(Object.hasOwn(move,k))choices[move[k]].focus();
+ else if(k.length===1)choices.find(item=>item.querySelector('.name').textContent.toLowerCase().startsWith(k))?.focus();
+ return true
+}
 </script>
 </body></html>

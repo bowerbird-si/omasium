@@ -230,7 +230,7 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <div class="row sub addr"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span id="address"><span class="dim">https://</span><b>github.com</b><span class="dim">/omarchy/<wbr>shell/<wbr>pull/<wbr>482</span></span></div></section>
 <section><div class="over">Profile</div><h3>Main</h3><div class="row sub">Default profile</div></section>
 <section class="workspaceInfo"><div class="over">Workspace</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> omarchy/shell</div><div class="row sub">Laptop display · Hyprland 2</div><a class="row a" href="workspaces.html">Switch workspace <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
-<section class="share"><div class="over">Sharing</div><h3 id="access">Only you</h3><p>This tab is private to your Main profile.</p><a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section></aside></main><div class="veil"><section class="box chooser" role="dialog" aria-modal="true" aria-label="omasium overlay"><div class="row recentTop"><span class="grow">Recent tabs</span><a href="workspaces.html">Workspaces →</a></div>
+<section class="share"><div class="over">Sharing</div><h3 id="access">Only you</h3><p>This tab is private to your Main profile.</p><a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section></aside></main><div class="veil"><section class="box chooser" role="dialog" aria-modal="true" aria-label="omasium overlay"><div class="row recentTop"><span class="grow">Recent tabs</span><a href="main.html?workspaces">Workspaces →</a></div>
 <div class="cols"><div class="items"><div class="over">shell · Main</div><a class="option" href="main.html" data-n="0"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span class="grow clip"><span class="choiceTitle">Keep workspace names on hotplug</span><small class="clip">github.com</small></span><span class="action">Now</span></a>
 <a class="option" href="handoff.html" data-n="1"><svg class="ico pink" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 6h9M6 6v13m8-13h8l-5 6q6-1 5 4t-8 1"/></svg><span class="grow clip"><span class="choiceTitle">Review monitor events</span><small class="clip">t3.local</small></span><span class="action">1 min</span></a>
 <a class="option" href="main.html?tab=3" data-n="2"><svg class="ico green" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM12 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM10 14l3 3m3-9v7l2 1m-4-5h5"/></svg><span class="grow clip"><span class="choiceTitle">QScreen Class</span><small class="clip">doc.qt.io</small></span><span class="action">4 min</span></a>
@@ -359,48 +359,14 @@ syncLinks();
 
 
 
-const projectMode=false;
-const list=$$('.option'),cards=$$('.preview');
-const index=Math.max(0,Math.min(4,Number(query.get('slot')||2)-1));
-choose(projectMode?'#query':null,'.option',el=>{cards.forEach((card,j)=>card.hidden=j!==Number(el.dataset.n))},index);
-if(!projectMode){$('.items .over').hidden=true;list[index].focus()}
-if(projectMode){
- function focusProject(n){
- if(n===1){go('main.html?workspace=shell');return}
- const name=list[n].querySelector('.choiceTitle').textContent;
- $$('.slots a').forEach((a,i)=>a.classList.toggle('on',i===n));
- $('.heading h2').textContent='Focused · '+name;
- $('#activeProfile').textContent=cards[n].querySelector('small').textContent;
- $('.frame').hidden=true;
- $('.veil').hidden=true;
- $('.destination').hidden=false;
- $('#deskSlot').textContent=n+1;
- $('#deskName').textContent=name;
- $('#deskDetail').textContent=cards[n].querySelector('h2').textContent;
- $('#deskPage').textContent=cards[n].querySelector('.activePage').textContent;
- $('#deskTab').textContent=$('#deskPage').textContent;
- $('#deskBody').textContent=[
- 'Three articles saved for later · Linux, typography and web standards.',
- '',
- 'Release candidate ready. Verify the dashboard and review the changelog with the Studio team.',
- 'Two queued builds · rz / aarch64 · last run completed in 3m 18s.',
- 'Latest sample · pi / greenhouse · 21.8 °C · updated 14:31'
- ][n];
- $('#deskAction').focus();
- }
- list.forEach((item,n)=>item.addEventListener('click',e=>{e.preventDefault();focusProject(n)}));
- const select=onkey;onkey=(e,k)=>{
- if(!$('.destination').hidden&&k==='escape'){go('workspaces.html');return true}
- if(e.altKey&&/^[1-5]$/.test(k)){if(!$('.destination').hidden){go('workspaces.html?slot='+k);return true}
- list[+k-1].focus();list[+k-1].click();return true}
- if(!$('.destination').hidden)return false;
- return select(e,k)};
- if(query.has('slot')&&list[index])focusProject(index);
-}else{
+// Ctrl+Tab cycles recent tabs. Workspace selection belongs to the rail.
+const list=$$('.option');
+choose(null,'.option',()=>{},1);
+$('.items .over').hidden=true;
+list[1].focus();
  document.addEventListener('keyup',e=>{if(e.key==='Control'&&cycled)$('.option.sel')?.click()});
  let cycled=false;
  const select=onkey;onkey=(e,k)=>{if(e.ctrlKey&&k==='tab')cycled=true;return select(e,k)}
-}
 
 </script>
 </body></html>

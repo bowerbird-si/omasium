@@ -65,7 +65,8 @@ A launch gate can narrow a feature. Publish exactly which combinations passed. K
 | --- | --- | --- |
 | [Main window](../mockups/main.html) | Hide the rail with its lower-right control, then click the origin. | The host stays visible and the editable address appears only on demand. |
 | [Palette](../mockups/palette.html) | Compare with the [connected palette](../mockups/palette.html?connected) and type `@`. | Only the connected version lists active CLI sessions. |
-| [Recent tabs](../mockups/switcher.html) | Arrow through tabs, then open Workspaces and compare Reading, shell and ginger. | Reading and shell share Main. The ginger project explicitly uses Studio. |
+| [Recent tabs](../mockups/switcher.html) | Cycle through tabs with Ctrl+Tab. | Releasing Ctrl switches to the selected tab. |
+| [Workspace dropdown](../mockups/workspaces.html) | Move from shell to ginger with ↓. Check the account before pressing Enter. | Reading and shell share Main. The ginger project explicitly uses Studio. |
 | [Permission](../mockups/permission.html) | Compare Send once with Lend for 10 min. Revoke a live loan. | Only the latter grants a new read. The separate Site request example in the guide grants access in an empty profile. |
 | [Supervision](../mockups/agent.html) | Open and close the right panel. Take over, hand back and inspect the disconnect confirmation. | The operator and the effect of stopping remain clear with the panel closed. |
 | [Notification](../mockups/handoff.html) | Inspect the route, simulate verification, then decline or resume. | Completing 2FA alone never restores CLI access. |
@@ -92,12 +93,14 @@ Use [Herdr Desktop's Linux map](https://github.com/herdrdev/herdr-app/blob/main/
 | Alt+↑ / ↓ · Super+, | Previous/next CLI-controlled tab, or act on the latest Omarchy notification. The default action inspects a request. Dismissing a notification leaves the request pending in the chip. |
 | Ctrl+K · Ctrl+Shift+P · Ctrl+L | One palette. T3-style mixed search, Herdr command mode or the selected full URL. Ctrl+T / W create and close a human tab. Alt+← / → stay back and forward. |
 | Ctrl+Shift+B · Ctrl+Shift+. · Ctrl+Shift+O | Toggle rail, toggle right panel, detach to a Hyprland window. The desktop handles splits. |
-| Ctrl+Shift+J · Ctrl+H · Ctrl+? | Workspace switcher, memory, shortcut guide. |
+| Ctrl+Shift+J · Ctrl+H · Ctrl+? | Workspace dropdown, memory, shortcut guide. |
 | Alt+T · Alt+X · Ctrl+Shift+S | In a supervised tab, take over or request confirmation to disconnect this browser session. Open sharing from a human tab with Ctrl+Shift+S. Explicit grants and resume always require a decision. |
 
 Keep the two Alt action chords confined to the supervision controls. Reserve no Alt+letter commands in ordinary page input. Offer a site-level Ctrl+K override for sites such as GitHub. Ctrl+L still reaches the palette.
 
-In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab opens a compact recent list for this window or workspace. It needs no query field while the modifier is held. The workspace switcher previews recent tabs, profile, optional project and display before focus. Direct slot keys skip both lists.
+In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab opens a compact recent list for this window or workspace. It needs no query field while the modifier is held.
+
+Click the workspace name or press Ctrl+Shift+J to open a dropdown beneath it. In an ordinary window the dropdown opens by the origin. Keep the page visible. Each row shows the name, profile and Alt shortcut. A check stays on the current workspace while the arrow keys or a first letter move focus. Show the focused account and any mapped display and Hyprland slot in the footer. Enter switches, Esc or an outside click dismisses, and Alt+digit jumps directly. Keep search in Ctrl+K.
 
 ### Lua configuration
 

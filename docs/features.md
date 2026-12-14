@@ -44,7 +44,8 @@ This is a product specification. The first release is the design target. **Optio
 
 - Browser workspaces
   - Group tabs and pins without selecting a repo, account or desktop workspace.
-  - Use the [workspace switcher](../mockups/workspaces.html) to preview recent tabs, profile and any desktop destination before switching.
+  - Click the workspace name or press Ctrl+Shift+J for the [workspace dropdown](../mockups/workspaces.html). Check the profile and shortcut on each row.
+  - Move with arrows or a first letter to see the account and any mapped desktop destination. Press Enter to switch or Esc to cancel.
   - Keep ordinary windows available alongside named workspaces.
 - Project links
   - Link a workspace to a Git repository, T3 project or development machine when useful.
