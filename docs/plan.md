@@ -1,6 +1,6 @@
 # omasium
 
-**Product plan · Omarchy 4.6 · Rust and GPUI · Phase 0.3**
+**Product plan · Omarchy 4.6 · Rust and GPUI · Phase 1**
 
 [Implementation plan](implementation.md) · [Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
@@ -112,7 +112,7 @@ Keep focused shortcuts inside omasium. Export only validated, labelled global bi
 
 ### Rust first
 
-**GPUI is the selected shell. Chromium through the Chromium Embedded Framework (CEF) is the first engine target.** The owner chose GPUI to keep the UI in Rust with the rest of omasium. The [fixture check](implementation.md#phase-03-verification) renders an offscreen Chromium page on Asahi and x86_64 Linux. Displaying an interactive site in GPUI remains a Phase 1 milestone. The HTML mockups remain the design reference.
+**GPUI is the selected shell. Chromium through the Chromium Embedded Framework (CEF) is the first engine target.** The owner chose GPUI to keep the UI in Rust with the rest of omasium. The [live window test](implementation.md#phase-1-verification) covers interactive Chromium pages in GPUI on Asahi and x86_64 Linux. The first implementation transfers software frames from a separate CEF helper. Hardware composition and full input support are the next milestone. The HTML mockups remain the design reference.
 
 Use one Cargo workspace. Keep the product model, protocol, configuration and desktop event handling testable with a fake engine and no display.
 
@@ -120,7 +120,7 @@ Use one Cargo workspace. Keep the product model, protocol, configuration and des
 | --- | --- |
 | Rust core | Own stable IDs, tabs, window state, profiles, workspaces, pins, restore, action definitions and permissions. |
 | [GPUI](https://github.com/zed-industries/gpui) | Draw the rail, page slot, palette, inspector, dialogs and internal pages. Own focus, keyboard routing, layout, overlays and accessible controls. Pin a revision and test upgrades. |
-| Rust engine adapter | Try [cef-rs](https://github.com/tauri-apps/cef-rs) first. Own CEF startup, subprocesses, request contexts, views, callbacks and teardown. Translate engine events into Rust values. |
+| Rust engine adapter | Use [cef-rs](https://github.com/tauri-apps/cef-rs) in the separate engine helper. Own CEF startup, subprocesses, request contexts, views, callbacks and teardown. Translate engine events into Rust values. |
 | Linux graphics and input | Composite web frames inside a GPUI window on Wayland. Translate scale, clipping, popups, input methods and accessibility between the page and the shell. |
 | Rust services | Manage browser workers, permissions, local IPC, SQLite full-text history, Lua configuration and workflows. |
 | Omarchy adapter | Read desktop appearance and Hyprland events in Rust. Publish eligible tabs and status to the launcher and a small Quickshell bar integration. |

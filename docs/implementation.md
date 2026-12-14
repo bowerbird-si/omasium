@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Phase 0.3 passed on aarch64 and x86_64.** Clean builds rendered the [same local fixture](#phase-03-verification) offscreen. The [native GPUI window](../README.md#run-the-window) still draws its own two local pages. Phase 1 connects the Chromium page to that window. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+**Status · Phase 1 passed on aarch64 and x86_64.** The [native GPUI window](../README.md#run-the-window) displays two interactive local pages through Chromium. [The test record](#phase-1-verification) covers the renderer sandbox, navigation, input, recovery and shutdown. [Phase 2](#phase-2-wayland-composition-and-input) tackles hardware page composition and full desktop input.
 
 ## What we are building
 
@@ -96,8 +96,8 @@ Recorded on 2026-12-14. Both machines used the same Rust compiler, locked depend
 
 | Target | Observed environment | Still to prove |
 | --- | --- | --- |
-| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | Live page in GPUI, GPU page frame import and sandbox verification. |
-| x86_64 | AMD Ryzen 5 3600, 4,096-byte pages, Debian 13, Linux 6.12.118. Sway 1.10.1 with a virtual Wayland output at 1920 × 1200 and 2×. GPUI used llvmpipe with LLVM 19.1.7 and Mesa 25.0.7. | Physical display, hardware graphics, stock Omarchy, live page in GPUI and sandbox verification. |
+| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | GPU page frame import, full input and accessibility. |
+| x86_64 | AMD Ryzen 5 3600, 4,096-byte pages, Debian 13, Linux 6.12.118. Sway 1.10.1 with a virtual Wayland output at 1920 × 1200 and 2×. GPUI used llvmpipe with LLVM 19.1.7 and Mesa 25.0.7. | Physical display, hardware graphics, stock Omarchy, full input and accessibility. |
 
 ### First three changes
 
@@ -162,7 +162,7 @@ The [smoke runner](../scripts/smoke) builds and checks Omasium with the lockfile
 
 **Regression fixed.** Closing synchronously inside a software paint callback triggered SIGTRAP on Asahi. The failing instruction resolved to Chromium's `WebContentsImpl` destructor. Posting close to the next CEF UI task fixed the reproducer, including four consecutive headless runs. The Rust suite now covers this path.
 
-**Untested.** The x86_64 account lacked access to the physical graphics device. EGL reported that limitation, and the virtual Wayland session rendered in software. A fresh Omarchy installation, physical x86_64 display and GPU, hardware page sharing, sandbox enforcement and interactive browser workflows remain open. No system configuration or device permissions were changed.
+**Untested in Phase 0.3.** The x86_64 account lacked access to the physical graphics device. EGL reported that limitation, and the virtual Wayland session rendered in software. A fresh Omarchy installation, physical x86_64 display and GPU, hardware page sharing, sandbox enforcement and interactive browser workflows remain open. No system configuration or device permissions were changed.
 
 ## Phase 1. One live page
 
@@ -172,6 +172,35 @@ The [smoke runner](../scripts/smoke) builds and checks Omasium with the lockfile
 4. Verify the [Chromium Linux sandbox](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md) with the packaged helper arrangement. Use controlled fixtures until that is verified.
 
 **Done when** the same window opens and closes repeatedly on both targets, input goes to the visible page, the origin follows committed navigation and no child process survives a clean exit. Capture the first performance baseline. Software frames alone do not qualify for daily use.
+
+### Phase 1 verification
+
+On 2026-12-14 both machines ran the same Rust sources from `94d688b` and the [interactive runner](../scripts/live-smoke) from `7889c2c`. Both used the locked debug build, Rust 1.100.1, GPUI 0.3.0, CEF 158.0.7 and Chromium 158.0.8127.108. Formatting, Clippy with warnings denied, all 13 engine-enabled tests and the existing offscreen fixture passed on both. The shell-only suite also passed on Asahi.
+
+**How a page reaches the window.** The [GPUI shell](../crates/omasium/src/web.rs) owns the 42-pixel toolbar and the editable address. It opens a private socket pair to the [helper](../crates/omasium/src/bin/omasium-cef/live.rs). The helper’s main thread runs CEF’s blocking message loop. A reader posts input, resize, navigation and close tasks to that thread. EOF schedules close and the final browser callback ends the loop before CEF shutdown. The host waits for the helper before removing its temporary home.
+
+Each socket belongs to one tab lifetime. The main frame’s post-commit load callback advances the document number. A requested address stays provisional until commit. The host drops the old image, rejects earlier document and viewport updates and sends the current document number with input. The helper ignores input for a superseded document. A renderer exit clears the surface and leaves the browser controls available for reload.
+
+**What passed.** Each machine opened three fresh windows under private Sway with a virtual output, pixman and software GPUI rendering. Asahi used Sway 1.12 with 16 KiB pages. The Debian x86_64 machine used Sway 1.10.1 with 4 KiB pages. Both started at 960 × 640 logical pixels and 1×. The resize test used 1560 × 1040 physical pixels and 2×.
+
+| Exercise | Result on both targets |
+| --- | --- |
+| [Journal](../fixtures/journal.html) and [note form](../fixtures/draft.html) | The article painted below the toolbar. Page Down scrolled it. Tab and Enter followed the article link. Text, punctuation and a newline reached the two fields. Submitting changed the window title. |
+| Resize, history and address | The form survived resize. Back, Forward and Ctrl+L followed the expected five main-frame commits. Separate pointer runs confirmed link clicks, switching fields, wheel scrolling and rejection of an external address. |
+| Renderer failure | Terminating the active test renderer produced an exit event and a reload action. Ctrl+R committed a fresh document and restored the article in the same GPUI window. |
+| Shutdown | Three clean exits per machine, including Ctrl+R immediately followed by Ctrl+W. No observed child or process in the window’s private session survived. The helper reported clean CEF shutdown each time. |
+
+**Renderer sandbox evidence.** The test follows the packaged helper’s descendants. On this build the renderer command line can retain the zygote designation, so the runner identifies helper processes with a Chromium `Compositor` thread. Each launch found three such processes, including spare renderers. They had distinct user, PID and network namespaces from the host, zero effective capabilities, `NoNewPrivs=1`, `Seccomp=2` and at least one seccomp filter. The crash test also confirmed that the selected process hosted the visible page. These are observations of [Chromium’s Linux sandbox layers](https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md) on the pinned package. They do not establish confinement of the browser process, every utility or future agent profiles. No sandbox exception or system permission change was used.
+
+**First performance baseline.** The runner samples the log every 25 ms from process launch until GPUI receives the initial software frame. The figures include process startup and exclude display presentation. The memory reading sums proportional set size (PSS) from Linux `smaps_rollup` across 11 processes after the journal settles. Idle CPU uses one second of process-tree CPU ticks, expressed as a percentage of one core. Each triplet is in launch order.
+
+| Measurement | Asahi M1 Pro | x86_64 Ryzen 5 3600 |
+| --- | --- | --- |
+| First frame, ms | 734 / 580 / 329 | 1410 / 1132 / 831 |
+| Process-tree PSS, KiB | 582842 / 566326 / 565284 | 552916 / 534365 / 536699 |
+| Idle CPU, % | 0 / 0 / 1 | 0 / 0 / 0 |
+
+**Limits.** These three samples use fresh profiles with uncontrolled filesystem caches. A zero CPU sample means no tick was measured in that interval. Both test sessions used software display paths. The current transport copies the whole BGRA surface and allows one unread message in the host queue. The helper caps frames at 64 MiB. On these 2× outputs CEF supplied logical-size pixels, so page text appeared softer than the GPUI toolbar. A strict physical-size check originally left the viewport blank. The renderer now accepts either matching logical or scaled dimensions. Phase 2 must establish native-resolution output, GPU synchronization, input latency, IME, accessibility and physical-display behavior. Neither arbitrary websites nor persistent accounts are enabled.
 
 ## Phase 2. Wayland composition and input
 

@@ -2,26 +2,35 @@
 
 A keyboard-first browser for Omarchy, planned for [Bowerbird](https://github.com/bowerbird-si).
 
-**Phase 0.3** adds a repeatable, offscreen Chromium rendering test. The native GPUI window still shows two local pages. Phase 1 will put an interactive web page in that window.
+**Phase 1** puts one interactive Chromium page in the native GPUI window. You can read a journal, follow a link, fill in a note and go back. The two web documents are bundled with Omasium. Public web browsing is still disabled.
 
 ## Run the window
 
-Use a Linux Wayland session with graphics drivers, Fontconfig and libxkbcommon. The workspace pins Rust 1.100.1 and GPUI 0.3.0. On a memory-constrained machine, add `-j 1` after `run` for the first build.
-
-```sh
-cargo run --locked
-```
-
-Press **Ctrl+L**, type `omasium://about` and press **Enter** to see the detected Chromium and CEF versions, GPUI renderer, window size, scale and font. You can also start there with `cargo run --locked -- omasium://about`. **Tab** moves between the address and the page link. **Esc** restores the current address. **Ctrl+W** or **Ctrl+Q** closes the window.
-
-The window follows Omarchy's palette and font settings. Gruvbox is the fallback. Only `omasium://start` and `omasium://about` resolve. Other addresses stay local and show a message.
-
-## Check Chromium
-
-The default window build skips the Chromium Embedded Framework (CEF) download. Build both binaries once to enable the check. The first ARM64 build downloads a 416 MiB archive and needs several GiB for the unpacked runtime and build output.
+Use a Linux Wayland session with graphics drivers, Fontconfig and libxkbcommon. The workspace pins Rust 1.100.1 and GPUI 0.3.0. Build both executables before launching. The first ARM64 build downloads a 416 MiB CEF archive and needs several GiB for the unpacked runtime and build output.
 
 ```sh
 cargo build --locked --features cef -j 1
+target/debug/omasium
+```
+
+Open **Write a note** with a click or **Tab** then **Enter**. Type a heading, press **Tab** to write the note and use **Tab** then **Enter** to keep it on this page. The form has no server or persistent storage. The engine uses a disposable profile.
+
+| Key | Action |
+| --- | --- |
+| Ctrl+L | Select the address. Enter opens it and Esc cancels the edit. |
+| Alt+Left / Alt+Right | Go back or forward in Chromium history. |
+| Ctrl+R / F5 | Reload the page, including after a renderer exit. |
+| Ctrl+W / Ctrl+Q | Close the window and shut down the helper. |
+
+The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
+
+For a shell-only build, `cargo run --locked` skips the engine download. The window detects an existing sibling `omasium-cef` executable at launch. Without one it opens Start. Rebuild both binaries together after changing the page transport.
+
+## Check Chromium
+
+After the build above you can check the Chromium Embedded Framework (CEF) package separately.
+
+```sh
 target/debug/omasium --check-engine
 ```
 
@@ -43,6 +52,12 @@ CARGO_BUILD_JOBS=1 scripts/smoke --clean
 
 The runner saves a JSON report and logs under `target/smoke/`. It checks formatting, Clippy, the Rust tests and a headless render. In a Wayland session it also runs the fixture with the native display backend. An unavailable display is recorded as **untested**. See the [two-machine record](docs/implementation.md#phase-03-verification) for the hardware and coverage limits.
 
+## Test the interactive window
+
+After building both executables, run `scripts/live-smoke` on Linux with Python 3.11+, Sway, swaymsg, wtype and grim. It creates a private headless Wayland display, a temporary home and a separate process session for each window. It sends input only there. The second run deliberately terminates one of its own test renderers and checks recovery.
+
+The [Phase 1 record](docs/implementation.md#phase-1-verification) explains the sandbox observations and timing method. Logs, screenshots and a JSON report are saved under `target/live-smoke/`. The runner needs procfs access to its child processes and a kernel supporting pidfds and unprivileged user namespaces.
+
 ## Check the build
 
 ```sh
@@ -53,7 +68,7 @@ cargo test --locked --workspace
 cargo test --locked --workspace --features cef
 ```
 
-The Rust tests run without a display. The [implementation plan](docs/implementation.md#phase-1-one-live-page) describes the next step.
+The Rust tests run without a display. The [implementation plan](docs/implementation.md#phase-2-wayland-composition-and-input) describes the next step.
 
 ## Try the design
 

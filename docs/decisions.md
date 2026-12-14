@@ -36,6 +36,10 @@ In Phase 0.1 we chose `gpui-base` for the address editor so the prototype can us
 
 **What counts as a repeatable render.** Phase 0.3 adds `--check-fixture` to load a single embedded review in a disposable profile. Every platform gets the same bytes. The browser reports that the page checks passed, then the Rust callback verifies a pixel that only appears after success. This catches blank or stale frames without depending on font rasterization. A full pixel comparison would make font and driver differences part of the test. The [verification record](implementation.md#phase-03-verification) separates this result from GPUI composition and user input.
 
+**Why keep Chromium in a separate process for Phase 1.** The existing helper owns CEF’s message loop, subprocess entry and disposable profile. A private socket carries typed commands, events and bounded software frames. That leaves GPUI responsive to a renderer failure and keeps the shell build independent of libcef. The [live tests](implementation.md#phase-1-verification) demonstrate recovery on both CPUs. Full-frame copies and softer 2× page text are the costs of this first implementation. Phase 2 will test sharing GPU buffers across the same boundary.
+
+**Why two local origins.** The journal and note form use distinct registered `omasium` hosts. This exercises real Chromium commits, keyboard focus, page history and address changes with deterministic content. The address editor and helper both restrict navigation. The observed renderer sandbox is one part of the evidence needed before broader browsing.
+
 **What makes it feel like Omarchy.** Reading the active palette alone misses focus, spacing and type scale. Our [appearance model](configuration.md#configuration-model) follows shell defaults, user overrides, fontconfig and Hyprland. The bar uses Omarchy’s own shell. A toolkit choice does not determine the website’s colors.
 
 ## Arc workflows
