@@ -37,14 +37,12 @@ kbd{font:11px/1.5 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5p
 .rail{display:flex;flex-direction:column;flex:none;width:var(--rail);background:var(--bg);border-right:1px solid var(--line);padding:9px;overflow:auto}
 .project{padding:5px 4px 11px;gap:10px}.project .emblem{display:grid;place-items:center;width:32px;height:32px;border-radius:5px;background:var(--a);color:var(--ink);font-size:15px;font-weight:700}
 .project b{font-size:14px;display:block}.project small,.stack small{display:block}.project .ico{color:var(--dim)}
-.search{display:flex;align-items:center;gap:8px;padding:7px 8px;background:var(--deep);color:var(--sub);border:1px solid var(--line);border-radius:5px;font-size:12px}
 .rail .label{margin:19px 6px 6px;display:flex;align-items:center;justify-content:space-between}
 .tab,.bot{display:flex;align-items:center;border-radius:4px;padding:7px 8px;gap:9px;min-height:35px;font-size:12px;flex:none}
 .tab .no{font-size:11px;color:var(--dim);width:10px;flex:none;text-align:right}.tab:hover,.bot:hover,.option:hover{background:var(--raised);color:var(--fg)}
 .tab.active,.option.sel{background:var(--wash);box-shadow:inset 3px 0 var(--a);color:var(--a)}
 .tab.op{align-items:flex-start;line-height:1.6;margin:1px 0}.tab.op .ico{margin-top:3px}.op .state{font-size:14px;font-weight:bold;flex:none}.op small{font-size:11px;display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .railfoot{margin-top:auto;padding-top:20px}.bot{width:100%;color:var(--sub);min-height:31px;font-size:12px}.bot small{margin-left:auto}
-.identity{border-top:1px solid var(--line);margin-top:8px;padding:9px 2px 0 6px;font-size:12px;gap:6px;color:var(--a)}.identity .ico{width:14px;height:14px}
 .center{display:flex;flex:1;min-height:0;min-width:0;flex-direction:column;position:relative}.page{flex:1;min-height:0;overflow:auto;position:relative}
 body.fold .rail{display:none}.peek{display:none;padding:4px 8px;font-size:12px;color:var(--a);border-bottom:1px solid var(--line)}
 body.fold .peek{display:flex}
@@ -89,6 +87,7 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @media(max-width:600px){#watch .watchOrigin,#watch>.icoBtn{display:none}#watch #scope{font-size:11px}#watch .clip{min-width:55px}#watch{gap:5px}}
 @media(max-width:410px){#watch{display:grid;grid-template-columns:1fr auto auto}#watch .clip{grid-row:2;grid-column:1}#watch #take,#watch [data-do=kill]{grid-row:1/3}}
 @media(max-width:330px){#watch #owner{font-size:11px}.chip .ico{display:none}}
+
 
 .github{--canvas:#0d1117;--toolbar:#010409;--tint:#151b23;--border:#313942;--text:#e2e8ef;--gray:#97a3af;--link:#58a6ff;--plus:#123328;--minus:#3c1b22;--lgreen:#56d364;--lred:#ff7b72;--mauve:#d2a8ff;background:var(--canvas);color:var(--text);min-height:100%;font:14px/1.5 var(--sans);container-type:inline-size}
 .light .github{--canvas:#fff;--toolbar:#f6f8fa;--tint:#f6f8fa;--border:#d0d7de;--text:#20252b;--gray:#57606a;--link:#0969da;--plus:#dafbe1;--minus:#ffebe9;--lgreen:#1a7f37;--lred:#cf222e;--mauve:#8250df}
@@ -141,10 +140,18 @@ body[data-screen="switcher"] .cols{grid-template-columns:1fr}
 body[data-screen="switcher"] .preview{display:none}
 body[data-screen="switcher"] .option{min-height:31px;padding-block:5px}
 body[data-screen="switcher"] .option .grow{display:flex;align-items:center;gap:12px}
-body[data-screen="switcher"] .veil{padding-top:clamp(35px,20vh,170px)}
+body[data-screen="switcher"] .veil{padding-top:clamp(35px,18vh,170px)}
 .recentTop{padding:7px 13px;font-size:11px;color:var(--sub)}.recentTop a{color:var(--a)}
 @media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}.chooser .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
 
+
+body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
+.chip .words{margin-left:1px}
+.chip b{font-variant-numeric:tabular-nums}
+.side #access{font-family:var(--mono)}
+.flyout .option .choiceTitle{font-family:var(--mono)}
+#deskBody{font-family:var(--sans);font-size:14px}
+@media(max-width:600px){.rail .site{font-size:11px}.notice .note .btn{font-size:11px}.notice .note .btn kbd{display:none}.chips{gap:5px}}
 
 </style>
 </head>
@@ -215,7 +222,7 @@ body[data-screen="switcher"] .veil{padding-top:clamp(35px,20vh,170px)}
 <a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section>
 <section><div class="over">Activity · doc.qt.io</div><div class="log" id="log"><time>14:32</time><span>Read <b class="a">screenAdded</b></span><time>14:31</time><span>Opened QGuiApplication</span><time>14:30</time><span>Read access to doc.qt.io</span><time>14:30</time><span>Started in shell</span></div></section></aside></main><div class="veil"><section class="box " role="dialog" aria-modal="true" aria-label="omasium overlay"><div class="heading row"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg><h2 class="grow">Keyboard shortcuts</h2><a class="icoBtn" href="main.html" title="Close · Esc" aria-label="Close"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></svg></a></div>
 <div class="binds"><section><div class="over">Go to</div><div class="row"><span class="grow">Search everything</span><kbd>Ctrl K</kbd></div><div class="row"><span class="grow">Edit address</span><kbd>Ctrl L</kbd></div><div class="row"><span class="grow">Commands</span><kbd>Ctrl ⇧ P</kbd></div><div class="row"><span class="grow">Local memory</span><kbd>Ctrl H</kbd></div><div class="row"><span class="grow">Projects</span><kbd>Ctrl ⇧ J</kbd></div></section><section><div class="over">Move</div><div class="row"><span class="grow">Choose project</span><kbd>Alt 1–9</kbd></div><div class="row"><span class="grow">Choose tab</span><kbd>Ctrl 1–9</kbd></div><div class="row"><span class="grow">Recent tabs</span><kbd>Ctrl Tab</kbd></div><div class="row"><span class="grow">Back / forward</span><kbd>Alt ← →</kbd></div><div class="row"><span class="grow">Hyprland slot</span><kbd>Super 1–9</kbd></div></section><section><div class="over">View</div><div class="row"><span class="grow">Toggle rail</span><kbd>Ctrl ⇧ B</kbd></div><div class="row"><span class="grow">Task panel</span><kbd>Ctrl ⇧ .</kbd></div><div class="row"><span class="grow">Detach tab</span><kbd>Ctrl ⇧ O</kbd></div><div class="row"><span class="grow">New / close tab</span><kbd>Ctrl T / W</kbd></div><div class="row"><span class="grow">Shortcut guide</span><kbd>Ctrl ?</kbd></div></section><section><div class="over">Agents</div><div class="row"><span class="grow">Watch agent</span><kbd>Alt ↑ ↓</kbd></div><div class="row"><span class="grow">Last notification</span><kbd>Super ,</kbd></div><div class="row"><span class="grow">Take over</span><kbd>Alt T</kbd></div><div class="row"><span class="grow">Confirm kill</span><kbd>Alt X</kbd></div><div class="row"><span class="grow">Lend this tab</span><kbd>Ctrl ⇧ S</kbd></div></section></div>
-<div class="note">Herdr Desktop · Direct keys <span class="end">Hold Super for Which Key</span></div></section></div>
+<div class="note"><label class="row"><input type="checkbox" id="pass"> Pass Ctrl K to github.com</label><span class="end">Hold Super for Which Key</span></div></section></div>
 </div>
 <div role="status" id="toast" class="toaster" hidden></div>
 <script>
@@ -241,9 +248,9 @@ if($('.veil')){$('.frame')?.setAttribute('inert','');$('.veil :is(input,button,a
 document.addEventListener('click',event=>{const el=event.target.closest('[data-do]');if(el&&actions[el.dataset.do])actions[el.dataset.do](el)});
 let onkey=()=>false;
 document.addEventListener('keydown',e=>{
- if(e.isComposing||e.metaKey||e.defaultPrevented||$('dialog[open]'))return;
+ if(e.isComposing||e.getModifierState('AltGraph')||e.metaKey||e.defaultPrevented||$('dialog[open]'))return;
  const k=e.key.toLowerCase(),editing=e.target.matches('input,textarea,select'), c=e.ctrlKey, a=e.altKey, s=e.shiftKey;
- const modal=$('.veil:not([hidden]),.secure:not([hidden])');
+ const modal=$('.veil:not([hidden])');
  if(k==='tab'&&modal&&!c&&!a){
   const stops=Array.from(modal.querySelectorAll('a,button,input,select')).filter(n=>n.getClientRects().length&&!n.disabled);
   if(stops.length&&((s&&e.target===stops[0])||(!s&&e.target===stops.at(-1)))){e.preventDefault();stops[s?stops.length-1:0].focus()}return
@@ -256,12 +263,12 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(c&&s&&k==='s'&&here==='main'&&!query.has('tab'))path='permission.html';
+ if(c&&s&&k==='s'&&here==='main'&&!query.has('tab')){e.preventDefault();go('permission.html');return}
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
  if(c&&s&&(e.code==='Period'||k==='.')){e.preventDefault();actions.side();return}
- if(c&&!a)path=({'k':'palette.html','l':'palette.html?address='+addressKey,'h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
+ if(c&&!a)path=({'k':'palette.html','l':$('.origin')?.dataset.path||'palette.html','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
  if(c&&!a&&/^[1-5]$/.test(k)&&$('.rail .tab')){e.preventDefault();$$('.rail .tab')[+k-1].click();return}
  if(c&&!a&&['pageup','pagedown'].includes(k)){
  const delta=k==='pagedown'?1:-1,tabs=$$('.rail .tab:not(.op)');
@@ -300,6 +307,8 @@ $$('.origin').forEach(el=>el.dataset.path='palette.html?address='+addressKey);
 syncLinks();
 
 
+
+$('#pass').onchange=()=>{$('.binds kbd').textContent=$('#pass').checked?'Ctrl L':'Ctrl K';$('.binds .row span').textContent=$('#pass').checked?'Use address palette':'Search everything';toast($('#pass').checked?'Ctrl K belongs to GitHub · Ctrl L opens the palette':'Ctrl K opens mixed search')};
 
 </script>
 </body></html>
