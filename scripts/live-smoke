@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""Exercise the GPUI window in a private, headless Wayland session on Linux."""
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+APP = ROOT / "target/debug/omasium"
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def until(test, reason, timeout=8):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if test():
+            return
+        time.sleep(0.025)
+    raise RuntimeError(reason)
+
+
+def descendants(pid):
+    # Chromium spawns children on several threads, including the zygote.
+    for path in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            children = path.read_text().split()
+        except FileNotFoundError:
+            continue
+        for child in children:
+            yield int(child)
+            yield from descendants(child)
+
+
+def fields(path):
+    return dict(line.split(":", 1) for line in path.read_text().splitlines() if ":" in line)
+
+
+def renderers(pid):
+    host = Path("/proc") / str(pid)
+    found = {}
+    for child in descendants(pid):
+        proc = Path("/proc") / str(child)
+        try:
+            # Zygote descendants keep the zygote command line on this CEF build.
+            if (proc / "comm").read_text().strip() != "omasium-cef":
+                continue
+            if not any(t.read_text().strip() == "Compositor" for t in proc.glob("task/*/comm")):
+                continue
+            status = fields(proc / "status")
+            require(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2"
+                    and int(status["Seccomp_filters"]) > 0 and int(status["CapEff"], 16) == 0,
+                    "renderer process restrictions missing")
+            for ns in ("pid", "user", "net"):
+                require(os.readlink(proc / "ns" / ns) != os.readlink(host / "ns" / ns),
+                        f"renderer shares {ns} namespace with shell")
+            found[child] = int(status["VmRSS"].split()[0])
+        except FileNotFoundError:
+            continue
+    require(found, "no Chromium renderer identified")
+    return found
+
+
+def measure(pid):
+    tree = [Path("/proc") / str(p) for p in (pid, *descendants(pid))]
+    pss = sum(int(fields(t / "smaps_rollup")["Pss"].split()[0]) for t in tree)
+
+    def ticks():
+        return sum(sum(map(int, (t / "stat").read_text().split()[13:15])) for t in tree)
+
+    start, before = time.monotonic(), ticks()
+    time.sleep(1)
+    cpu = (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - start)
+    return dict(tree_pss_kib=pss, processes=len(tree), idle_cpu_percent=round(100 * cpu, 1))
+
+
+def session_exists(leader):
+    # Also catch children forked after the last process-tree snapshot.
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdecimal():
+            try:
+                if os.getsid(int(entry.name)) == leader:
+                    return True
+            except (ProcessLookupError, PermissionError):
+                continue
+    return False
+
+
+def exercise(index, out, env):
+    log = out / f"window-{index}.log"
+
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=6)
+
+    def keys(*args):
+        run("wtype", "-s", "150", *args, "-s", "160")
+
+    def chord(modifier, key):
+        return ("-M", modifier, "-s", "70", "-k", key, "-s", "70", "-m", modifier)
+
+    def expect(message):
+        until(lambda: message in log.read_text(errors="replace"), f"missing {message} in {log}")
+
+    def shot(name):
+        time.sleep(.35)
+        run("grim", "-s", "1", str(out / f"{name}.png"))
+
+    def page_pixels():
+        return run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 3)[-1][960 * 3 * 42:]
+
+    def title(text):
+        until(lambda: text.encode() in run("swaymsg", "-r", "-t", "get_tree"), f"missing title {text}")
+
+    run("swaymsg", "output HEADLESS-1 mode 960x640 scale 1")
+    time.sleep(.15)
+    with log.open("wb") as stream:
+        start = time.monotonic()
+        app = sp.Popen([APP], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+        try:
+            expect("document 1 · first frame")
+            result = {"observed_frame_ms": round((time.monotonic() - start) * 1000)}
+            expect("document 1 · committed omasium://journal/")
+            title("Following the Scheldt")
+            time.sleep(.5)
+            initial = page_pixels()
+            require(initial.count(bytes.fromhex("f6f3eb")) > 50000, "missing paper background")
+            result.update(measure(app.pid))
+            checked = renderers(app.pid)
+            result["restricted_renderers"] = len(checked)
+            seen = set(descendants(app.pid))
+            require(checked.keys() <= seen, "renderer changed during inspection")
+
+            if index == 1:
+                shot("journal")
+                keys("-k", "Page_Down")
+                time.sleep(.5)
+                require(initial != page_pixels(), "page did not scroll")
+                shot("scroll")
+                keys("-k", "Home", "-s", "550", "-k", "Tab", "-s", "120", "-k", "Return")
+                expect("document 2 · committed omasium://draft/")
+                expect("document 2 · first frame")
+                title("Write a note")
+                keys("-d", "30", "Ferry stop", "-k", "Tab", "-s", "120", "-d", "30",
+                     "Ghent, 2026.", "-k", "Return", "-d", "30", "Before dawn!")
+                shot("draft")
+                keys("-k", "Tab", "-s", "120", "-k", "Return")
+                title("Note kept")
+                shot("saved")
+                run("swaymsg", "output HEADLESS-1 mode 1560x1040 scale 2")
+                time.sleep(.6)
+                shot("resized")
+                require(run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 2)[1] == b"780 520",
+                        "resize did not reach compositor")
+                require(re.search(r"document 2 · first frame (780×478|1560×956)", log.read_text()),
+                        "resized frame did not reach GPUI")
+                keys(*chord("alt", "Left"))
+                expect("document 3 · committed omasium://journal/")
+                title("Following the Scheldt")
+                keys(*chord("alt", "Right"))
+                expect("document 4 · committed omasium://draft/")
+                title("Write a note")
+                keys(*chord("ctrl", "l"), "-s", "120", "-d", "30", "omasium://journal/", "-k", "Return")
+                expect("document 5 · committed omasium://journal/")
+                title("Following the Scheldt")
+                shot("back")
+            elif index == 2:
+                # The one loaded tab has a larger working set than Chromium's
+                # spare renderer. Use a pidfd and recheck ownership before exit.
+                victim = max(checked, key=checked.get)
+                fd = os.pidfd_open(victim)
+                try:
+                    require(victim in renderers(app.pid), "renderer changed before crash test")
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+                expect("Page renderer exited")
+                shot("renderer-exit")
+                keys(*chord("ctrl", "r"))
+                expect("document 2 · first frame")
+                title("Following the Scheldt")
+                shot("reloaded")
+                require(page_pixels().count(bytes.fromhex("f6f3eb")) > 50000, "missing article after reload")
+            seen.update(descendants(app.pid))
+            if index == 3:
+                # Request another load and close in the same keyboard sequence.
+                keys("-M", "ctrl", "-k", "r", "-k", "w", "-m", "ctrl")
+            else:
+                keys(*chord("ctrl", "w"))
+            require(app.wait(timeout=7) == 0, "window exited with an error")
+            expect("CEF shut down cleanly")
+            until(lambda: not session_exists(app.pid) and not any(Path(f"/proc/{p}").exists() for p in seen),
+                  "child survived close")
+            require(not re.search(rb'"app_id"\s*:\s*"omasium"', run("swaymsg", "-r", "-t", "get_tree")),
+                    "window survived close")
+            return result
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=5)
+
+
+def main():
+    os.chdir(ROOT)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for key in ("SWAYSOCK", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
+        os.environ.pop(key, None)
+    dest = ROOT / "target/live-smoke"
+    dest.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=platform.machine() + "-", dir=dest))
+    print(out, flush=True)
+    with tempfile.TemporaryDirectory(prefix="omasium-wl.", dir="/tmp") as directory, (out / "sway.log").open("wb") as stream:
+        runtime = Path(directory)
+        config = runtime / "sway.conf"
+        config.write_text("output * mode 960x640 scale 1\nxwayland disable\ndefault_border none\nfocus_follows_mouse no\n")
+        # No user compositor, desktop bus, profiles or portal activation.
+        env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory,
+                   XDG_CONFIG_HOME=f"{directory}/config", XDG_CACHE_HOME=f"{directory}/cache",
+                   XDG_DATA_HOME=f"{directory}/data", XDG_STATE_HOME=f"{directory}/state",
+                   DBUS_SESSION_BUS_ADDRESS=f"unix:path={directory}/unused",
+                   XDG_CURRENT_DESKTOP="sway", XDG_SESSION_TYPE="wayland",
+                   WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+        sway = sp.Popen(["sway", "--unsupported-gpu", "-c", config], env=env, stdout=stream, stderr=sp.STDOUT)
+        try:
+            ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+            until(lambda: ipc.is_socket() and (runtime / "wayland-1").is_socket(), "private compositor failed")
+            env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
+            runs = []
+            for index in (1, 2, 3):
+                runs.append(exercise(index, out, env))
+                print(index, runs[-1], flush=True)
+            report = dict(arch=platform.machine(), page_bytes=os.sysconf("SC_PAGE_SIZE"),
+                          kernel=platform.release(), compositor=sp.check_output(["sway", "--version"], text=True).strip(),
+                          runs=runs)
+            (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+        finally:
+            if sway.poll() is None:
+                sway.terminate()
+                sway.wait(timeout=6)
+
+
+if __name__ == "__main__":
+    main()
