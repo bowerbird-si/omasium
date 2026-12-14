@@ -5,13 +5,15 @@
 
 A browser that fits into the desktop you already have. Keep the web page in front. Know which project owns it, who can see it and who has control. Hand work back and forth without handing over your browser profile.
 
+Open the [offline guide](../mockups/index.html) and press a number to try a screen. The sun in the desktop bar changes the theme. The Omarchy mark returns to the guide. Each file starts from an independent example. The sites, accounts, timers and session events are illustrative. The examples neither send requests nor run agents.
+
 ## A day in the product
 
 Press Super+2 on the laptop to return to the shell project. The right GitHub account is already on PR #482. Codex is looking up Qt's screen events in its own tab. Share just the PR description, then check what Codex read in the right panel. Claude needs help entering staging. Follow the notification, verify the site privately, and decide whether Claude may read the signed-in result. Tomorrow, search for “hotplug” to find both the review and the reference it led to.
 
 **The first users** are Omarchy developers moving between repositories, client accounts and local T3 or terminal sessions. People who never run agents get a keyboard-driven daily browser. A second audience runs sessions on boxes such as rz and pi. They need a reliable way to tell who is asking from where. Remote control waits for a separate trust review.
 
-**Principles**
+### Principles
 
 - Let Hyprland place windows, Quickshell show status and the launcher find things. A detached tab is a real window.
 - Keep common actions one chord away. The web page gets unmodified typing. Identity and control stay visible when the rail disappears.
@@ -30,9 +32,22 @@ Press Super+2 on the laptop to return to the shell project. The right GitHub acc
 
 A launch gate can narrow a feature. Publish exactly which combinations passed. Keep unproven controls unavailable and visible as such in help.
 
+### Walk the proposals
+
+| Start | Try | Check |
+| --- | --- | --- |
+| [Main window](../mockups/main.html) | Hide the rail with its lower-right control, then click the origin. | The host stays visible and the editable address appears only on demand. |
+| [Recent tabs](../mockups/switcher.html) | Arrow through tabs, then open Projects and select ginger. | The preview names the account before the selected workspace gains focus. |
+| [Permission](../mockups/permission.html) | Compare Send once with Lend for 10 min. Revoke a live loan. | Only the latter grants a new read. The separate Site request example in the guide grants access in an empty profile. |
+| [Supervision](../mockups/agent.html) | Open and close the right panel. Take over, hand back and inspect the kill confirmation. | The operator and the effect of stopping remain clear with the panel closed. |
+| [Notification](../mockups/handoff.html) | Inspect the route, simulate verification, then decline or resume. | Finishing 2FA alone never restarts the agent. |
+| [Memory](../mockups/history.html) | Choose Agents, search for Qt and forget a result. | Source and visit time remain visible. Clearing the query does not restore a forgotten row in that example. |
+
 ## Desktop interaction
 
-The normal frame has one vertical rail, cut down to a slim site indicator when hidden. The page never draws the origin, operator label, grant sheet or emergency controls. Keep the full scheme, host and unusual port inspectable, use unambiguous host spelling and make insecure connections conspicuous. In watch, hand-off and lending states keep a trusted horizontal strip, including in compact layouts. Suppress page-initiated fullscreen during a decision. A narrow tile shows one side panel at a time as an overlay. Escape closes the frontmost surface and restores prior focus.
+The normal frame has one vertical rail with the current origin at the top. Hiding it leaves a slim origin strip. Internal surfaces identify themselves locally without a network lock icon. The shell draws the origin, operator label, grant sheet and emergency controls outside page content. Keep the full scheme, host and unusual port inspectable, use unambiguous host spelling and make insecure connections conspicuous. In watch, hand-off and lending states keep a trusted horizontal strip, including in compact layouts. Suppress page-initiated fullscreen during a decision. A narrow tile shows one side panel at a time as an overlay. Escape closes the frontmost surface and restores prior focus.
+
+Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Give each selected row one accent edge.
 
 The optional right panel borrows the task context of T3 and Codex Desktop. It answers “what is happening here?” with the session, target, current grant, last actions and an explicit route back to the originating tool. It never accepts a chat prompt. Keep stop and takeover reachable with the panel closed.
 
@@ -46,13 +61,15 @@ Use [Herdr Desktop's Linux map](https://github.com/herdrdev/herdr-app/blob/main/
 | Alt+1–9 · Ctrl+1–9 | Focus a project by stable slot, or a human tab by its visible number. Agent rows never renumber human tabs. |
 | Ctrl+Tab / Ctrl+Shift+Tab | Tap for the last tab. Hold Ctrl and cycle a T3-style recent list, release to select, Escape to cancel. Freeze order during the gesture. |
 | Ctrl+PageUp / PageDown · Ctrl+Shift+PageUp / PageDown | Previous/next tab in rail order, or project in slot order. |
-| Alt+↑ / ↓ · Super+, | Previous/next agent in watch mode, or invoke the latest Omarchy notification to inspect a request. None of these grants access. |
+| Alt+↑ / ↓ · Super+, | Previous/next agent, or act on the latest Omarchy notification. The default action inspects a request. Dismissing a notification leaves the request pending in the chip. |
 | Ctrl+K · Ctrl+Shift+P · Ctrl+L | One palette. T3-style mixed search, Herdr command mode or the selected full URL. Ctrl+T / W create and close a human tab. Alt+← / → stay back and forward. |
 | Ctrl+Shift+B · Ctrl+Shift+. · Ctrl+Shift+O | Toggle rail, toggle right panel, detach to a Hyprland window. The desktop handles splits. |
 | Ctrl+Shift+J · Ctrl+H · Ctrl+? | Project switcher, memory, shortcut guide. |
-| Alt+T · Alt+X · Alt+S | Take over a watched tab, request kill confirmation, or open sharing for the current human tab. Explicit grants and resume always require a decision. |
+| Alt+T · Alt+X · Ctrl+Shift+S | In a supervised tab, take over or request kill confirmation. Open sharing from a human tab with Ctrl+Shift+S. Explicit grants and resume always require a decision. |
 
-In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab is for recency across this project's tabs. The project switcher groups tabs by project and previews the destination account and display before focus. Direct slot keys skip both lists.
+Keep the two Alt action chords confined to the supervision controls. Reserve no Alt+letter commands in ordinary page input. Offer a site-level Ctrl+K override for sites such as GitHub. Ctrl+L still reaches the palette.
+
+In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab opens a compact recent list for this project. It needs no query field while the modifier is held. The project switcher groups tabs by project and previews the destination account and display before focus. Direct slot keys skip both lists.
 
 Only global actions use labelled Hyprland Lua bindings so Which Key can discover them. Propose Super+Alt+B for the browser agent list after checking the live binding list. Keep Super+Ctrl+X for Omarchy Agents and Super+O for window management. Put global and focused action definitions in one user-owned Lua file loaded by Hyprland, with an exported data-only map for the browser's shortcut guide. Avoid executing repository Lua. Support layout-aware digit keys, remapping and per-site passthrough. IME composition, AltGr and editor input win over optional page shortcuts.
 
@@ -63,9 +80,9 @@ Only global actions use labelled Hyprland Lua bindings so Which Key can discover
 1. **Window and project registry** in C++ owns stable project, window and tab IDs. Qt Quick draws the rail, page slot, overlays and panel. A [WebEngineView](https://doc.qt.io/qt-6/qml-qtwebengine-webengineview.html) occupies the page slot. Select the profile before constructing the view. Keep the bridge between web content and privileged UI closed.
 2. **Desktop adapter** consumes Hyprland focus and output changes. Map a persistent display identity plus local slot to a preferred project. Resolve the current global workspace ID at focus time. Super+2 reveals an existing window. On explicit browser launch in an empty mapped slot, open the mapped project. Unmapped launches ask or use the chosen personal default. Never spawn on incidental focus. Detached windows retain their original project and profile across moves, docking and renumbering. Ask on ambiguous external links. One human profile owner coordinates multiple views to avoid competing writers.
 3. **Appearance** watches the current theme directory and generation under `$XDG_STATE_HOME/omarchy/current` (default `~/.local/state/omarchy/current`). Reopen `theme/colors.toml` after atomic replacement, map semantic roles and mode, and resolve the configured monospace font through fontconfig. Reapply on font change. Keep last good values if parsing fails. Respect site color-scheme preferences separately. Mockups use the packaged Gruvbox dark tokens and a Flexoki Light day variant.
-4. **Shell integration** publishes a limited local index of human tab titles, safe origins, project and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem beside the tailnet chip with counts and text. Empty state hides the chip. Its list links to agent tabs and can live within the existing Agents panel. Mask titles and sites when locked.
+4. **Shell integration** publishes a limited local index of human tab titles, safe origins, project and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem across projects beside the tailnet chip with counts and text. A tab taken over by its owner is marked “You” and excluded from the waiting count. Empty state hides the chip. Its list links to agent tabs and can live within the existing Agents panel. Mask titles and sites when locked.
 5. **Broker** owns agent identity, grants, revocation and sanitized events. Rust is a good fit for a small CLI and [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) adapter. Keep one versioned local protocol and one decision point regardless of client language. No externally listening control port. The UI can outlive a disconnected client. The client's permissions cannot.
-6. **History** uses a separate SQLite FTS index per project. Default to 30 days of title, cleaned location, actor, time and project. Strip query, fragment and sensitive paths. Index short text excerpts only for opted-in sites. Exclude forms, private visits, loans, challenges and signed-in hand-offs. Agent visits in allowed projects are deliberately recorded outside their ephemeral engine storage. Show this policy in the UI. Apply project, origin, actor and time limits before ranking, counts, suggestions or snippets. Deletion covers the row, search index and cached suggestions. Avoid claims of forensic erasure.
+6. **History** uses a separate SQLite FTS index per project. Default to 30 days of title, cleaned location, actor, time and project. Strip query, fragment and sensitive paths. Index short text excerpts only for opted-in sites. Exclude forms, private visits, loans, challenges and signed-in hand-offs. Agent visits in allowed projects are deliberately recorded outside their ephemeral engine storage. Show this policy in the UI. Apply project, origin, actor and time limits before ranking, counts, suggestions or snippets. Ctrl+M cycles readers, and Shift+Delete forgets one visit. Confirm site exclusions and whole-project deletion. Deletion covers the row, search index and cached suggestions. Avoid claims of forensic erasure.
 
 ### Agent contract
 
@@ -87,7 +104,7 @@ The CLI and MCP expose the same operations. A local Claude, Codex, Grok or T3 se
 
 **Lend this tab.** The human initiates sharing. Choose the actor, confirm the origin and preview the exact filtered text. “Send once” delivers the preview. “Lend for 10 min” permits fresh reads of the selected region in the same live document, which may change. The broker answers from the human view. No profile transfer, arbitrary navigation, page input or history. Redaction is best effort. End on region ambiguity, document or route change, expiry or revoke. A visible timer ends future reads only. Previously delivered text cannot be recalled.
 
-**Private hand-off.** A reported captcha, payment, passkey or 2FA step suspends reads, actions, capture and indexing before notification. Do not rely solely on automatic detection. Show the browser-observed host, redirects, grant and requester, default to decline on timeout and separate the private step from resume. When the human finishes, show the resulting account and site. Explicit resume can grant read access to that signed-in site for the remainder of this run. Revoke previous action rights. If isolation, account or destination is unclear, stop and keep control with the human.
+**Private hand-off.** A reported captcha, payment, passkey or 2FA step suspends reads, actions, capture and indexing before notification. Do not rely solely on automatic detection. A trusted strip identifies the observed host, route, grant, requester and remaining time. Keep verification with the site or platform authenticator. Escape dismisses the view and leaves the request paused. Decline automatically after five minutes. When the human finishes, show the resulting account and site. Explicit resume can grant read access to that signed-in site for ten minutes or until the run ends, whichever comes first. Keep the account, countdown and revoke control visible. Ending this grant also destroys the signed-in worker. Revoke previous action rights. If isolation, account or destination is unclear, stop and keep control with the human.
 
 ## Qt Quick versus GPUI
 
@@ -118,7 +135,9 @@ With CEF, schedule Chromium's message pump alongside GPUI. Convert logical coord
 | Iterating with coding agents | QML makes visual changes small and easy to compare with screenshots. Provide typed model fixtures, QML lint and focus tests. Agents must check C++ ownership, signal timing and API versions. | Rust type checks catch stale action and state wiring. Cargo tests suit protocol work. Pinned examples matter as GPUI evolves. Full rebuilds, graphics FFI and diagnosing IME bugs slow the edit loop. |
 | Ecosystem and upkeep | Shares Qt Quick patterns with Omacut, Hype, Omawrite and Quickshell. Distribution WebEngine updates help. Version and test the Rust IPC boundary. | One Rust workspace could share types with MCP and `ob`. CEF still brings a native bridge and separate security updates. Budget a maintainer for both. |
 
-**What would change the choice?** Compare identical local PR, docs and form fixtures on x86_64 and real Asahi. Measure 20 cold and warm starts separately to first interactive shell and first usable page. Include p50/p95 input latency, dropped frames at 125% and 200%, total process-tree PSS and GPU memory with 1 and 20 tabs plus two workers. Time a keyboard change and a panel change through tests with the same agent. Record versions and reuse identical caches per trial. Switch to GPUI + CEF if it passes the same sandbox, isolation, passkey, extension, IME, accessibility and update gates, has a maintainable accelerated path on both targets, and either resolves a Qt blocker or beats Qt by at least 20% on p95 first usable page or settled memory without a material regression elsewhere. This is a decision threshold, not a benchmark result.
+**What would change the choice?** Compare identical local PR, docs and form fixtures on x86_64 and real Asahi. Measure 20 cold and 20 warm starts separately to first interactive shell and first usable page. Include p50/p95 input latency, dropped frames at 125% and 200%, total process-tree proportional set size (PSS) and GPU memory with 1 and 20 tabs plus two workers. Time a keyboard change and a panel change through tests with the same agent. Record versions and reuse identical caches per trial.
+
+Switch to GPUI + CEF if it passes the same sandbox, isolation, passkey, extension, IME, accessibility and update gates, has a maintainable accelerated path on both targets, and either resolves a Qt blocker or beats Qt by at least 20% on p95 first usable page or settled memory without a material regression elsewhere. The 20% threshold is a proposed reason to accept the extra integration work. Neither stack has been benchmarked for omasium.
 
 ### Engine modularity
 

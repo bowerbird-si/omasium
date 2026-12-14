@@ -36,3 +36,37 @@ Requested a first-pass architecture critique of Qt Quick versus GPUI with CEF, S
 
 The second requests targeted the ten screens and guide at `1a2f122`. The questions covered the visual hierarchy, Herdr Desktop chords, T3 navigation and inspector, privacy transitions and whether the layouts change the GPUI decision.
 
+### Fable 5.2 · xhigh
+
+Fable read the pinned screens and inspected desktop renders. Some corrections had already landed between the first set and the report, including different address and command modes and release-to-select. We checked the rendered states again after applying the following changes.
+
+| Critique | Decision and reason |
+| --- | --- |
+| The longest grant dominated the prompt. The recipient and source account were ambiguous. | **Accept.** Show the local session picker and source account. Give Send once the accent, set initial keyboard focus to Deny, and mark the action Enter will invoke. Keep the wider grant neutral. |
+| A browser-drawn 2FA card could be mistaken for the website. Escape silently terminated the run. | **Accept.** Keep the site visible beneath a trusted strip and the approval with the site's authenticator. The mock simulates completion without credentials. Dismiss and Escape leave a pending request accessible from the rail or chip. Explicit decline and a visible five-minute timeout end the run. |
+| Resuming signed-in reading for an entire run was less constrained than lending a description. A toast disappeared too quickly. | **Reverse the original decision.** Limit resumed access to the earlier of ten minutes and run end. Keep the signed-in account on the row and a timer and revoke action in the strip. A site may expose more than a selected region. |
+| Origin placement jumped on collapse. Local memory looked like a secure website. | **Accept.** Move site identity to the top of both rail states. Click the host to inspect the selected address, or the magnifier for mixed search. Use a local label for memory and one host spelling for T3. |
+| The pause sign rendered as a blue emoji and manual takeover inflated the waiting count. The chip missed other projects. | **Accept.** Draw matched SVG symbols using theme colors, show “You” on takeover and give the global flyout a second project's pending request. |
+| Seven large palette rows, redundant switcher previews and mixed typography cost space. | **Accept.** Group and tighten results. Label web search and literal navigation differently. Start on a different recent tab. Give the Ctrl+Tab list a single column with no search field. Retain the account, display and recent tabs in the project picker. Page titles use the system face. Machine identity and authority stay monospace. |
+| Agent letters can collide with page access keys. Ctrl+K competes with GitHub. Memory lacked deletion controls. | **Partly accept.** Move lending to Ctrl+Shift+S. Keep Alt+T and Alt+X in supervision, where page input is gated. Demonstrate a GitHub override in the guide. Add reader cycling, keyboard forget, site exclusion and project clearing. |
+| Zed's density is a better reference than the initial large all-monospace lists. Drawing this UI offers no special advantage to GPUI. | **Accept.** Keep compact styling independent from implementation. Qt stays first, with the performance and embedding tests in the plan as conditions for changing course. |
+
+### Gemini 4 Neon · xhigh
+
+The second request asked for an independent critique of the visible permission claims, context panel, switchers and engine choice after the screens existed. T3 rejected it before execution because the provider was unauthenticated. No Gemini output was available for either round.
+
+T3 requires cross-provider reviews through its delegation tool and disallows falling back to the headless CLI. Both Fable critiques used the requested model and effort through that tool. Antigravity was enabled at the owner's request. Its Google consent must be completed in T3 before the missing critiques can be obtained. The comparison above therefore records Fable's views and our decisions only.
+
+## Questions that remain empirical
+
+| Question | Decision for now | Evidence needed to reopen |
+| --- | --- | --- |
+| Can a confined worker display its page in the main window? | Treat inline watch as a design target. Allow a supervised separate window in early builds. | Native Wayland demo with correct input, isolation, revocation and accessibility under scale changes. |
+| Can every agent read return a faithful accessibility tree? | Label partial results. Disable actions without trustworthy element references. | Compare on real forms, live regions, frames and dynamic pages. |
+| Can a loan safely follow a changing document? | Bind it to one selected region and stop on ambiguity. Offer one-shot sharing independently. | Prove stale and replaced regions, navigation, delayed replies and expiry cannot widen access. Otherwise ship one-shot only. |
+| Should the first release include a second engine? | Keep Chromium first. Use a clean external open for people. | A maintained desktop embedder and passing identity, security and compatibility tests for another engine. |
+| Does remote T3 control belong in the first release? | Keep the first release local, with remote project links independent of API access. | Paired device identity, per-session consent, reliable disconnect revocation and an independent architecture review. |
+
+## Validation scope
+
+Checked the standalone HTML structure, internal links, inline scripts and absence of external resources. Rendered desktop and narrow examples, including light mode. Exercised local state changes for grants, takeover, kill, hand-off, timeout, revoke, workspace focus, address and command modes, filtering and deletion. The host browser may reserve keys such as Ctrl+Tab or Ctrl+L. These are isolated mockups with simulated data. No browser engine, performance benchmark, passkey flow or sandbox has been implemented or certified.
