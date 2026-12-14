@@ -8,6 +8,10 @@ A browser that fits into the desktop you already have. Keep the web page in fron
 
 Open the [offline guide](../mockups/index.html) and press a number to try a screen. The sun in the desktop bar changes the theme. The Omarchy mark returns to the guide. Each file starts from an independent example. The sites, accounts, timers and session events are illustrative. The examples neither send requests nor run agents.
 
+## Everyday browsing
+
+Open [a normal window](../mockups/main.html) and the rail shows your project and tabs. Tab details shows the page, profile and workspace. The browser works fully without any agent setup. CLI tabs and the bar chip appear when an external client uses `ob`. The [connected example](../mockups/main.html?connected) shows the same page with those controls present.
+
 ## Where agents run
 
 Agents run in the terminal, T3, Codex Desktop or another external client. They control omasium through the `ob` CLI. The external client owns the model, conversation, task loop and process lifetime. Omasium owns browser tabs, profiles, permissions and the record of browser activity. It never launches, schedules or terminates an agent.
@@ -26,7 +30,7 @@ Press Super+2 on the laptop to return to the shell project. The right GitHub acc
 - Keep common actions one chord away. The web page gets unmodified typing. Identity and control stay visible when the rail disappears.
 - Treat a project as a stable combination of work, account and place. Moving a window must never change who is signed in.
 - Give access to the smallest useful thing. Reading, acting, searching history and borrowing human content are four different decisions.
-- Provide local recall with a short, explainable retention policy. No built-in sync, password vault, news feed or AI chat sidebar. The right panel follows work already in progress.
+- Provide local recall with a short, explainable retention policy. No built-in sync, password vault, news feed or AI chat sidebar. Keep the right panel closed until requested.
 
 ## What ships
 
@@ -56,7 +60,7 @@ The normal frame has one vertical rail with the current origin at the top. Hidin
 
 Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Give each selected row one accent edge.
 
-The optional right panel is a browser access inspector. Show the external caller, originating client, machine, browser session, target, grant and recent `ob` operations. Only show a task label or a link back to the external client when available. Keep prompts, model output and task controls in that client. Take over and Disconnect remain reachable with the panel closed.
+The optional right panel shows details for the selected tab. On a CLI-controlled tab, show the external caller, originating client, machine, browser session, target, grant and recent `ob` operations. Only show a task label or a link back to the external client when available. Keep prompts, model output and task controls in that client. Take over and Disconnect remain reachable with the panel closed.
 
 ### Direct keys
 
@@ -87,7 +91,7 @@ Only global actions use labelled Hyprland Lua bindings so Which Key can discover
 1. **Window and project registry** in C++ owns stable project, window and tab IDs. Qt Quick draws the rail, page slot, overlays and panel. A [WebEngineView](https://doc.qt.io/qt-6/qml-qtwebengine-webengineview.html) occupies the page slot. Select the profile before constructing the view. Keep the bridge between web content and privileged UI closed.
 2. **Desktop adapter** consumes Hyprland focus and output changes. Map a persistent display identity plus local slot to a preferred project. Resolve the current global workspace ID at focus time. Super+2 reveals an existing window. On explicit browser launch in an empty mapped slot, open the mapped project. Unmapped launches ask or use the chosen personal default. Never spawn on incidental focus. Detached windows retain their original project and profile across moves, docking and renumbering. Ask on ambiguous external links. One human profile owner coordinates multiple views to avoid competing writers.
 3. **Appearance** watches the current theme directory and generation under `$XDG_STATE_HOME/omarchy/current` (default `~/.local/state/omarchy/current`). Reopen `theme/colors.toml` after atomic replacement, map semantic roles and mode, and resolve the configured monospace font through fontconfig. Reapply on font change. Keep last good values if parsing fails. Respect site color-scheme preferences separately. Mockups use the packaged Gruvbox dark tokens and a Flexoki Light day variant.
-4. **Shell integration** publishes a limited local index of human tab titles, safe origins, project and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem across projects beside the tailnet chip with counts and text. Counts describe browser requests only. A tab taken over by its owner is marked “You” and excluded from the waiting count. Empty state hides the chip. Its list links to agent tabs and can live within the existing Agents panel. Mask titles and sites when locked.
+4. **Shell integration** publishes a limited local index of human tab titles, safe origins, project and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem across projects beside the tailnet chip with counts and text. Counts describe browser requests only. A tab taken over by its owner is marked “You” and excluded from the waiting count. Empty state hides the chip. Its list links to CLI-controlled tabs without exposing any external task controls. Mask titles and sites when locked.
 5. **CLI and broker** form the local control path. An external agent invokes `ob`, which sends a request over local IPC to omasium. The browser broker validates the session, scope and current tab before passing an allowed request to its browser worker. Results return through `ob`. Rust is a candidate for the CLI. For tools that require MCP, an optional external [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) adapter invokes the same CLI under the same grants. It has no separate route into the engine. No network listener or agent runtime in the browser.
 6. **History** uses a separate SQLite FTS index per project. Default to 30 days of title, cleaned location, actor, time and project. Strip query, fragment and sensitive paths. Index short text excerpts only for opted-in sites. Exclude forms, private visits, loans, challenges and signed-in hand-offs. Agent visits in allowed projects are deliberately recorded outside their ephemeral engine storage. Show this policy in the UI. Apply project, origin, actor and time limits before ranking, counts, suggestions or snippets. Ctrl+M cycles readers, and Shift+Delete forgets one visit. Confirm site exclusions and whole-project deletion. Deletion covers the row, search index and cached suggestions. Avoid claims of forensic erasure.
 
