@@ -17,7 +17,7 @@ Open [a normal window](../mockups/main.html) and start browsing with the **Main*
 - **Workspace** groups tabs and pins. Create one when you want a separate list. Linking it to a Hyprland slot is optional.
 - **Project** adds a repository, T3 project or development machine to a workspace. Linking or unlinking it preserves tabs, history and sign-ins. [The switcher](../mockups/workspaces.html) covers both plain workspaces and linked projects.
 - **Profile** owns cookies and site logins. Main is the default everywhere for ordinary browsing. A reading workspace and the shell repo can share the same GitHub login. Assign Studio to the ginger project for a different account. Several projects may use one profile.
-- **Changing an assignment** affects newly opened tabs. Existing tabs retain their profile until explicitly reopened. Show the actual profile in tab details, including any mismatch with the new default. Switching back to Main leaves the other profile intact. Never copy site data or pending form submissions.
+- **[Changing an assignment](../mockups/main.html?workspace=shell&panel)** affects newly opened tabs. Existing tabs retain their profile until explicitly reopened. Show the actual profile in tab details, including any mismatch with the new default. Switching back to Main leaves the other profile intact. Never copy site data or pending form submissions.
 - **CLI isolation** is independent of all human profile choices. Every connection starts in a fresh, isolated browser profile.
 
 ## Where agents run

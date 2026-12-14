@@ -132,6 +132,9 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @container(max-width:480px){.docs dl{grid-template-columns:70px auto}.docs dd{font-size:11px}.docs nav{font-size:13px}.docs .read{padding:12px}.docs h3 code{overflow-wrap:anywhere}}
 body.ended .docs{display:none}.ended .strip{display:none}.ended .side{display:none}.stopped{display:grid;place-content:center;height:100%;padding:18px;text-align:center;gap:12px}
 
+#assignment{display:block;width:100%;border:1px solid var(--line);border-radius:4px;padding:6px 8px;margin:9px 0;background:var(--deep)}
+.ordinary .site{margin-top:4px;gap:6px}.ordinary .site .icoBtn{width:26px}
+
 
 /* Browser-owned labels keep the terminal face. Titles use the page font. */
 .tab:not(.op) .clip,.side h3,.choiceTitle,.entry b,.preview h2{font-family:var(--sans)}
@@ -182,8 +185,8 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <span class="sound"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8q10-9 20 0M5 12q7-6 14 0m-11 4q4-3 8 0m-4 4h.1"/></svg></span><span class="extras"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14"/></svg></span><span class="stat"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h18v12H2zM22 10v4M5 9v6m3-6v6m3-6v6m3-6v6"/></svg> 84%</span>
 <button data-do="theme" title="Toggle day / night · D" aria-label="Toggle day or night theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg></button></div></header>
 <div class="stage">
-<main class="frame"><aside class="rail" aria-label="Project tabs">
-<div class="row railHead"><a href="workspaces.html" class="grow project" title="Switch project · Ctrl+Shift+J"><b>shell <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></svg></b><small>@ruttydm · Work</small></a>
+<main class="frame"><aside class="rail" aria-label="Browser tabs">
+<div class="row railHead"><a href="workspaces.html" class="grow project" title="Switch workspace · Ctrl+Shift+J"><b>shell <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m8 9 4-4 4 4m-8 6 4 4 4-4"/></svg></b><small>@ruttydm · Main</small></a>
 <a class="icoBtn" href="palette.html" aria-label="New tab" title="New tab · Ctrl+T"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
 <div class="site"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><a class="grow clip origin" href="palette.html?address" title="https://github.com · Edit address">github.com</a><a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" aria-label="Open command palette"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a></div>
 <a class="tab active" href="main.html" title="#482 · Keep workspace names on hotplug · Ctrl+1"><span class="no" aria-hidden="true">1</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span class="clip">#482 · Keep workspace names on hotplug</span></a>
@@ -191,10 +194,10 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <a class="tab " href="main.html?tab=3" title="QScreen Class · Ctrl+3"><span class="no" aria-hidden="true">3</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM12 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM10 14l3 3m3-9v7l2 1m-4-5h5"/></svg><span class="clip">QScreen Class</span></a>
 <a class="tab " href="main.html?tab=4" title="Release checklist · Ctrl+4"><span class="no" aria-hidden="true">4</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 8V8m0 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM19 16V9q0-4-4-4h-3m3-3-3 3 3 3m4 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z"/></svg><span class="clip">Release checklist</span></a>
 <a class="tab " href="main.html?tab=5" title="Shell preview · Ctrl+5"><span class="no" aria-hidden="true">5</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-6 4-6 16 0 20 6-4 6-16 0-20Z"/></svg><span class="clip">Shell preview</span></a>
-<div class="cliLabel">Connected via ob</div>
-<a class="tab op " href="handoff.html" title="Claude · ob · local · stage.shell.dev · 2FA"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M7 3l10 18M3 7l18 10M17 3 7 21m14-14L3 17"/></svg><span class="grow">Claude <small style="display:inline">· T3</small><small>stage.shell.dev</small></span><span class="gold state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg></span></a>
-<a class="tab op " href="agent.html" title="Codex · ob · local · doc.qt.io · Reading"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow">Codex <small style="display:inline">· T3</small><small>doc.qt.io</small></span><span class="green state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg></span></a>
-<a class="tab op " href="bar.html" title="Grok · ob · local · ci.shell.dev · Offline"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM12 3v4M8 12v2m8-2v2M1 11v4m22-4v4M10 17h4"/></svg><span class="grow">Grok <small style="display:inline">· Terminal</small><small>ci.shell.dev</small></span><span class="red state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg></span></a>
+<div class="cliLabel">CLI connections</div>
+<a class="tab op " href="handoff.html" title="Claude · CLI · local · stage.shell.dev · 2FA"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M7 3l10 18M3 7l18 10M17 3 7 21m14-14L3 17"/></svg><span class="grow">Claude <small style="display:inline">· T3</small><small>stage.shell.dev</small></span><span class="gold state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg></span></a>
+<a class="tab op " href="agent.html" title="Codex · CLI · local · doc.qt.io · Reading"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow">Codex <small style="display:inline">· T3</small><small>doc.qt.io</small></span><span class="green state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg></span></a>
+<a class="tab op " href="bar.html" title="Grok · CLI · local · ci.shell.dev · Offline"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM12 3v4M8 12v2m8-2v2M1 11v4m22-4v4M10 17h4"/></svg><span class="grow">Grok <small style="display:inline">· Terminal</small><small>ci.shell.dev</small></span><span class="red state"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg></span></a>
 <div class="railfoot">
 <a class="icoBtn" href="history.html" title="Memory · Ctrl+H" aria-label="Memory · Ctrl+H"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg></a><a class="icoBtn" href="switcher.html" title="Recent tabs · Ctrl+Tab" aria-label="Recent tabs · Ctrl+Tab"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></a><a class="icoBtn" href="keys.html" title="Shortcuts · Ctrl+?" aria-label="Shortcuts · Ctrl+?"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg></a>
 <button class="icoBtn" title="Tab details · Ctrl+Shift+." aria-label="Tab details · Ctrl+Shift+." data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button><button class="icoBtn" title="Hide rail · Ctrl+Shift+B" aria-label="Hide rail · Ctrl+Shift+B" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
@@ -231,8 +234,9 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 </div></div></article></div></div><aside class="side" id="side" aria-label="Tab details" hidden><div class="row"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg><b class="grow">Tab details</b><button class="icoBtn" title="Close tab details" aria-label="Close tab details" data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></svg></button></div>
 <section><div class="over">Current page</div><h3 id="pageName">Keep workspace names on hotplug · #482</h3>
 <div class="row sub"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg> https://github.com</div></section>
-<section><div class="over">Project</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> Work · @ruttydm</div><p>Laptop display · Workspace 2</p><a class="row a" href="workspaces.html">Switch project <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
-<section class="share"><div class="over">Sharing</div><h3 id="access">Only you</h3><p>This tab is private to your Work profile.</p><a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section></aside></main>
+<section><div class="over">Profile</div><h3>Main</h3><div class="row sub">Default profile</div></section>
+<section class="workspaceInfo"><div class="over">Workspace</div><h3>shell</h3><div class="row sub"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h8l2 3h10v12H2z"/></svg> omarchy/shell</div><p>Laptop display · Hyprland 2</p><a class="row a" href="workspaces.html">Switch workspace <svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m9 6 6 6-6 6"/></svg></a></section>
+<section class="share"><div class="over">Sharing</div><h3 id="access">Only you</h3><p>This tab is private to your Main profile.</p><a class="btn" href="permission.html">Lend this tab <kbd>Ctrl ⇧ S</kbd></a></section></aside></main>
 <template id="example3" data-host="doc.qt.io"><div class="docs"><nav class="row"><b>Qt</b> Documentation</nav><main>
 <div class="crumb">Qt 6 &nbsp; / &nbsp; Qt GUI &nbsp; / &nbsp; C++ Classes</div>
 <h1>QScreen Class</h1><p>Information about a screen attached to the window system.</p>
@@ -248,7 +252,11 @@ body[data-screen="switcher"] .option.sel:focus-visible{outline:none}
 <p>☑ &nbsp; Verify the laptop display after resume</p><p>☑ &nbsp; Check output scaling on Wayland</p><p>☐ &nbsp; Test hotplug on two identical USB-C docks</p><p>☐ &nbsp; Recheck profile selection after moving windows</p></div></div></article></template>
 <template id="example5" data-host="stage.shell.dev"><div class="paper" style="max-width:740px;margin:6% auto">
 <div class="over">shell &nbsp; / &nbsp; Staging</div><h1>Preview 482</h1><p>Keep workspace names on hotplug</p>
-<div class="block"><div class="row green"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5 11-11"/></svg> Build succeeded · 14:26</div><br><span class="dim">Branch</span> &nbsp; fix/workspace-hotplug<br><span class="dim">Commit</span> &nbsp; 019c34f</div><p>Ready to test on the laptop display.</p></div></template>
+<div class="block"><div class="row green"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m4 12 5 5 11-11"/></svg> Build succeeded · 14:26</div><br><span class="dim">Branch</span> &nbsp; fix/workspace-hotplug<br><span class="dim">Commit</span> &nbsp; 019c34f</div><p>Ready to test on the laptop display.</p></div></template><template id="profileSettings"><section>
+<label for="assignment" class="sub">New tabs in shell</label>
+<select id="assignment"><option value="Main">Main (default)</option><option>Studio</option><option>Ops</option><option>Lab</option></select>
+<p role="status" id="assignmentNote">Shares Main’s site logins. Existing tabs keep their profile.</p>
+</section></template>
 </div>
 <div role="status" id="toast" class="toaster" hidden></div>
 <script>
@@ -297,7 +305,7 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(c&&s&&k==='s'&&here==='main'&&!query.has('tab')){e.preventDefault();go('permission.html');return}
+ if(c&&s&&k==='s'&&here==='main'&&query.has('connected')&&!query.has('tab')){e.preventDefault();go('permission.html');return}
  if(here==='main'&&!query.has('connected')&&((a&&['arrowdown','arrowup'].includes(k))||(c&&s&&k==='s'))){e.preventDefault();toast('No connected CLI sessions');return}
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
@@ -355,12 +363,29 @@ if([3,4,5].includes(tabNumber)){
  $('#pageName').textContent=$('.tab.active .clip').textContent;
  $('#side .share').hidden=true;
 }
+const workspace=query.get('workspace')==='shell';
+if(!workspace){
+ document.body.classList.add('ordinary');
+ $('.site').append($('.railHead .icoBtn'));
+ $('.railHead').remove();
+ $('.workspaceInfo').remove();
+ const link=document.createElement('a');
+ link.href='workspaces.html';link.className='row a';link.textContent='Workspaces →';link.style.marginTop='12px';
+ $('#side section:nth-of-type(2)').append(link);
+}else{
+ $('.workspaceInfo').after($('#profileSettings').content.cloneNode(true));
+ $('#assignment').onchange=()=>{
+  const selected=$('#assignment').value;
+  $('#assignmentNote').textContent=selected==='Main'?'Shares Main’s site logins. Existing tabs keep their profile.':'New tabs will use '+selected+'. This tab stays in Main.';
+ };
+}
 if(!query.has("connected")){
  $$('.op,.cliLabel,#chip,#side .share').forEach(el=>el.hidden=true);
-}else{
- $$('.tab:not(.op)').forEach(el=>{if(el.dataset.path.startsWith('main.html'))el.dataset.path+=el.dataset.path.includes('?')?'&connected':'?connected'});
- syncLinks();
 }
+for(const option of [workspace?'workspace=shell':'',query.has('connected')?'connected':''].filter(Boolean)){
+ $$('.tab:not(.op)').forEach(el=>{if(el.dataset.path.startsWith('main.html'))el.dataset.path+=(el.dataset.path.includes('?')?'&':'?')+option});
+}
+syncLinks();
 if(query.has("panel"))actions.side();
 if(query.has("fold"))actions.rail();
 

@@ -57,7 +57,7 @@ This is a product specification. The first release is the design target. **Optio
   - Ordinary windows, new workspaces and linked projects use Main unless explicitly assigned another profile.
   - Windows using Main share cookies and site logins. A project link alone creates no account separation.
 - **Optional** profile assignment
-  - Choose an existing profile or create one for a project. Multiple projects can use the same profile.
+  - [Assign a profile](../mockups/main.html?workspace=shell&panel) to a project. Choose an existing profile or create one. Multiple projects can use the same profile.
   - Preview the destination profile before opening. A separate profile has its own site data and sign-ins.
   - Changing the assignment applies to new tabs. Keep existing tabs in their original profile unless the user chooses to reopen them.
   - Choose Main again to remove the override. Retain the other profile and its data.
