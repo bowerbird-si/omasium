@@ -12,6 +12,12 @@ Open the [offline guide](../mockups/index.html) and press a number to try a scre
 
 Open [a normal window](../mockups/main.html) and start browsing with the **Main** profile. No project, workspace or agent setup is required. [Tab details](../mockups/main.html?panel) shows the current page and profile. CLI tabs and the bar chip appear only for [connected clients](../mockups/main.html?connected).
 
+### Everyday actions
+
+A pin remembers both its saved URL and the current page. Jump away from a review queue to PR #482 and switch tabs freely. Only **Reset pin** takes you back to the queue. **Preview link** opens a temporary view with the destination origin visible. Escape restores the original cursor, draft and scroll position. Keep the preview as a tab or open it beside the original in a Hyprland window. A preview uses the source tab’s profile and grants no new CLI access.
+
+**Copy address** copies the focused page’s exact URL in a single chord, including when the rail is hidden. Keep it available from the palette. Choose the default chord after checking conflicts with site editors and terminals. Ordinary tabs stay open until closed. See the [Arc decisions](decisions.md#arc-workflows) for optional cleanup and later ideas.
+
 ### Workspaces, projects and profiles
 
 - **Workspace** groups tabs and pins. Create one when you want a separate list. Linking it to a Hyprland slot is optional.
@@ -44,6 +50,7 @@ With a mapping configured, press Super+2 on the laptop to return to the shell wo
 
 | Pillar | First usable release | Later |
 | --- | --- | --- |
+| Browsing | Reset a pin, preview and keep a link, copy the address and open pages side by side through Hyprland. | Optional reversible archiving, off by default. Explore floating external links, saved pairs and per-site routing. |
 | Desktop | Qt Quick window, live theme, collapsible tab rail, persistent origin, command/address palette, find, navigation, downloads for people, session restore, private windows, detach, launcher search, bar status. Test named passkey and extension combinations before release. | Overview plugin showing individual tab results, live previews with private content suppressed, extension management beyond the tested set. |
 | Workspaces and profiles | Ordinary windows use Main. Optional tab groups, pins, project links, profile overrides, display-aware Hyprland mappings and a workspace switcher. | Suggested pins from approved integrations, worktree discovery and workspace templates. |
 | Agents | External clients use `omasium` for scoped reads and individually approved input in isolated tabs. Watch, take over, disconnect, handle a private step or lend content. The inspector shows the caller, grants and recent CLI requests. MCP clients can use an optional adapter over `omasium`. | Paired remote sessions, repeated action grants only after audit, richer accessibility extraction where supported. No implied trust from tailnet membership. |
@@ -185,13 +192,13 @@ Keep the product model independent of Qt view types. The shell asks an engine ad
 
 1. **Design review, now.** Walk the linked HTML in both themes. Browse without a workspace, compare shared and assigned profiles, revoke a loan and decline a hand-off by keyboard. No engine implementation in this phase.
 2. **Feasibility.** Run the compatibility and isolation tests above before promising parity. Compare GPUI + CEF on the same fixture if Qt fails a gate or the alternate path has a maintainer. Record the engine decision.
-3. **Daily human use.** Browse in Main with no workspace. Verify a plain workspace and a linked repo share its login. Assign another profile to a client project, restart, detach and dock without changing accounts. Verify existing tabs keep their actual profile through reassignment. Confirm live theming, launcher focus, direct bindings and accessibility.
+3. **Daily human use.** Browse in Main with no workspace. Run the [pin, preview and copy checks](arc-research.md#three-everyday-browsing-checks) and open a reference beside a draft. Verify a plain workspace and a linked repo share its login. Assign another profile to a client project, restart, detach and dock without changing accounts. Verify existing tabs keep their actual profile through reassignment. Confirm live theming, launcher focus, direct bindings and accessibility.
 4. **External CLI sessions.** Two independently running clients can use `omasium` to read separate sites and request input. Take over a tab, then restore access explicitly. Disconnect one session and verify its next command fails while its external task, the other client and human tabs remain available. Verify the chip and panel agree through cancellation and failure.
 5. **Recall and release.** Re-find the PR by agent and date. Prove excluded data stays absent and deletion propagates. Publish measured costs and a compatibility matrix for each architecture. Decide whether to proceed to remote pairing.
 
 ## Name
 
-**omasium** is the owner's choice. Use `omasium` as the working CLI name too. It is recognizable in shell history and external agent logs. The command name remains a proposal. The following proposals are retained for the naming record. Availability has not been checked.
+**omasium** is the name of both the browser and the CLI. The original shortlist is retained for the naming record. Package and trademark availability have not been checked.
 
 | Proposal | Rationale |
 | --- | --- |

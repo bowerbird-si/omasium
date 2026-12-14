@@ -4,7 +4,7 @@
 
 omasium opens straight into a browser window using **Main**. You can keep using it that way indefinitely. Workspaces organize tabs, projects add context, and profiles decide which sites share a login. External agents can request browser access through the CLI.
 
-This is a product specification. The first release is the design target. **Optional** features require a user choice, **Gated** features require compatibility or isolation tests, and **Later** items sit outside the first release. The HTML examples simulate these interactions.
+This is a product specification. The first release is the design target. **Optional** features require a user choice, **Gated** features require compatibility or isolation tests, and **Later** items sit outside the first release. The HTML examples illustrate selected flows. No browser or CLI has been implemented.
 
 ## 1. Everyday browsing
 
@@ -18,6 +18,10 @@ This is a product specification. The first release is the design target. **Optio
   - Download files, open private windows and restore ordinary tabs after restart.
   - Detach a tab into a real Hyprland window. Keep its profile and workspace.
   - Open a clean URL in another browser by explicit choice.
+- Pins and previews
+  - Pin any human tab in a plain window or a workspace. Store its home URL separately from its current location. Switching tabs preserves the current page. **Reset pin** returns to the saved URL.
+  - **Preview link** opens a temporary view with its own visible origin. Escape returns to the draft, scroll position and keyboard focus. **Keep as tab** retains the page in the same profile.
+  - Keep ordinary tabs until closed. Automatic archiving is off by default.
 - [Recent tabs](../mockups/switcher.html)
   - Tap Ctrl+Tab to return to the last tab. Hold Ctrl to cycle a stable list and release to select.
   - Use Ctrl+PageUp or Ctrl+PageDown for rail order. CLI tabs never change human tab numbers.
@@ -32,6 +36,7 @@ This is a product specification. The first release is the design target. **Optio
 - [Direct shortcuts](../mockups/keys.html)
   - Ctrl+1–9 selects a tab. Alt+1–9 selects a configured workspace. Super+1–9 stays with Hyprland.
   - Ctrl+Shift+B toggles the rail. Ctrl+Shift+. toggles details. Ctrl+Shift+O detaches the tab.
+  - **Copy address** copies the current URL in one chord, even with the rail hidden. Keep focus in the page.
   - Ctrl+? opens the shortcut guide. Support remapping, keyboard layouts, IME input and per-site passthrough.
   - Use single chords. Leave Ctrl+Space available to the page and input method.
 
@@ -78,7 +83,7 @@ This is a product specification. The first release is the design target. **Optio
   - Follow the active Omarchy theme, desktop font and light or dark mode live.
   - Use Gruvbox dark in the mockups. Keep site colors independent of browser chrome.
 - Window management
-  - Let Hyprland handle placement, splits, focus and detached windows.
+  - **Open beside** puts a second page in a real window. Hyprland handles placement, splits, focus and detached windows.
   - Find eligible tabs from the desktop launcher. Exclude private and sensitive tabs.
   - Expose global shortcuts in Which Key and keep bindings in one user-owned Lua file.
 - [Bar and notifications](../mockups/bar.html)
@@ -91,7 +96,7 @@ This is a product specification. The first release is the design target. **Optio
 
 - Client integration
   - Agents stay in T3, a terminal, Codex Desktop or another client. That client owns the conversation, task and process.
-  - Use **`omasium`** as the proposed command name. Running it alone opens the browser. Subcommands use an approved local session.
+  - Use **`omasium`** for the browser and its CLI. Running it alone opens the browser. Subcommands use an approved local session.
   - Offer an external MCP adapter over the same commands and permissions.
 - Proposed CLI
   - `omasium tabs` — list the caller's tabs and active loans.
@@ -148,19 +153,14 @@ This is a product specification. The first release is the design target. **Optio
   - Evaluate Ladybird and Firefox/Gecko behind the engine boundary if viable desktop embedding becomes available.
   - Keep GPUI with CEF as an alternative shell design. See the [toolkit comparison](plan.md#qt-quick-versus-gpui).
 
-## 10. Ideas from Arc to test
+## 10. Later and exploratory work
 
-These are research candidates, separate from the planned release. The [Arc research notes](arc-research.md) link the user accounts and describe the prototype tests.
+The [Arc research notes](arc-research.md) explain the user workflows. The [decision record](decisions.md#arc-workflows) distinguishes the first release from later ideas.
 
-- Try first
-  - Reset a pin to its saved address after navigating elsewhere.
-  - Preview a link, dismiss it without losing your place, or keep it as a tab.
-  - Copy the current URL in one chord with the rail hidden.
-- Explore later
-  - Open external links in a temporary floating window by choice.
-  - Reopen a pair of related pages side by side through Hyprland.
-  - Route a site to a chosen workspace and profile by explicit rule.
-  - Archive selected tabs as a restorable group. Keep automatic cleanup off.
+- **Later, optional** — restore selected tabs as an ordered group. Offer automatic archiving only by explicit opt-in, with a choice of idle interval and a way to undo it. Exclude pins, drafts and active tasks.
+- **Explore** — a temporary floating window for links from other apps, with an action to keep the page.
+- **Explore** — save and restore two pages as a Hyprland pair. Ordinary side-by-side opening is part of the first release.
+- **Explore** — explicit site-to-workspace rules for external links. Preview the profile when the destination is ambiguous.
 
 ## Outside the product
 

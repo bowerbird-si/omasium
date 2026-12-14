@@ -4,7 +4,7 @@
 
 **The most useful pattern for omasium is how easily people could leave a page and get back to it.** A pinned inbox could return to its saved URL. A link could open briefly without displacing a draft. A command could jump to an existing tab. All three are useful in one window with one profile.
 
-This review draws on firsthand accounts from developers, a Windows reviewer, Arc community discussions, the company's usage figures and its product documentation. The discussions are self-selected and span different platforms and releases. They explain *why* people valued a feature. They cannot establish a popularity ranking. The recommendations below are design proposals for omasium.
+This review draws on firsthand accounts from developers, a Windows reviewer, Arc community discussions, the company's usage figures and its product documentation. The discussions are self-selected and span different platforms and releases. They explain *why* people valued a feature. They cannot establish a popularity ranking. The [decision record](decisions.md#arc-workflows) tracks which recommendations entered the release plan.
 
 Arc's desktop shutdown is scheduled for **22 December 2026**. The company distinguishes the end of desktop access from the earlier end of active feature development. [Arc sunset timeline](https://resources.arc.net/hc/en-us/articles/44412972248471-Arc-Sunset-Key-Dates-and-What-to-Expect) · [2025 letter to Arc members](https://browsercompany.substack.com/p/letter-to-arc-members-2025)
 
@@ -27,7 +27,7 @@ Arc's desktop shutdown is scheduled for **22 December 2026**. The company distin
 
 **Automatic cleanup divided users.** One reviewer liked starting the day without yesterday's incidental searches. A developer described losing the context needed to resume work the next morning. A history entry may recover the URL while leaving the person to reconstruct the group and order of related pages. Keep ordinary tabs until closed. If cleanup is explored, start with a manual, reversible archive for selected tabs. [Positive account](https://mobilesyrup.com/2024/03/10/arc-windows-beta-favourite-features/) · [Developer's experience](https://www.reddit.com/r/ArcBrowser/comments/1bk96qf/anyone_else_that_cant_get_used_to_the_autoarchive/) · [Requests to disable archiving](https://www.reddit.com/r/ArcBrowser/comments/1cliqj3/auto_archive_should_have_a_never_option/)
 
-## Three prototypes to try first
+## Three everyday browsing checks
 
 1. **Reset a pin.** Pin the GitHub review queue, open PR #482, then return to the saved queue with one action. A normal tab switch must preserve the open PR. Test whether the reset action is discoverable without a permanent new button.
 2. **Preview a link.** While drafting a review, inspect a Qt reference, dismiss it and continue typing where the cursor was. Repeat and keep the reference as a tab. Keep the preview's origin visible and leave CLI grants unchanged.

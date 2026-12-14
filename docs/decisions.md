@@ -4,8 +4,8 @@
 
 ## Owner decisions
 
-- **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise. The CLI spelling below is a proposal.
-- **CLI name** — the owner requested a replacement for the brief’s `ob`. Use `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.
+- **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise.
+- **CLI name** — replace the original brief’s `ob` with `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.
 - **Optional workspaces** — start with an ordinary window. A workspace can group tabs by itself or link to a project. Hyprland mapping remains an independent choice. [Arc users described both simple and multi-account setups](arc-research.md).
 - **Main by default** — the owner superseded the original per-project profile default. Share Main across ordinary windows and projects unless the user assigns a different profile. New tabs follow the assignment. Existing tabs retain their sign-in. Agent sessions remain isolated regardless of the human default.
 - **Direct keys** — the initial mapping followed the Omarchy terminal configurations. The owner ruled out a two-step prefix and clarified Herdr **Desktop**. Its [actual defaults](https://github.com/herdrdev/herdr-app/blob/main/defaults/keys.json) put projects on Alt+digits, tabs on Ctrl+digits, agent navigation on Alt+↑/↓ and the sidebar on Ctrl+Shift+B. Use Alt+digits for configured browser workspaces, including linked projects. Ctrl+Space stays available to the page and the input method.
@@ -14,6 +14,19 @@
 - **External agents** — the owner clarified that agents control omasium through the CLI. Earlier wording such as “Stop Codex” conflated the browser session with the agent process. The terminal or T3 runs the agent. Omasium can suspend access to a tab or disconnect a browser session. Only the external client can stop its agent. MCP remains an optional external adapter that calls the same CLI.
 - **Right panel** — a collapsible tab inspector. In ordinary use it shows the current page, profile and any linked workspace. A CLI-controlled tab adds the caller, browser grants and recent requests. Open it for [watching](../mockups/agent.html), close it for [ordinary work](../mockups/main.html). Leave the conversation with the agent's existing client.
 - **Modularity** — evaluate GPUI and design for more than one rendering engine. No engine implementation, scaffolding or packages in this phase.
+
+## Arc workflows
+
+The [research](arc-research.md) describes the user accounts. These decisions apply to the [feature tree](features.md) and [release plan](plan.md#what-ships).
+
+| Workflow | Decision | Reason |
+| --- | --- | --- |
+| Vertical tabs, hidden chrome and the command palette | Keep in the first release. | Navigation remains available with the rail collapsed. |
+| Spaces and profiles | Keep workspaces optional and use Main by default. | Organizing tabs should never require a second login. |
+| Pins, Peek and quick URL copy | Adopt **Reset pin**, **Preview link** and **Copy address** for the first release. | Each saves a trip away from the task in an ordinary window. |
+| Split view | Use **Open beside** with Hyprland in the first release. Explore restoring a saved pair later. | A saved relationship between tabs is extra work beyond tiling two windows. |
+| Little Arc and site routing | Explore separately. Keep ordinary external links as the default. | Some people want a short-lived lookup. Others expect a regular tab. A routing rule can also change the account. |
+| Automatic archive | Later, opt-in and reversible. Default off. | Users disagreed about the value of clearing yesterday’s context. History alone does not restore an ordered group of tabs. |
 
 ## Round one · product and architecture
 
