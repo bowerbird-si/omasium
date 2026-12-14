@@ -4,7 +4,7 @@
 
 omasium opens straight into a browser window using **Main**. You can keep using it that way indefinitely. Workspaces organize tabs, projects add context, and profiles decide which sites share a login. External agents can request browser access through the CLI.
 
-This is a product specification. The first release is the design target. **Optional** features require a user choice, **Gated** features require compatibility or isolation tests, and **Later** items sit outside the first release. The HTML examples illustrate selected flows. No browser or CLI has been implemented.
+This is a product specification. The first release is the design target. **Optional** features require a user choice, **Gated** features require compatibility or isolation tests, and **Later** items sit outside the first release. The HTML examples illustrate selected flows. The [native prototype](../README.md#run-the-window) currently supports two local pages. Web navigation and the automation CLI are pending.
 
 ## 1. Everyday browsing
 

@@ -20,11 +20,13 @@
 - **Browser first** — a normal window opens with the page and a plain tab rail. With no CLI activity, omit the CLI section and chip entirely. The T3 example is a project page showing external session activity. The browser has no agent launcher or composer.
 - **External agents** — the owner clarified that agents control omasium through the CLI. Earlier wording such as “Stop Codex” conflated the browser session with the agent process. The terminal or T3 runs the agent. Omasium can suspend access to a tab or disconnect a browser session. Only the external client can stop its agent. MCP remains an optional external adapter that calls the same CLI.
 - **Right panel** — a collapsible tab inspector. In ordinary use it shows the current page, profile and any linked workspace. A CLI-controlled tab adds the caller, browser grants and recent requests. Open it for [watching](../mockups/agent.html), close it for [ordinary work](../mockups/main.html). Leave the conversation with the agent's existing client.
-- **Modularity** — evaluate GPUI and design for more than one rendering engine. No engine implementation, scaffolding or packages in this phase.
+- **Modularity** — keep the shell independent of the rendering engine. The owner approved the [Phase 0.1 window](implementation.md#first-three-changes) before adding CEF.
 
 ## Rust and the shell
 
 The earlier plan kept Qt Quick for composition and used CXX-Qt to connect a Rust core. The owner then chose GPUI. This moves the UI into the same Rust workspace as the core, keeps the same action types through the view layer and removes the QML bridge from the browser. The desktop chip can still be a Quickshell plugin. The [toolkit comparison](plan.md#qt-quick-versus-gpui) retains Qt as a contingency.
+
+In Phase 0.1 we chose `gpui-base` for the address editor so the prototype can use an existing text input with selection, focus and input method support. Omasium draws the surrounding controls and resolves two local addresses. This lets us exercise keyboard input and live theme changes independently of Chromium. The [Asahi checks](implementation.md#phase-01-verification) cover shell rendering. Page composition and input method testing inside a site remain open.
 
 **Where we disagree with Fable.** Fable favored Qt for the integration it provides. We accept its diagnosis of the engineering cost and choose to own that work for a Rust UI. Test accelerated display, input methods, accessibility, popup placement and a confined worker before relying on GPUI for everyday use. A software frame in a window proves little about those workflows. The later decision replaces the earlier 20% benchmark threshold for switching toolkits.
 

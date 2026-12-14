@@ -2,17 +2,33 @@
 
 A keyboard-first browser for Omarchy, planned for [Bowerbird](https://github.com/bowerbird-si).
 
-Start with a page and a collapsible tab rail. Workspaces are optional and share the Main profile unless you assign another account. External tools can request access through the `omasium` CLI. You can watch their tabs, take over or disconnect.
+**Phase 0.1** opens a native Rust and GPUI window with two local pages. Web browsing, the tab rail, optional workspaces and the automation CLI are still planned.
 
-**Design stage.** The product plan and HTML mockups are ready. There is no native browser build yet.
+## Run the window
+
+Use a Linux Wayland session with graphics drivers, Fontconfig and libxkbcommon. The workspace pins Rust 1.100.1 and GPUI 0.3.0. On a memory-constrained machine, add `-j 1` after `run` for the first build.
+
+```sh
+cargo run --locked
+```
+
+Press **Ctrl+L**, type `omasium://about` and press **Enter** to see the renderer, window size, scale and font. You can also start there with `cargo run --locked -- omasium://about`. **Tab** moves between the address and the page link. **Esc** restores the current address. **Ctrl+W** or **Ctrl+Q** closes the window.
+
+The window follows Omarchy's palette and font settings. Gruvbox is the fallback. Only `omasium://start` and `omasium://about` resolve. Other addresses stay local and show a message.
+
+## Check the build
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --workspace
+```
+
+Tests run without a display. The [Phase 0 checklist](docs/implementation.md#phase-0-build-and-test-baseline) records the hardware checks and the next step, loading the Chromium Embedded Framework (CEF) package.
 
 ## Try the design
 
 Open [the screen guide](mockups/index.html) locally in any browser. No build or server is required. Try the [main window](mockups/main.html), [project dropdown](mockups/workspaces.html) or [supervised tab](mockups/agent.html). Pages and interactions use sample data.
-
-## First milestone
-
-Open a Rust and GPUI window on native Wayland with a local placeholder page. Verify keyboard focus, resizing, display scaling and clean shutdown. Then bring up Chromium through CEF in that same window. The [Phase 0 checklist](docs/implementation.md#phase-0-build-and-test-baseline) tracks both x86_64 and Apple Silicon running Asahi Linux with 16 KiB pages.
 
 ## Project documents
 

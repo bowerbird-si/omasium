@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Plan approved.** The product specification and offline mockups exist. The first Phase 0 machine inventory is recorded below. No native build, engine test, benchmark or release is complete. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+**Status · Phase 0.1 complete on Asahi.** The [native GPUI window](../README.md#run-the-window) renders two local pages. Phase 0.2 will test the CEF package. The x86_64 run and clean-checkout comparison are pending. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
 
 ## What we are building
 
@@ -92,20 +92,33 @@ Establish the Cargo workspace, formatter, lints, headless test job and a depende
 
 ### First machine inventory
 
-Read-only checks on 2026-12-14. These identify the test environment. They do not establish that GPUI or CEF runs successfully.
+Recorded on 2026-12-14. The first run covers the shell on the existing Asahi desktop.
 
 | Target | Observed environment | Still to prove |
 | --- | --- | --- |
-| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora packages installed. Rust and Cargo 1.100.1, rustfmt and Clippy available. | Native GPUI rendering, CEF library and helper compatibility, GPU frame import and sandboxed startup. |
+| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | CEF library and helper compatibility, GPU page frame import and sandboxed startup. |
 | x86_64 | No test machine measured yet. | Record the same inventory and run the same checks from a clean checkout. |
 
 ### First three changes
 
-1. **GPUI window.** Pin the Rust and GPUI versions. Open one native Wayland window with a focusable address field and a local placeholder. Verify keyboard focus, resize, 2× text clarity, redraw and clean exit on Asahi. Include a headless state test and run formatting and lint checks. Keep this first build independent of CEF.
-2. **CEF package.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
-3. **Repeatability.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
+1. **0.1 · GPUI window, verified on Asahi.** Pin the Rust and GPUI versions. Open one native Wayland window with a focusable address field and a local placeholder. Verify keyboard focus, resize, 2× text clarity, redraw and clean exit on Asahi. Include a headless state test and run formatting and lint checks. Keep this first build independent of CEF.
+2. **0.2 · CEF package.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
+3. **0.3 · Repeatability.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
 
 **Done when** a second clean checkout can reproduce the build and fixture tests. Each target has evidence for loading the binaries or an explicit blocker. An incompatible Asahi binary triggers a compatible build investigation before UI expansion.
+
+### Phase 0.1 verification
+
+Built locally on 2026-12-14 with Rust and Cargo 1.100.1, GPUI and `gpui_platform` 0.3.0, and `gpui-base` 1.0.0. The three UI crates are Apache-2.0 and built from crates.io sources. [Cargo.lock](../Cargo.lock) records versions and checksums. The [toolchain file](../rust-toolchain.toml) pins the compiler and tools.
+
+| Environment | Check | Result |
+| --- | --- | --- |
+| Native Hyprland | Launch `omasium://about` and inspect the surface at 2× | GPUI reported the Apple M1 Pro GPU (G13S C0). A 640 × 380 logical window produced a sharp 1280 × 760 capture. Gruvbox and JetBrainsMono Nerd Font at 12 px matched the desktop. |
+| Isolated Sway on the same host, software rendering | Use Ctrl+L, type each local address, press Enter, focus the page link with Tab, and activate it. Try a web address, then Esc. Close by shortcut and through the compositor. | Both local pages opened. The web address left the current page in place. Esc restored its address. Ctrl+W, Ctrl+Q and compositor close each exited cleanly. |
+| Isolated Sway with temporary XDG directories | Resize down to 320 × 280, change scale between 1×, 1.5× and 2×, replace the theme and change font size while editing. | The window redrew, kept the draft and fit the details at 15 px. Gruvbox and Flexoki Light loaded live. A malformed palette preserved the last valid theme. |
+| No display | Run the [build checks](../README.md#check-the-build) with display variables unset for the tests. | Formatting, Clippy and five tests passed. Launching the GUI without a display exits with a Wayland diagnostic. |
+
+These are functional checks. Startup timing, memory measurements, x86_64, clean-install behavior and all Chromium tests remain unmeasured.
 
 ## Phase 1. One live page
 

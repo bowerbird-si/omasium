@@ -1,6 +1,6 @@
 # omasium
 
-**Product plan · Omarchy 4.6 · Rust and GPUI · design stage**
+**Product plan · Omarchy 4.6 · Rust and GPUI · Phase 0.1**
 
 [Implementation plan](implementation.md) · [Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
@@ -238,7 +238,7 @@ Define the engine contract in Rust with no toolkit types. The core asks an engin
 
 ## Milestones and exit tests
 
-The [implementation plan](implementation.md#release-sequence) is the source of truth for dependencies and acceptance tests. The current checkout contains planning and mockups only.
+The [implementation plan](implementation.md#release-sequence) is the source of truth for dependencies and acceptance tests. The [native window](../README.md#run-the-window) renders local pages. The HTML mockups illustrate later browser features.
 
 | Milestone | Exit test |
 | --- | --- |
