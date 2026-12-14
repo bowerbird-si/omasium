@@ -5,6 +5,7 @@
 ## Owner decisions
 
 - **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise.
+- **Repository** — the owner chose the Bowerbird GitHub organization. Its account slug is [bowerbird-si](https://github.com/bowerbird-si). The intended repository is `bowerbird-si/omasium` with `main` as the default branch. Visibility is undecided.
 - **Language** — the owner wants as much of omasium as practical written in Rust. This supersedes the original C++ core proposal. Keep Lua as the user configuration and scripting language.
 - **Shell** — the owner selected GPUI after reviewing the Qt comparison and Omarchy theming. Keep the whole application UI in Rust. Chromium through CEF is the proposed first engine integration, subject to the tests below.
 - **CLI name** — replace the original brief’s `ob` with `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.

@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Planned.** The product specification and offline mockups exist. The first implementation task is Phase 0. No native build, engine test, benchmark or release is complete. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+**Status · Plan approved.** The product specification and offline mockups exist. The first Phase 0 machine inventory is recorded below. No native build, engine test, benchmark or release is complete. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
 
 ## What we are building
 
@@ -90,7 +90,20 @@ Establish the Cargo workspace, formatter, lints, headless test job and a depende
 3. Prepare deterministic local fixtures for a pull request, long article, multilingual editor, rerendering form, iframe, popup, file transfer, media, permission request and simulated private step. Use disposable profiles and synthetic data.
 4. Define a result record per run with dependency revisions, hardware, fixture, expected result, actual result, timing, memory and failures. Give untested cases a distinct status.
 
-Prioritize three small changes for review. First build a GPUI window with a fake page. Then package the Chromium helper and print the engine version in a diagnostics view. Finally run a smoke test for the fixtures on both machines.
+### First machine inventory
+
+Read-only checks on 2026-12-14. These identify the test environment. They do not establish that GPUI or CEF runs successfully.
+
+| Target | Observed environment | Still to prove |
+| --- | --- | --- |
+| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora packages installed. Rust and Cargo 1.100.1, rustfmt and Clippy available. | Native GPUI rendering, CEF library and helper compatibility, GPU frame import and sandboxed startup. |
+| x86_64 | No test machine measured yet. | Record the same inventory and run the same checks from a clean checkout. |
+
+### First three changes
+
+1. **GPUI window.** Pin the Rust and GPUI versions. Open one native Wayland window with a focusable address field and a local placeholder. Verify keyboard focus, resize, 2× text clarity, redraw and clean exit on Asahi. Include a headless state test and run formatting and lint checks. Keep this first build independent of CEF.
+2. **CEF package.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
+3. **Repeatability.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
 
 **Done when** a second clean checkout can reproduce the build and fixture tests. Each target has evidence for loading the binaries or an explicit blocker. An incompatible Asahi binary triggers a compatible build investigation before UI expansion.
 
