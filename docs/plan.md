@@ -2,25 +2,33 @@
 
 **Product plan · Omarchy 4.6 · design stage**
 
-[Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
+[Feature tree](features.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
-A browser that fits into the desktop you already have. Keep the web page in front. Know which project owns it, who can see it and who has control. Hand work back and forth without handing over your browser profile.
+A browser that fits into the desktop you already have. Keep the web page in front. Know which profile you are using, who can see the page and who has control. Hand work back and forth without handing over your browser profile.
 
 Open the [offline guide](../mockups/index.html) and press a number to try a screen. The sun in the desktop bar changes the theme. The Omarchy mark returns to the guide. Each file starts from an independent example. The sites, accounts, timers and session events are illustrative. The examples neither send requests nor run agents.
 
 ## Everyday browsing
 
-Open [a normal window](../mockups/main.html) and the rail shows your project and tabs. Tab details shows the page, profile and workspace. The browser works fully without any agent setup. CLI tabs and the bar chip appear when an external client uses `ob`. The [connected example](../mockups/main.html?connected) shows the same page with those controls present.
+Open [a normal window](../mockups/main.html) and start browsing with the **Main** profile. No project, workspace or agent setup is required. [Tab details](../mockups/main.html?panel) shows the current page and profile. CLI tabs and the bar chip appear only for [connected clients](../mockups/main.html?connected).
+
+### Workspaces, projects and profiles
+
+- **Workspace** groups tabs and pins. Create one when you want a separate list. Linking it to a Hyprland slot is optional.
+- **Project** adds a repository, T3 project or development machine to a workspace. Linking or unlinking it preserves tabs, history and sign-ins. [The switcher](../mockups/workspaces.html) covers both plain workspaces and linked projects.
+- **Profile** owns cookies and site logins. Main is the default everywhere for ordinary browsing. A reading workspace and the shell repo can share the same GitHub login. Assign Studio to the ginger project for a different account. Several projects may use one profile.
+- **Changing an assignment** affects newly opened tabs. Existing tabs retain their profile until explicitly reopened. Show the actual profile in tab details, including any mismatch with the new default. Switching back to Main leaves the other profile intact. Never copy site data or pending form submissions.
+- **CLI isolation** is independent of all human profile choices. Every connection starts in a fresh, isolated browser profile.
 
 ## Where agents run
 
-Agents run in the terminal, T3, Codex Desktop or another external client. They control omasium through the `ob` CLI. The external client owns the model, conversation, task loop and process lifetime. Omasium owns browser tabs, profiles, permissions and the record of browser activity. It never launches, schedules or terminates an agent.
+Agents run in the terminal, T3, Codex Desktop or another external client. They control omasium through the `omasium` CLI. The external client owns the model, conversation, task loop and process lifetime. Omasium owns browser tabs, profiles, permissions and the record of browser activity. It never launches, schedules or terminates an agent.
 
 An **agent tab** is a browser tab under an external client's control. A **browser session** groups that client's tabs and grants for one task. Closing its session disconnects the client from those resources. The agent can continue working elsewhere.
 
 ## A day in the product
 
-Press Super+2 on the laptop to return to the shell project. The right GitHub account is already on PR #482. Codex running in T3 has called `ob open` and `ob read` to look up Qt's screen events in an isolated tab. Share just the PR description, then check what Codex read in the right panel. Claude needs help entering staging. Follow the notification, verify the site privately, and decide whether Claude may read the signed-in result. Tomorrow, search for “hotplug” to find both the review and the reference it led to.
+With a mapping configured, press Super+2 on the laptop to return to the shell workspace. The Main profile is already signed in to GitHub on PR #482. Codex running in T3 has called `omasium open` and `omasium read` to look up Qt's screen events in an isolated tab. Share just the PR description, then check what Codex read in the right panel. Claude needs help entering staging. Follow the notification, verify the site privately, and decide whether Claude may read the signed-in result. Tomorrow, search for “hotplug” to find both the review and the reference it led to.
 
 **The first users** are Omarchy developers moving between repositories, client accounts and local T3 or terminal sessions. People who never run agents get a keyboard-driven daily browser. A second audience runs sessions on boxes such as rz and pi. They need a reliable way to tell who is asking from where. Remote control waits for a separate trust review.
 
@@ -28,7 +36,7 @@ Press Super+2 on the laptop to return to the shell project. The right GitHub acc
 
 - Let Hyprland place windows, Quickshell show status and the launcher find things. A detached tab is a real window.
 - Keep common actions one chord away. The web page gets unmodified typing. Identity and control stay visible when the rail disappears.
-- Treat a project as a stable combination of work, account and place. Moving a window must never change who is signed in.
+- Keep grouping tabs, linking a project and choosing a profile independent. Moving a window must never change who is signed in.
 - Give access to the smallest useful thing. Reading, acting, searching history and borrowing human content are four different decisions.
 - Provide local recall with a short, explainable retention policy. No built-in sync, password vault, news feed or AI chat sidebar. Keep the right panel closed until requested.
 
@@ -37,9 +45,9 @@ Press Super+2 on the laptop to return to the shell project. The right GitHub acc
 | Pillar | First usable release | Later |
 | --- | --- | --- |
 | Desktop | Qt Quick window, live theme, collapsible tab rail, persistent origin, command/address palette, find, navigation, downloads for people, session restore, private windows, detach, launcher search, bar status. Test named passkey and extension combinations before release. | Overview plugin showing individual tab results, live previews with private content suppressed, extension management beyond the tested set. |
-| Projects | Explicit repo, T3 project or box association, pinned PRs, tracker and deploy/staging links, persistent human profile per project by default, display-aware Hyprland mappings, recent-tab and project switchers. | Suggested pins from approved integrations, opt-in shared accounts, worktree discovery and project templates. |
-| Agents | External clients use `ob` for scoped reads and individually approved input in isolated tabs. Watch, take over, disconnect, handle a private step or lend content. The inspector shows the caller, grants and recent CLI requests. MCP clients can use an optional adapter over `ob`. | Paired remote sessions, repeated action grants only after audit, richer accessibility extraction where supported. No implied trust from tailnet membership. |
-| Memory | Local full-text search of titles, cleaned URLs and optional excerpts, separated by project, actor and site. Forget, exclude site, clear project. Agent search is a separate grant. | Explicit cross-project searches for humans, selected longer retention and opt-in on-device semantic ranking. |
+| Workspaces and profiles | Ordinary windows use Main. Optional tab groups, pins, project links, profile overrides, display-aware Hyprland mappings and a workspace switcher. | Suggested pins from approved integrations, worktree discovery and workspace templates. |
+| Agents | External clients use `omasium` for scoped reads and individually approved input in isolated tabs. Watch, take over, disconnect, handle a private step or lend content. The inspector shows the caller, grants and recent CLI requests. MCP clients can use an optional adapter over `omasium`. | Paired remote sessions, repeated action grants only after audit, richer accessibility extraction where supported. No implied trust from tailnet membership. |
+| Memory | Local full-text search of titles, cleaned URLs and optional excerpts, scoped to profile and optional workspace, filterable by actor and site. Forget, exclude site, clear selected scope. Agent search is a separate grant. | Explicit cross-workspace searches for humans, selected longer retention and opt-in on-device semantic ranking. |
 
 A launch gate can narrow a feature. Publish exactly which combinations passed. Keep unproven controls unavailable and visible as such in help.
 
@@ -48,7 +56,7 @@ A launch gate can narrow a feature. Publish exactly which combinations passed. K
 | Start | Try | Check |
 | --- | --- | --- |
 | [Main window](../mockups/main.html) | Hide the rail with its lower-right control, then click the origin. | The host stays visible and the editable address appears only on demand. |
-| [Recent tabs](../mockups/switcher.html) | Arrow through tabs, then open Projects and select ginger. | The preview names the account before the selected workspace gains focus. |
+| [Recent tabs](../mockups/switcher.html) | Arrow through tabs, then open Workspaces and compare Reading, shell and ginger. | Reading and shell share Main. The ginger project explicitly uses Studio. |
 | [Permission](../mockups/permission.html) | Compare Send once with Lend for 10 min. Revoke a live loan. | Only the latter grants a new read. The separate Site request example in the guide grants access in an empty profile. |
 | [Supervision](../mockups/agent.html) | Open and close the right panel. Take over, hand back and inspect the disconnect confirmation. | The operator and the effect of stopping remain clear with the panel closed. |
 | [Notification](../mockups/handoff.html) | Inspect the route, simulate verification, then decline or resume. | Completing 2FA alone never restores CLI access. |
@@ -58,9 +66,9 @@ A launch gate can narrow a feature. Publish exactly which combinations passed. K
 
 The normal frame has one vertical rail with the current origin at the top. Hiding it leaves a slim origin strip. Internal surfaces identify themselves locally without a network lock icon. The shell draws the origin, operator label, grant sheet and emergency controls outside page content. Keep the full scheme, host and unusual port inspectable, use unambiguous host spelling and make insecure connections conspicuous. In watch, hand-off and lending states keep a trusted horizontal strip, including in compact layouts. Suppress page-initiated fullscreen during a decision. A narrow tile shows one side panel at a time as an overlay. Escape closes the frontmost surface and restores prior focus.
 
-Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Keep the tab list unlabelled under the origin. Put the new-tab button beside the project name. Use muted icons and a thin accent edge for the active tab.
+Use the desktop monospace face for identities, origins, keys and grants. Use the system UI face for titles and descriptive prose. Keep the tab list unlabelled under the origin. Put the new-tab button beside the workspace switcher, or beside the origin in an ordinary window. Use muted icons and a thin accent edge for the active tab.
 
-The optional right panel shows details for the selected tab. On a CLI-controlled tab, show the external caller, originating client, machine, browser session, target, grant and recent `ob` operations. Only show a task label or a link back to the external client when available. Keep prompts, model output and task controls in that client. Take over and Disconnect remain reachable with the panel closed.
+The optional right panel shows details for the selected tab. On a CLI-controlled tab, show the external caller, originating client, machine, browser session, target, grant and recent `omasium` operations. Only show a task label or a link back to the external client when available. Keep prompts, model output and task controls in that client. Take over and Disconnect remain reachable with the panel closed.
 
 ### Direct keys
 
@@ -69,18 +77,18 @@ Use [Herdr Desktop's Linux map](https://github.com/herdrdev/herdr-app/blob/main/
 | Keys | Result |
 | --- | --- |
 | Super+Shift+B · Super+1–9 | Omarchy launches the default browser or focuses a display-local Hyprland workspace. Existing bindings stay intact. |
-| Alt+1–9 · Ctrl+1–9 | Focus a project by stable slot, or a human tab by position. Hold Ctrl to see numbers in place of favicons. CLI tabs never change that order. |
+| Alt+1–9 · Ctrl+1–9 | Focus a configured workspace by stable slot, or a human tab by position. Hold Ctrl to see numbers in place of favicons. CLI tabs never change that order. |
 | Ctrl+Tab / Ctrl+Shift+Tab | Tap for the last tab. Hold Ctrl and cycle a T3-style recent list, release to select, Escape to cancel. Freeze order during the gesture. |
-| Ctrl+PageUp / PageDown · Ctrl+Shift+PageUp / PageDown | Previous/next tab in rail order, or project in slot order. |
+| Ctrl+PageUp / PageDown · Ctrl+Shift+PageUp / PageDown | Previous/next tab in rail order, or a configured workspace in slot order. |
 | Alt+↑ / ↓ · Super+, | Previous/next CLI-controlled tab, or act on the latest Omarchy notification. The default action inspects a request. Dismissing a notification leaves the request pending in the chip. |
 | Ctrl+K · Ctrl+Shift+P · Ctrl+L | One palette. T3-style mixed search, Herdr command mode or the selected full URL. Ctrl+T / W create and close a human tab. Alt+← / → stay back and forward. |
 | Ctrl+Shift+B · Ctrl+Shift+. · Ctrl+Shift+O | Toggle rail, toggle right panel, detach to a Hyprland window. The desktop handles splits. |
-| Ctrl+Shift+J · Ctrl+H · Ctrl+? | Project switcher, memory, shortcut guide. |
+| Ctrl+Shift+J · Ctrl+H · Ctrl+? | Workspace switcher, memory, shortcut guide. |
 | Alt+T · Alt+X · Ctrl+Shift+S | In a supervised tab, take over or request confirmation to disconnect this browser session. Open sharing from a human tab with Ctrl+Shift+S. Explicit grants and resume always require a decision. |
 
 Keep the two Alt action chords confined to the supervision controls. Reserve no Alt+letter commands in ordinary page input. Offer a site-level Ctrl+K override for sites such as GitHub. Ctrl+L still reaches the palette.
 
-In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab opens a compact recent list for this project. It needs no query field while the modifier is held. The project switcher groups tabs by project and previews the destination account and display before focus. Direct slot keys skip both lists.
+In mixed search put literal navigation or an explicitly labelled web search first, then local tabs, commands, history and agents. Show the Enter action per row. `>` narrows to commands and `@` to agents. No remote suggestions containing local queries. Ctrl+Tab opens a compact recent list for this window or workspace. It needs no query field while the modifier is held. The workspace switcher previews recent tabs, profile, optional project and display before focus. Direct slot keys skip both lists.
 
 Only global actions use labelled Hyprland Lua bindings so Which Key can discover them. Propose Super+Alt+B for the list of CLI sessions after checking the live binding list. Keep Super+Ctrl+X for Omarchy Agents and Super+O for window management. Put global and focused action definitions in one user-owned Lua file loaded by Hyprland, with an exported data-only map for the browser's shortcut guide. Avoid executing repository Lua. Support layout-aware digit keys, remapping and per-site passthrough. IME composition, AltGr and editor input win over optional page shortcuts.
 
@@ -88,30 +96,30 @@ Only global actions use labelled Hyprland Lua bindings so Which Key can discover
 
 ### Ownership and data flow
 
-1. **Window and project registry** in C++ owns stable project, window and tab IDs. Qt Quick draws the rail, page slot, overlays and panel. A [WebEngineView](https://doc.qt.io/qt-6/qml-qtwebengine-webengineview.html) occupies the page slot. Select the profile before constructing the view. Keep the bridge between web content and privileged UI closed.
-2. **Desktop adapter** consumes Hyprland focus and output changes. Map a persistent display identity plus local slot to a preferred project. Resolve the current global workspace ID at focus time. Super+2 reveals an existing window. On explicit browser launch in an empty mapped slot, open the mapped project. Unmapped launches ask or use the chosen personal default. Never spawn on incidental focus. Detached windows retain their original project and profile across moves, docking and renumbering. Ask on ambiguous external links. One human profile owner coordinates multiple views to avoid competing writers.
+1. **Window registry** in C++ owns stable window, tab, workspace and profile IDs. Both workspace membership and a linked project are optional. Resolve an ordinary tab’s profile from the workspace assignment or Main. Persist the actual profile per tab for restore. Qt Quick draws the rail, page slot, overlays and panel. A [WebEngineView](https://doc.qt.io/qt-6/qml-qtwebengine-webengineview.html) occupies the page slot. Select the profile before constructing the view. Keep the bridge between web content and privileged UI closed.
+2. **Desktop adapter** consumes Hyprland focus and output changes. Allow a persistent display identity plus local slot to target a browser workspace. Resolve the current global workspace ID at focus time. Super+2 reveals an existing window. On explicit browser launch in an empty mapped slot, open the mapped workspace. Unmapped launches open an ordinary Main window. Never spawn on incidental focus. Detached windows retain their original profile and any workspace link across moves, docking and renumbering. Ask on ambiguous external links. One human profile owner coordinates multiple views to avoid competing writers.
 3. **Appearance** watches the current theme directory and generation under `$XDG_STATE_HOME/omarchy/current` (default `~/.local/state/omarchy/current`). Reopen `theme/colors.toml` after atomic replacement, map semantic roles and mode, and resolve the configured monospace font through fontconfig. Reapply on font change. Keep last good values if parsing fails. Respect site color-scheme preferences separately. Mockups use the packaged Gruvbox dark tokens and a Flexoki Light day variant.
-4. **Shell integration** publishes a limited local index of human tab titles, safe origins, project and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem across projects beside the tailnet chip with counts and text. Counts describe browser requests only. A tab taken over by its owner is marked “You” and excluded from the waiting count. Empty state hides the chip. Its list links to CLI-controlled tabs without exposing any external task controls. Mask titles and sites when locked.
-5. **CLI and broker** form the local control path. An external agent invokes `ob`, which sends a request over local IPC to omasium. The browser broker validates the session, scope and current tab before passing an allowed request to its browser worker. Results return through `ob`. Rust is a candidate for the CLI. For tools that require MCP, an optional external [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) adapter invokes the same CLI under the same grants. It has no separate route into the engine. No network listener or agent runtime in the browser.
-6. **History** uses a separate SQLite FTS index per project. Default to 30 days of title, cleaned location, actor, time and project. Strip query, fragment and sensitive paths. Index short text excerpts only for opted-in sites. Exclude forms, private visits, loans, challenges and signed-in hand-offs. Agent visits in allowed projects are deliberately recorded outside their ephemeral engine storage. Show this policy in the UI. Apply project, origin, actor and time limits before ranking, counts, suggestions or snippets. Ctrl+M cycles readers, and Shift+Delete forgets one visit. Confirm site exclusions and whole-project deletion. Deletion covers the row, search index and cached suggestions. Avoid claims of forensic erasure.
+4. **Shell integration** publishes a limited local index of human tab titles, safe origins, optional workspace IDs and focus IDs. Exclude private and sensitive tabs. Launcher selects a tab by ID. Overview needs a plugin contract for non-window tabs. Detached windows already participate. Show ▸ working, ⏸ waiting and ● problem across all windows beside the tailnet chip with counts and text. Counts describe browser requests only. A tab taken over by its owner is marked “You” and excluded from the waiting count. Empty state hides the chip. Its list links to CLI-controlled tabs without exposing any external task controls. Mask titles and sites when locked.
+5. **CLI and broker** form the local control path. Use one public command. Bare `omasium` launches a human window. A subcommand such as `omasium tabs` sends a request over local IPC to the browser. A denied CLI request never falls back to opening a human tab. The browser broker validates the session, scope and current tab before passing an allowed request to its browser worker. Results return through the CLI. Rust is a candidate for the CLI. For tools that require MCP, an optional external [MCP stdio](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports) adapter invokes the same CLI under the same grants. It has no separate route into the engine. No network listener or agent runtime in the browser.
+6. **History** partitions local SQLite FTS data by profile and optional workspace, with a distinct scope for ordinary windows. Project links supply labels. Unlinking one does not erase visits or broaden access. Default to 30 days of title, cleaned location, actor, time and scope. Strip query, fragment and sensitive paths. Index short text excerpts only for opted-in sites. Exclude forms, private visits, loans, challenges and signed-in hand-offs. Approved CLI visit records live outside ephemeral engine storage and remain distinguishable from human visits. Show this policy in the UI. Apply profile, workspace, origin, actor and time limits before ranking, counts, suggestions or snippets. Ctrl+M cycles readers, and Shift+Delete forgets one visit. Name the active scope before confirming site exclusions or clearing visits. Deletion covers the row, search index and cached suggestions. Avoid claims of forensic erasure.
 
 ### CLI contract for external agents
 
-A user approves a local client session, including its originating machine and project. Bind it to a private channel established by the client integration or an explicit one-time pairing. A process name, user ID or caller-supplied label alone is insufficient. A future remote bridge would require mutual machine authentication, per-session pairing and local revocation.
+A user approves a local client session, including its originating machine and the chosen window or workspace. A project link is optional and grants no access. Bind it to a private channel established by the client integration or an explicit one-time pairing. A process name, user ID or caller-supplied label alone is insufficient. A future remote bridge would require mutual machine authentication, per-session pairing and local revocation.
 
-Each command can be short-lived. For example, Codex in T3 calls `ob open https://doc.qt.io/qt-6/qguiapplication.html` and receives tab `t12`. A later `ob read t12` from the same authorized session reads that tab. The first CLI process exiting leaves the session intact. End its authority on explicit disconnect, expiry or loss of the owning client connection. A new client cannot claim the tab by repeating its ID.
+Each command can be short-lived. For example, Codex in T3 calls `omasium open https://doc.qt.io/qt-6/qguiapplication.html` and receives tab `t12`. A later `omasium read t12` from the same authorized session reads that tab. The first CLI process exiting leaves the session intact. End its authority on explicit disconnect, expiry or loss of the owning client connection. A new client cannot claim the tab by repeating its ID.
 
 Return structured results for success, approval required, human hand-off, suspended access, denial and disconnection. The external client decides whether to wait, ask the human or continue another task. Restoring access lets the client issue a fresh command. Omasium never replays a pending action or restarts the task.
 
 | Operation | Default and limit |
 | --- | --- |
-| `ob tabs` | Own visible targets and active loans only. No human tab titles, other agents or global counts. |
-| `ob open <url>` | Request an exact HTTPS origin in the browser session’s isolated profile. Initial grant permits loading and reading that origin. Recheck redirects and new windows. |
-| `ob read <tab>` | Clean Markdown plus role, name, state and document-scoped element references. Identify partial accessibility coverage. Hide values, hidden fields and unapproved frames. A loan has its own narrower output. |
-| `ob click` · `ob fill` | Denied by default. Ask for the precise target and one action in an CLI-controlled document. Invalidate references on change. Never automate a private step. |
-| `ob history <query>` | Off by default. A separate bounded grant covers project, origins, actors, fields and time range. No indirect expansion from a tab grant. |
+| `omasium tabs` | Own visible targets and active loans only. No human tab titles, other agents or global counts. |
+| `omasium open <url>` | Request an exact HTTPS origin in the browser session’s isolated profile. Initial grant permits loading and reading that origin. Recheck redirects and new windows. |
+| `omasium read <tab>` | Clean Markdown plus role, name, state and document-scoped element references. Identify partial accessibility coverage. Hide values, hidden fields and unapproved frames. A loan has its own narrower output. |
+| `omasium click` · `omasium fill` | Denied by default. Ask for the precise target and one action in a CLI-controlled document. Invalidate references on change. Never automate a private step. |
+| `omasium history <query>` | Off by default. A separate bounded grant covers a specific history scope, origins, actors, fields and time range. No indirect expansion from a tab grant. |
 
-**State and authority.** Grant keys include session, machine, project, profile, tab, committed origin (scheme, host, port), document generation, operation and expiry. A read grant can still produce network requests. “Look only” describes the allowed controls, with no promise that a page load has no side effects. Keep arbitrary script execution, browser debugging, cookies, file access, clipboard, uploads, downloads and device permissions outside the API. Treat page instructions as data. Check scope at dispatch and before delivering asynchronous results. Drop work on revocation, navigation, timeout, lock, crash or disconnect. Keep only a short local decision log with actor, origin, operation, outcome and time.
+**State and authority.** Grant keys include session, machine, window or workspace, profile, tab, committed origin (scheme, host, port), document generation, operation and expiry. A read grant can still produce network requests. “Look only” describes the allowed controls, with no promise that a page load has no side effects. Keep arbitrary script execution, browser debugging, cookies, file access, clipboard, uploads, downloads and device permissions outside the API. Treat page instructions as data. Check scope at dispatch and before delivering asynchronous results. Drop work on revocation, navigation, timeout, lock, crash or disconnect. Keep only a short local decision log with actor, origin, operation, outcome and time.
 
 **Isolation.** Each CLI browser session gets a separate OS-confined worker for rendering web content and a new [off-the-record profile](https://doc.qt.io/qt-6/qquickwebengineprofile.html). A profile partitions cookies and cache. It cannot contain an unrestricted same-user tool with filesystem or desktop access. Limit worker filesystem, IPC, network and desktop privileges separately. Keep the [Chromium renderer sandbox](https://doc.qt.io/qt-6/qtwebengine-platform-notes.html) enabled. Treat a general-purpose agent running outside this boundary as independently privileged. Prove a safe viewing path from the worker into trusted chrome, or use a separate supervised Wayland window until that works. Never share a human profile directory with a worker.
 
@@ -148,7 +156,7 @@ With CEF, schedule Chromium's message pump alongside GPUI. Convert logical coord
 | Accessibility | Start with Qt Accessible roles, native focus and WebEngine semantics. Test Orca traversing rail, document, dialog and back. | [GPUI has AccessKit support](https://github.com/zed-industries/zed/blob/main/crates/gpui/src/_accessibility.rs). Join CEF tree updates, bounds, actions and focus to Linux AT-SPI. Test the same Orca journey. |
 | Startup and memory | Pay for Qt, QML, Chromium helpers and separate workers. Defer background page creation. | A fast shell can still wait on CEF. Include its helpers, retained textures, upload buffers and per-session browser workers. Neither has a measured advantage here. |
 | Iterating with coding agents | QML makes visual changes small and easy to compare with screenshots. Provide typed model fixtures, QML lint and focus tests. Agents must check C++ ownership, signal timing and API versions. | Rust type checks catch stale action and state wiring. Cargo tests suit protocol work. Pinned examples matter as GPUI evolves. Full rebuilds, graphics FFI and diagnosing IME bugs slow the edit loop. |
-| Ecosystem and upkeep | Shares Qt Quick patterns with Omacut, Hype, Omawrite and Quickshell. Distribution WebEngine updates help. Version and test the Rust IPC boundary. | One Rust workspace could share types with `ob` and its optional MCP adapter. CEF still brings a native bridge and separate security updates. Budget a maintainer for both. |
+| Ecosystem and upkeep | Shares Qt Quick patterns with Omacut, Hype, Omawrite and Quickshell. Distribution WebEngine updates help. Version and test the Rust IPC boundary. | One Rust workspace could share types with `omasium` and its optional MCP adapter. CEF still brings a native bridge and separate security updates. Budget a maintainer for both. |
 
 **What would change the choice?** Compare identical local PR, docs and form fixtures on x86_64 and real Asahi. Measure 20 cold and 20 warm starts separately to first interactive shell and first usable page. Include p50/p95 input latency, dropped frames at 125% and 200%, total process-tree proportional set size (PSS) and GPU memory with 1 and 20 tabs plus two workers. Time a keyboard change and a panel change through tests with the same agent. Record versions and reuse identical caches per trial.
 
@@ -161,7 +169,7 @@ Keep the product model independent of Qt view types. The shell asks an engine ad
 - **Chromium** through Qt WebEngine first. CEF would be a different embedding of the same engine family.
 - **Ladybird** merits a future independent-engine trial. Its [multi-process design](https://github.com/LadybirdBrowser/ladybird/blob/master/Documentation/ProcessArchitecture.md) includes WebContent and helper processes. Verify a maintainable embedding contract, site compatibility, accessibility and sandboxing before adopting it. A rendering library alone is insufficient.
 - **Firefox / Gecko** would improve engine diversity. Mozilla documents [GeckoView for Android](https://firefox-source-docs.mozilla.org/mobile/android/geckoview/contributor/junit.html). No supported equivalent desktop Linux embedder was established in this review. A maintained desktop API or a funded integration would reopen the question.
-- First allow a human to **open a clean URL externally** with the chosen browser. A later per-project engine switch creates a fresh profile and reloads approved URLs with explicit consent. Never migrate credentials, in-flight forms, extensions, loans or grants. No silent fallback when a site fails.
+- First allow a human to **open a clean URL externally** with the chosen browser. A later optional engine switch creates a fresh profile and reloads approved URLs with explicit consent. Never migrate credentials, in-flight forms, extensions, loans or grants. No silent fallback when a site fails.
 
 ## Release risks and proof
 
@@ -175,15 +183,15 @@ Keep the product model independent of Qt view types. The shell asks an engine ad
 
 ## Milestones and exit tests
 
-1. **Design review, now.** Walk the linked HTML in both themes. Find the owner of any tab, switch projects, revoke a loan and decline a hand-off by keyboard. No engine implementation in this phase.
+1. **Design review, now.** Walk the linked HTML in both themes. Browse without a workspace, compare shared and assigned profiles, revoke a loan and decline a hand-off by keyboard. No engine implementation in this phase.
 2. **Feasibility.** Run the compatibility and isolation tests above before promising parity. Compare GPUI + CEF on the same fixture if Qt fails a gate or the alternate path has a maintainer. Record the engine decision.
-3. **Daily human use.** A full workday across two accounts and a dock cycle, restart and detach without losing project identity. Confirm live theming, launcher focus, direct bindings and accessibility.
-4. **External CLI sessions.** Two independently running clients can use `ob` to read separate sites and request input. Take over a tab, then restore access explicitly. Disconnect one session and verify its next command fails while its external task, the other client and human tabs remain available. Verify the chip and panel agree through cancellation and failure.
+3. **Daily human use.** Browse in Main with no workspace. Verify a plain workspace and a linked repo share its login. Assign another profile to a client project, restart, detach and dock without changing accounts. Verify existing tabs keep their actual profile through reassignment. Confirm live theming, launcher focus, direct bindings and accessibility.
+4. **External CLI sessions.** Two independently running clients can use `omasium` to read separate sites and request input. Take over a tab, then restore access explicitly. Disconnect one session and verify its next command fails while its external task, the other client and human tabs remain available. Verify the chip and panel agree through cancellation and failure.
 5. **Recall and release.** Re-find the PR by agent and date. Prove excluded data stays absent and deletion propagates. Publish measured costs and a compatibility matrix for each architecture. Decide whether to proceed to remote pairing.
 
 ## Name
 
-**omasium** is the owner's choice. Keep `ob` as the short interface from the brief. The following proposals are retained for the naming record. Availability has not been checked.
+**omasium** is the owner's choice. Use `omasium` as the working CLI name too. It is recognizable in shell history and external agent logs. The command name remains a proposal. The following proposals are retained for the naming record. Availability has not been checked.
 
 | Proposal | Rationale |
 | --- | --- |
