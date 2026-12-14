@@ -146,7 +146,10 @@ wrap_render_handler! {
             let matches = |physical: i32, logical: i32| {
                 (physical as f32 - logical as f32 * viewport.scale).abs() < 1.
             };
-            if !matches(width, viewport.width) || !matches(height, viewport.height) { return; }
+            // Some Linux OSR surfaces initially return logical pixels even
+            // when the compositor reports a scale factor greater than one.
+            if (width, height) != (viewport.width, viewport.height)
+                && !(matches(width, viewport.width) && matches(height, viewport.height)) { return; }
             let (width, height) = (width as u32, height as u32);
             let Ok(size) = pixel_bytes(width, height) else {
                 self.state.report(Update::Failed("Window exceeds software frame limit".into()), &[]);
@@ -267,7 +270,11 @@ fn virtual_key(key: &str) -> i32 {
         "right" => 39,
         "down" => 40,
         "delete" => 46,
-        _ if key.len() == 1 => key.as_bytes()[0].to_ascii_uppercase().into(),
+        // Punctuation must never alias navigation keys (e.g. '.' is 46,
+        // which is VK_DELETE). Printable characters arrive via CHAR.
+        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
+            key.as_bytes()[0].to_ascii_uppercase().into()
+        }
         _ => 0,
     }
 }
@@ -295,7 +302,9 @@ pub fn run() -> Result<()> {
     )
     .context("could not create windowless browser")?;
     let id = browser.identifier();
-    browser.host().context("missing browser host")?.set_focus(1);
+    let host = browser.host().context("missing browser host")?;
+    host.notify_screen_info_changed();
+    host.set_focus(1);
     let reader = state.clone();
     let input = thread::spawn(move || {
         loop {
@@ -311,4 +320,18 @@ pub fn run() -> Result<()> {
     let _ = state.socket.shutdown(Shutdown::Both);
     let _ = input.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn punctuation_cannot_become_a_navigation_key() {
+        for key in ["!", "(", ")", ".", "%", "#", "é"] {
+            assert_eq!(virtual_key(key), 0);
+        }
+        assert_eq!(virtual_key("delete"), 46);
+        assert_eq!(virtual_key("a"), 65);
+    }
 }

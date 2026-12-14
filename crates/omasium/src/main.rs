@@ -1,5 +1,8 @@
 mod engine;
 mod theme;
+mod web;
+use omasium::{Control, Route};
+use web::Live;
 
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Window, WindowBounds,
@@ -8,7 +11,19 @@ use gpui::{
 use gpui_base::input::{Input, InputAccessibility, InputEvent, InputState};
 use theme::Theme;
 
-actions!(omasium, [FocusAddress, Cancel, Close]);
+actions!(
+    omasium,
+    [
+        FocusAddress,
+        Cancel,
+        Close,
+        Back,
+        Forward,
+        Reload,
+        PageTab,
+        PageBackTab
+    ]
+);
 
 /// The only documents available in the window prototype. No network fallback.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -16,6 +31,7 @@ enum Page {
     #[default]
     Start,
     About,
+    Web(Route),
 }
 
 impl Page {
@@ -23,13 +39,22 @@ impl Page {
         match self {
             Self::Start => "omasium://start",
             Self::About => "omasium://about",
+            Self::Web(route) => route.url(),
         }
     }
 
     fn resolve(text: &str) -> Option<Self> {
-        [Self::Start, Self::About]
-            .into_iter()
-            .find(|page| text.trim() == page.address())
+        [
+            Self::Start,
+            Self::About,
+            Self::Web(Route::Journal),
+            Self::Web(Route::Draft),
+        ]
+        .into_iter()
+        .find(|page| {
+            let address = page.address();
+            text.trim() == address || address.strip_suffix('/') == Some(text.trim())
+        })
     }
 }
 
@@ -39,6 +64,7 @@ struct Shell {
     address: Entity<InputState>,
     invalid: bool,
     engine: Option<String>,
+    live: Option<Live>,
 }
 
 impl Shell {
@@ -67,11 +93,27 @@ impl Shell {
                         }
                     }
                     InputEvent::Change => this.invalid = false,
-                    InputEvent::Focus | InputEvent::Blur => (),
+                    InputEvent::Focus => this.send(Control::Focus(false)),
+                    InputEvent::Blur => {
+                        this.restore_address(window, cx);
+                        this.send(Control::Focus(window.is_window_active()));
+                    }
                 }
                 cx.notify();
             },
         )
+        .detach();
+
+        cx.observe_window_activation(window, |this, window, cx| {
+            this.send(Control::Focus(
+                window.is_window_active() && !this.editing(window, cx),
+            ));
+        })
+        .detach();
+        cx.on_app_quit(|this, _| {
+            this.live.take();
+            async {}
+        })
         .detach();
 
         let mut shell = Self {
@@ -80,8 +122,9 @@ impl Shell {
             address,
             invalid: false,
             engine: None,
+            live: None,
         };
-        shell.load_details(cx);
+        shell.show(page, window, cx);
         shell
     }
 
@@ -101,14 +144,33 @@ impl Shell {
     }
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.page = page;
-        self.load_details(cx);
-        self.invalid = false;
-        self.address.update(cx, |input, cx| {
-            input.set_value(page.address(), window, cx);
-        });
+        if let Page::Web(route) = page {
+            if self.live.as_ref().is_some_and(|l| l.connected()) {
+                self.send(Control::Navigate(route));
+            } else {
+                self.page = page;
+                self.start_browser(route, window, cx);
+            }
+        } else {
+            self.close_browser(window);
+            self.page = page;
+            window.set_window_title("omasium");
+            self.load_details(cx);
+        }
+        self.restore_address(window, cx);
         self.focus.focus(window, cx);
         cx.notify();
+    }
+
+    fn editing(&self, window: &Window, cx: &App) -> bool {
+        self.address.focus_handle(cx).is_focused(window)
+    }
+
+    fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalid = false;
+        let address = self.committed_address();
+        self.address
+            .update(cx, |input, cx| input.set_value(address, window, cx));
     }
 
     fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
@@ -119,7 +181,9 @@ impl Shell {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
-        self.show(self.page, window, cx);
+        self.restore_address(window, cx);
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn details(&self, theme: &Theme, window: &Window) -> impl IntoElement + use<> {
@@ -180,13 +244,17 @@ impl Shell {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.global::<Theme>().clone();
-        let editing = self.address.focus_handle(cx).is_focused(window);
+        if self.live.is_some() {
+            return self.render_browser(&theme, window, cx).into_any_element();
+        }
+        let editing = self.editing(window, cx);
         let font = theme.size;
         let compact = window.viewport_size().width < px(37. * font);
         let short = self.page == Page::About && window.viewport_size().height < px(27. * font);
         let (target, link) = match self.page {
             Page::Start => (Page::About, "Window details"),
             Page::About => (Page::Start, "Start page"),
+            Page::Web(_) => unreachable!(),
         };
         let status = if self.invalid {
             if compact {
@@ -269,6 +337,21 @@ impl Render for Shell {
                     .child(hint)
                     .child(link),
             )
+            .when(engine::installed(), |content| {
+                content.child(
+                    div()
+                        .id("journal")
+                        .role(Role::Link)
+                        .mt(px(12.))
+                        .cursor_pointer()
+                        .text_color(rgb(theme.accent))
+                        .hover(|style| style.underline())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.show(Page::Web(Route::Journal), window, cx)
+                        }))
+                        .child("Read the journal →"),
+                )
+            })
             .when(self.page == Page::About, |el| {
                 el.child(self.details(&theme, window))
             });
@@ -296,6 +379,7 @@ impl Render for Shell {
                     .p(px(16.))
                     .child(content),
             )
+            .into_any_element()
     }
 }
 
@@ -334,10 +418,10 @@ fn emblem(theme: &Theme) -> impl IntoElement + use<> {
 }
 
 fn main() {
-    let usage =
-        "Usage: omasium [omasium://start | omasium://about | --check-engine | --check-fixture]";
+    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://start | omasium://about | --check-engine | --check-fixture]";
     let mut args = std::env::args_os().skip(1);
     let page = match (args.next(), args.next()) {
+        (None, _) if engine::installed() => Some(Page::Web(Route::Journal)),
         (None, _) => Some(Page::Start),
         (Some(arg), None) if arg == "--check-engine" || arg == "--check-fixture" => {
             if let Err(error) = engine::check(arg == "--check-fixture") {
@@ -366,6 +450,12 @@ fn main() {
         theme::init(cx);
         cx.bind_keys([
             KeyBinding::new("ctrl-l", FocusAddress, None),
+            KeyBinding::new("alt-left", Back, Some("Browser")),
+            KeyBinding::new("alt-right", Forward, Some("Browser")),
+            KeyBinding::new("tab", PageTab, Some("Browser")),
+            KeyBinding::new("shift-tab", PageBackTab, Some("Browser")),
+            KeyBinding::new("ctrl-r", Reload, Some("Browser")),
+            KeyBinding::new("f5", Reload, Some("Browser")),
             KeyBinding::new("escape", Cancel, None),
             KeyBinding::new("ctrl-q", Close, None),
             KeyBinding::new("ctrl-w", Close, None),
@@ -409,13 +499,19 @@ mod tests {
 
     #[test]
     fn only_known_local_addresses_resolve() {
-        for page in [Page::Start, Page::About] {
+        for page in [
+            Page::Start,
+            Page::About,
+            Page::Web(Route::Journal),
+            Page::Web(Route::Draft),
+        ] {
             assert_eq!(Page::resolve(page.address()), Some(page));
         }
         assert_eq!(Page::resolve("  omasium://about "), Some(Page::About));
         for other in [
             "",
             "omasium://about/extra",
+            "omasium://draft//",
             "https://example.com",
             "file:///",
         ] {

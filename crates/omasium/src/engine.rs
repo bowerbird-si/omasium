@@ -1,5 +1,12 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
-use std::process::Command;
+use omasium::{Control, Event, Route, Update, Viewport, pixel_bytes, receive, send};
+use std::io::{BufReader, Read};
+use std::net::Shutdown;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Child, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use std::{env, io};
 
 fn helper() -> io::Result<Command> {
@@ -21,7 +28,11 @@ pub fn version() -> String {
     }
 }
 
-pub fn check(fixture: bool) -> io::Result<()> {
+pub fn installed() -> bool {
+    helper().is_ok()
+}
+
+fn launch(mode: &str) -> io::Result<(Command, tempfile::TempDir)> {
     let mut command = helper()?;
     // Keep Chromium's profile, logs and desktop caches disposable even if it
     // aborts. The singleton socket needs a short path on Linux.
@@ -39,7 +50,7 @@ pub fn check(fixture: bool) -> io::Result<()> {
         .env("LANGUAGE", "en_US")
         .env_remove("DISPLAY")
         .args([
-            if fixture { "--fixture" } else { "--probe" },
+            mode,
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-sync",
@@ -50,9 +61,123 @@ pub fn check(fixture: bool) -> io::Result<()> {
     } else {
         command.args(["--ozone-platform=headless", "--disable-gpu"]);
     }
+    Ok((command, home))
+}
+
+pub fn check(fixture: bool) -> io::Result<()> {
+    let (mut command, home) = launch(if fixture { "--fixture" } else { "--probe" })?;
     let status = command.status()?;
     if !status.success() {
         return Err(io::Error::other(format!("CEF check failed ({status})")));
     }
     home.close()
+}
+
+pub struct Session {
+    socket: UnixStream,
+    child: Child,
+    _profile: tempfile::TempDir,
+}
+
+pub struct Message {
+    pub event: Event,
+    pub pixels: Vec<u8>,
+}
+
+fn read_message(input: &mut impl Read) -> io::Result<Message> {
+    let event: Event = receive(&mut *input)?;
+    let mut pixels = vec![];
+    if let Update::Paint { width, height, .. } = event.kind {
+        pixels.resize(pixel_bytes(width, height)?, 0);
+        input.read_exact(&mut pixels)?;
+    }
+    Ok(Message { event, pixels })
+}
+
+impl Session {
+    pub fn start(
+        route: Route,
+        viewport: Viewport,
+    ) -> io::Result<(Self, async_channel::Receiver<Message>)> {
+        let (mut command, home) = launch("--live")?;
+        let (socket, peer) = UnixStream::pair()?;
+        let mut reader = BufReader::new(socket.try_clone()?);
+        send(&socket, &(route, viewport))?;
+        let child = command.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
+        let session = Self {
+            socket,
+            child,
+            _profile: home,
+        };
+        // At most one unread frame. Backpressure must not build a queue of
+        // full-window allocations while GPUI is busy or closing.
+        let (tx, rx) = async_channel::bounded(1);
+        thread::Builder::new()
+            .name("omasium-paint".into())
+            .spawn(move || {
+                while let Ok(message) = read_message(&mut reader) {
+                    if tx.send_blocking(message).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok((session, rx))
+    }
+
+    pub fn send(&self, command: &Control) {
+        if send(&self.socket, command).is_err() {
+            let _ = self.socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        // EOF asks the helper to close on its UI thread, even mid-navigation.
+        // Interrupt a pending frame write before waiting for that thread.
+        let _ = self.socket.shutdown(Shutdown::Both);
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
+                _ => {
+                    eprintln!("omasium: engine failed to shut down in time");
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_frame_never_reaches_the_window() {
+        let mut buf = vec![];
+        let event = Event {
+            document: 1,
+            kind: Update::Paint {
+                viewport: Viewport {
+                    width: 1,
+                    height: 1,
+                    scale: 1.,
+                },
+                width: 1,
+                height: 1,
+            },
+        };
+        send(&mut buf, &event).unwrap();
+        buf.extend([1, 2, 3]);
+        assert!(read_message(&mut buf.as_slice()).is_err());
+        buf.push(4);
+        assert_eq!(
+            read_message(&mut buf.as_slice()).unwrap().pixels,
+            [1, 2, 3, 4]
+        );
+    }
 }

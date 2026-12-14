@@ -36,8 +36,12 @@ const form = document.querySelector('form');
 const statusLine = form.querySelector('output');
 form.addEventListener('submit', event => {
   event.preventDefault();
+  document.title = 'Note kept · Low Tide';
   statusLine.textContent = 'Kept here · ' + form.querySelector('input').value;
 });
-form.addEventListener('input', () => statusLine.textContent = 'Editing · Only on this page');
+form.addEventListener('input', () => {
+  document.title = 'Write a note · Low Tide';
+  statusLine.textContent = 'Editing · Only on this page';
+});
 </script>
 </html>
