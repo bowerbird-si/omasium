@@ -90,7 +90,37 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @media(max-width:410px){#watch{display:grid;grid-template-columns:1fr auto auto}#watch .clip{grid-row:2;grid-column:1}#watch #take,#watch [data-do=kill]{grid-row:1/3}}
 @media(max-width:330px){#watch #owner{font-size:11px}.chip .ico{display:none}}
 
-.light .land{filter:brightness(1.3) saturate(.77)}.flyout{position:absolute;top:8px;right:clamp(8px,6.6vw,120px);width:min(485px,96%)}.flyout .heading{padding:10px 15px}.flyout .option{padding-block:14px}.flyout .option small{margin-top:3px}.flyout .option:first-child .action{color:var(--gold)}.flyout .option:nth-child(2) .action{color:var(--green)}.flyout .option:nth-child(3) .action{color:var(--red)}.flyout .option:first-child{background:var(--ember)}@media(max-width:600px){.flyout{right:2%}.flyout .option small{white-space:normal}}
+.light .land{filter:brightness(1.3) saturate(.77)}.flyout{position:absolute;top:8px;right:clamp(8px,6.6vw,120px);width:min(485px,96%)}.flyout .heading{padding:10px 15px}.flyout .option{padding-block:14px}.flyout .option small{margin-top:3px}.flyout .option:first-child .action{color:var(--gold)}.flyout a.option:nth-of-type(2) .action{color:var(--green)}.flyout button[data-do=problem] .action{color:var(--red)}.flyout .option:first-child{background:var(--ember)}@media(max-width:600px){.flyout{right:2%}.flyout .option small{white-space:normal}}
+
+/* Browser-owned labels keep the terminal face. Titles use the page font. */
+.tab:not(.op) .clip,.side h3,.choiceTitle,.entry b,.preview h2{font-family:var(--sans)}
+.tab:not(.op){min-height:29px;font-size:13px;padding-block:5px}.op{position:relative}
+.railfoot{display:flex;align-items:center;gap:3px;flex:none;border-top:1px solid var(--line);padding:7px 0}
+.railfoot .icoBtn{flex:1}
+.site{position:sticky;top:0;background:var(--deep);display:flex;flex:none;min-height:34px;border-radius:4px;box-shadow:0 0 0 7px var(--bg);z-index:2;align-items:center;border:1px solid var(--line);padding-left:7px;font-size:12px;color:var(--a);gap:5px}
+.site .ico{width:14px;height:14px}.site>.icoBtn{color:var(--sub)}
+.origin{font-weight:bold}.origin:hover{text-decoration:underline}
+.signal{width:13px!important;height:13px!important;display:inline-block;vertical-align:-2px;fill:currentColor;flex:none}.op .signal{width:16px!important;height:16px!important}.state{display:grid;place-items:center;min-height:21px}
+.bar .chip b{display:flex;gap:3px;align-items:center}.side p,.side section p,.paper p{font-size:13px;line-height:1.55}.log{gap:9px}
+.lend select{background:var(--deep);border:1px solid var(--line);padding:6px;border-radius:4px;color:var(--fg);width:100%;font-size:12px}.lend .note .btn{flex-grow:0}.lend .note{justify-content:flex-end}.lend .note .btn:first-child{margin-right:auto}.lend .paper p{font-size:13px}.lend .paper .over{margin-top:8px}.lend .spec{grid-template-columns:48px minmax(0,1fr);align-items:center}
+:is(.lend,.notice,.secure,.handover,dialog) .btn:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+:is(.lend,.notice,.secure,.handover,dialog) .btn:focus-visible::after{content:"↵";font:13px var(--mono)}
+body[data-screen="palette"] .option{min-height:34px;padding:5px 12px;gap:10px}
+body[data-screen="palette"] .option .grow{display:flex;align-items:baseline;gap:12px}
+body[data-screen="palette"] .heading,.chooser .heading{padding:12px 16px}
+body[data-screen="palette"] .over{margin:8px 12px 1px}
+body[data-screen="palette"] .choiceTitle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.chooser .option{padding-block:7px}.chooser .preview{padding:14px 18px;gap:9px}
+body[data-screen="switcher"] .chooser{max-width:560px}
+body[data-screen="switcher"] .cols{grid-template-columns:1fr}
+body[data-screen="switcher"] .preview{display:none}
+body[data-screen="switcher"] .option{min-height:31px;padding-block:5px}
+body[data-screen="switcher"] .option .grow{display:flex;align-items:center;gap:12px}
+body[data-screen="switcher"] .veil{padding-top:clamp(35px,20vh,170px)}
+.recentTop{padding:7px 13px;font-size:11px;color:var(--sub)}.recentTop a{color:var(--a)}
+@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}.chooser .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
+
+
 </style>
 </head>
 <body data-screen="bar">
@@ -99,7 +129,7 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 <nav class="slots" aria-label="Hyprland workspaces"><a href="workspaces.html?slot=1" title="Workspace 1" class="">1</a><a href="workspaces.html?slot=2" title="Workspace 2" class="on">2</a><a href="workspaces.html?slot=3" title="Workspace 3" class="">3</a><a href="workspaces.html?slot=4" title="Workspace 4" class="">4</a><a href="workspaces.html?slot=5" title="Workspace 5" class="">5</a></nav>
 <div class="tails"><span>14%  8.2G</span><span><i></i>rz</span><span><i></i>pi</span></div></div>
 <time><span class="date">Mon 14 Dec &nbsp;</span>14:32</time>
-<div><a href="bar.html" id="chip" class="chip pressed" aria-label="Browser agents, 1 working, 1 waiting, 1 problem"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="green">▸ 1</b><b class="gold">⏸︎ 1<span class="words"> waiting</span></b><b class="red">● 1</b></a>
+<div><a href="bar.html" id="chip" class="chip pressed" aria-label="Browser agents, 1 working, 2 waiting, 1 problem"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="green"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg> 1</b><b class="gold"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg> 2<span class="words"> waiting</span></b><b class="red"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg> 1</b></a>
 <span class="sound"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8q10-9 20 0M5 12q7-6 14 0m-11 4q4-3 8 0m-4 4h.1"/></svg></span><span class="extras"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14"/></svg></span><span class="stat"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h18v12H2zM22 10v4M5 9v6m3-6v6m3-6v6m3-6v6"/></svg> 84%</span>
 <button data-do="theme" title="Toggle day / night · D" aria-label="Toggle day or night theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg></button></div></header>
 <div class="stage">
@@ -126,11 +156,13 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 <use href="#pine" transform="translate(0 284)scale(2.2)"/><use href="#pine" transform="translate(12 289)scale(1.5)"/><use href="#pine" transform="translate(24 295)scale(5)"/><use href="#pine" transform="translate(36 300)scale(1.4)"/><use href="#pine" transform="translate(48 306)scale(2.6)"/><use href="#pine" transform="translate(60 311)scale(2.9)"/><use href="#pine" transform="translate(72 317)scale(2.7)"/><use href="#pine" transform="translate(84 322)scale(2.4)"/><use href="#pine" transform="translate(96 328)scale(1.3)"/><use href="#pine" transform="translate(108 333)scale(4.5)"/><use href="#pine" transform="translate(120 339)scale(4)"/><use href="#pine" transform="translate(132 344)scale(4.7)"/><use href="#pine" transform="translate(144 350)scale(3.8)"/><use href="#pine" transform="translate(156 355)scale(4.6)"/><use href="#pine" transform="translate(168 361)scale(1.9)"/><use href="#pine" transform="translate(180 366)scale(2.1)"/><use href="#pine" transform="translate(192 372)scale(3)"/><use href="#pine" transform="translate(374 374)scale(1.5)"/><use href="#pine" transform="translate(388 369)scale(1.9)"/><use href="#pine" transform="translate(402 364)scale(3.6)"/><use href="#pine" transform="translate(416 359)scale(3.4)"/><use href="#pine" transform="translate(430 354)scale(3.7)"/><use href="#pine" transform="translate(444 350)scale(2.3)"/><use href="#pine" transform="translate(458 345)scale(5)"/><use href="#pine" transform="translate(472 340)scale(4.8)"/><use href="#pine" transform="translate(486 335)scale(4.6)"/><use href="#pine" transform="translate(500 331)scale(4.2)"/><use href="#pine" transform="translate(514 326)scale(1.6)"/><use href="#pine" transform="translate(528 321)scale(4.9)"/><use href="#pine" transform="translate(542 316)scale(3.6)"/><use href="#pine" transform="translate(556 312)scale(2.6)"/><use href="#pine" transform="translate(570 307)scale(3.1)"/><use href="#pine" transform="translate(584 302)scale(3)"/><use href="#pine" transform="translate(598 297)scale(1.8)"/><use href="#pine" transform="translate(612 293)scale(1.9)"/><use href="#pine" transform="translate(626 288)scale(3.9)"/><use href="#pine" transform="translate(640 283)scale(3.5)"/><use href="#pine" transform="translate(654 278)scale(4.5)"/><use href="#pine" transform="translate(668 274)scale(4.3)"/><use href="#pine" transform="translate(682 269)scale(4.2)"/><use href="#pine" transform="translate(696 264)scale(2)"/><use href="#pine" transform="translate(710 259)scale(4.9)"/><use href="#pine" transform="translate(724 255)scale(4.5)"/></g>
 <g fill="#11191a"><use href="#pine" transform="translate(57 330)scale(9)"/><use href="#pine" transform="translate(680 323)scale(10)"/><use href="#pine" transform="translate(598 364)scale(7)"/><use href="#pine" transform="translate(111 371)scale(6)"/></g></svg>
 <aside class="box flyout" id="flyout" aria-label="Browser agents">
-<div class="row heading"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="grow">Browser agents</b><span class="dim tiny">shell / 03</span><button class="icoBtn" title="Close agent list" aria-label="Close agent list" data-do="flyout"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></svg></button></div>
+<div class="row heading"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="grow">Browser agents</b><span class="dim tiny">All projects</span><button class="icoBtn" title="Close agent list" aria-label="Close agent list" data-do="flyout"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M6 18 18 6"/></svg></button></div>
 <div class="items">
-<a class="option" href="handoff.html" data-state="waiting"><svg class="ico orange" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M7 3l10 18M3 7l18 10M17 3 7 21m14-14L3 17"/></svg><span class="grow clip">Claude · local<small class="clip">stage.shell.dev · 2FA required</small></span><span class="action">⏸︎ Waiting</span></a>
-<a class="option" href="agent.html" ><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow clip">Codex · local<small class="clip">doc.qt.io · Reading screenAdded</small></span><span class="action">▸ Working</span></a>
-<button class="option" data-do="problem"><svg class="ico pink" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM12 3v4M8 12v2m8-2v2M1 11v4m22-4v4M10 17h4"/></svg><span class="grow">Grok · local<small>ci.shell.dev · Worker offline</small></span><span class="action red">● Problem</span></button>
+<a class="option" href="handoff.html" data-state="waiting"><svg class="ico orange" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M7 3l10 18M3 7l18 10M17 3 7 21m14-14L3 17"/></svg><span class="grow clip"><span class="choiceTitle">Claude · local</span><small class="clip">shell · stage.shell.dev · 2FA</small></span><span class="action"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg> Waiting</span></a>
+<button class="option" data-do="otherWait"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow">Codex · local<small>ginger · preview.ginger.dev · Site request</small></span><span class="action" style="color:var(--gold)"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg> Waiting</span></button>
+<div class="block" id="otherWait" hidden>Waiting for access to preview.ginger.dev in the Studio profile. <a class="a" href="workspaces.html?slot=3">Focus ginger →</a></div>
+<a class="option" href="agent.html" ><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow clip"><span class="choiceTitle">Codex · local</span><small class="clip">shell · doc.qt.io · Reading screenAdded</small></span><span class="action"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg> Working</span></a>
+<button class="option" data-do="problem"><svg class="ico pink" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7h18v13H3zM12 3v4M8 12v2m8-2v2M1 11v4m22-4v4M10 17h4"/></svg><span class="grow">Grok · local<small>shell · ci.shell.dev · Worker offline</small></span><span class="action red"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg> Problem</span></button>
 <div class="block" id="problem" hidden>Run disconnected at 14:29. Access ended. Return to T3 to start a new run.</div></div>
 <div class="note"><a href="handoff.html">Inspect waiting request ↗</a><span class="end"><kbd>Esc</kbd> Close</span></div></aside>
 </div>
@@ -173,12 +205,12 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(a&&!c&&k==='s'&&here==='main')path='permission.html';
+ if(c&&s&&k==='s'&&here==='main'&&!query.has('tab'))path='permission.html';
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
  if(c&&s&&(e.code==='Period'||k==='.')){e.preventDefault();actions.side();return}
- if(c&&!a)path=({'k':'palette.html','l':'palette.html?address','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
+ if(c&&!a)path=({'k':'palette.html','l':'palette.html?address='+addressKey,'h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
  if(c&&!a&&/^[1-5]$/.test(k)&&$('.rail .tab')){e.preventDefault();$$('.rail .tab')[+k-1].click();return}
  if(c&&!a&&['pageup','pagedown'].includes(k)){
  const delta=k==='pagedown'?1:-1,tabs=$$('.rail .tab:not(.op)');
@@ -207,14 +239,19 @@ if($('.strip')){
  const observer=new ResizeObserver(measure);observer.observe($('.strip'));observer.observe($('.peek'));measure();
 }
 if(here==='agent'&&innerWidth<=1050)$('#side').hidden=true;
-if($('#chip')){
- const syncCounts=()=>$('#chip').setAttribute('aria-label','Browser agents, '+$('.chip .green').textContent.slice(1)+' working, '+$('.chip .gold').textContent.slice(1)+', '+$('.chip .red').textContent.slice(1)+' problem');
- new MutationObserver(syncCounts).observe($('#chip'),{childList:true,subtree:true,characterData:true});
+function setCounts(working,waiting){
+ $('.chip .green').lastChild.textContent=String(working);
+ $('.chip .gold svg').nextSibling.textContent=' '+waiting;
+ $('#chip').setAttribute('aria-label','Browser agents, '+working+' working, '+waiting+' waiting, 1 problem')
 }
+const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
+$$('.origin').forEach(el=>el.dataset.path='palette.html?address='+addressKey);
+syncLinks();
 
 
 actions.flyout=()=>{$('#flyout').hidden=!$('#flyout').hidden;if($('#flyout').hidden)$('#chip').focus();else $('.option').focus();$('#chip').classList.toggle('pressed',!$('#flyout').hidden)};
 $('#chip').onclick=e=>{e.preventDefault();actions.flyout()};
+actions.otherWait=()=>$('#otherWait').hidden=!$('#otherWait').hidden;
 actions.problem=()=>$('#problem').hidden=!$('#problem').hidden;
 onkey=(e,k)=>{if(k==='escape'&&!$('#flyout').hidden){actions.flyout();return true}return false};
 </script>

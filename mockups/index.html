@@ -100,6 +100,36 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 @media(max-width:850px){.guide{width:calc(100% - 20px);margin:10px auto}.grid section{padding:16px 10px}.item{gap:9px;padding:10px 6px}.item .chevron{display:none}.stamp{font-size:9px}.hero{padding:20px}.guide .note .end{margin:0}}
 @media(max-width:680px){.grid{grid-template-columns:1fr}.stamp{display:none}.grid section+section{border:0}.grid section{padding:16px 14px 0}.title .ico{width:36px;height:36px}.hero{height:128px}.item .chevron{display:block}.guide footer{padding:12px}}
 
+
+/* Browser-owned labels keep the terminal face. Titles use the page font. */
+.tab:not(.op) .clip,.side h3,.choiceTitle,.entry b,.preview h2{font-family:var(--sans)}
+.tab:not(.op){min-height:29px;font-size:13px;padding-block:5px}.op{position:relative}
+.railfoot{display:flex;align-items:center;gap:3px;flex:none;border-top:1px solid var(--line);padding:7px 0}
+.railfoot .icoBtn{flex:1}
+.site{position:sticky;top:0;background:var(--deep);display:flex;flex:none;min-height:34px;border-radius:4px;box-shadow:0 0 0 7px var(--bg);z-index:2;align-items:center;border:1px solid var(--line);padding-left:7px;font-size:12px;color:var(--a);gap:5px}
+.site .ico{width:14px;height:14px}.site>.icoBtn{color:var(--sub)}
+.origin{font-weight:bold}.origin:hover{text-decoration:underline}
+.signal{width:13px!important;height:13px!important;display:inline-block;vertical-align:-2px;fill:currentColor;flex:none}.op .signal{width:16px!important;height:16px!important}.state{display:grid;place-items:center;min-height:21px}
+.bar .chip b{display:flex;gap:3px;align-items:center}.side p,.side section p,.paper p{font-size:13px;line-height:1.55}.log{gap:9px}
+.lend select{background:var(--deep);border:1px solid var(--line);padding:6px;border-radius:4px;color:var(--fg);width:100%;font-size:12px}.lend .note .btn{flex-grow:0}.lend .note{justify-content:flex-end}.lend .note .btn:first-child{margin-right:auto}.lend .paper p{font-size:13px}.lend .paper .over{margin-top:8px}.lend .spec{grid-template-columns:48px minmax(0,1fr);align-items:center}
+:is(.lend,.notice,.secure,.handover,dialog) .btn:focus-visible{outline:2px solid var(--fg);outline-offset:2px}
+:is(.lend,.notice,.secure,.handover,dialog) .btn:focus-visible::after{content:"↵";font:13px var(--mono)}
+body[data-screen="palette"] .option{min-height:34px;padding:5px 12px;gap:10px}
+body[data-screen="palette"] .option .grow{display:flex;align-items:baseline;gap:12px}
+body[data-screen="palette"] .heading,.chooser .heading{padding:12px 16px}
+body[data-screen="palette"] .over{margin:8px 12px 1px}
+body[data-screen="palette"] .choiceTitle{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:13px}
+.chooser .option{padding-block:7px}.chooser .preview{padding:14px 18px;gap:9px}
+body[data-screen="switcher"] .chooser{max-width:560px}
+body[data-screen="switcher"] .cols{grid-template-columns:1fr}
+body[data-screen="switcher"] .preview{display:none}
+body[data-screen="switcher"] .option{min-height:31px;padding-block:5px}
+body[data-screen="switcher"] .option .grow{display:flex;align-items:center;gap:12px}
+body[data-screen="switcher"] .veil{padding-top:clamp(35px,20vh,170px)}
+.recentTop{padding:7px 13px;font-size:11px;color:var(--sub)}.recentTop a{color:var(--a)}
+@media(max-width:580px){body[data-screen="palette"] .option .grow{display:block}.lend .note{gap:6px}.lend .note .btn{padding-inline:7px;font-size:11px}.bar .chip b{gap:1px}.chooser .option .grow small{max-width:95px}.bar .chip{gap:4px}.signal{width:11px!important}.railfoot{margin-bottom:3px}}
+
+
 </style>
 </head>
 <body data-screen="index">
@@ -108,7 +138,7 @@ body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--e
 <nav class="slots" aria-label="Hyprland workspaces"><a href="workspaces.html?slot=1" title="Workspace 1" class="">1</a><a href="workspaces.html?slot=2" title="Workspace 2" class="on">2</a><a href="workspaces.html?slot=3" title="Workspace 3" class="">3</a><a href="workspaces.html?slot=4" title="Workspace 4" class="">4</a><a href="workspaces.html?slot=5" title="Workspace 5" class="">5</a></nav>
 <div class="tails"><span>14%  8.2G</span><span><i></i>rz</span><span><i></i>pi</span></div></div>
 <time><span class="date">Mon 14 Dec &nbsp;</span>14:32</time>
-<div><a href="bar.html" id="chip" class="chip " aria-label="Browser agents, 1 working, 1 waiting, 1 problem"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="green">▸ 1</b><b class="gold">⏸︎ 1<span class="words"> waiting</span></b><b class="red">● 1</b></a>
+<div><a href="bar.html" id="chip" class="chip " aria-label="Browser agents, 1 working, 1 waiting, 1 problem"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 9A9 9 0 1 1 15 3.5M4 20 20 4M14 4h6v6"/></svg><b class="green"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>▸</title><path d="M4 1.5 14 8 4 14.5Z"/></svg> 1</b><b class="gold"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>⏸︎</title><path d="M3 2h3.5v12H3zm6.5 0H13v12H9.5Z"/></svg> 1<span class="words"> waiting</span></b><b class="red"><svg class="signal" viewBox="0 0 16 16" aria-hidden="true"><title>●</title><path d="M14 8a6 6 0 1 1-12 0 6 6 0 1 1 12 0"/></svg> 1</b></a>
 <span class="sound"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 8q10-9 20 0M5 12q7-6 14 0m-11 4q4-3 8 0m-4 4h.1"/></svg></span><span class="extras"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 9h4l5-4v14l-5-4H3zM16 8q4 4 0 8m3-11q7 7 0 14"/></svg></span><span class="stat"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h18v12H2zM22 10v4M5 9v6m3-6v6m3-6v6m3-6v6"/></svg> 84%</span>
 <button data-do="theme" title="Toggle day / night · D" aria-label="Toggle day or night theme"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg></button></div></header>
 <div class="stage">
@@ -200,12 +230,12 @@ document.addEventListener('keydown',e=>{
  if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
- if(a&&!c&&k==='s'&&here==='main')path='permission.html';
+ if(c&&s&&k==='s'&&here==='main'&&!query.has('tab'))path='permission.html';
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
  if(c&&s&&(e.code==='Period'||k==='.')){e.preventDefault();actions.side();return}
- if(c&&!a)path=({'k':'palette.html','l':'palette.html?address','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
+ if(c&&!a)path=({'k':'palette.html','l':'palette.html?address='+addressKey,'h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
  if(c&&!a&&/^[1-5]$/.test(k)&&$('.rail .tab')){e.preventDefault();$$('.rail .tab')[+k-1].click();return}
  if(c&&!a&&['pageup','pagedown'].includes(k)){
  const delta=k==='pagedown'?1:-1,tabs=$$('.rail .tab:not(.op)');
@@ -234,10 +264,14 @@ if($('.strip')){
  const observer=new ResizeObserver(measure);observer.observe($('.strip'));observer.observe($('.peek'));measure();
 }
 if(here==='agent'&&innerWidth<=1050)$('#side').hidden=true;
-if($('#chip')){
- const syncCounts=()=>$('#chip').setAttribute('aria-label','Browser agents, '+$('.chip .green').textContent.slice(1)+' working, '+$('.chip .gold').textContent.slice(1)+', '+$('.chip .red').textContent.slice(1)+' problem');
- new MutationObserver(syncCounts).observe($('#chip'),{childList:true,subtree:true,characterData:true});
+function setCounts(working,waiting){
+ $('.chip .green').lastChild.textContent=String(working);
+ $('.chip .gold svg').nextSibling.textContent=' '+waiting;
+ $('#chip').setAttribute('aria-label','Browser agents, '+working+' working, '+waiting+' waiting, 1 problem')
 }
+const addressKey=here==='agent'?'qt':here==='handoff'?'t3':({3:'screen',4:'check',5:'stage'})[query.get('tab')]||'github';
+$$('.origin').forEach(el=>el.dataset.path='palette.html?address='+addressKey);
+syncLinks();
 
 
 onkey=(e,k)=>{if(!e.ctrlKey&&!e.altKey&&/^[0-9]$/.test(k)){$$('.item')[(Number(k)+9)%10].click();return true}return false};
