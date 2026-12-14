@@ -1,6 +1,6 @@
 # omasium
 
-**Product plan · Omarchy 4.6 · Rust and GPUI · Phase 0.2**
+**Product plan · Omarchy 4.6 · Rust and GPUI · Phase 0.3**
 
 [Implementation plan](implementation.md) · [Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
@@ -112,7 +112,7 @@ Keep focused shortcuts inside omasium. Export only validated, labelled global bi
 
 ### Rust first
 
-**GPUI is the selected shell. Chromium through the Chromium Embedded Framework (CEF) is the first engine target.** The owner chose GPUI to keep the UI in Rust with the rest of omasium. The [package check](implementation.md#phase-02-verification) starts Chromium on native Wayland on Asahi. Displaying an interactive site in GPUI remains a Phase 1 milestone. The HTML mockups remain the design reference.
+**GPUI is the selected shell. Chromium through the Chromium Embedded Framework (CEF) is the first engine target.** The owner chose GPUI to keep the UI in Rust with the rest of omasium. The [fixture check](implementation.md#phase-03-verification) renders an offscreen Chromium page on Asahi and x86_64 Linux. Displaying an interactive site in GPUI remains a Phase 1 milestone. The HTML mockups remain the design reference.
 
 Use one Cargo workspace. Keep the product model, protocol, configuration and desktop event handling testable with a fake engine and no display.
 
@@ -203,7 +203,7 @@ With CEF, schedule Chromium's message pump alongside GPUI. Convert logical coord
 | Question | Qt Quick and WebEngine | GPUI and CEF |
 | --- | --- | --- |
 | Linux and Wayland | Qt integrates the view with the [scene graph](https://doc.qt.io/qt-6.8/qtwebengine-features.html), popups and input. Validate Wayland, scaling and GPU selection on both machines. | [Zed ships for Linux and ARM64](https://zed.dev/docs/linux). [GPUI is pre-1.0](https://github.com/zed-industries/gpui). Pin the revision. The embedded web surface is the new integration. |
-| Asahi, 16 KiB | Start with distribution packages. This checkout's host reports aarch64, 16,384-byte pages, Omarchy 4.6.1, Qt Base 6.12.1 and Qt WebEngine 6.140.0-2. Package presence proves no page workflow. | The GPUI window and CEF package each passed startup checks on this machine. Test a real page, input, sandboxing and graphics interop together. |
+| Asahi, 16 KiB | Start with distribution packages. This checkout's host reports aarch64, 16,384-byte pages, Omarchy 4.6.1, Qt Base 6.12.1 and Qt WebEngine 6.140.0-2. Package presence proves no page workflow. | The GPUI window and CEF offscreen renderer each passed on this machine. Test a real page, input, sandboxing and graphics interop together. |
 | Theme and keys | Rust loads the theme and keymap. Expose them as QML properties and actions. Use Qt focus scopes and native text input. | Reuse the Rust theme and keymap directly. GPUI actions and key contexts suit the Herdr map. Arbitrate shortcuts before forwarding events to CEF. |
 | Accessibility | Start with Qt Accessible roles, native focus and WebEngine semantics. Test Orca traversing rail, document, dialog and back. | [GPUI has AccessKit support](https://gpui.rs/). Join CEF tree updates, bounds, actions and focus to Linux AT-SPI. Test the same Orca journey. |
 | Startup and memory | Pay for Qt, QML, Chromium helpers and separate workers. Defer background page creation. | A fast shell can still wait on CEF. Include its helpers, retained textures, upload buffers and per-session browser workers. Neither has a measured advantage here. |

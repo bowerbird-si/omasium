@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Phase 0.2 complete on Asahi.** The [native GPUI window](../README.md#run-the-window) renders two local pages. The [CEF check](../README.md#check-chromium) starts and stops Chromium on this machine. Phase 0.3 covers clean builds and the x86_64 comparison. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
+**Status · Phase 0.3 passed on aarch64 and x86_64.** Clean builds rendered the [same local fixture](#phase-03-verification) offscreen. The [native GPUI window](../README.md#run-the-window) still draws its own two local pages. Phase 1 connects the Chromium page to that window. Phase numbers describe dependencies and release decisions. They imply no calendar estimate.
 
 ## What we are building
 
@@ -92,18 +92,18 @@ Establish the Cargo workspace, formatter, lints, headless test job and a depende
 
 ### First machine inventory
 
-Recorded on 2026-12-14. The existing Asahi desktop has passed shell and CEF startup checks.
+Recorded on 2026-12-14. Both machines used the same Rust compiler, locked dependencies and fixture.
 
 | Target | Observed environment | Still to prove |
 | --- | --- | --- |
-| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | Clean build, page rendering, GPU page frame import and sandbox verification. |
-| x86_64 | No test machine measured yet. | Record the same inventory and run the same checks from a clean checkout. |
+| Asahi aarch64 | Apple M1 Pro, 16,384-byte pages, Arch Linux ARM, Omarchy 4.6.1, Hyprland 0.57.2 on Wayland, 3456 × 2234 at 2×. Mesa and Vulkan Aurora `1:26.3.0_devel.20261205.235444.2ca4e495d9e-1`. | Live page in GPUI, GPU page frame import and sandbox verification. |
+| x86_64 | AMD Ryzen 5 3600, 4,096-byte pages, Debian 13, Linux 6.12.118. Sway 1.10.1 with a virtual Wayland output at 1920 × 1200 and 2×. GPUI used llvmpipe with LLVM 19.1.7 and Mesa 25.0.7. | Physical display, hardware graphics, stock Omarchy, live page in GPUI and sandbox verification. |
 
 ### First three changes
 
 1. **0.1 · GPUI window, verified on Asahi.** Pin the Rust and GPUI versions. Open one native Wayland window with a focusable address field and a local placeholder. Verify keyboard focus, resize, 2× text clarity, redraw and clean exit on Asahi. Include a headless state test and run formatting and lint checks. Keep this first build independent of CEF.
 2. **0.2 · CEF package, verified on Asahi.** Verify that the matching Chromium library, helpers, resources and locales load on the target. Display the engine version in diagnostics. Record exact package revisions and any platform blocker.
-3. **0.3 · Repeatability.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
+3. **0.3 · Repeatability, verified on both CPUs.** Run the same fixture smoke test from clean builds on both machines. Record failures separately from untested combinations.
 
 **Done when** a second clean checkout can reproduce the build and fixture tests. Each target has evidence for loading the binaries or an explicit blocker. An incompatible Asahi binary triggers a compatible build investigation before UI expansion.
 
@@ -138,7 +138,31 @@ The verified archive is `cef_binary_158.0.7+g8900448+chromium-158.0.8127.108_lin
 | Failure handling and shutdown | Missing-helper and missing-locale tests failed as expected. A long temporary directory originally exceeded Chromium's socket path limit. A short private directory under `/tmp` fixed it. The launcher removes it after the check. No helper processes remained after the runs. |
 | One warm diagnostic run | Wall time 214 ms. Linux reported 215,248 KiB peak RSS for the largest child via `RUSAGE_CHILDREN`. This includes startup, checks and shutdown. It gives no estimate of whole-browser memory or page load time. |
 
-The [probe](../crates/omasium/src/bin/omasium-cef.rs) checks Linux procfs mappings to catch silent resource fallback. Headless checks disable the GPU. The native run leaves GPU selection to Chromium. No web page or renderer was exercised. Hardware frame sharing, sandbox enforcement, x86_64 and a clean checkout remain unverified.
+The [package probe](../crates/omasium/src/bin/omasium-cef.rs) checks Linux procfs mappings to catch silent resource fallback. Headless checks disable the GPU. The native run leaves GPU selection to Chromium. Phase 0.2 stops at startup and shutdown.
+
+### Phase 0.3 verification
+
+The [smoke runner](../scripts/smoke) builds and checks Omasium with the lockfile enforced. [Run it with `--clean`](../README.md#reproduce-the-smoke-test) for a temporary export of HEAD. Reports record the inputs, platform, wall time, peak RSS, exit status and which checks ran. An attempted check that exits unsuccessfully is **failed**. A check skipped for lack of a display or an earlier build failure is **untested**.
+
+**Test contract.** The [review fixture](../fixtures/review.html) is compiled into the helper. It exercises a pull request, long article layout, multilingual text, form replacement, an iframe, WAV metadata and a simulated private dialog. It checks the presence of popup, file and permission controls without opening a popup, transferring files or requesting permission. The [CEF client](../crates/omasium/src/bin/omasium-cef/fixture.rs) waits for the page's success signal and an 800 × 600 frame with a matching green pixel. It then closes the browser and waits for CEF's close callback before shutdown.
+
+**Inputs.** Both first builds used fresh exports of the build inputs from `b6c080b` with empty Cargo target directories and CEF caches. Cargo could reuse registry sources. The machines used Rust and Cargo 1.100.1, GPUI 0.3.0, CEF 158.0.7 and Chromium 158.0.8127.108. The SHA-256 values were identical for the lockfile (`15c26bba4d0c4f893a0a4e3f167b7d53dec71943bb9e854036592a853204c575`) and fixture (`5580ee73a45f76da5af2820e3e7480e05b72d848970833bfb06e77e145a03e2b`). The ARM64 archive matched Phase 0.2. The x86_64 minimal archive was `c3000d1c405d083ecc8607908a1c211a1ea069c208a129de32d1fdf462381085` (SHA-256).
+
+**Results on 2026-12-14.** The first build includes the CEF download. The fixture numbers cover one subsequent invocation of the complete check, including startup and shutdown. Memory is the Linux peak RSS of the largest process reported by child resource accounting. Neither the build nor the fixture measurements represent interactive browsing performance.
+
+| Check | Asahi aarch64 · 16 KiB | Debian x86_64 · 4 KiB |
+| --- | --- | --- |
+| Clean build | Passed, 306.88 s, one job | Passed, 301.22 s, four jobs |
+| Formatting, Clippy with warnings denied, headless Rust suite | Passed, 9 tests | Passed, 9 tests |
+| Headless fixture | Passed, 249 ms, 189,296 KiB | Passed, 214 ms, 182,460 KiB |
+| Wayland fixture | Passed on Hyprland, 437 ms, 238,976 KiB | Passed on Sway's virtual output, 282 ms, 196,584 KiB |
+| Three extra runs in each mode | 6 passed, no helpers left | 6 passed, no helpers left |
+
+**Window check.** In separate Sway sessions with empty user configuration directories, both GPUI windows opened at 960 × 600 logical pixels and 2×. Ctrl+L, typing `omasium://about` and Enter showed the expected versions. Ctrl+Q exited cleanly. The Asahi Sway run used Sway 1.12 and llvmpipe with LLVM 23.1.5. The regular Hyprland session used the M1 Pro GPU. Both isolated windows used the Gruvbox fallback. Debian needed temporary development libraries and compositor tools extracted into a user directory.
+
+**Regression fixed.** Closing synchronously inside a software paint callback triggered SIGTRAP on Asahi. The failing instruction resolved to Chromium's `WebContentsImpl` destructor. Posting close to the next CEF UI task fixed the reproducer, including four consecutive headless runs. The Rust suite now covers this path.
+
+**Untested.** The x86_64 account lacked access to the physical graphics device. EGL reported that limitation, and the virtual Wayland session rendered in software. A fresh Omarchy installation, physical x86_64 display and GPU, hardware page sharing, sandbox enforcement and interactive browser workflows remain open. No system configuration or device permissions were changed.
 
 ## Phase 1. One live page
 

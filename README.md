@@ -2,7 +2,7 @@
 
 A keyboard-first browser for Omarchy, planned for [Bowerbird](https://github.com/bowerbird-si).
 
-**Phase 0.2** runs a native Rust and GPUI window with two local pages and an optional Chromium package check. The engine starts on Asahi Linux with 16 KiB pages. Rendering websites in the window is still ahead.
+**Phase 0.3** adds a repeatable, offscreen Chromium rendering test. The native GPUI window still shows two local pages. Phase 1 will put an interactive web page in that window.
 
 ## Run the window
 
@@ -29,6 +29,20 @@ The check starts CEF with a disposable profile, verifies the Chromium subprocess
 
 The [verification record](docs/implementation.md#phase-02-verification) lists package revisions, checksums and test limits. The helper loads its sibling `libcef.so` directly. No system install or loader configuration is required.
 
+## Reproduce the smoke test
+
+After building with `--features cef`, run `target/debug/omasium --check-fixture`. Chromium opens the embedded [review page](fixtures/review.html) offscreen in a disposable profile. A pass requires the page's DOM checks, an 800 × 600 frame with the expected green border, and a clean browser close. The command accepts no URL.
+
+For the full check, use Linux with Python 3.11+, Git, tar, GNU timeout and the pinned Rust tools.
+
+```sh
+CARGO_BUILD_JOBS=1 scripts/smoke --clean
+```
+
+`--clean` exports committed HEAD to a temporary directory, builds with an empty target and CEF cache, then removes the export. Cargo can reuse downloaded crate sources. Omit `--clean` to test the current working tree and reuse local builds.
+
+The runner saves a JSON report and logs under `target/smoke/`. It checks formatting, Clippy, the Rust tests and a headless render. In a Wayland session it also runs the fixture with the native display backend. An unavailable display is recorded as **untested**. See the [two-machine record](docs/implementation.md#phase-03-verification) for the hardware and coverage limits.
+
 ## Check the build
 
 ```sh
@@ -39,7 +53,7 @@ cargo test --locked --workspace
 cargo test --locked --workspace --features cef
 ```
 
-Tests run without a display. The [Phase 0 checklist](docs/implementation.md#phase-0-build-and-test-baseline) tracks the next step, repeating the tests on clean Asahi and x86_64 builds.
+The Rust tests run without a display. The [implementation plan](docs/implementation.md#phase-1-one-live-page) describes the next step.
 
 ## Try the design
 
