@@ -11,7 +11,7 @@ This is a product specification. The first release is the design target. **Optio
 - [Main window](../mockups/main.html)
   - Start with a page and a collapsible vertical rail. No setup, project picker or agent controls on first launch.
   - Keep the current site visible when the rail collapses. Show the full address on demand.
-  - Show tab titles and muted icons. Hold Ctrl to reveal numbers in place of icons.
+  - Show tab titles and muted icons. Hold Ctrl to reveal tab numbers and rail shortcuts in place of icons. Quick chords work immediately.
   - Open [tab details](../mockups/main.html?panel) on the right to inspect the page, profile and any workspace association.
 - Pages and tabs
   - Open, close, switch, navigate back and forward, reload and find text on the page.
@@ -30,7 +30,7 @@ This is a product specification. The first release is the design target. **Optio
 
 - [One palette](../mockups/palette.html)
   - Ctrl+L selects the full URL. Ctrl+K searches addresses, tabs, commands, history and connected clients.
-  - Ctrl+Shift+P or `>` narrows to commands. `@` finds external clients and their tabs.
+  - Ctrl+Shift+P or `>` narrows to commands. `@` finds [connected clients and their tabs](../mockups/palette.html?connected).
   - Label the Enter action on every result. Distinguish navigation from web search and keep destructive actions out of the default selection.
   - Keep local suggestions on the device.
 - [Direct shortcuts](../mockups/keys.html)

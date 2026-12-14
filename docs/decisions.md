@@ -78,6 +78,15 @@ The second request asked for an independent critique of the visible permission c
 
 T3 requires cross-provider reviews through its delegation tool and disallows falling back to the headless CLI. Both Fable critiques used the requested model and effort through that tool. Antigravity was enabled at the owner's request. Its Google consent must be completed in T3 before the missing critiques can be obtained. The comparison above therefore records Fable's views and our decisions only.
 
+## Fable 5.2 design pass · xhigh
+
+Fable edited the ten mockups and [guide](../mockups/index.html) after the move to ordinary Main windows and external CLI clients. The biggest problem was losing the current window context when navigating between screens.
+
+- **Keep the same window.** Carry the theme, optional workspace and CLI state through links. Opening T3 in ordinary browsing should show the session page quietly. The guide resets workspace and connection state. A CLI example can demonstrate access without assigning a project.
+- **Keep the host easy to find.** Put New tab beside the address field, emphasize the host and move the full address into tab details. Use sentence case and keep secondary examples under the guide entries they belong to.
+- **Accept the extra keyboard hints.** A 180 ms hold on Ctrl reveals tab numbers and rail keys in place. Fast chords stay immediate and the layout stays still.
+- **Two follow-ups.** Fable flagged a single command in the ordinary palette and historical links that opened unrelated live sessions. Add Switch workspace to the palette and a direct link to the connected example. Use matching ordinary pages for historical visits. A past reader is useful search context and implies no current connection.
+
 ## Questions that remain empirical
 
 | Question | Decision for now | Evidence needed to reopen |

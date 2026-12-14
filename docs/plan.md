@@ -6,7 +6,7 @@
 
 A browser that fits into the desktop you already have. Keep the web page in front. Know which profile you are using, who can see the page and who has control. Hand work back and forth without handing over your browser profile.
 
-Open the [offline guide](../mockups/index.html) and press a number to try a screen. The sun in the desktop bar changes the theme. The Omarchy mark returns to the guide. Each file starts from an independent example. The sites, accounts, timers and session events are illustrative. The examples neither send requests nor run agents.
+Open the [offline guide](../mockups/index.html) and press a number to try a screen. The sun in the desktop bar changes the theme. The Omarchy mark returns to the guide. Screens open in an ordinary Main window unless the example requires a CLI connection. Links carry the selected theme, workspace and connection state through the mockups. Returning to the guide keeps the theme and resets the other two choices. The sites, accounts, timers and session events are illustrative. The examples neither send requests nor run agents.
 
 ## Everyday browsing
 
@@ -64,6 +64,7 @@ A launch gate can narrow a feature. Publish exactly which combinations passed. K
 | Start | Try | Check |
 | --- | --- | --- |
 | [Main window](../mockups/main.html) | Hide the rail with its lower-right control, then click the origin. | The host stays visible and the editable address appears only on demand. |
+| [Palette](../mockups/palette.html) | Compare with the [connected palette](../mockups/palette.html?connected) and type `@`. | Only the connected version lists active CLI sessions. |
 | [Recent tabs](../mockups/switcher.html) | Arrow through tabs, then open Workspaces and compare Reading, shell and ginger. | Reading and shell share Main. The ginger project explicitly uses Studio. |
 | [Permission](../mockups/permission.html) | Compare Send once with Lend for 10 min. Revoke a live loan. | Only the latter grants a new read. The separate Site request example in the guide grants access in an empty profile. |
 | [Supervision](../mockups/agent.html) | Open and close the right panel. Take over, hand back and inspect the disconnect confirmation. | The operator and the effect of stopping remain clear with the panel closed. |
@@ -85,7 +86,7 @@ Use [Herdr Desktop's Linux map](https://github.com/herdrdev/herdr-app/blob/main/
 | Keys | Result |
 | --- | --- |
 | Super+Shift+B · Super+1–9 | Omarchy launches the default browser or focuses a display-local Hyprland workspace. Existing bindings stay intact. |
-| Alt+1–9 · Ctrl+1–9 | Focus a configured workspace by stable slot, or a human tab by position. Hold Ctrl to see numbers in place of favicons. CLI tabs never change that order. |
+| Alt+1–9 · Ctrl+1–9 | Focus a configured workspace by stable slot, or a human tab by position. Hold Ctrl for 180 ms to see tab numbers and shortcut hints in place of rail icons. Quick chords act immediately. CLI tabs never change that order. |
 | Ctrl+Tab / Ctrl+Shift+Tab | Tap for the last tab. Hold Ctrl and cycle a T3-style recent list, release to select, Escape to cancel. Freeze order during the gesture. |
 | Ctrl+PageUp / PageDown · Ctrl+Shift+PageUp / PageDown | Previous/next tab in rail order, or a configured workspace in slot order. |
 | Alt+↑ / ↓ · Super+, | Previous/next CLI-controlled tab, or act on the latest Omarchy notification. The default action inspects a request. Dismissing a notification leaves the request pending in the chip. |
