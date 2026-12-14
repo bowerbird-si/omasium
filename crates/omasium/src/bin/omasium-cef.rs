@@ -1,5 +1,8 @@
 //! The package probe doubles as CEF's Linux subprocess executable. Keep the
 //! window out of this process so a loader or initialization failure is visible.
+#[path = "omasium-cef/fixture.rs"]
+mod fixture;
+
 use std::ffi::CStr;
 use std::path::Path;
 use std::{env, fs, ptr};
@@ -145,10 +148,11 @@ fn main() -> Result<()> {
     if code >= 0 {
         std::process::exit(code);
     }
-    ensure!(
-        env::args().nth(1).as_deref() == Some("--probe"),
-        "use omasium --check-engine"
-    );
+    let fixture = match env::args().nth(1).as_deref() {
+        Some("--probe") => false,
+        Some("--fixture") => true,
+        _ => anyhow::bail!("use omasium --check-engine or --check-fixture"),
+    };
     println!("{version} · API {}", cef::api_version());
     let exe = env::current_exe()?;
     let dir = exe.parent().context("missing executable directory")?;
@@ -175,7 +179,9 @@ fn main() -> Result<()> {
         cef::get_exit_code()
     );
     // Drop every CEF handle before shutdown, including on a failed check.
-    let result = check_resources().and_then(|_| check_zygote(&exe, dir));
+    let result = check_resources()
+        .and_then(|_| check_zygote(&exe, dir))
+        .and_then(|_| if fixture { fixture::run() } else { Ok(()) });
     cef::shutdown();
     result?;
     temp.close()?;

@@ -21,7 +21,7 @@ pub fn version() -> String {
     }
 }
 
-pub fn check() -> io::Result<()> {
+pub fn check(fixture: bool) -> io::Result<()> {
     let mut command = helper()?;
     // Keep Chromium's profile, logs and desktop caches disposable even if it
     // aborts. The singleton socket needs a short path on Linux.
@@ -39,7 +39,7 @@ pub fn check() -> io::Result<()> {
         .env("LANGUAGE", "en_US")
         .env_remove("DISPLAY")
         .args([
-            "--probe",
+            if fixture { "--fixture" } else { "--probe" },
             "--disable-background-networking",
             "--disable-component-update",
             "--disable-sync",

@@ -334,12 +334,13 @@ fn emblem(theme: &Theme) -> impl IntoElement + use<> {
 }
 
 fn main() {
-    let usage = "Usage: omasium [omasium://start | omasium://about | --check-engine]";
+    let usage =
+        "Usage: omasium [omasium://start | omasium://about | --check-engine | --check-fixture]";
     let mut args = std::env::args_os().skip(1);
     let page = match (args.next(), args.next()) {
         (None, _) => Some(Page::Start),
-        (Some(arg), None) if arg == "--check-engine" => {
-            if let Err(error) = engine::check() {
+        (Some(arg), None) if arg == "--check-engine" || arg == "--check-fixture" => {
+            if let Err(error) = engine::check(arg == "--check-fixture") {
                 eprintln!("omasium: {error}");
                 std::process::exit(1);
             }
