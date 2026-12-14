@@ -81,7 +81,7 @@ This is a product specification. The first release is the design target. **Optio
 ## 5. Omarchy desktop
 
 - Appearance
-  - Follow the active Omarchy theme, desktop font and light or dark mode live.
+  - Follow the active Omarchy theme, shell control states, spacing, text size, font, corner rounding and light or dark mode live.
   - Use Gruvbox dark in the mockups. Keep site colors independent of browser chrome.
 - Window management
   - **Open beside** puts a second page in a real window. Hyprland handles placement, splits, focus and detached windows.
@@ -157,7 +157,7 @@ This is a product specification. The first release is the design target. **Optio
 
 - First target
   - Share a [Rust core](plan.md#rust-first) across the UI, CLI and Lua actions. Keep the engine interface independent of the toolkit.
-  - Use Qt Quick and QML through CXX-Qt, with Chromium through Qt WebEngine on Omarchy. Test native Wayland input, scaling and keyboard navigation.
+  - Build the UI in GPUI. Start with Chromium through CEF and prove accelerated Wayland composition, input, scaling and keyboard navigation. See the [toolkit comparison](plan.md#qt-quick-versus-gpui).
   - Test screen-reader focus across the rail, page, dialogs and inspector.
   - Support x86_64 and aarch64 after testing on real Asahi hardware with 16 KiB pages.
 - **Gated** capabilities
@@ -166,7 +166,7 @@ This is a product specification. The first release is the design target. **Optio
   - Require worker isolation and revocation tests before enabling external access.
 - **Later** experiments
   - Evaluate Ladybird and Firefox/Gecko behind the engine boundary if viable desktop embedding becomes available.
-  - Keep GPUI with CEF as an alternative shell design. See the [toolkit comparison](plan.md#qt-quick-versus-gpui).
+  - Revisit Servo as a Rust engine when site compatibility and the embedding contract meet the release tests.
 
 ## 10. Lua configuration
 

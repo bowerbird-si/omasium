@@ -6,6 +6,7 @@
 
 - **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise.
 - **Language** — the owner wants as much of omasium as practical written in Rust. This supersedes the original C++ core proposal. Keep Lua as the user configuration and scripting language.
+- **Shell** — the owner selected GPUI after reviewing the Qt comparison and Omarchy theming. Keep the whole application UI in Rust. Chromium through CEF is the proposed first engine integration, subject to the tests below.
 - **CLI name** — replace the original brief’s `ob` with `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.
 - **CLI scope** — the owner wants Playwright-level flexibility and control of the browser itself. The early list of six commands is a starting point. Every shipped action needs an owner-callable command or an explicit human decision step. Include scripting, discovery and event streams from the start. Report real engine limitations and validate against the [CLI release checks](cli.md#release-checks).
 - **Authority** — replace the initial blanket exclusions with explicit capabilities. Separate owner automation, isolated external clients, development scripting and narrow loans. A granted workflow can perform repeated actions within its scope. A private step still belongs to the human.
@@ -22,9 +23,13 @@
 
 ## Rust and the shell
 
-The [implementation plan](plan.md#rust-first) puts the core, engine contract, desktop integration, permissions, CLI and optional MCP adapter in one Rust workspace. Start with Cargo and [CXX-Qt](https://github.com/KDAB/cxx-qt) so Rust can expose models to QML. Use Qt Quick for presentation and Qt WebEngine for the first Chromium view. Aim to maintain no handwritten C++ beyond unavoidable binding gaps.
+The earlier plan kept Qt Quick for composition and used CXX-Qt to connect a Rust core. The owner then chose GPUI. This moves the UI into the same Rust workspace as the core, keeps the same action types through the view layer and removes the QML bridge from the browser. The desktop chip can still be a Quickshell plugin. The [toolkit comparison](plan.md#qt-quick-versus-gpui) retains Qt as a contingency.
 
-This keeps Fable’s recommendation on page composition and input while changing who owns application state. GPUI would extend Rust into the view layer. Reconsider it if the Qt bridge grows into a second implementation of application logic or if GPUI and CEF prove easier to maintain under the [same release tests](plan.md#qt-quick-versus-gpui). The Rust preference came after the reviews.
+**Where we disagree with Fable.** Fable favored Qt for the integration it provides. We accept its diagnosis of the engineering cost and choose to own that work for a Rust UI. Test accelerated display, input methods, accessibility, popup placement and a confined worker before relying on GPUI for everyday use. A software frame in a window proves little about those workflows. The later decision replaces the earlier 20% benchmark threshold for switching toolkits.
+
+**Why start with CEF.** It keeps Chromium as the first compatibility target. [Rust bindings](https://github.com/tauri-apps/cef-rs) and the [browser host’s DevTools methods and events](https://cef-builds.spotifycdn.com/docs/148.0/classCefBrowserHost.html) make the proposed CLI credible. These are CEF capabilities, independent of GPUI. Windowless extension UI, passkeys, native Wayland graphics and 16 KiB packages still need evidence. The first adapter can change independently of the shell.
+
+**What makes it feel like Omarchy.** Reading the active palette alone misses focus, spacing and type scale. Our [appearance model](configuration.md#configuration-model) follows shell defaults, user overrides, fontconfig and Hyprland. The bar uses Omarchy’s own shell. A toolkit choice does not determine the website’s colors.
 
 ## Arc workflows
 
@@ -47,7 +52,7 @@ The review prompt covered Qt versus GPUI, engine boundaries, direct access to pr
 
 | Critique | Decision and reason |
 | --- | --- |
-| Zed's compact lists fit the product. GPUI plus CEF makes the application responsible for too much embedding work. | **Accept.** Reuse the tight rows and predictable focus hierarchy in a Qt Quick design. Chromium composition, input, IME and accessibility matter more than the toolkit's visual defaults. Fable described Linux texture import from memory. [CEF's actual callback contract](https://cef-builds.spotifycdn.com/docs/148.0/classCefRenderHandler.html) allows native planes with limited lifetimes. Keep the GPUI import path an experiment. |
+| Zed's compact lists fit the product. GPUI plus CEF makes the application responsible for too much embedding work. | **Originally accepted, toolkit later changed.** Keep tight rows and predictable focus in GPUI. Chromium composition, input, IME and accessibility matter more than the toolkit's visual defaults. Fable described Linux texture import from memory. [CEF's actual callback contract](https://cef-builds.spotifycdn.com/docs/148.0/classCefRenderHandler.html) allows native planes with limited lifetimes. Prove the import path in the first graphics milestone. |
 | Remove the engine abstraction. Restrict separation to the product model and views. | **Partly disagree.** Keep a small internal boundary for document identity, revocation, capabilities and lifecycle. Defer interchangeable binary plugins. This preserves the owner's Ladybird and Gecko option without mandating lowest-common-denominator controls. |
 | Turn extension and passkey promises into gate tests with named providers and sign-in paths. | **Accept.** Installed packages do not establish parity. Test a blocker, a native-messaging password manager, hardware security keys and phone QR. Keep a working Linux passkey path a daily-use gate. |
 | The origin disappears with a hidden rail. Force open the rail during supervision and show a fixed identity indicator. | **Partly accept.** Pin the origin in the expanded rail and retain it along the top when collapsed. Keep ownership and stop controls independent of either panel. A forced-open rail would consume too much of a narrow tile. |
@@ -78,7 +83,7 @@ Fable read the pinned screens and inspected desktop renders. Some corrections ha
 | The pause sign rendered as a blue emoji and manual takeover inflated the waiting count. The chip missed other projects. | **Accept.** Draw matched SVG symbols using theme colors, show “You” on takeover and give the global flyout a second project's pending request. |
 | Seven large palette rows, redundant switcher previews and mixed typography cost space. | **Accept.** Group and tighten results. Label web search and literal navigation differently. Start on a different recent tab. Give the Ctrl+Tab list a single column with no search field. The later dropdown keeps the account and display and drops the recent-tab preview. Page titles use the system face. Machine identity and authority stay monospace. |
 | Agent letters can collide with page access keys. Ctrl+K competes with GitHub. Memory lacked deletion controls. | **Partly accept.** Move lending to Ctrl+Shift+S. Keep Alt+T and Alt+X in supervision, where page input is gated. Demonstrate a GitHub override in the guide. Add reader cycling, keyboard forget, site exclusion and project clearing. |
-| Zed's density is a better reference than the initial large all-monospace lists. Drawing this UI offers no special advantage to GPUI. | **Accept.** Keep compact styling independent from implementation. Qt stays first, with the performance and embedding tests in the plan as conditions for changing course. |
+| Zed's density is a better reference than the initial large all-monospace lists. Drawing this UI offers no special advantage to GPUI. | **Accept the visual advice.** Keep compact styling independent from implementation. The later GPUI choice is about writing the UI in Rust. |
 
 ### Gemini 4 Neon · xhigh
 
@@ -99,6 +104,8 @@ Fable edited the ten mockups and [guide](../mockups/index.html) after the move t
 
 | Question | Decision for now | Evidence needed to reopen |
 | --- | --- | --- |
+| Can GPUI display accelerated Linux frames from CEF? | Require a measured, maintainable path before daily use. | Observe callbacks and verify formats, frame lifetimes, synchronization, scale changes, video and popups on both GPU targets. |
+| Can CEF support our daily browsing requirements? | Early tests on the windowless build decide the support list. | Demonstrate a Linux passkey path and named extension workflows including UI, restart and native messaging. |
 | Can a confined worker display its page in the main window? | Treat inline watch as a design target. Allow a supervised separate window in early builds. | Native Wayland demo with correct input, isolation, revocation and accessibility under scale changes. |
 | Can the visible engine meet the automation requirement? | Use Playwright as the feature benchmark and the actual omasium tab as the test subject. | Failures on required locator, frame, capture, cancellation or scripting tests reopen the embedding choice. |
 | Can every agent read return a faithful accessibility tree? | Label partial results. Disable actions without trustworthy element references. | Compare on real forms, live regions, frames and dynamic pages. |
