@@ -1,6 +1,7 @@
 # omasium
 
-**Product plan · Omarchy 4.6 · design stage**  
+**Product plan · Omarchy 4.6 · design stage**
+
 [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
 A browser that fits into the desktop you already have. Keep the web page in front. Know which project owns it, who can see it and who has control. Hand work back and forth without handing over your browser profile.
