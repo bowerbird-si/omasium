@@ -1,0 +1,395 @@
+mod theme;
+
+use gpui::{
+    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Window, WindowBounds,
+    WindowOptions, actions, div, prelude::*, px, rgb, size,
+};
+use gpui_base::input::{Input, InputAccessibility, InputEvent, InputState};
+use theme::Theme;
+
+actions!(omasium, [FocusAddress, Cancel, Close]);
+
+/// The only documents available in the window prototype. No network fallback.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Page {
+    #[default]
+    Start,
+    About,
+}
+
+impl Page {
+    fn address(self) -> &'static str {
+        match self {
+            Self::Start => "omasium://start",
+            Self::About => "omasium://about",
+        }
+    }
+
+    fn resolve(text: &str) -> Option<Self> {
+        [Self::Start, Self::About]
+            .into_iter()
+            .find(|page| text.trim() == page.address())
+    }
+}
+
+struct Shell {
+    page: Page,
+    focus: FocusHandle,
+    address: Entity<InputState>,
+    invalid: bool,
+}
+
+impl Shell {
+    fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        let address = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).default_value(page.address());
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput)).with_label(Some("Address".into())),
+            );
+            field
+        });
+
+        cx.subscribe_in(
+            &address,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::PressEnter { .. } => {
+                        let value = input.read(cx).value();
+                        if let Some(page) = Page::resolve(&value) {
+                            this.show(page, window, cx);
+                        } else {
+                            this.invalid = true;
+                        }
+                    }
+                    InputEvent::Change => this.invalid = false,
+                    InputEvent::Focus | InputEvent::Blur => (),
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        Self {
+            page,
+            focus,
+            address,
+            invalid: false,
+        }
+    }
+
+    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.page = page;
+        self.invalid = false;
+        self.address.update(cx, |input, cx| {
+            input.set_value(page.address(), window, cx);
+        });
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+        self.address.update(cx, |input, cx| {
+            input.focus(window, cx);
+            input.select_all(window, cx);
+        });
+    }
+
+    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.show(self.page, window, cx);
+    }
+
+    fn details(&self, theme: &Theme, window: &Window) -> impl IntoElement + use<> {
+        let viewport = window.viewport_size();
+        let renderer = window.gpu_specs().map_or_else(
+            || "Unavailable".to_string(),
+            |gpu| {
+                let backend = if gpu.is_software_emulated {
+                    "Software"
+                } else {
+                    "GPU"
+                };
+                // Leave out driver details when they crowd out the other rows.
+                let mut name = gpu.device_name.as_str();
+                if viewport.width < px(32. * theme.size)
+                    && let Some((device, _)) = name.split_once(" (")
+                {
+                    name = device;
+                }
+                format!("{backend} · {name}")
+            },
+        );
+        let rows = [
+            ("Renderer", renderer),
+            (
+                "Window",
+                format!(
+                    "{} × {} · {}×",
+                    u32::from(viewport.width),
+                    u32::from(viewport.height),
+                    window.scale_factor()
+                ),
+            ),
+            ("Typeface", format!("{} · {} px", theme.font, theme.size)),
+        ];
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(7.))
+            .mt(px(18.))
+            .children(rows.map(|(label, value)| {
+                div()
+                    .flex()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .w(px(6. * theme.size))
+                            .flex_none()
+                            .text_color(rgb(theme.secondary))
+                            .child(label),
+                    )
+                    .child(div().flex_1().min_w_0().child(value))
+            }))
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let editing = self.address.focus_handle(cx).is_focused(window);
+        let font = theme.size;
+        let compact = window.viewport_size().width < px(37. * font);
+        let short = self.page == Page::About && window.viewport_size().height < px(25. * font);
+        let (target, link) = match self.page {
+            Page::Start => (Page::About, "Window details"),
+            Page::About => (Page::Start, "Start page"),
+        };
+        let status = if self.invalid {
+            if compact {
+                "Local pages only"
+            } else {
+                "Only local pages are available"
+            }
+        } else if editing {
+            if compact {
+                "Esc to cancel"
+            } else {
+                "Enter to open · Esc to cancel"
+            }
+        } else {
+            "Local preview"
+        };
+
+        let field = div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .py(px(font * 0.9))
+            .px(px(font))
+            .bg(rgb(theme.field))
+            .border_1()
+            .border_color(rgb(if editing { theme.accent } else { theme.border }))
+            .child(div().text_color(rgb(theme.accent)).child("›"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(font + 2.))
+                    .child(Input::new(&self.address)),
+            )
+            .when(!compact, |bar| {
+                bar.child(div().text_color(rgb(theme.secondary)).child(if editing {
+                    "↵"
+                } else {
+                    "Ctrl L"
+                }))
+            });
+
+        let link = div()
+            .id("page-link")
+            .role(Role::Link)
+            .aria_label(link)
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.underline())
+            .cursor_pointer()
+            .text_color(rgb(theme.accent))
+            .hover(|style| style.underline())
+            .on_click(cx.listener(move |this, _, window, cx| this.show(target, window, cx)))
+            .child(link);
+        let hint = div()
+            .text_color(rgb(if self.invalid {
+                theme.foreground
+            } else {
+                theme.secondary
+            }))
+            .child(status);
+
+        let content = div()
+            .w_full()
+            .max_w(px(font * 42.))
+            .flex()
+            .flex_col()
+            .flex_none()
+            .when(!short, |content| content.child(heading(&theme)))
+            .child(field)
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .justify_between()
+                    .gap_x(px(12.))
+                    .gap_y(px(4.))
+                    .mt(px(10.))
+                    .child(hint)
+                    .child(link),
+            )
+            .when(self.page == Page::About, |el| {
+                el.child(self.details(&theme, window))
+            });
+
+        div()
+            .id("page")
+            .track_focus(&self.focus)
+            .key_context("Omasium")
+            .on_action(cx.listener(Self::focus_address))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(|_: &Close, window, _| window.remove_window())
+            .size_full()
+            .overflow_y_scroll()
+            .font_family(theme.font.clone())
+            .text_size(px(font))
+            .text_color(rgb(theme.foreground))
+            .bg(rgb(theme.background))
+            .child(
+                div()
+                    .min_h_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .p(px(16.))
+                    .child(content),
+            )
+    }
+}
+
+fn heading(theme: &Theme) -> impl IntoElement + use<> {
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(11.))
+        .mb(px(24.))
+        .child(emblem(theme))
+        .child(
+            div()
+                .text_size(px(theme.size * 2.4))
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child("omasium"),
+        )
+}
+
+fn emblem(theme: &Theme) -> impl IntoElement + use<> {
+    let edge = theme.size * 2.6;
+    div()
+        .size(px(edge))
+        .rounded_full()
+        .border_color(rgb(theme.accent))
+        .border(px(edge * 0.12))
+        .flex()
+        .justify_center()
+        .items_center()
+        .child(
+            div()
+                .size(px(edge * 0.32))
+                .rounded_full()
+                .bg(rgb(theme.sun)),
+        )
+}
+
+fn main() {
+    let usage = "Usage: omasium [omasium://start | omasium://about]";
+    let mut args = std::env::args_os().skip(1);
+    let page = match (args.next(), args.next()) {
+        (None, _) => Some(Page::Start),
+        (Some(arg), None) if arg == "--help" || arg == "-h" => {
+            println!("{usage}");
+            return;
+        }
+        (Some(address), None) => address.to_str().and_then(Page::resolve),
+        _ => None,
+    };
+    let Some(page) = page else {
+        eprintln!("{usage}");
+        std::process::exit(2);
+    };
+    gpui_platform::application().run(move |cx: &mut App| {
+        if cx.graphical_environment().is_none() {
+            eprintln!("omasium: open the window from a Wayland session");
+            std::process::exit(1);
+        }
+        gpui_base::init(cx);
+        theme::init(cx);
+        cx.bind_keys([
+            KeyBinding::new("ctrl-l", FocusAddress, None),
+            KeyBinding::new("escape", Cancel, None),
+            KeyBinding::new("ctrl-q", Close, None),
+            KeyBinding::new("ctrl-w", Close, None),
+        ]);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+
+        let options = WindowOptions {
+            app_id: Some("omasium".into()),
+            titlebar: None,
+            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                None,
+                size(px(960.), px(640.)),
+                cx,
+            ))),
+            window_min_size: Some(size(px(320.), px(280.))),
+            ..Default::default()
+        };
+        let opening = cx.open_window(options, move |window, cx| {
+            window.set_window_title("omasium");
+            let shell = cx.new(|cx| Shell::new(page, window, cx));
+            cx.new(|cx| gpui_base::Root::new(shell, window, cx))
+        });
+        cx.spawn(async move |_| {
+            if let Err(error) = opening.await {
+                eprintln!("omasium: cannot open window: {error:#}");
+                std::process::exit(1);
+            }
+        })
+        .detach();
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_known_local_addresses_resolve() {
+        for page in [Page::Start, Page::About] {
+            assert_eq!(Page::resolve(page.address()), Some(page));
+        }
+        assert_eq!(Page::resolve("  omasium://about "), Some(Page::About));
+        for other in [
+            "",
+            "omasium://about/extra",
+            "https://example.com",
+            "file:///",
+        ] {
+            assert_eq!(Page::resolve(other), None);
+        }
+    }
+}

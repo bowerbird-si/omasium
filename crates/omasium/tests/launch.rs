@@ -1,0 +1,44 @@
+use std::process::Command;
+
+fn without_display() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_omasium"));
+    command
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY");
+    command
+}
+
+#[test]
+fn help_and_argument_validation_do_not_require_a_display() {
+    let help = without_display().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    assert!(String::from_utf8_lossy(&help.stdout).contains("omasium://about"));
+    for args in [
+        vec!["https://example.com"],
+        vec!["omasium://start", "extra"],
+    ] {
+        let output = without_display().args(args).output().unwrap();
+        assert_eq!(output.status.code(), Some(2));
+    }
+}
+
+#[test]
+fn missing_display_exits_instead_of_opening_an_invisible_window() {
+    let mut child = without_display()
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() >= deadline {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("omasium stayed open with no display");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Wayland"));
+}
