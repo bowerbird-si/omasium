@@ -1,11 +1,14 @@
 # omasium · Decision record
 
-[Feature tree](features.md) · [Product plan](plan.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html)
+[Feature tree](features.md) · [Product plan](plan.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html)
 
 ## Owner decisions
 
 - **Name** — omasium, lowercase. The alternatives in the plan preserve the initial naming exercise.
 - **CLI name** — replace the original brief’s `ob` with `omasium` for both launch and commands such as `omasium read t12`. It takes a few more keystrokes, but someone reading a T3 log knows which program ran. Avoid a second installed alias. The name resolved to no existing command in the local shell during planning.
+- **CLI scope** — the owner wants Playwright-level flexibility and control of the browser itself. The early list of six commands is a starting point. Every shipped action needs an owner-callable command or an explicit human decision step. Include scripting, discovery and event streams from the start. Report real engine limitations and validate against the [CLI release checks](cli.md#release-checks).
+- **Authority** — replace the initial blanket exclusions with explicit capabilities. Separate owner automation, isolated external clients, development scripting and narrow loans. A granted workflow can perform repeated actions within its scope. A private step still belongs to the human.
+- **Lua** — the owner requested Lua configuration. Use the same [user-owned file](configuration.md) for settings, workspace links, profile assignments, keys and named commands. Keep custom workflows separate from configuration evaluation. Export validated global binding data to Hyprland. The browser remains usable without a config file.
 - **Optional workspaces** — start with an ordinary window. A workspace can group tabs by itself or link to a project. Hyprland mapping remains an independent choice. [Arc users described both simple and multi-account setups](arc-research.md).
 - **Main by default** — the owner superseded the original per-project profile default. Share Main across ordinary windows and projects unless the user assigns a different profile. New tabs follow the assignment. Existing tabs retain their sign-in. Agent sessions remain isolated regardless of the human default.
 - **Direct keys** — the initial mapping followed the Omarchy terminal configurations. The owner ruled out a two-step prefix and clarified Herdr **Desktop**. Its [actual defaults](https://github.com/herdrdev/herdr-app/blob/main/defaults/keys.json) put projects on Alt+digits, tabs on Ctrl+digits, agent navigation on Alt+↑/↓ and the sidebar on Ctrl+Shift+B. Use Alt+digits for configured browser workspaces, including linked projects. Ctrl+Space stays available to the page and the input method.
@@ -80,6 +83,7 @@ T3 requires cross-provider reviews through its delegation tool and disallows fal
 | Question | Decision for now | Evidence needed to reopen |
 | --- | --- | --- |
 | Can a confined worker display its page in the main window? | Treat inline watch as a design target. Allow a supervised separate window in early builds. | Native Wayland demo with correct input, isolation, revocation and accessibility under scale changes. |
+| Can the visible engine meet the automation requirement? | Use Playwright as the feature benchmark and the actual omasium tab as the test subject. | Failures on required locator, frame, capture, cancellation or scripting tests reopen the embedding choice. |
 | Can every agent read return a faithful accessibility tree? | Label partial results. Disable actions without trustworthy element references. | Compare on real forms, live regions, frames and dynamic pages. |
 | Can a loan safely follow a changing document? | Bind it to one selected region and stop on ambiguity. Offer one-shot sharing independently. | Prove stale and replaced regions, navigation, delayed replies and expiry cannot widen access. Otherwise ship one-shot only. |
 | Should the first release include a second engine? | Keep Chromium first. Use a clean external open for people. | A maintained desktop embedder and passing identity, security and compatibility tests for another engine. |

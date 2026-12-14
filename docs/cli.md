@@ -1,0 +1,98 @@
+# The omasium CLI
+
+[Feature tree](features.md) · [Lua configuration](configuration.md) · [Product plan](plan.md) · [Decisions](decisions.md)
+
+**Design target** — anything you can do in omasium should have a command. An unusual page interaction should be scriptable without waiting for a new browser release. This is a specification. The commands below illustrate the proposed syntax.
+
+## One command, three ways to work
+
+1. **Direct verbs** for short tasks in a terminal, T3 or another client. Bare `omasium` launches a normal window. An approved client can open a page, inspect it and act across separate invocations.
+2. **A complete action catalog** for the long tail. A new menu, keybinding, palette or desktop action gets a stable ID, argument and result schemas, applicable targets, required permission and event names. The CLI can call it immediately. New actions without a CLI mapping or a documented human decision point fail the release check.
+3. **Programs** for workflows with loops, conditions, assertions and custom page logic. Run a Lua file or stream one over stdin. The program can call the catalog, keep handles, wait for events and return structured results. A separately authorized development session can evaluate page JavaScript and run custom tests.
+
+The interface can express a request even when its caller lacks permission. For a human decision such as confirming a payment or approving a loan, the command opens the right browser surface and returns a pending request ID. The caller can observe completion and cannot approve itself.
+
+## A terminal session
+
+In one approved session, open a documentation page, find a link by its accessible name and wait for the heading on the next page. This example assumes the first command returns tab `t12`, the link matches once and the client has approval for input and capture. A script takes the tab ID from the JSON result.
+
+```sh
+omasium open https://doc.qt.io/qt-6/qguiapplication.html --json
+omasium read t12 --format markdown
+omasium click t12 --role link --name QScreen
+omasium wait t12 --role heading --name "QScreen Class" --timeout 10s
+omasium screenshot t12 --out qscreen.png
+```
+
+The same CLI can operate the browser itself. These examples assume an owner-authorized session and use the same action IDs as [Lua bindings](configuration.md).
+
+```sh
+omasium commands --json
+omasium describe tab.open_beside --json
+omasium call tab.open_beside --tab t12 --url https://doc.qt.io/qt-6/qscreen.html
+omasium call rail.toggle --window w2
+omasium call user.review_queue --window w2
+omasium events --session current --jsonl
+```
+
+For a longer workflow, `omasium run review.lua --tab t12` executes a local program against a specific tab. `omasium run -` accepts stdin. Programs can compose native actions and named user commands, subscribe before a trigger, handle timeouts and write approved artifacts. They run outside the UI thread, inherit the caller's authority and stop on cancellation. Nothing requires a project, a resident agent or MCP.
+
+## Coverage by release
+
+The first release includes the action catalog and scripting model. Additional browser features extend the catalog when they ship. **Gated** operations require proof that the selected engine can perform and stop them correctly. The table describes coverage targets, not tested compatibility.
+
+| Area | First release target | Gated or later |
+| --- | --- | --- |
+| Browser shell | Launch, list, activate, create, move, resize, detach and close windows or tabs. Control rail, inspector, palette, zoom, find, pins, previews, split placement, restore and copy address. | Saved window pairs and optional archive rules. |
+| Organization | Inspect and edit workspaces, project links, pins, profile assignments, desktop mappings, commands and preferences. Search and manage scoped history. | Site routing, worktree discovery and suggested pins. |
+| Navigation | Open, navigate, reload, back, forward, stop, follow redirects, select a frame, switch to a popup and handle ordinary page dialogs. | Engine-specific frame and worker controls. |
+| Inspection | Read Markdown, text, visible DOM and accessibility snapshots. Query roles, labels, text, test IDs, CSS, attributes, values, geometry and computed styles within scope. | Full composed trees, including complex frames and shadow roots where supported. |
+| Interaction | Click, double-click, hover, focus, fill, type, press chords, check, select, scroll and drag. Support pointer coordinates for canvas content. | Touch, pen, multi-touch and virtual devices. |
+| Reliability | Auto-wait, explicit waits, assertions, timeouts, cancellation, batches, persistent sessions and event streams. | Recording, editable replay and trace comparison. |
+| Files and capture | With a grant, capture a page, element or viewport, print PDF, choose upload inputs and save downloads to approved destinations. | Full-page stitching, video, clipboard and system picker integration. |
+| Development | Inspect console output, page errors and request timing. Run custom Lua workflows. Provide a gated JavaScript evaluation path for isolated development tabs. | Test fixtures for network responses, offline mode, virtual time, viewport, locale, media, geolocation and other device emulation. |
+| Supervision | Inspect grants and pending requests, watch, take over, hand back, disconnect and request a private step. Surface approvals to the owner. | Paired remote clients after a separate review. |
+| Configuration | Show defaults, inspect effective values and their source, validate, reload, list bindings and invoke user commands. | Optional live reload on save. |
+
+## When a command is missing
+
+Suppose a team needs to compare two versions of an interactive chart. The command catalog already knows how to open a page, adjust its viewport, wait for a label and capture a region. A Lua workflow can loop over two versions and three viewport sizes and return six labelled artifacts. A user can give the workflow a name in Lua and launch it from the terminal, palette or keyboard.
+
+If the chart exposes no useful elements, the same workflow can use pointer coordinates and image captures. In an authorized development profile, page JavaScript can also query the application's own test interface. If the engine cannot produce the requested capture, return the unsupported capability and the affected target. Never report success with an empty result.
+
+## Automation semantics
+
+- **Stable targets.** Address windows, tabs, frames and sessions by ID. Allow the focused tab as a convenience for interactive use. Resolve it once per command. A background client never inherits the user's current focus.
+- **Two kinds of element reference.** A reference from a snapshot belongs to that document. A locator describes how to find an element again after a render. Require a single match for a single-target action. Return useful candidates for ambiguity. Recheck the target after navigation.
+- **Wait for the right thing.** Check visibility, stability, enabled state and whether a pointer action will reach the target. Let callers wait on a URL, element state, text, response, popup, download or application event. Arm listeners before the triggering action. Retry observations within a deadline. Never repeat a submission on an uncertain outcome.
+- **Composable output.** Keep data on stdout and diagnostics on stderr. Offer readable output, versioned JSON, JSON Lines for events and binary output for captures. Include request ID, target, status, result or error, and any outstanding decision ID. Keep stable exit statuses for success, pending approval, denial, unsupported operation, timeout, stale target and disconnection.
+- **Discovery.** `omasium commands` lists public action definitions. `omasium describe <action>` explains parameters, examples, results and required grants. `omasium capabilities --tab t12` reports engine support separately from this session's permissions. Do not reveal other sessions' targets.
+- **Long sessions.** Keep one-shot invocations cheap. Offer `omasium serve --stdio` for repeated local calls, event subscriptions and cancellation. The optional MCP adapter uses this same contract. Reconnects do not replay actions or recover expired authority.
+
+## Who can do what
+
+| Context | Scope |
+| --- | --- |
+| Owner automation | A person pairs a local controller and chooses the windows, profiles and browser actions it can manage. This enables shell automation in an ordinary Main window. A process cannot claim owner status with a flag. |
+| External client | Starts in a fresh isolated session. Look-only access is the default. Approve an individual action or grant a named workflow the specific actions, sites and duration it needs. Keep active grants visible and revocable. |
+| Development automation | Explicitly authorize a dedicated, disposable test profile for programmable page logic and diagnostics. File inputs and artifact destinations are explicit. Use a separate worker when stronger privileges are needed. |
+| Loan | Only the chosen text or region is shared. No page control, evaluation, capture or profile transfer. |
+| Private step | Suspend outside commands, streams and capture. The person completes the step directly and chooses whether to resume. |
+
+The browser checks each operation, including calls inside scripts, macros and batches. Ending access cancels pending operations and streams. A page script can have effects beyond a single click, so treat evaluation as a separate, broad grant and discard its development context on revocation. Never translate a narrow read or interaction grant into a script grant. If a target cannot be controlled safely, report the reason.
+
+## Playwright as the benchmark
+
+Use the [Playwright CLI](https://github.com/microsoft/playwright-cli) as a reference for everyday commands, recording and running code. Compare deeper behavior against the library's [locators](https://playwright.dev/docs/locators), [actionability checks](https://playwright.dev/docs/actionability), [Page](https://playwright.dev/docs/api/class-page), [BrowserContext](https://playwright.dev/docs/api/class-browsercontext) and [network fixtures](https://playwright.dev/docs/network).
+
+The primary target is the **actual omasium tab** the user can watch. Qt's [WebEngineView](https://doc.qt.io/qt-6/qml-qtwebengine-webengineview.html) exposes navigation, script evaluation, PDF output and new-window events. Its [request interceptor](https://doc.qt.io/qt-6/qwebengineurlrequestinterceptor.html) provides a point to inspect or block requests. Verify response mocking, reliable frame targeting, actionability and tracing independently. Playwright documents [lower fidelity over CDP](https://playwright.dev/docs/api/class-browsertype#browser-type-connect-over-cdp) than its own protocol.
+
+Run the same local fixtures through Playwright and omasium. Record results per operation and engine. If a required operation fails on a visible tab, treat that as a reason to revisit the embedding choice. A separate Playwright-driven test browser can serve as a reference. Never silently substitute it for the user's tab or claim drop-in Playwright compatibility.
+
+## Release checks
+
+1. Generate a coverage report from the action catalog. Every shipped UI action must be callable by an authorized owner or have a documented human decision step. Verify a new Lua command appears in the palette, CLI and keyboard guide when bound.
+2. From a terminal alone, create a workspace with Main, open a review queue, pin it, preview a link, tile a reference, reset the pin and restore the window.
+3. Test a local app that rerenders a form, opens a popup and downloads a report. Locate by role, fill once, wait for the new window and verify the resulting file. Repeat with a slow response and ambiguous controls.
+4. Write a new multi-step workflow using only the public catalog and Lua. Exercise custom page logic in a development profile without adding a purpose-built command.
+5. Interrupt a wait, a batch and a capture during takeover. Confirm no further input or output reaches the client. Verify the same behavior through MCP and confirm that a second client remains unaffected.

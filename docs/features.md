@@ -1,6 +1,6 @@
 # omasium feature tree
 
-[Product plan](plan.md) · [Arc research](arc-research.md) · [Decisions](decisions.md) · [Offline mockups](../mockups/index.html)
+[Product plan](plan.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Decisions](decisions.md) · [Offline mockups](../mockups/index.html)
 
 omasium opens straight into a browser window using **Main**. You can keep using it that way indefinitely. Workspaces organize tabs, projects add context, and profiles decide which sites share a login. External agents can request browser access through the CLI.
 
@@ -92,13 +92,26 @@ This is a product specification. The first release is the design target. **Optio
   - Hide sensitive details when locked.
 - **Later** — individual tabs in the desktop overview with privacy-aware previews.
 
-## 6. External control · Optional, gated on isolation
+## 6. Command line and external control
+
+- [Full CLI design](cli.md)
+  - Make every browser action discoverable and callable by an authorized user. This includes tabs, windows, pins, previews, profiles, workspace mappings, history, downloads, settings and desktop actions. Human decisions return a pending request.
+  - Use direct verbs for frequent tasks. Discover the rest with `omasium commands`, `describe` and `capabilities`. Invoke any registered action by ID with `omasium call`.
+  - Run multi-step Lua workflows with `omasium run`. Compose commands with JSON, stream events as JSON Lines and keep a local client connected over stdio.
+- Page automation
+  - Target tabs, frames, popups and dialogs by stable handles. Use semantic locators, snapshot references, selectors or pointer coordinates.
+  - Support the full range of page input, condition-based waits, assertions, timeouts and cancellation. Arm event listeners before actions.
+  - Read page content and accessibility data. Capture screenshots and PDFs, inspect console errors and manage approved file transfers.
+  - **Gated** — custom page JavaScript and advanced diagnostics in explicitly authorized, isolated development profiles. Check engine support against [Playwright workflows](cli.md#playwright-as-the-benchmark).
+  - **Later** — recording and replay, network fixtures, tracing, media capture, clock and device emulation.
+
+### External agents · Optional, gated on isolation
 
 - Client integration
   - Agents stay in T3, a terminal, Codex Desktop or another client. That client owns the conversation, task and process.
-  - Use **`omasium`** for the browser and its CLI. Running it alone opens the browser. Subcommands use an approved local session.
+  - Use **`omasium`** for the browser and its CLI. Running it alone opens the browser. Commands that access a live browser use an approved local session.
   - Offer an external MCP adapter over the same commands and permissions.
-- Proposed CLI
+- Common commands
   - `omasium tabs` — list the caller's tabs and active loans.
   - `omasium open <url>` — request an isolated tab for an approved site.
   - `omasium read <tab>` — return readable Markdown and available accessibility information.
@@ -106,10 +119,10 @@ This is a product specification. The first release is the design target. **Optio
   - `omasium history <query>` — search only the separately approved slice of local history.
 - Session permissions
   - Identify the client, machine, session and requested site. Show workspace context when present.
-  - Start with look-only access. Require fresh approval for another origin or a specific input action.
-  - Keep human profiles, unrelated tabs, other clients, arbitrary scripts and device access outside the CLI.
+  - Start with look-only access. Ask before a new site or action. An explicitly approved workflow can cover repeated actions within its scope and duration.
+  - An ordinary client has no access to human profiles, other sessions, arbitrary scripts or device controls. Authorize owner and development workflows separately.
   - Report approval required, paused, denied and disconnected states to the caller. Never replay a pending action on resume.
-- **Later** — paired remote clients, richer page extraction and narrowly scoped repeated actions after review.
+- **Later** — paired remote clients and richer page extraction.
 
 ## 7. Sharing and human control
 
@@ -153,7 +166,16 @@ This is a product specification. The first release is the design target. **Optio
   - Evaluate Ladybird and Firefox/Gecko behind the engine boundary if viable desktop embedding becomes available.
   - Keep GPUI with CEF as an alternative shell design. See the [toolkit comparison](plan.md#qt-quick-versus-gpui).
 
-## 10. Later and exploratory work
+## 10. Lua configuration
+
+- [User configuration and example](configuration.md)
+  - Start with sensible defaults and no setup. Customize the browser in `~/.config/omasium/config.lua` or the XDG equivalent.
+  - Configure appearance, search, restore behavior, workspaces, profile assignments, pins, keyboard shortcuts, site overrides, history and automation preferences.
+  - Define named commands once for the CLI, palette and keyboard guide. Export labelled global bindings to the opt-in Hyprland integration.
+  - Inspect, validate and reload with `omasium config`. Preserve the previous settings if a reload fails.
+  - Keep live grants and sign-in state out of configuration. Never load project Lua automatically.
+
+## 11. Later and exploratory work
 
 The [Arc research notes](arc-research.md) explain the user workflows. The [decision record](decisions.md#arc-workflows) distinguishes the first release from later ideas.
 
