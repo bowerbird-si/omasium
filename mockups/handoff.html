@@ -70,6 +70,22 @@ dialog{background:var(--bg);color:var(--fg);padding:0;border-radius:8px;border:1
 @media(max-width:600px){.rail{width:min(235px,79%);position:absolute;inset:0 auto 0 0;z-index:3;box-shadow:5px 0 18px var(--shadow)}.peek{display:flex}.bar .chip .words,.bar .slots a:nth-child(n+5),.bar .stat,.bar .sound{display:none}.bar{font-size:11px}.bar .chip{font-size:10px;padding:2px 4px}.note{gap:8px;padding:10px 12px}.heading{padding:13px}.paper{padding:14px}.option .action{max-width:92px;text-align:right;white-space:normal}.side{z-index:3}.strip{padding:6px}.strip .btn{font-size:11px}.spec{gap:6px 12px}}
 @media(max-height:700px){.veil{padding-top:14px}.railfoot{padding-top:5px}.rail .label{margin-top:10px}.tab{padding-block:5px;min-height:30px}}
 
+/* The native edge and operator controls stay reachable in short tiles. */
+.rail{padding-bottom:0}.identity{position:sticky;bottom:0;background:var(--bg);z-index:1;padding-bottom:8px; flex:none;margin-top:8px}
+.railfoot{padding-top:12px}.bot{white-space:nowrap;gap:7px}.bot small{font-size:10px}.tab .no{font-variant-numeric:tabular-nums}
+input::placeholder{color:var(--dim);opacity:1}.option small{line-height:1.55}.peek .icoBtn{min-height:22px}
+@media(max-height:760px),(max-width:780px){
+.rail .label{margin-top:11px}.tab{min-height:30px;padding:5px 7px}.tab.op{line-height:1.5}.bot{min-height:28px;padding:4px 6px}.project{padding:3px 4px 7px}.railfoot{padding-top:8px}
+}
+@media(max-width:1050px){
+body[data-screen="agent"] .side,body[data-screen="permission"] .side{top:var(--edge,50px)}
+.side{border-top:1px solid var(--line);border-radius:5px 0 0 0}
+}
+@media(max-width:780px){.bot{font-size:11px}.identity{gap:4px}.rail .label{margin-top:9px}.tab{gap:7px}.rail{padding-inline:7px}.bar .extras{display:none}.peek{padding-block:3px}}
+@media(max-width:600px){.frame:has(.strip:not([hidden])) .rail{top:var(--edge,108px)}.strip #owner{flex-shrink:0}.strip #scope{white-space:normal}.strip .clip{white-space:normal;overflow-wrap:anywhere;min-width:115px}.strip #take{margin-left:auto}.identity{font-size:11px}.btn{white-space:normal}.strip .btn{white-space:nowrap}}
+@media(max-width:420px){.bar .slots a:nth-child(n+4){display:none}.bar .slots a.on{display:flex}.bar .chip .words{display:none}.bar .chip{gap:4px}.bar>div{gap:6px}.strip #take{margin-left:0}.side{width:min(270px,90%)}}
+
+
 .session{min-height:100%;background:var(--deep);display:flex;flex-direction:column}.session header{padding:14px 18px;font-size:12px;border-bottom:1px solid var(--line)}.chat,.compose{width:min(720px,92%);margin:0 auto}.chat{padding:40px 0 25px;flex:1}.chat h1{font:600 25px var(--sans);margin:8px 0 32px}.chat p{font:15px/1.6 var(--sans);margin:10px 0 18px}.chat .bubble{margin:18px 0 32px auto;background:var(--raised);border-radius:11px;padding:12px 18px;max-width:75%}.compose{padding:16px;border:1px solid var(--line);border-radius:10px;margin-bottom:20px;background:var(--bg);color:var(--dim)}.compose .row{margin-top:24px}.notice{position:absolute;z-index:4;right:18px;top:15px;border-color:var(--gold);width:min(418px,calc(100% - 36px))}.notice .over{color:var(--gold)}.notice h2{font-size:17px;margin-top:12px}.notice .note{justify-content:space-between}.notice .paper{padding-bottom:4px}.notice .paper p{font-size:14px}
 .secure{position:absolute;inset:8px;display:grid;place-items:center;overflow:auto;z-index:4;background:var(--deep);border:1px solid var(--gold);border-radius:6px;padding:14px}.secure .box{max-width:540px;border-color:var(--gold)}.secure h1{font-size:24px;overflow-wrap:anywhere}.secure .heading{background:var(--ember);color:var(--gold)}.secure .note{justify-content:space-between}.secure .paper p{font-size:14px}.digits{font-size:23px;letter-spacing:8px;margin:12px 0 4px}
 </style>
@@ -90,9 +106,9 @@ dialog{background:var(--bg);color:var(--fg);padding:0;border-radius:8px;border:1
 <div class="label over">Tabs <a href="palette.html" aria-label="New tab" title="New tab · Ctrl+T"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a></div>
 <a class="tab " href="main.html" title="Hotplug · #482 · Ctrl+1"><span class="no">1</span><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path fill="currentColor" stroke="none" d="M12 .8A11.4 11.4 0 0 0 8.4 23c.6.1.8-.2.8-.6v-2.2c-3.4.8-4.1-1.4-4.1-1.4-.6-1.4-1.4-1.8-1.4-1.8-1.1-.7.1-.7.1-.7 1.3.1 2 1.3 2 1.3 1.1 2 2.8 1.4 3.5 1 .1-.8.4-1.3.8-1.6-2.7-.3-5.5-1.3-5.5-6a4.7 4.7 0 0 1 1.2-3.2c-.1-.4-.5-1.5.2-3.2 0 0 1-.3 3.4 1.3 1.7-.5 3.9-.5 5.7 0 2.4-1.6 3.4-1.3 3.4-1.3.7 1.7.3 2.8.2 3.2a4.7 4.7 0 0 1 1.2 3.2c0 4.7-2.8 5.7-5.5 6 .5.4.9 1.1.9 2.2v3.2c0 .4.2.7.8.6A11.4 11.4 0 0 0 12 .8Z"/></svg><span class="clip">Hotplug · #482</span></a>
 <a class="tab active" href="handoff.html" title="Review monitor events · Ctrl+2"><span class="no">2</span><svg class="ico pink" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 6h9M6 6v13m8-13h8l-5 6q6-1 5 4t-8 1"/></svg><span class="clip">Review monitor events</span></a>
-<a class="tab " href="agent.html" title="QScreen Class · Ctrl+3"><span class="no">3</span><svg class="ico green" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM12 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM10 14l3 3m3-9v7l2 1m-4-5h5"/></svg><span class="clip">QScreen Class</span></a>
-<a class="tab " href="history.html" title="Release checklist · Ctrl+4"><span class="no">4</span><svg class="ico orange" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 8V8m0 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM19 16V9q0-4-4-4h-3m3-3-3 3 3 3m4 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z"/></svg><span class="clip">Release checklist</span></a>
-<a class="tab " href="workspaces.html" title="Shell preview · Ctrl+5"><span class="no">5</span><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-6 4-6 16 0 20 6-4 6-16 0-20Z"/></svg><span class="clip">Shell preview</span></a>
+<a class="tab " href="main.html?tab=3" title="QScreen Class · Ctrl+3"><span class="no">3</span><svg class="ico green" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM12 12a4 4 0 1 1-8 0 4 4 0 1 1 8 0ZM10 14l3 3m3-9v7l2 1m-4-5h5"/></svg><span class="clip">QScreen Class</span></a>
+<a class="tab " href="main.html?tab=4" title="Release checklist · Ctrl+4"><span class="no">4</span><svg class="ico orange" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 8a3 3 0 1 0 0-6 3 3 0 1 0 0 6Zm0 8V8m0 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6ZM19 16V9q0-4-4-4h-3m3-3-3 3 3 3m4 14a3 3 0 1 0 0-6 3 3 0 1 0 0 6Z"/></svg><span class="clip">Release checklist</span></a>
+<a class="tab " href="main.html?tab=5" title="Shell preview · Ctrl+5"><span class="no">5</span><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0ZM2 12h20M12 2c-6 4-6 16 0 20 6-4 6-16 0-20Z"/></svg><span class="clip">Shell preview</span></a>
 <div class="label over">Agents <span>03</span></div>
 <a class="tab op " href="handoff.html" title="Claude · local · stage.shell.dev · 2FA"><svg class="ico orange" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2v20M2 12h20M5 5l14 14m0-14L5 19M7 3l10 18M3 7l18 10M17 3 7 21m14-14L3 17"/></svg><span class="grow">Claude <small style="display:inline">· local</small><small>stage.shell.dev</small></span><span class="gold state">⏸︎</span></a>
 <a class="tab op " href="agent.html" title="Codex · local · doc.qt.io · Reading"><svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></svg><span class="grow">Codex <small style="display:inline">· local</small><small>doc.qt.io</small></span><span class="green state">▸</span></a>
@@ -101,8 +117,8 @@ dialog{background:var(--bg);color:var(--fg);padding:0;border-radius:8px;border:1
 <a class="bot" href="history.html"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg> Memory <small>Ctrl H</small></a>
 <a class="bot" href="switcher.html"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg> Recent tabs <small>Ctrl Tab</small></a>
 <a class="bot" href="keys.html"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5h20v14H2zM6 9h.3m3.7 0h.3m3.7 0h.3m3.7 0h.3M7 14h10"/></svg> Shortcuts <small>Ctrl ?</small></a>
-<div class="identity row"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span title="https://t3.local" class="grow clip">t3.local</span><button class="icoBtn" title="Task panel · Ctrl+Shift+." aria-label="Task panel · Ctrl+Shift+." data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button><button class="icoBtn" title="Hide rail · Ctrl+Shift+B" aria-label="Hide rail · Ctrl+Shift+B" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button></div>
-</div></aside>
+</div><div class="identity row"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span title="https://t3.local" class="grow clip">t3.local</span><button class="icoBtn" title="Task panel · Ctrl+Shift+." aria-label="Task panel · Ctrl+Shift+." data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button><button class="icoBtn" title="Hide rail · Ctrl+Shift+B" aria-label="Hide rail · Ctrl+Shift+B" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button></div>
+</aside>
 <div class="center">
 <div class="row peek"><button class="icoBtn" title="Show rail" aria-label="Show rail" data-do="rail"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg><span class="grow clip">https://t3.local</span><button class="icoBtn" title="Task panel" aria-label="Task panel" data-do="side"><svg class="ico " aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM15 4v16"/></svg></button></div>
 <div class="page"><article class="session">
@@ -163,23 +179,31 @@ let onkey=()=>false;
 document.addEventListener('keydown',e=>{
  if(e.isComposing||e.metaKey||e.defaultPrevented||$('dialog[open]'))return;
  const k=e.key.toLowerCase(),editing=e.target.matches('input,textarea,select'), c=e.ctrlKey, a=e.altKey, s=e.shiftKey;
- if(k==='tab'&&$('.veil')&&!c&&!a){
-  const stops=$$('.veil :is(a,button,input,select)').filter(n=>n.getClientRects().length&&!n.disabled);
+ const modal=$('.veil:not([hidden]),.secure:not([hidden])');
+ if(k==='tab'&&modal&&!c&&!a){
+  const stops=Array.from(modal.querySelectorAll('a,button,input,select')).filter(n=>n.getClientRects().length&&!n.disabled);
   if(stops.length&&((s&&e.target===stops[0])||(!s&&e.target===stops.at(-1)))){e.preventDefault();stops[s?stops.length-1:0].focus()}return
  }
  if(onkey(e,k)){e.preventDefault();return}
- if(k==='escape'&&here!=='index'){if($('.side:not([hidden])')&&!$('.veil'))actions.side();else go(here==='main'?'index.html':'main.html');return}
+ if(k==='escape'&&here!=='index'){if(!modal&&innerWidth<=600&&!document.body.classList.contains('fold')&&$('.rail'))actions.rail();else if($('.side:not([hidden])')&&!modal)actions.side();else go(here==='main'?'index.html':'main.html');return}
  if(!editing&&!a&&!c&&k==='d'){actions.theme();return}
- if(!editing&&k==='?'&&!c){go('keys.html');return}
- if($('.veil')||editing)return;
+ if(modal)return;
+ if(!editing&&k==='?'){go('keys.html');return}
+ if(editing)return;
  let path;
  if(a&&!c&&/^[1-5]$/.test(k))path='workspaces.html?slot='+k;
  if(a&&!c&&k==='s'&&here==='main')path='permission.html';
  if(a&&!c&&k==='arrowdown')path=here==='agent'?'bar.html':'agent.html';
  if(a&&!c&&k==='arrowup')path='handoff.html';
  if(c&&s&&k==='b'){e.preventDefault();actions.rail();return}
- if(c&&s&&k==='.'){e.preventDefault();actions.side();return}
- if(c&&!a)path=({'k':'palette','h':'history','tab':'switcher','?':'keys',...(s?{p:'palette',j:'workspaces'}:{})})[k]?.concat('.html');
+ if(c&&s&&(e.code==='Period'||k==='.')){e.preventDefault();actions.side();return}
+ if(c&&!a)path=({'k':'palette.html','l':'palette.html?address','h':'history.html','tab':'switcher.html','?':'keys.html',...(s?{p:'palette.html?commands',j:'workspaces.html'}:{})})[k];
+ if(c&&!a&&/^[1-5]$/.test(k)&&$('.rail .tab')){e.preventDefault();$$('.rail .tab')[+k-1].click();return}
+ if(c&&!a&&['pageup','pagedown'].includes(k)){
+ const delta=k==='pagedown'?1:-1,tabs=$$('.rail .tab:not(.op)');
+ if(s)path='workspaces.html?slot='+((Math.max(0,$$('.slots a').findIndex(n=>n.classList.contains('on')))+delta+5)%5+1);
+ else if(tabs.length){e.preventDefault();tabs[(Math.max(0,tabs.findIndex(n=>n.classList.contains('active')))+delta+tabs.length)%tabs.length].click();return}
+ }
  if(path){e.preventDefault();go(path)}
 });
 function choose(input,selector,preview=()=>{},start=0){
@@ -187,7 +211,7 @@ function choose(input,selector,preview=()=>{},start=0){
  const visible=()=>rows.filter(r=>!r.hidden);
  function paint(){const all=visible();rows.forEach(r=>r.classList.toggle('sel',r===all[idx]));
  if(all[idx]){preview(all[idx]);all[idx].scrollIntoView({block:'nearest'});if(field)field.setAttribute('aria-activedescendant',all[idx].id)}
- if($('#none'))$('#none').hidden=!!all.length}
+ if($('#none'))$('#none').hidden=!!all.length;if(!all.length)$$('.preview').forEach(p=>p.hidden=true)}
  rows.forEach((r,n)=>{r.id='choice-'+n;r.addEventListener('focus',()=>{idx=visible().indexOf(r);paint()})});
  if(field){field.addEventListener('input',()=>{let q=field.value.trim().toLowerCase();rows.forEach(r=>{r.hidden=q.startsWith('>')||q.startsWith('@')?r.dataset.kind!==q[0]||!r.textContent.toLowerCase().includes(q.slice(1).trim()):!r.textContent.toLowerCase().includes(q)&&!r.hasAttribute('data-literal')});
  if($('#literal'))$('#literal').textContent=field.value||'Type an address or search';idx=0;paint()});field.focus()}
@@ -196,6 +220,17 @@ function choose(input,selector,preview=()=>{},start=0){
  idx=(idx+(k==='arrowup'||e.shiftKey?-1:1)+l)%l;paint();if(!field||e.target!==field)visible()[idx].focus();return true}
  if(k==='enter'&&(e.target===field||e.target===document.body)){visible()[idx].click();return true}return false}
 }
+
+if($('.strip')){
+ const measure=()=>$('.frame').style.setProperty('--edge',($('.strip').offsetHeight+$('.peek').offsetHeight)+'px');
+ const observer=new ResizeObserver(measure);observer.observe($('.strip'));observer.observe($('.peek'));measure();
+}
+if(here==='agent'&&innerWidth<=1050)$('#side').hidden=true;
+if($('#chip')){
+ const syncCounts=()=>$('#chip').setAttribute('aria-label','Browser agents, '+$('.chip .green').textContent.slice(1)+' working, '+$('.chip .gold').textContent.slice(1)+', '+$('.chip .red').textContent.slice(1)+' problem');
+ new MutationObserver(syncCounts).observe($('#chip'),{childList:true,subtree:true,characterData:true});
+}
+
 
 
 const view=sel=>$(sel).hidden=false;
