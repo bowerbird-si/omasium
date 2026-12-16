@@ -1,7 +1,10 @@
-//! Browser-owned navigation, measured page geometry, layered software + CEF
-//! popup composition, cursor updates and top-down pointer routing.
+//! Browser-owned navigation, measured page geometry, selectable software or
+//! accelerated single-plane GPU surface presentation, layered CEF popup
+//! composition, cursor updates and top-down pointer routing. View code never
+//! touches Vulkan handles or raw descriptors.
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use gpui::{
@@ -11,13 +14,21 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_base::input::Input as Address;
+use omasium::frame_protocol::{
+    DocumentId, GeometryRevision, ProducerMessage, SessionId, SurfaceKind,
+};
 use omasium::geometry::{PageBounds, PageGeometry};
+use omasium::gpu_surface::{
+    AcceleratedStatus, GpuFrameConsumer, GpuSurfaceToken, OwnedFrameConsumer,
+};
 use omasium::pointer::{
     CursorKind, FLAG_ALT, FLAG_COMMAND, FLAG_CONTROL, FLAG_SHIFT, GestureKind, GesturePhase,
     PointerButton, PointerEventOut, PointerRouter, PopupTracker, RoutingContext, ScrollUnits,
     WheelInput,
 };
-use omasium::{Control, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra};
+use omasium::{
+    Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, is_incomplete_bgra,
+};
 
 use super::overlay::{self, INSPECTOR_WIDTH, OverlayKind, RAIL_WIDTH, pointer_button};
 use super::{
@@ -115,6 +126,35 @@ impl SurfaceState {
         true
     }
 
+    fn accept_gpu_frame(
+        &mut self,
+        document: u64,
+        layout_revision: u64,
+        width: u32,
+        height: u32,
+    ) -> bool {
+        if document == 0
+            || document != self.document
+            || layout_revision != self.layout.revision
+            || self.error.is_some()
+        {
+            return false;
+        }
+        let scale_mode = self
+            .layout
+            .classify_paint(width, height)
+            .unwrap_or(ScaleMode::Exact);
+        self.presented = Some(FrameMeta {
+            document,
+            layout_revision,
+            scale: self.layout.scale,
+            scale_mode,
+            width,
+            height,
+        });
+        true
+    }
+
     /// True only when the displayed pixels match the active document and
     /// current layout revision. Pointer clicks are inhibited while false.
     fn is_geometry_synced(&self) -> bool {
@@ -134,6 +174,8 @@ impl SurfaceState {
     }
 }
 const BAR: f32 = 42.;
+
+static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn initial_bounds(window: &Window, chrome: overlay::ChromeState) -> PageBounds {
     let win = window.viewport_size();
@@ -209,11 +251,16 @@ fn touch_phase(phase: TouchPhase) -> GesturePhase {
 
 pub(super) struct Live {
     session: Option<engine::Session>,
-    // Dropping this task disconnects stale notifications before a replacement
-    // helper can start numbering its own documents from one.
+    // Dropping these tasks disconnects stale control and frame notifications
+    // before a replacement helper can start numbering documents from one.
     listener: Option<Task<()>>,
+    frame_listener: Option<Task<()>>,
+    mode: RenderMode,
     surface: SurfaceState,
     image: Option<Arc<RenderImage>>,
+    gpu_consumer: Option<OwnedFrameConsumer>,
+    gpu_token: Option<GpuSurfaceToken>,
+    accelerated_unavailable: Option<(String, Vec<String>)>,
     logged_revision: u64,
     logged_fallback_revision: u64,
     popup: PopupTracker,
@@ -242,10 +289,30 @@ impl Live {
         }
     }
 
+    fn set_gpu_token(&mut self, next: Option<GpuSurfaceToken>, window: &mut Window) {
+        if let Some(old) = std::mem::replace(&mut self.gpu_token, next) {
+            let _ = window.drop_image(old.image());
+        }
+    }
+
     fn clear_surface(&mut self, window: &mut Window) {
         self.surface.presented = None;
         self.set_image(None, window);
+        self.set_gpu_token(None, window);
     }
+
+    fn flush_frame_control(&mut self) {
+        let Some(consumer) = &mut self.gpu_consumer else {
+            return;
+        };
+        let messages = consumer.drain_outgoing();
+        if let Some(session) = &self.session {
+            for msg in &messages {
+                session.send_frame_control(msg);
+            }
+        }
+    }
+
     fn set_popup_image(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
         if let Some(old) = std::mem::replace(&mut self.popup_image, next) {
             let _ = window.drop_image(old);
@@ -268,14 +335,24 @@ impl Live {
         self.pointer.reset_document();
         self.clear_popup(window);
         self.set_image(None, window);
+        self.set_gpu_token(None, window);
     }
 
     fn presented_frame(&self) -> Option<PresentedFrame> {
         if !self.surface.can_display_retained() {
             return None;
         }
+        let image = match self.mode {
+            RenderMode::Software => self.image.clone()?,
+            RenderMode::Accelerated => {
+                if self.accelerated_unavailable.is_some() {
+                    return None;
+                }
+                self.gpu_token.as_ref().map(GpuSurfaceToken::image)?
+            }
+        };
         Some(PresentedFrame {
-            image: self.image.clone()?,
+            image,
             meta: self.surface.presented?,
         })
     }
@@ -302,6 +379,15 @@ impl Shell {
         }
     }
 
+    pub(super) fn set_view_visible(&mut self, visible: bool) {
+        if let Some(live) = &mut self.live
+            && let Some(consumer) = &mut live.gpu_consumer
+        {
+            consumer.set_visible(visible);
+            live.flush_frame_control();
+        }
+    }
+
     pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.overlay = None;
         self.page_input.update(cx, |p, _| p.detach_sink());
@@ -317,17 +403,66 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.start_browser_in_mode(route, self.render_mode, window, cx);
+    }
+
+    fn start_browser_in_mode(
+        &mut self,
+        route: Route,
+        mode: RenderMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_browser(window, cx);
         let layout = PageLayout::new(
             1,
             initial_bounds(window, self.chrome),
             window.scale_factor(),
         );
+        let session_id = SessionId(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
+        let geometry_rev = GeometryRevision(layout.revision);
+        let mut gpu_consumer = None;
+        let mut capabilities = None;
+        let mut accelerated_unavailable = None;
+
+        if mode == RenderMode::Accelerated {
+            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+                let consumer = OwnedFrameConsumer::new(
+                    registry,
+                    session_id,
+                    SurfaceKind::MainPage,
+                    geometry_rev,
+                );
+                let caps = consumer.capabilities();
+                if let AcceleratedStatus::Unavailable {
+                    reason,
+                    missing_guarantees,
+                } = consumer.status()
+                {
+                    eprintln!("omasium: accelerated surface unavailable · {reason}");
+                    accelerated_unavailable = Some((reason, missing_guarantees));
+                }
+                capabilities = Some(caps);
+                gpu_consumer = Some(consumer);
+            } else {
+                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
+                eprintln!("omasium: accelerated surface unavailable · {reason}");
+                accelerated_unavailable = Some((
+                    reason,
+                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
+                ));
+            }
+        }
         let mut live = Live {
             session: None,
             listener: None,
+            frame_listener: None,
+            mode,
             surface: SurfaceState::new(layout),
             image: None,
+            gpu_consumer,
+            gpu_token: None,
+            accelerated_unavailable,
             logged_revision: 0,
             logged_fallback_revision: 0,
             popup: PopupTracker::default(),
@@ -340,13 +475,14 @@ impl Shell {
             forward: false,
             started: Instant::now(),
         };
-        match engine::Session::start(route, layout) {
-            Ok((session, rx)) => {
+        match engine::Session::start(route, layout, mode, session_id, capabilities) {
+            Ok((session, channels)) => {
                 let sender = session.sender();
                 self.page_input.update(cx, |p, _| {
                     p.attach_sink(Rc::new(move |cmd| sender.send(&cmd)));
                 });
                 live.session = Some(session);
+                let rx = channels.control;
                 live.listener = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Ok(message) = rx.recv().await {
                         if this
@@ -372,6 +508,20 @@ impl Shell {
                         cx.notify();
                     });
                 }));
+                if let Some(frame_rx) = channels.frames {
+                    live.frame_listener = Some(cx.spawn_in(window, async move |this, cx| {
+                        while let Ok(message) = frame_rx.recv().await {
+                            if this
+                                .update_in(cx, |shell, window, cx| {
+                                    shell.update_gpu_frame(message, window, cx)
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }));
+                }
             }
             Err(error) => live.fail(error.to_string(), window),
         }
@@ -388,6 +538,18 @@ impl Shell {
         let next = self.live.as_mut()?.surface.measure(measured, scale);
         if let Some(layout) = next {
             self.suspend_page_interaction(window, cx);
+            if let Some(live) = &mut self.live
+                && live.mode == RenderMode::Accelerated
+            {
+                live.clear_surface(window);
+                self.page_input.update(cx, |p, _| p.set_ready(false));
+                if let Some(consumer) = &mut live.gpu_consumer {
+                    if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision)) {
+                        let _ = window.drop_image(old.image());
+                    }
+                    live.flush_frame_control();
+                }
+            }
             self.send(Control::Resize(layout));
         }
         let live = self.live.as_ref()?;
@@ -396,6 +558,66 @@ impl Shell {
             slot: live.surface.layout.snapped,
             frame,
         })
+    }
+
+    fn update_gpu_frame(
+        &mut self,
+        message: ProducerMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = &mut self.live else { return };
+        let Some(consumer) = &mut live.gpu_consumer else {
+            return;
+        };
+        if let Some(old) = consumer.sync_device_generation() {
+            let _ = window.drop_image(old.image());
+            live.gpu_token = None;
+            live.surface.presented = None;
+        }
+        let mut became_ready = false;
+        match consumer.handle_producer_message(message) {
+            Ok(()) => {
+                if let Some((token, previous)) = consumer.acquire_next_token() {
+                    if live.gpu_token.is_none() {
+                        eprintln!(
+                            "omasium: tab 1 document {} · first GPU frame {}×{} at {} ms (cpu_upload_bytes=0)",
+                            live.surface.document,
+                            token.width(),
+                            token.height(),
+                            live.started.elapsed().as_millis()
+                        );
+                    }
+                    let doc = live.surface.document;
+                    let rev = live.surface.layout.revision;
+                    live.surface
+                        .accept_gpu_frame(doc, rev, token.width(), token.height());
+                    live.gpu_token = Some(token);
+                    became_ready = true;
+                    if let Some(old) = previous {
+                        let _ = window.drop_image(old.image());
+                    }
+                }
+            }
+            Err(reason) => {
+                let missing = match consumer.status() {
+                    AcceleratedStatus::Unavailable {
+                        missing_guarantees, ..
+                    }
+                    | AcceleratedStatus::Active {
+                        missing_guarantees, ..
+                    } => missing_guarantees,
+                };
+                eprintln!("omasium: accelerated surface unavailable · {reason}");
+                live.accelerated_unavailable = Some((reason, missing));
+                live.clear_surface(window);
+            }
+        }
+        live.flush_frame_control();
+        if became_ready {
+            self.page_input.update(cx, |p, _| p.set_ready(true));
+        }
+        cx.notify();
     }
 
     fn update_page(
@@ -420,6 +642,13 @@ impl Shell {
                 live.pointer.reset_document();
                 live.clear_popup(window);
                 live.set_image(None, window);
+                live.set_gpu_token(None, window);
+                if let Some(consumer) = &mut live.gpu_consumer {
+                    if let Some(old) = consumer.set_document(DocumentId(event.document)) {
+                        let _ = window.drop_image(old.image());
+                    }
+                    live.flush_frame_control();
+                }
                 eprintln!(
                     "omasium: tab 1 document {} · committed {}",
                     event.document,
@@ -548,6 +777,10 @@ impl Shell {
                 height,
                 ..
             } => {
+                // Never mask incomplete GPU acceleration with software CPU pixels.
+                if live.mode != RenderMode::Software {
+                    return;
+                }
                 let meta = FrameMeta {
                     document: event.document,
                     layout_revision,
@@ -1155,6 +1388,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        if let Some(live) = &mut self.live
+            && let Some(consumer) = &mut live.gpu_consumer
+        {
+            if let Some(old) = consumer.sync_device_generation() {
+                let _ = window.drop_image(old.image());
+                live.gpu_token = None;
+                live.surface.presented = None;
+            }
+            live.flush_frame_control();
+        }
         let live = self.live.as_ref().unwrap();
         let geom = live.geometry();
         let popup_placement = live.popup.placement(&geom);
@@ -1221,6 +1464,8 @@ impl Shell {
             "Esc to cancel"
         } else if live.surface.error.is_some() {
             "Reload · Ctrl R"
+        } else if live.accelerated_unavailable.is_some() {
+            "GPU surface unavailable"
         } else if live.busy {
             "Loading…"
         } else if self.page == Page::Web(Route::Controls) {
@@ -1327,6 +1572,68 @@ impl Shell {
                                         this.navigate(Control::Reload, window, cx)
                                     }))
                                     .child("Reload page · Ctrl R"),
+                            ),
+                    )
+                } else if let Some((reason, missing)) = &live.accelerated_unavailable {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .p(px(24.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.size + 2.))
+                                    .child("Accelerated GPU surface unavailable"),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(620.))
+                                    .text_color(rgb(theme.secondary))
+                                    .child(reason.clone()),
+                            )
+                            .children(missing.iter().take(4).map(|item| {
+                                div()
+                                    .max_w(px(620.))
+                                    .text_size(px((theme.size - 1.).max(12.)))
+                                    .text_color(rgb(theme.secondary))
+                                    .child(format!("• {item}"))
+                            }))
+                            .child(
+                                div()
+                                    .mt(px(6.))
+                                    .max_w(px(620.))
+                                    .text_color(rgb(theme.sun))
+                                    .child("Reloading in software mode recreates the view and discards unsaved form data."),
+                            )
+                            .child(
+                                div()
+                                    .id("reload-software")
+                                    .role(Role::Button)
+                                    .mt(px(4.))
+                                    .px(px(12.))
+                                    .py(px(6.))
+                                    .bg(rgb(theme.field))
+                                    .border_1()
+                                    .border_color(rgb(theme.accent))
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme.accent))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if let Page::Web(route) = this.page {
+                                            this.render_mode = RenderMode::Software;
+                                            this.start_browser_in_mode(
+                                                route,
+                                                RenderMode::Software,
+                                                window,
+                                                cx,
+                                            );
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child("Reload in software mode"),
                             ),
                     )
                 } else {

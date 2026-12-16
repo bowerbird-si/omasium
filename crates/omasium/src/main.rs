@@ -8,14 +8,17 @@ use omasium::diagnostics::{
     CHECK_FRAMES_USAGE, CheckFramesOptions, FrameMode, ReportInputs, build_report,
     cef_to_vk_format_name, evaluate_case, format_summary, parse_modifier, skipped_case,
 };
-use omasium::{Control, Route};
+use omasium::gpu_surface::{
+    GpuSurfaceToken, create_synthetic_checkerboard_surface, to_consumer_capabilities,
+};
+use omasium::{Control, RenderMode, Route};
 use overlay::ChromeState;
 use page_input::PageInput;
 use web::Live;
 
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Window, WindowBounds,
-    WindowOptions, actions, div, prelude::*, px, rgb, size,
+    WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
 };
 use gpui_base::input::{Input, InputAccessibility, InputEvent, InputState};
 use theme::Theme;
@@ -48,6 +51,7 @@ enum Page {
     #[default]
     Start,
     About,
+    SurfaceTest,
     Web(Route),
 }
 
@@ -56,6 +60,7 @@ impl Page {
         match self {
             Self::Start => "omasium://start",
             Self::About => "omasium://about",
+            Self::SurfaceTest => "omasium://surface-test",
             Self::Web(route) => route.url(),
         }
     }
@@ -64,6 +69,7 @@ impl Page {
         [
             Self::Start,
             Self::About,
+            Self::SurfaceTest,
             Self::Web(Route::Journal),
             Self::Web(Route::Draft),
             Self::Web(Route::Geometry),
@@ -77,8 +83,17 @@ impl Page {
     }
 }
 
+struct SyntheticSurfaceState {
+    token: Option<GpuSurfaceToken>,
+    device_generation: u64,
+    size: (u32, u32),
+    overlay_visible: bool,
+    error: Option<String>,
+}
+
 struct Shell {
     page: Page,
+    render_mode: RenderMode,
     focus: FocusHandle,
     address: Entity<InputState>,
     page_input: Entity<PageInput>,
@@ -86,10 +101,16 @@ struct Shell {
     engine: Option<String>,
     chrome: ChromeState,
     live: Option<Live>,
+    synthetic_surface: Option<SyntheticSurfaceState>,
 }
 
 impl Shell {
-    fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(
+        page: Page,
+        render_mode: RenderMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
@@ -143,14 +164,20 @@ impl Shell {
         .detach();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_visibility(window, |this, visibility, _, _| {
+            this.set_view_visible(visibility != gpui::WindowVisibility::Hidden);
+        })
+        .detach();
         cx.on_app_quit(|this, _| {
             this.live.take();
+            this.synthetic_surface.take();
             async {}
         })
         .detach();
 
         let mut shell = Self {
             page,
+            render_mode,
             focus,
             address,
             page_input,
@@ -158,6 +185,7 @@ impl Shell {
             engine: None,
             chrome: ChromeState::default(),
             live: None,
+            synthetic_surface: None,
         };
         shell.show(page, window, cx);
         shell
@@ -178,7 +206,18 @@ impl Shell {
         .detach();
     }
 
+    fn clear_synthetic_surface(&mut self, window: &mut Window) {
+        if let Some(mut state) = self.synthetic_surface.take()
+            && let Some(token) = state.token.take()
+        {
+            let _ = window.drop_image(token.image());
+        }
+    }
+
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if page != Page::SurfaceTest {
+            self.clear_synthetic_surface(window);
+        }
         if let Page::Web(route) = page {
             if self.live.as_ref().is_some_and(|l| l.connected()) {
                 self.send(Control::Navigate(route));
@@ -191,7 +230,20 @@ impl Shell {
         } else {
             self.close_browser(window, cx);
             self.page = page;
-            window.set_window_title("omasium");
+            window.set_window_title(if page == Page::SurfaceTest {
+                "GPU Surface Test — omasium"
+            } else {
+                "omasium"
+            });
+            if page == Page::SurfaceTest && self.synthetic_surface.is_none() {
+                self.synthetic_surface = Some(SyntheticSurfaceState {
+                    token: None,
+                    device_generation: 0,
+                    size: (0, 0),
+                    overlay_visible: true,
+                    error: None,
+                });
+            }
             self.load_details(cx);
             self.restore_address(window, cx);
             self.focus.focus(window, cx);
@@ -275,9 +327,35 @@ impl Shell {
                 format!("{backend} · {name}")
             },
         );
+        let gpu_surface = gpui_renderer_wgpu::active_surface_registry().map_or_else(
+            || "Unavailable · no wgpu registry".to_string(),
+            |registry| {
+                let caps = to_consumer_capabilities(&registry.capabilities());
+                if caps.supports_dmabuf_import() {
+                    let count = caps
+                        .supported_bgra8_modifiers
+                        .iter()
+                        .filter(|m| m.plane_count == 1 && m.sampled_importable)
+                        .count();
+                    let sync_note = if caps.has_external_semaphore_fd {
+                        "sync-fd GPU wait"
+                    } else {
+                        "sync-fd via off-UI poll (wgpu-hal lacks VK_KHR_external_semaphore_fd)"
+                    };
+                    format!("DMA-BUF single-plane BGRA8 ({count} modifiers · {sync_note})")
+                } else {
+                    format!(
+                        "Unavailable · {}",
+                        caps.unavailable_reason()
+                            .unwrap_or_else(|| "unsupported".into())
+                    )
+                }
+            },
+        );
         let rows = [
             ("Engine", self.engine.clone().unwrap_or_default()),
             ("GPUI", renderer),
+            ("GPU Surface", gpu_surface),
             (
                 "Window",
                 format!(
@@ -308,6 +386,186 @@ impl Shell {
                     .child(div().flex_1().min_w_0().child(value))
             }))
     }
+    fn render_surface_test(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let viewport = window.viewport_size();
+        let scale = window.scale_factor().max(1.0);
+        let target_w = ((f32::from(viewport.width) * scale).round() as u32).max(64);
+        let target_h =
+            (((f32::from(viewport.height) - 42.0).max(64.0) * scale).round() as u32).max(64);
+
+        let mut counters_text = String::from("No wgpu registry");
+        if let Some(state) = &mut self.synthetic_surface {
+            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+                let device_gen = registry.device_generation();
+                if state.token.is_none()
+                    || state.device_generation != device_gen
+                    || state.size != (target_w, target_h)
+                {
+                    if let Some(old) = state.token.take() {
+                        let _ = window.drop_image(old.image());
+                    }
+                    match create_synthetic_checkerboard_surface(
+                        &registry,
+                        target_w,
+                        target_h,
+                        (32.0 * scale).round().max(16.0) as u32,
+                        [0.10, 0.45, 0.34, 1.0],
+                        [0.16, 0.22, 0.32, 1.0],
+                    ) {
+                        Ok(token) => {
+                            state.token = Some(token);
+                            state.device_generation = device_gen;
+                            state.size = (target_w, target_h);
+                            state.error = None;
+                            let counters = registry.counters();
+                            eprintln!(
+                                "omasium: surface-test · checkerboard {target_w}×{target_h} cpu_upload_bytes={}",
+                                counters.cpu_upload_bytes
+                            );
+                        }
+                        Err(err) => {
+                            state.error = Some(err);
+                        }
+                    }
+                }
+                let counters = registry.counters();
+                counters_text = format!(
+                    "cpu_upload_bytes={} · frames_submitted={} · gpu_completions={}",
+                    counters.cpu_upload_bytes, counters.frames_submitted, counters.gpu_completions
+                );
+            } else {
+                state.error = Some("GPUI wgpu external surface registry unavailable".into());
+            }
+        }
+
+        let state = self.synthetic_surface.as_ref().unwrap();
+        let token_image = state.token.as_ref().map(GpuSurfaceToken::image);
+        let overlay_visible = state.overlay_visible;
+        let error = state.error.clone();
+
+        let bar =
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_between()
+                .w_full()
+                .h(px(42.))
+                .px(px(12.))
+                .border_b_1()
+                .border_color(rgb(theme.border))
+                .child(div().child("omasium://surface-test · Synthetic GPU Checkerboard"))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .id("toggle-overlay")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .text_color(rgb(theme.accent))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &mut this.synthetic_surface {
+                                        s.overlay_visible = !s.overlay_visible;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(if overlay_visible {
+                                    "Hide overlay"
+                                } else {
+                                    "Show overlay"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("back-start")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .text_color(rgb(theme.secondary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.show(Page::Start, window, cx)
+                                }))
+                                .child("Start"),
+                        ),
+                );
+
+        div()
+            .id("surface-test-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .key_context("Omasium")
+            .font_family(theme.font.clone())
+            .text_size(px(theme.size.max(13.)))
+            .text_color(rgb(theme.foreground))
+            .bg(rgb(theme.background))
+            .on_action(cx.listener(Self::focus_address))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(|_: &Close, window, _| window.remove_window())
+            .child(bar)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .map(|area| {
+                        if let Some(error) = error {
+                            area.flex().items_center().justify_center().child(error)
+                        } else {
+                            area.child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, _, window, _| {
+                                        if let Some(image) = token_image {
+                                            let _ = window.paint_image(
+                                                bounds,
+                                                bounds,
+                                                Default::default(),
+                                                image,
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                    },
+                                )
+                                .size_full(),
+                            )
+                        }
+                    })
+                    .when(overlay_visible, |area| {
+                        area.child(
+                            div()
+                                .id("gpu-surface-overlay")
+                                .absolute()
+                                .top(px(36.))
+                                .left(px(36.))
+                                .p(px(16.))
+                                .bg(rgb(theme.background))
+                                .border_1()
+                                .border_color(rgb(theme.accent))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("GPUI Overlay Above GPU Surface"),
+                                )
+                                .child(div().text_color(rgb(theme.secondary)).child(counters_text)),
+                        )
+                    }),
+            )
+    }
 }
 
 impl Render for Shell {
@@ -316,6 +574,11 @@ impl Render for Shell {
         if self.live.is_some() {
             return self.render_browser(&theme, window, cx).into_any_element();
         }
+        if self.page == Page::SurfaceTest {
+            return self
+                .render_surface_test(&theme, window, cx)
+                .into_any_element();
+        }
         let editing = self.editing(window, cx);
         let font = theme.size;
         let compact = window.viewport_size().width < px(37. * font);
@@ -323,7 +586,7 @@ impl Render for Shell {
         let (target, link) = match self.page {
             Page::Start => (Page::About, "Window details"),
             Page::About => (Page::Start, "Start page"),
-            Page::Web(_) => unreachable!(),
+            Page::SurfaceTest | Page::Web(_) => unreachable!(),
         };
         let status = if self.invalid {
             if compact {
@@ -629,28 +892,59 @@ fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
     i32::from(report.summary.assertion_counts.fail > 0)
 }
 
-fn main() {
-    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    if first.as_deref() == Some(std::ffi::OsStr::new("--check-frames")) {
-        std::process::exit(run_check_frames(args.collect()));
+fn parse_render_mode_env() -> RenderMode {
+    match std::env::var("OMASIUM_RENDER_MODE").ok().as_deref() {
+        Some("accelerated") => RenderMode::Accelerated,
+        _ => RenderMode::Software,
     }
-    let page = match (first, args.next()) {
-        (None, _) if engine::installed() => Some(Page::Web(Route::Journal)),
-        (None, _) => Some(Page::Start),
-        (Some(arg), None) if arg == "--check-engine" || arg == "--check-fixture" => {
+}
+
+fn main() {
+    let usage = "Usage: omasium [--software | --accelerated] [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
+        std::process::exit(run_check_frames(raw_args[1..].to_vec()));
+    }
+    let mut render_mode = parse_render_mode_env();
+    let mut positional = Vec::new();
+    for arg in raw_args {
+        if arg == "--help" || arg == "-h" {
+            println!("{usage}");
+            return;
+        } else if arg == "--accelerated" {
+            render_mode = RenderMode::Accelerated;
+        } else if arg == "--software" {
+            render_mode = RenderMode::Software;
+        } else {
+            positional.push(arg);
+        }
+    }
+    let page = match positional.as_slice() {
+        [] if engine::installed() => Some(Page::Web(Route::Journal)),
+        [] => Some(Page::Start),
+        [arg] if arg == "--check-engine" || arg == "--check-fixture" => {
             if let Err(error) = engine::check(arg == "--check-fixture") {
                 eprintln!("omasium: {error}");
                 std::process::exit(1);
             }
             return;
         }
-        (Some(arg), None) if arg == "--help" || arg == "-h" => {
-            println!("{usage}");
-            return;
+        [arg] if arg == "--check-surface" => {
+            match omasium::surface_check::run_synthetic_checkerboard_check() {
+                Ok(report) => {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&report).unwrap_or_default()
+                    );
+                    return;
+                }
+                Err(error) => {
+                    eprintln!("omasium: surface check failed: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
-        (Some(address), None) => address.to_str().and_then(Page::resolve),
+        [address] => address.to_str().and_then(Page::resolve),
         _ => None,
     };
     let Some(page) = page else {
@@ -706,7 +1000,7 @@ fn main() {
         };
         let opening = cx.open_window(options, move |window, cx| {
             window.set_window_title("omasium");
-            let shell = cx.new(|cx| Shell::new(page, window, cx));
+            let shell = cx.new(|cx| Shell::new(page, render_mode, window, cx));
             cx.new(|cx| gpui_base::Root::new(shell, window, cx))
         });
         cx.spawn(async move |_| {
@@ -728,6 +1022,7 @@ mod tests {
         for page in [
             Page::Start,
             Page::About,
+            Page::SurfaceTest,
             Page::Web(Route::Journal),
             Page::Web(Route::Draft),
             Page::Web(Route::Geometry),

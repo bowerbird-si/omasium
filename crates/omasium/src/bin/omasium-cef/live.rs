@@ -2,7 +2,7 @@
 //! pump. The socket reader only posts UI tasks, including the final close.
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc, Mutex,
@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cef::*;
+use omasium::frame_channel::FrameChannel;
+use omasium::frame_protocol::{ConsumerMessage, ProducerMessage, SessionId};
 use omasium::{
-    Control, Event, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra, pixel_bytes,
-    receive, send,
+    Control, Event, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, Input, PageLayout, Route, ScaleMode,
+    Update, is_incomplete_bgra, pixel_bytes, receive, send,
 };
 
 use super::{input, pages, pointer};
@@ -97,6 +99,7 @@ struct Bridge {
     cursor: Mutex<CursorKind>,
     document: AtomicU64,
     ime: Mutex<input::ImeTracker>,
+    accelerated_only: bool,
 }
 
 impl Bridge {
@@ -418,7 +421,8 @@ wrap_render_handler! {
                 self.state.report(Update::PopupPaint { popup_id, rect, width, height }, bytes);
                 return;
             }
-            if kind != PaintElementType::VIEW { return; }
+            // Never mask incomplete GPU acceleration with software CPU pixels.
+            if self.state.accelerated_only || kind != PaintElementType::VIEW { return; }
             let (width, height) = (width as u32, height as u32);
             let Some((layout, scale_mode, first_fallback)) =
                 self.state.state.lock().unwrap().accept_paint(width, height, Instant::now())
@@ -605,6 +609,22 @@ pub fn run() -> Result<()> {
     ensure!(pages::register(), "could not register local pages");
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let (route, layout): (Route, PageLayout) = receive(&socket)?;
+    let frame_channel = open_inherited_frame_channel()?;
+    let accelerated_only = frame_channel.is_some();
+    if let Some((channel, session)) = frame_channel {
+        let mut missing = vec![
+            "Phase 2.3 CEF OnAcceleratedPaint owned-slot Vulkan producer is implemented in a separate PR and not yet wired into omasium-cef"
+                .to_string(),
+        ];
+        if let Ok(ConsumerMessage::Capabilities(caps)) = channel.recv_consumer() {
+            missing.extend(caps.missing_guarantees);
+        }
+        let _ = channel.send_producer(ProducerMessage::AcceleratedUnavailable {
+            session,
+            reason: "Accelerated helper producer unavailable until Phase 2.3 integration".into(),
+            missing_guarantees: missing,
+        });
+    }
     let state = Arc::new(Bridge {
         socket,
         state: Mutex::new(LayoutState::new(layout)),
@@ -612,6 +632,7 @@ pub fn run() -> Result<()> {
         cursor: Mutex::new(CursorKind::Default),
         document: AtomicU64::new(0),
         ime: Mutex::new(input::ImeTracker::default()),
+        accelerated_only,
     });
     let mut client = LiveClient::new(state.clone());
     let browser = browser_host_create_browser_sync(
@@ -646,6 +667,28 @@ pub fn run() -> Result<()> {
     let _ = state.socket.shutdown(Shutdown::Both);
     let _ = input.join();
     Ok(())
+}
+
+fn open_inherited_frame_channel() -> Result<Option<(FrameChannel, SessionId)>> {
+    let Some(raw) = std::env::var_os(FRAME_SOCKET_FD_ENV) else {
+        return Ok(None);
+    };
+    let fd: RawFd = raw
+        .to_string_lossy()
+        .parse()
+        .context("invalid OMASIUM_FRAME_SOCKET_FD")?;
+    ensure!(fd > 2, "invalid inherited frame socket fd {fd}");
+    let session = std::env::var(FRAME_SESSION_ID_ENV)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(SessionId)
+        .unwrap_or(SessionId(1));
+    // SAFETY: GPUI passed this newly duplicated, inheritable `SOCK_SEQPACKET`
+    // descriptor solely to this helper process.
+    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // Mark FD_CLOEXEC so Chromium's own subprocesses never inherit the frame channel.
+    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+    Ok(Some((FrameChannel::from_owned_fd(owned), session)))
 }
 
 #[cfg(test)]

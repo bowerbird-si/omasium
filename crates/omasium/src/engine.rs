@@ -1,10 +1,15 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
-use omasium::{Control, Event, PageLayout, Route, Update, pixel_bytes, receive, send};
+use omasium::frame_channel::FrameChannel;
+use omasium::frame_protocol::{ConsumerCapabilities, ConsumerMessage, ProducerMessage, SessionId};
+use omasium::{
+    Control, Event, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, PageLayout, RenderMode, Route,
+    Update, pixel_bytes, receive, send,
+};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -178,8 +183,14 @@ impl SessionSender {
 
 pub struct Session {
     socket: Arc<Mutex<UnixStream>>,
+    frame_channel: Option<FrameChannel>,
     child: Child,
     _profile: tempfile::TempDir,
+}
+
+pub struct SessionChannels {
+    pub control: async_channel::Receiver<Message>,
+    pub frames: Option<async_channel::Receiver<ProducerMessage>>,
 }
 
 pub struct Message {
@@ -203,14 +214,50 @@ impl Session {
     pub fn start(
         route: Route,
         layout: PageLayout,
-    ) -> io::Result<(Self, async_channel::Receiver<Message>)> {
+        mode: RenderMode,
+        session_id: SessionId,
+        capabilities: Option<ConsumerCapabilities>,
+    ) -> io::Result<(Self, SessionChannels)> {
         let (mut command, home) = launch("--live")?;
         let (socket, peer) = UnixStream::pair()?;
         let mut reader = BufReader::new(socket.try_clone()?);
         send(&socket, &(route, layout))?;
+
+        let (frame_channel, frame_rx, _child_frame_fd) = if mode == RenderMode::Accelerated {
+            let (host_frame, child_frame) = FrameChannel::pair()?;
+            let child_inheritable = child_frame.dup_inheritable()?;
+            command
+                .env(
+                    FRAME_SOCKET_FD_ENV,
+                    child_inheritable.as_raw_fd().to_string(),
+                )
+                .env(FRAME_SESSION_ID_ENV, session_id.0.to_string());
+            if let Some(caps) = capabilities {
+                host_frame.send_consumer(&ConsumerMessage::Capabilities(caps))?;
+            }
+            let frame_reader = host_frame.try_clone()?;
+            let (ftx, frx) = async_channel::bounded(4);
+            thread::Builder::new()
+                .name("omasium-frame".into())
+                .spawn(move || {
+                    while let Ok(message) = frame_reader.recv_producer() {
+                        if ftx.send_blocking(message).is_err() {
+                            break;
+                        }
+                    }
+                })?;
+            (Some(host_frame), Some(frx), Some(child_inheritable))
+        } else {
+            command
+                .env_remove(FRAME_SOCKET_FD_ENV)
+                .env_remove(FRAME_SESSION_ID_ENV);
+            (None, None, None)
+        };
         let child = command.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
+        drop(_child_frame_fd);
         let session = Self {
             socket: Arc::new(Mutex::new(socket)),
+            frame_channel,
             child,
             _profile: home,
         };
@@ -226,7 +273,13 @@ impl Session {
                     }
                 }
             })?;
-        Ok((session, rx))
+        Ok((
+            session,
+            SessionChannels {
+                control: rx,
+                frames: frame_rx,
+            },
+        ))
     }
 
     pub fn sender(&self) -> SessionSender {
@@ -236,12 +289,23 @@ impl Session {
     pub fn send(&self, command: &Control) {
         self.sender().send(command);
     }
+
+    pub fn send_frame_control(&self, message: &ConsumerMessage) {
+        if let Some(channel) = &self.frame_channel
+            && channel.send_consumer(message).is_err()
+        {
+            channel.shutdown();
+        }
+    }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
         // EOF asks the helper to close on its UI thread, even mid-navigation.
-        // Interrupt a pending frame write before waiting for that thread.
+        // Interrupt any pending control or frame writes before waiting.
+        if let Some(channel) = &self.frame_channel {
+            channel.shutdown();
+        }
         if let Ok(socket) = self.socket.lock() {
             let _ = socket.shutdown(Shutdown::Both);
         }

@@ -13,3 +13,9 @@ debug = 0
 # The CEF build script decompresses several GiB on a cold build.
 [profile.dev.package.libbz2-rs-sys]
 opt-level = 3
+
+# Small isolated patch to pinned gpui_renderer_wgpu 0.3.0 adding external GPU
+# surface registration, single-plane DMA-BUF import on the existing wgpu
+# device, and GPU completion tracking. See patches/gpui_renderer_wgpu-0.3.0.patch.
+[patch.crates-io]
+gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }

@@ -19,8 +19,9 @@ ash = "0.38"
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui-base = "=1.0.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
-async-channel = "2"
+gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 libc = "0.2"
+async-channel = "2"
 notify = "8"
 toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
 anyhow = { version = "1", optional = true }
