@@ -2,7 +2,7 @@
 
 A keyboard-first browser for Omarchy, planned for [Bowerbird](https://github.com/bowerbird-si).
 
-**Phase 1** puts one interactive Chromium page in the native GPUI window. You can read a journal, follow a link, fill in a note and go back. The two web documents are bundled with Omasium. Public web browsing is still disabled.
+**Phase 1** puts one interactive Chromium page in the native GPUI window. You can read a journal, follow a link, fill in a note and go back. All web documents are bundled with Omasium. Public web browsing is still disabled.
 
 ## Run the window
 
@@ -20,9 +20,10 @@ Open **Write a note** with a click or **Tab** then **Enter**. Type a heading, pr
 | Ctrl+L | Select the address. Enter opens it and Esc cancels the edit. |
 | Alt+Left / Alt+Right | Go back or forward in Chromium history. |
 | Ctrl+R / F5 | Reload the page, including after a renderer exit. |
+| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in, zoom out or reset page zoom. |
 | Ctrl+W / Ctrl+Q | Close the window and shut down the helper. |
 
-The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
+The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://geometry/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
 
 For a shell-only build, `cargo run --locked` skips the engine download. The window detects an existing sibling `omasium-cef` executable at launch. Without one it opens Start. Rebuild both binaries together after changing the page transport.
 
