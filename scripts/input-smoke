@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Exercise the local draft with Mozc and a disposable Wayland clipboard."""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import resource
+import runpy
+import signal
+import subprocess as sp
+import tempfile
+import time
+
+# Reuse the live smoke test's executable and bounded startup checks.
+live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
+until, require = live["until"], live["require"]
+
+
+def exercise(root, stack):
+    # No inherited session connections. This bus has no service directories, so
+    # a request cannot launch desktop portals or a keyring during the test.
+    bus = root / "bus"
+    env = dict(PATH=os.environ["PATH"], LANG="en_US.UTF-8", HOME=str(root),
+               XDG_RUNTIME_DIR=str(root), XDG_CONFIG_HOME=str(root / "config"),
+               XDG_CACHE_HOME=str(root / "cache"), XDG_DATA_HOME=str(root / "data"),
+               XDG_STATE_HOME=str(root / "state"), XDG_CURRENT_DESKTOP="sway",
+               XDG_SESSION_TYPE="wayland", DBUS_SESSION_BUS_ADDRESS=f"unix:path={bus}",
+               WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+
+    def start(*args, output=sp.DEVNULL):
+        process = sp.Popen(args, env=env, stdout=output, stderr=sp.STDOUT, start_new_session=True)
+
+        def stop():
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait(timeout=3)
+
+        stack.callback(stop)
+        return process
+
+    def run(*cmd, data=None):
+        return sp.check_output(cmd, env=env, input=data, stderr=sp.DEVNULL, timeout=6)
+
+    def keys(*args):
+        run("wtype", "-s", "120", *args, "-s", "200")
+
+    def ctrl(key):
+        return ("-M", "ctrl", "-s", "70", "-k", key, "-s", "60", "-m", "ctrl")
+
+    def expect_field(expected, stage):
+        # A stale clipboard must never turn a missed key or a blank view green.
+        run("wl-copy", data=b"pending")
+        keys(*ctrl("a"), "-s", "350", *ctrl("c"))
+        until(lambda: run("wl-paste", "--no-newline") == expected.encode(),
+              f"unexpected draft selection during {stage}")
+        print(f"passed {stage}", flush=True)
+
+    config = root / "bus.conf"
+    config.write_text(f"""<busconfig><type>session</type><listen>unix:path={bus}</listen>
+<auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/>
+<allow receive_sender="*"/><allow own="*"/></policy></busconfig>""")
+    start("dbus-daemon", "--nofork", f"--config-file={config}")
+    until(bus.is_socket, "private D-Bus failed")
+    sway_conf = root / "sway.conf"
+    sway_conf.write_text("output * mode 960x640 scale 1\nxwayland disable\ndefault_border none\n")
+    sway = start("sway", "--unsupported-gpu", "-c", sway_conf)
+    ipc = root / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+    until(lambda: ipc.is_socket() and (root / "wayland-1").is_socket(), "private Sway failed")
+    env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
+
+    profile = root / "config/fcitx5/profile"
+    profile.parent.mkdir(parents=True, exist_ok=True)
+    profile.write_text("""[Groups/0]
+Name=Default
+Default Layout=us
+DefaultIM=mozc
+
+[Groups/0/Items/0]
+Name=keyboard-us
+Layout=
+
+[Groups/0/Items/1]
+Name=mozc
+Layout=
+
+[GroupOrder]
+0=Default
+""")
+    # Keep a keyboard attached between wtype invocations so the seat retains
+    # its text input context and preedit when the compositor has no devices.
+    start("wtype", "-k", "Shift_L", "-s", "90000")
+    time.sleep(.2)
+    start("fcitx5", "-D", "--disable", "cloudpinyin,clipboard,notifications,notificationitem")
+    time.sleep(.8)
+    log = root / "window.log"
+    stream = stack.enter_context(log.open("wb"))
+    app = start(live["APP"], "omasium://draft/", output=stream)
+    until(lambda: "first frame" in log.read_text(errors="replace"), "missing draft")
+    until(lambda: run("fcitx5-remote", "-n").strip() == b"keyboard-us", "no input context")
+    time.sleep(.4)
+
+    keys("-d", "60", "Ferry stop")
+    expect_field("Ferry stop", "single text insertion")
+    keys("-k", "End", *ctrl("l"), "-s", "200", "local", "-k", "Escape")
+    expect_field("Ferry stop", "address focus and return")
+    keys("-k", "BackSpace", *ctrl("space"))
+    require(run("fcitx5-remote", "-n").strip() == b"mozc", "Ctrl+Space did not reach Mozc")
+    keys("-d", "90", "kana", "-s", "250", "-k", "Escape")
+    keys("-d", "110", "nihongo", "-s", "200", "-k", "space", "-s", "300", "-k", "Return")
+    run("fcitx5-remote", "-c")
+    expect_field("日本語", "Mozc cancel and commit")
+
+    for scale, mode in [("1.25", "1200x800"), ("2", "1920x1280"), ("1", "960x640")]:
+        # Keep the logical size constant to exercise changes with no CSS resize.
+        run("swaymsg", f"output HEADLESS-1 mode {mode} scale {scale}")
+        until(lambda: any(output["name"] == "HEADLESS-1" and output["scale"] == float(scale)
+                          for output in json.loads(run("swaymsg", "-r", "-t", "get_outputs"))),
+              f"compositor did not switch to {scale}×")
+        time.sleep(.75)
+        keys("-k", "BackSpace", "-d", "50", f"{scale} ")
+        run("fcitx5-remote", "-o")
+        keys("-d", "110", "nihongo", "-s", "200", "-k", "space", "-s", "250", "-k", "space")
+        keys("-k", "Up", "-s", "160", "-k", "Return")
+        run("fcitx5-remote", "-c")
+        expect_field(f"{scale} 日本語", f"Mozc conversion at {scale}×")
+
+    run("wl-copy", data=b"pending")
+    keys(*ctrl("x"))
+    until(lambda: run("wl-paste", "--no-newline") == "1 日本語".encode(), "cut failed")
+    keys("-d", "50", "test")
+    expect_field("test", "cut and replace")
+    run("wl-copy", data="é🦀".encode())
+    keys(*ctrl("v"), "-s", "240", "-k", "BackSpace", "-s", "160", "e")
+    expect_field("ée", "paste, selection replacement and emoji deletion")
+    run("wl-copy", data=b"x" * 300_000)
+    keys(*ctrl("v"))
+    expect_field("ée", "oversized paste leaves the page intact")
+    keys(*ctrl("w"))
+    require(app.wait(timeout=7) == 0, "window failed to close")
+    require("CEF shut down cleanly" in log.read_text(errors="replace"), "unclean helper exit")
+
+
+if __name__ == "__main__":
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    with tempfile.TemporaryDirectory(prefix="omasium-input.", dir="/tmp") as directory, ExitStack() as stack:
+        exercise(Path(directory), stack)

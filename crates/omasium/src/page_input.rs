@@ -17,7 +17,7 @@ use omasium::text_input::{
     CompositionBoundary, CompositionRangeSnapshot, EditCommand, FocusController, FocusOwner,
     FocusTransition, KeyDownPlan, KeyModifiers, PageImeState, PageRect, SelectionSnapshot,
     TextDrag, TextInputModeState, Utf16Range, event_flags, plan_key_down, plan_key_up,
-    window_point_to_view,
+    text_fits_message, window_point_to_view,
 };
 use omasium::{Control, Input};
 
@@ -384,7 +384,11 @@ impl PageInput {
     /// Synchronize text copied or cut from CEF into GPUI's clipboard without
     /// ever logging clipboard contents or leaking password-masked selections.
     pub fn on_clipboard_text(&self, document: u64, text: String, cx: &mut Context<Self>) {
-        if document != self.ime.document() || text.is_empty() || self.ime.is_password_masked() {
+        if !self.page_input_enabled()
+            || document != self.ime.document()
+            || text.is_empty()
+            || self.ime.is_password_masked()
+        {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -478,6 +482,10 @@ impl PageInput {
         if !self.focus.is_focused(window) || !self.page_input_enabled() || text.is_empty() {
             return;
         }
+        if !text_fits_message(&text) {
+            eprintln!("omasium: paste exceeds the text transport limit");
+            return;
+        }
         let _ = self.ime.replace_text(None, &text);
         self.emit_page_input(Input::Edit(EditCommand::Paste { text, plain_text }));
         window.notify_text_input_changed(&self.focus);
@@ -507,6 +515,9 @@ impl PageInput {
 
     #[allow(dead_code)]
     pub fn drag_enter(&mut self, pos: Point<Pixels>, modifiers: Modifiers, text: String) {
+        if !text_fits_message(&text) {
+            return;
+        }
         let (x, y) = self.view_point(pos);
         self.emit_page_input(Input::Drag(TextDrag::Enter {
             x,
@@ -597,7 +608,7 @@ impl EntityInputHandler for PageInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.page_input_enabled() {
+        if !self.page_input_enabled() || !text_fits_message(text) {
             return;
         }
         let cmd = self
@@ -616,7 +627,7 @@ impl EntityInputHandler for PageInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.page_input_enabled() {
+        if !self.page_input_enabled() || !text_fits_message(new_text) {
             return;
         }
         let cmd = self.ime.replace_and_mark_text(

@@ -8,7 +8,7 @@ use cef::*;
 use omasium::text_input::{
     CEF_INVALID_RANGE, CompositionRangeSnapshot, EditCommand, ImeCommand, ImeUnderline, KeyInput,
     SelectionSnapshot, TextDrag, TextInputModeState, UnderlineStyle, Utf16Range, ViewRect,
-    utf16_len,
+    text_fits_message, utf16_len,
 };
 use omasium::{Input, Pointer, Update};
 
@@ -100,7 +100,10 @@ pub fn handle_ime_composition_range_changed(
     let range = selected_range
         .and_then(|r| Utf16Range::from_cef_bounds(r.from, r.to))
         .unwrap_or_default();
+    // Oversized geometry is optional. Fall back to the last known caret
+    // instead of truncating a range or overflowing the event frame.
     let bounds = character_bounds
+        .filter(|bounds| bounds.len() <= 2048)
         .unwrap_or(&[])
         .iter()
         .map(|r| ViewRect {
@@ -129,7 +132,7 @@ pub fn handle_text_selection_changed(
     let text = if password_masked {
         None
     } else {
-        raw_text.filter(|s| !s.is_empty())
+        raw_text.filter(|s| !s.is_empty() && text_fits_message(s))
     };
     {
         let mut state = tracker.lock().unwrap();
@@ -307,10 +310,9 @@ fn dispatch_edit(
                     None
                 }
             };
-            if let Some(frame) = frame {
+            // Do not delete a selection we cannot hand to the clipboard.
+            if let (Some(text), Some(frame)) = (text, frame) {
                 frame.cut();
-            }
-            if let Some(text) = text {
                 emit(Update::ClipboardText(text));
             }
         }
@@ -430,6 +432,20 @@ pub fn virtual_key(key: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_selection_is_cleared_without_sending_or_cutting_partial_text() {
+        let tracker = Mutex::new(ImeTracker::default());
+        let range = Range {
+            from: 0,
+            to: 300_000,
+        };
+        let text = CefString::from("a".repeat(300_000).as_str());
+        handle_text_selection_changed(Some(&text), Some(&range), &tracker, |event| {
+            assert!(matches!(event, Update::Selection(s) if s.selected_text.is_none()));
+        });
+        assert!(tracker.lock().unwrap().copyable_selected_text().is_none());
+    }
 
     #[test]
     fn punctuation_cannot_become_a_navigation_key() {

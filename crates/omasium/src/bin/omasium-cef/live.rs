@@ -213,6 +213,12 @@ wrap_task! {
                     let old = std::mem::replace(&mut *self.state.viewport.lock().unwrap(), *view);
                     if old.scale != view.scale { host.notify_screen_info_changed(); }
                     host.was_resized();
+                    // A scale-only change can leave CEF's backing size unchanged.
+                    // GPUI has retired the old image and waits for a new paint
+                    // before enabling input, even on a static page.
+                    if old.scale != view.scale {
+                        host.invalidate(PaintElementType::VIEW);
+                    }
                 }
                 Some(Control::Navigate(route)) => {
                     if let Some(frame) = browser.main_frame() {

@@ -8,6 +8,15 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+/// Leave space for the enclosing control/event, ranges and underline. Check
+/// escaped length for long strings so a paste cannot tear down the transport.
+pub fn text_fits_message(text: &str) -> bool {
+    const BUDGET: usize = crate::HEADER_LIMIT - 1024;
+    text.len() <= (BUDGET - 2) / 6
+        || (text.len() <= BUDGET
+            && serde_json::to_vec(text).is_ok_and(|bytes| bytes.len() <= BUDGET))
+}
+
 /// Chromium `cef_event_flags_t` bit positions (shared without linking `libcef`
 /// into the GPUI window binary).
 pub mod event_flags {
@@ -1233,6 +1242,13 @@ pub fn plan_key_up(key: &str, modifiers: KeyModifiers) -> KeyInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_budget_includes_json_escaping() {
+        assert!(text_fits_message(&"日".repeat(65_536)));
+        assert!(!text_fits_message(&"x".repeat(crate::HEADER_LIMIT)));
+        assert!(!text_fits_message(&"\0".repeat(50_000)));
+    }
 
     #[test]
     fn utf16_translation_handles_ascii_accents_cjk_and_emoji_surrogates() {
