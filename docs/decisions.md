@@ -38,6 +38,8 @@ In Phase 0.1 we chose `gpui-base` for the address editor so the prototype can us
 
 **Why keep Chromium in a separate process for Phase 1.** The existing helper owns CEF’s message loop, subprocess entry and disposable profile. A private socket carries typed commands, events and bounded software frames. That leaves GPUI responsive to a renderer failure and keeps the shell build independent of libcef. The [live tests](implementation.md#phase-1-verification) demonstrate recovery on both CPUs. Full-frame copies and softer 2× page text are the costs of this first implementation. Phase 2 will test sharing GPU buffers across the same boundary.
 
+**Where to start Phase 2.** The [Asahi probe](phase-2.md#what-we-know) observed accelerated frame delivery and a scale mismatch independent of GPUI. Treat CEF output resolution, GPU ownership and GPUI drawing as three separate tests. The Linux renderer skips surface draws, while the Vulkan backend already has a single-plane import function. Try an isolated GPUI drawing change with a synthetic texture before committing to any long-lived fork. The first accelerated design copies into an image owned by the helper during the callback and shares that image with the host. This keeps the browser controls independent of CEF’s buffer lifetime.
+
 **Why two local origins.** The journal and note form use distinct registered `omasium` hosts. This exercises real Chromium commits, keyboard focus, page history and address changes with deterministic content. The address editor and helper both restrict navigation. The observed renderer sandbox is one part of the evidence needed before broader browsing.
 
 **What makes it feel like Omarchy.** Reading the active palette alone misses focus, spacing and type scale. Our [appearance model](configuration.md#configuration-model) follows shell defaults, user overrides, fontconfig and Hyprland. The bar uses Omarchy’s own shell. A toolkit choice does not determine the website’s colors.
@@ -115,7 +117,7 @@ Fable edited the ten mockups and [guide](../mockups/index.html) after the move t
 
 | Question | Decision for now | Evidence needed to reopen |
 | --- | --- | --- |
-| Can GPUI display accelerated Linux frames from CEF? | Require a measured, maintainable path before daily use. | Observe callbacks and verify formats, frame lifetimes, synchronization, scale changes, video and popups on both GPU targets. |
+| Can GPUI display accelerated Linux frames from CEF? | Require a measured, maintainable path before daily use. | Asahi delivered a [DMA-BUF](phase-2.md#what-we-know). Verify actual import, synchronization, resolution, video and popups on both GPU targets. |
 | Can CEF support our daily browsing requirements? | Early tests on the windowless build decide the support list. | Demonstrate a Linux passkey path and named extension workflows including UI, restart and native messaging. |
 | Can a confined worker display its page in the main window? | Treat inline watch as a design target. Allow a supervised separate window in early builds. | Native Wayland demo with correct input, isolation, revocation and accessibility under scale changes. |
 | Can the visible engine meet the automation requirement? | Use Playwright as the feature benchmark and the actual omasium tab as the test subject. | Failures on required locator, frame, capture, cancellation or scripting tests reopen the embedding choice. |

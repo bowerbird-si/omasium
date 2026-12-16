@@ -68,7 +68,7 @@ cargo test --locked --workspace
 cargo test --locked --workspace --features cef
 ```
 
-The Rust tests run without a display. The [implementation plan](docs/implementation.md#phase-2-wayland-composition-and-input) describes the next step.
+The Rust tests run without a display. The [Phase 2 plan](docs/phase-2.md) covers the Asahi GPU experiment, HiDPI rendering, input and accessibility.
 
 ## Try the design
 
@@ -79,5 +79,6 @@ Open [the screen guide](mockups/index.html) locally in any browser. No build or 
 - [Product and architecture](docs/plan.md)
 - [Feature tree](docs/features.md)
 - [Implementation phases and release tests](docs/implementation.md)
+- [Phase 2 · Wayland rendering and input](docs/phase-2.md)
 - [CLI design](docs/cli.md) and [Lua configuration](docs/configuration.md)
 - [Decisions](docs/decisions.md) and [Arc research](docs/arc-research.md)

@@ -204,11 +204,17 @@ Each socket belongs to one tab lifetime. The main frame’s post-commit load cal
 
 ## Phase 2. Wayland composition and input
 
-1. Probe accelerated CEF callbacks on each real GPU. Record buffer format, planes, offsets, strides, modifiers, synchronization and GPU identity. Validate the output of the [CEF Linux implementation](https://github.com/chromiumembedded/cef/blob/master/libcef/browser/osr/video_consumer_osr.cc) against the pinned GPUI renderer.
-2. Import supported DMA-BUF frames and copy into owned GPU resources within the [CEF paint callback lifetime](https://cef-builds.spotifycdn.com/docs/148.0/classCefRenderHandler.html). Prove synchronization before reuse. Bound queued frames, discard superseded frames and throttle hidden tabs. Test popup and main surfaces independently.
-3. Keep web content clipped to its slot. Draw the rail, command palette, origin and trusted dialogs above it. Test resize, scroll, fullscreen, menus, overlay dismissal and moving between mixed-scale displays at 100%, 125% and 200%.
-4. Route wheel, pointer, gestures, drag and drop, cursor, selection, clipboard, keyboard layouts and input methods exactly once. Verify composition, cancellation and candidate positioning with a real IME. Exercise page shortcuts and browser focus changes.
-5. Connect [GPUI accessibility](https://gpui.rs/) and [CEF tree updates](https://cef-builds.spotifycdn.com/docs/148.0/classCefAccessibilityHandler.html). Prove Orca can traverse the rail, page, a browser dialog and back, including activating controls.
+See the [detailed plan and Asahi results](phase-2.md). A temporary probe received a single-plane, compressed BGRA DMA-BUF on the M1 Pro. The same test found that Chromium rendered at 1× even when asked for 2×. The current prototype still uses software frames.
+
+| Step | Evidence to collect |
+| --- | --- |
+| [2.1 · Frame diagnostics](phase-2.md#21-make-frame-production-observable) | Repeatable software and accelerated reports on both GPU targets. Record callback, scale and import results separately. |
+| [2.2 · Geometry](phase-2.md#22-fix-scale-and-geometry) | Sharp output at 100%, 125% and 200%, with correct hit testing before and after a monitor move. |
+| [2.3 · GPU ownership](phase-2.md#23-prove-buffer-ownership-outside-the-window) | An image owned by Omasium stays intact after CEF has reused the source. |
+| [2.4 · GPUI presentation](phase-2.md#24-draw-the-owned-image-in-gpui) | The same image draws under GPUI overlays with bounded memory and responsive controls. |
+| [2.5 · Popups and pointer](phase-2.md#25-compose-overlays-and-route-pointer-input) | Each click reaches one intended target. Selection, drag, gestures and dismissal work across surfaces. |
+| [2.6 · Text entry](phase-2.md#26-keyboard-text-input-and-clipboard) | Real IME composition, keyboard layouts, clipboard and browser shortcuts preserve focus and insert text once. |
+| [2.7 · Accessibility and recovery](phase-2.md#27-accessibility-and-recovery) | Orca can operate the form. Failure, suspend and display changes leave the shell usable and release old resources. |
 
 **Done when** a long page and video scroll under an open overlay without stale frames, misdirected clicks or sustained full-frame CPU copies. Repeat after monitor changes, sleep and GPU recovery. Log input latency, missed frames and retained buffers. If the graphics path fails, isolate the missing import or synchronization step and test one bounded renderer change. Reopen the embedding decision before taking on a permanent graphics fork.
 
