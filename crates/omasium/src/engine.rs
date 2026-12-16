@@ -190,7 +190,9 @@ pub struct Message {
 fn read_message(input: &mut impl Read) -> io::Result<Message> {
     let event: Event = receive(&mut *input)?;
     let mut pixels = vec![];
-    if let Update::Paint { width, height, .. } = event.kind {
+    if let Update::Paint { width, height, .. } | Update::PopupPaint { width, height, .. } =
+        event.kind
+    {
         pixels.resize(pixel_bytes(width, height)?, 0);
         input.read_exact(&mut pixels)?;
     }
@@ -287,5 +289,25 @@ mod tests {
             read_message(&mut buf.as_slice()).unwrap().pixels,
             [1, 2, 3, 4]
         );
+    }
+
+    #[test]
+    fn popup_paint_reads_exact_pixel_payload() {
+        let mut buf = vec![];
+        let event = Event {
+            document: 2,
+            kind: Update::PopupPaint {
+                popup_id: 3,
+                rect: omasium::geometry::LogicalRect::new(10, 20, 2, 1),
+                width: 2,
+                height: 1,
+            },
+        };
+        send(&mut buf, &event).unwrap();
+        buf.extend([1, 2, 3, 4, 5, 6, 7]);
+        assert!(read_message(&mut buf.as_slice()).is_err());
+        buf.push(8);
+        let msg = read_message(&mut buf.as_slice()).unwrap();
+        assert_eq!(msg.pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }

@@ -10,8 +10,8 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use omasium::{
-    Control, Event, Input, PageBounds, PageLayout, Pointer, Route, ScaleMode, Update,
-    is_incomplete_bgra, pixel_bytes, receive, send, zoom_level_for_factor,
+    Control, Event, Input, PageBounds, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra,
+    pixel_bytes, receive, send, zoom_level_for_factor,
 };
 
 const HELPER: &str = env!("CARGO_BIN_EXE_omasium-cef");
@@ -110,29 +110,22 @@ impl LiveHarness {
     }
 
     fn click_view(&self, layout_revision: u64, x: i32, y: i32) {
-        self.send(Control::Input {
-            document: self.document,
-            layout_revision,
-            input: Input::Pointer {
-                x,
-                y,
-                modifiers: 1 << 4,
-                action: Pointer::Left {
-                    up: false,
-                    count: 1,
+        for down in [true, false] {
+            self.send(Control::Input {
+                document: self.document,
+                layout_revision,
+                input: Input::Pointer {
+                    x: x as f32,
+                    y: y as f32,
+                    modifiers: if down { 1 << 4 } else { 0 },
+                    action: omasium::pointer::PointerAction::Button {
+                        button: omasium::pointer::PointerButton::Left,
+                        down,
+                        count: 1,
+                    },
                 },
-            },
-        });
-        self.send(Control::Input {
-            document: self.document,
-            layout_revision,
-            input: Input::Pointer {
-                x,
-                y,
-                modifiers: 0,
-                action: Pointer::Left { up: true, count: 1 },
-            },
-        });
+            });
+        }
     }
 
     fn next_message(&mut self, deadline: Instant) -> Option<(Event, Vec<u8>)> {

@@ -32,6 +32,7 @@ wrap_scheme_handler_factory! {
                 Route::Journal => include_bytes!("../../../../../fixtures/journal.html"),
                 Route::Draft => include_bytes!("../../../../../fixtures/draft.html"),
                 Route::Geometry => include_bytes!("../../../../../fixtures/geometry.html"),
+                Route::Controls => include_bytes!("../../../../../fixtures/controls.html"),
             };
             Some(Document::new(Arc::new(Mutex::new(bytes))))
         }

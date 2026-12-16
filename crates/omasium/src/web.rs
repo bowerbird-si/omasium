@@ -1,37 +1,34 @@
-//! Browser-owned navigation and one software surface. The page never paints
-//! above the viewport or receives keystrokes while the address is being edited.
+//! Browser-owned navigation, measured page geometry, layered software + CEF
+//! popup composition, cursor updates and top-down pointer routing.
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Bounds, Context, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, Pixels, Point, RenderImage,
-    Role, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
+    Bounds, ContentMask, Context, CursorStyle, DispatchPhase, HitboxBehavior, KeyDownEvent,
+    KeyUpEvent, Modifiers, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
+    PinchEvent, Pixels, RenderImage, Role, ScrollDelta, ScrollEvent, Task, TouchPhase, Window,
+    canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_base::input::Input as Address;
-use omasium::{
-    Control, Input, PageBounds, PageLayout, Pointer, Route, ScaleMode, Update, is_incomplete_bgra,
+use omasium::geometry::{PageBounds, PageGeometry};
+use omasium::pointer::{
+    CursorKind, FLAG_ALT, FLAG_COMMAND, FLAG_CONTROL, FLAG_SHIFT, GestureKind, GesturePhase,
+    PointerButton, PointerEventOut, PointerRouter, PopupTracker, RoutingContext, ScrollUnits,
+    WheelInput,
+};
+use omasium::{Control, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra};
+
+use super::overlay::{self, INSPECTOR_WIDTH, OverlayKind, RAIL_WIDTH, pointer_button};
+use super::{
+    Back, Close, Forward, Page, Reload, Shell, Theme, ToggleDialog, ToggleFullscreen,
+    ToggleInspector, TogglePalette, ToggleRail, ZoomIn, ZoomOut, ZoomReset, engine,
 };
 
 use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
-use super::{Back, Close, Forward, Page, Reload, Shell, Theme, ZoomIn, ZoomOut, ZoomReset, engine};
-
-const BAR: f32 = 42.;
-
-fn initial_layout(window: &Window) -> PageLayout {
-    let viewport = window.viewport_size();
-    let width = f32::from(viewport.width).max(1.);
-    let height = (f32::from(viewport.height) - BAR).max(1.);
-    PageLayout::new(
-        1,
-        PageBounds::new(0., BAR, width, height),
-        window.scale_factor(),
-    )
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameMeta {
     document: u64,
@@ -136,6 +133,79 @@ impl SurfaceState {
                 .is_some_and(|frame| frame.document == self.document)
     }
 }
+const BAR: f32 = 42.;
+
+fn initial_bounds(window: &Window, chrome: overlay::ChromeState) -> PageBounds {
+    let win = window.viewport_size();
+    let top = if chrome.fullscreen { 0. } else { BAR };
+    let left = if !chrome.fullscreen && chrome.rail_open {
+        RAIL_WIDTH
+    } else {
+        0.
+    };
+    let right = if !chrome.fullscreen && chrome.inspector_open {
+        INSPECTOR_WIDTH
+    } else {
+        0.
+    };
+    PageBounds::new(
+        left,
+        top,
+        (f32::from(win.width) - left - right).max(1.),
+        (f32::from(win.height) - top).max(1.),
+    )
+}
+
+fn page_bounds_from_gpui(bounds: Bounds<Pixels>) -> PageBounds {
+    PageBounds::new(
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    )
+}
+
+fn gpui_bounds(bounds: PageBounds) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(bounds.x), px(bounds.y)),
+        size(px(bounds.width), px(bounds.height)),
+    )
+}
+
+fn gpui_cursor(kind: CursorKind) -> CursorStyle {
+    match kind {
+        CursorKind::Default => CursorStyle::Arrow,
+        CursorKind::Pointer => CursorStyle::PointingHand,
+        CursorKind::Text => CursorStyle::IBeam,
+        CursorKind::VerticalText => CursorStyle::IBeamCursorForVerticalLayout,
+        CursorKind::Crosshair => CursorStyle::Crosshair,
+        CursorKind::Grab => CursorStyle::OpenHand,
+        CursorKind::Grabbing => CursorStyle::ClosedHand,
+        CursorKind::ResizeW => CursorStyle::ResizeLeft,
+        CursorKind::ResizeE => CursorStyle::ResizeRight,
+        CursorKind::ResizeEW => CursorStyle::ResizeLeftRight,
+        CursorKind::ResizeN => CursorStyle::ResizeUp,
+        CursorKind::ResizeS => CursorStyle::ResizeDown,
+        CursorKind::ResizeNS => CursorStyle::ResizeUpDown,
+        CursorKind::ResizeNWSE => CursorStyle::ResizeUpLeftDownRight,
+        CursorKind::ResizeNESW => CursorStyle::ResizeUpRightDownLeft,
+        CursorKind::ResizeCol => CursorStyle::ResizeColumn,
+        CursorKind::ResizeRow => CursorStyle::ResizeRow,
+        CursorKind::NotAllowed => CursorStyle::OperationNotAllowed,
+        CursorKind::Alias => CursorStyle::DragLink,
+        CursorKind::Copy => CursorStyle::DragCopy,
+        CursorKind::ContextMenu => CursorStyle::ContextualMenu,
+    }
+}
+
+fn touch_phase(phase: TouchPhase) -> GesturePhase {
+    match phase {
+        TouchPhase::Started => GesturePhase::Began,
+        TouchPhase::Moved => GesturePhase::Changed,
+        TouchPhase::Ended => GesturePhase::Ended,
+        TouchPhase::Cancelled => GesturePhase::Cancelled,
+    }
+}
 
 pub(super) struct Live {
     session: Option<engine::Session>,
@@ -146,6 +216,10 @@ pub(super) struct Live {
     image: Option<Arc<RenderImage>>,
     logged_revision: u64,
     logged_fallback_revision: u64,
+    popup: PopupTracker,
+    popup_image: Option<Arc<RenderImage>>,
+    cursor: CursorKind,
+    pointer: PointerRouter,
     title: String,
     busy: bool,
     back: bool,
@@ -158,6 +232,10 @@ impl Live {
         self.session.is_some()
     }
 
+    pub fn geometry(&self) -> PageGeometry {
+        self.surface.layout
+    }
+
     fn set_image(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
         if let Some(old) = std::mem::replace(&mut self.image, next) {
             let _ = window.drop_image(old);
@@ -168,6 +246,16 @@ impl Live {
         self.surface.presented = None;
         self.set_image(None, window);
     }
+    fn set_popup_image(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
+        if let Some(old) = std::mem::replace(&mut self.popup_image, next) {
+            let _ = window.drop_image(old);
+        }
+    }
+
+    fn clear_popup(&mut self, window: &mut Window) {
+        self.popup.clear();
+        self.set_popup_image(None, window);
+    }
 
     fn fail(&mut self, error: String, window: &mut Window) {
         eprintln!(
@@ -176,6 +264,9 @@ impl Live {
         );
         self.surface.fail(error);
         self.busy = false;
+        self.cursor = CursorKind::Default;
+        self.pointer.reset_document();
+        self.clear_popup(window);
         self.set_image(None, window);
     }
 
@@ -212,8 +303,10 @@ impl Shell {
     }
 
     pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.overlay = None;
         self.page_input.update(cx, |p, _| p.detach_sink());
         if let Some(mut live) = self.live.take() {
+            live.clear_popup(window);
             live.clear_surface(window);
         }
     }
@@ -225,7 +318,11 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_browser(window, cx);
-        let layout = initial_layout(window);
+        let layout = PageLayout::new(
+            1,
+            initial_bounds(window, self.chrome),
+            window.scale_factor(),
+        );
         let mut live = Live {
             session: None,
             listener: None,
@@ -233,6 +330,10 @@ impl Shell {
             image: None,
             logged_revision: 0,
             logged_fallback_revision: 0,
+            popup: PopupTracker::default(),
+            popup_image: None,
+            cursor: CursorKind::Default,
+            pointer: PointerRouter::default(),
             title: String::new(),
             busy: true,
             back: false,
@@ -277,9 +378,16 @@ impl Shell {
         self.live = Some(live);
     }
 
-    fn measure_page(&mut self, measured: PageBounds, scale: f32) -> Option<PaintSnapshot> {
+    fn measure_page(
+        &mut self,
+        measured: PageBounds,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<PaintSnapshot> {
         let next = self.live.as_mut()?.surface.measure(measured, scale);
         if let Some(layout) = next {
+            self.suspend_page_interaction(window, cx);
             self.send(Control::Resize(layout));
         }
         let live = self.live.as_ref()?;
@@ -308,6 +416,9 @@ impl Shell {
                 live.logged_fallback_revision = 0;
                 self.page = Page::Web(route);
                 live.title.clear();
+                live.cursor = CursorKind::Default;
+                live.pointer.reset_document();
+                live.clear_popup(window);
                 live.set_image(None, window);
                 eprintln!(
                     "omasium: tab 1 document {} · committed {}",
@@ -318,7 +429,7 @@ impl Shell {
                 self.page_input.update(cx, |p, cx| {
                     p.on_document_committed(event.document, window, cx)
                 });
-                if !self.editing(window, cx) {
+                if self.chrome.overlay.is_none() && !self.editing(window, cx) {
                     self.restore_address(window, cx);
                     self.focus_page(window, cx);
                 }
@@ -354,6 +465,66 @@ impl Shell {
                 }
                 window.set_window_title(&format!("{title} — omasium"));
                 live.title = title;
+            }
+            Update::Cursor(cursor) => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return;
+                }
+                live.cursor = cursor;
+            }
+            Update::Fullscreen(fullscreen) => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return;
+                }
+                if self.chrome.fullscreen != fullscreen {
+                    self.chrome.fullscreen = fullscreen;
+                    live.clear_popup(window);
+                    if window.is_fullscreen() != fullscreen {
+                        window.toggle_fullscreen();
+                    }
+                }
+            }
+            Update::PopupShow { popup_id, visible } => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return;
+                }
+                if live.popup.on_show(popup_id, visible) {
+                    live.set_popup_image(None, window);
+                    self.page_input.update(cx, |p, cx| {
+                        p.set_popup_open(visible, cx);
+                        if visible && p.focus_handle().is_focused(window) {
+                            p.focus_popup(true, window, cx);
+                        }
+                    });
+                }
+            }
+            Update::PopupRect { popup_id, rect } => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return;
+                }
+                if !live.popup.on_rect(popup_id, rect) {
+                    return;
+                }
+            }
+            Update::PopupPaint {
+                popup_id,
+                rect,
+                width,
+                height,
+            } => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return;
+                }
+                if !live.popup.accepts_paint(popup_id, rect) {
+                    return;
+                }
+                let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
+                    return;
+                };
+                live.set_popup_image(
+                    Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
+                    window,
+                );
             }
             Update::Paint {
                 layout_revision,
@@ -435,7 +606,96 @@ impl Shell {
         }
     }
 
+    pub(super) fn cancel_page_capture(&mut self) {
+        let cancel = self
+            .live
+            .as_mut()
+            .and_then(|live| live.pointer.cancel_capture());
+        if let Some(out) = cancel {
+            self.dispatch_pointer_out(out);
+        }
+    }
+
+    pub(super) fn suspend_page_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let events = self
+            .live
+            .as_mut()
+            .map(|live| {
+                live.clear_popup(window);
+                live.pointer.on_overlay_opened()
+            })
+            .unwrap_or_default();
+        for out in events {
+            self.dispatch_pointer_out(out);
+        }
+        self.page_input
+            .update(cx, |p, cx| p.set_popup_open(false, cx));
+        self.send(Control::DismissPopup);
+    }
+
+    pub(super) fn open_overlay(
+        &mut self,
+        kind: OverlayKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.overlay == Some(kind) {
+            self.dismiss_overlay(None, window, cx);
+            return;
+        }
+        self.chrome.overlay = Some(kind);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn dismiss_overlay(
+        &mut self,
+        button: Option<PointerButton>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.overlay.take().is_none() {
+            return;
+        }
+        if let (Some(btn), Some(live)) = (button, self.live.as_mut()) {
+            live.pointer.suppress_until_release(btn);
+        }
+        if !self
+            .page_input
+            .update(cx, |p, cx| p.resume_from_overlay(window, cx))
+        {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.rail_open = !self.chrome.rail_open;
+        self.suspend_page_interaction(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.inspector_open = !self.chrome.inspector_open;
+        self.suspend_page_interaction(window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.fullscreen = !self.chrome.fullscreen;
+        self.suspend_page_interaction(window, cx);
+        if window.is_fullscreen() != self.chrome.fullscreen {
+            window.toggle_fullscreen();
+        }
+        cx.notify();
+    }
+
     fn navigate(&mut self, command: Control, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
         if matches!(command, Control::Reload)
             && self.live.as_ref().is_some_and(|l| !l.connected())
             && let Page::Web(route) = self.page
@@ -459,7 +719,37 @@ impl Shell {
         self.send(Control::SetZoom(level));
     }
 
+    fn dispatch_pointer_out(&self, out: PointerEventOut) {
+        match out {
+            PointerEventOut::Input {
+                x,
+                y,
+                modifiers,
+                action,
+            } => {
+                if let Some(live) = &self.live
+                    && live.surface.is_geometry_synced()
+                {
+                    self.send(Control::Input {
+                        document: live.surface.document,
+                        layout_revision: live.surface.layout.revision,
+                        input: Input::Pointer {
+                            x,
+                            y,
+                            modifiers,
+                            action,
+                        },
+                    });
+                }
+            }
+            PointerEventOut::CancelCapture => self.send(Control::CancelCapture),
+        }
+    }
+
     fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chrome.overlay.is_some() {
+            return;
+        }
         if self.editing(window, cx) {
             self.focus_page(window, cx);
         } else {
@@ -468,67 +758,222 @@ impl Shell {
         }
     }
 
-    fn pointer(&self, pos: Point<Pixels>, modifiers: Modifiers, pressed: bool, action: Pointer) {
-        let Some(live) = &self.live else { return };
-        if matches!(action, Pointer::Leave) {
-            if live.surface.can_display_retained() {
-                self.send(Control::Input {
-                    document: live.surface.document,
-                    layout_revision: live.surface.layout.revision,
-                    input: Input::Pointer {
-                        x: 0,
-                        y: 0,
-                        modifiers: page_input::gpui_pointer_modifiers(modifiers, false),
-                        action,
-                    },
-                });
-            }
-            return;
-        }
-        // Inhibit page pointer events during a resize or scale change until
-        // the presented pixels and hit-test geometry share the same revision.
+    fn routing_context(&self) -> Option<RoutingContext> {
+        let live = self.live.as_ref()?;
         if !live.surface.is_geometry_synced() {
-            return;
+            return None;
         }
-        let (x, y) = match action {
-            Pointer::Move => live
-                .surface
-                .layout
-                .pointer_to_view(f32::from(pos.x), f32::from(pos.y)),
-            _ => {
-                let Some(point) = live
-                    .surface
-                    .layout
-                    .hit_test(f32::from(pos.x), f32::from(pos.y))
-                else {
-                    return;
-                };
-                point
+        let geometry = live.geometry();
+        let popup = live.popup.placement(&geometry);
+        Some(RoutingContext {
+            overlay_open: self.chrome.overlay.is_some(),
+            geometry,
+            popup,
+        })
+    }
+
+    fn handle_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(routing) = self.routing_context() else {
+            return;
+        };
+        let out = {
+            let Some(live) = &mut self.live else { return };
+            let (_, out) = live.pointer.on_mouse_down(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                pointer_button(event.button),
+                event.click_count as i32,
+                flags(event.modifiers),
+                routing,
+            );
+            out
+        };
+        if let Some(out) = out {
+            self.focus_page(window, cx);
+            self.dispatch_pointer_out(out);
+            cx.notify();
+        }
+    }
+
+    fn handle_window_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        hovered: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(routing) = self.routing_context() else {
+            return;
+        };
+        let outputs = {
+            let Some(live) = &mut self.live else { return };
+            let pressed = event.pressed_button.map(pointer_button);
+            if !live.pointer.is_captured() && !hovered {
+                if live.pointer.is_hovered() {
+                    live.pointer.on_mouse_move(
+                        routing.geometry.snapped.x - 1.0,
+                        routing.geometry.snapped.y - 1.0,
+                        pressed,
+                        flags(event.modifiers),
+                        routing,
+                    )
+                } else {
+                    Vec::new()
+                }
+            } else {
+                live.pointer.on_mouse_move(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    pressed,
+                    flags(event.modifiers),
+                    routing,
+                )
             }
         };
-        self.send(Control::Input {
-            document: live.surface.document,
-            layout_revision: live.surface.layout.revision,
-            input: Input::Pointer {
-                x,
-                y,
-                modifiers: page_input::gpui_pointer_modifiers(modifiers, pressed),
-                action,
+        for out in outputs {
+            self.dispatch_pointer_out(out);
+        }
+        if self.chrome.inspector_open {
+            cx.notify();
+        }
+    }
+
+    fn handle_window_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+        let Some(routing) = self.routing_context() else {
+            return false;
+        };
+        let (was_captured, out) = {
+            let Some(live) = &mut self.live else {
+                return false;
+            };
+            let was_captured = live.pointer.is_captured();
+            let out = live.pointer.on_mouse_up(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                pointer_button(event.button),
+                event.click_count as i32,
+                flags(event.modifiers),
+                routing,
+            );
+            (was_captured, out)
+        };
+        if let Some(out) = out {
+            self.dispatch_pointer_out(out);
+            cx.notify();
+        }
+        was_captured
+    }
+
+    fn handle_window_mouse_exit(&mut self, event: &MouseExitEvent, cx: &mut Context<Self>) {
+        let outputs = {
+            let Some(live) = &mut self.live else { return };
+            let geom = live.geometry();
+            live.pointer.on_mouse_exit(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                flags(event.modifiers),
+                &geom,
+            )
+        };
+        if !outputs.is_empty() {
+            for out in outputs {
+                self.dispatch_pointer_out(out);
+            }
+            cx.notify();
+        }
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent) {
+        let Some(routing) = self.routing_context() else {
+            return;
+        };
+        let wheel = match event.delta {
+            ScrollDelta::Pixels(delta) => {
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                WheelInput {
+                    dx,
+                    dy,
+                    ticks_x: dx / 120.0,
+                    ticks_y: dy / 120.0,
+                    units: ScrollUnits::PrecisePixel,
+                    phase: touch_phase(event.touch_phase),
+                    momentum: GesturePhase::None,
+                }
+            }
+            ScrollDelta::Lines(delta) => WheelInput {
+                dx: delta.x * 40.0,
+                dy: delta.y * 40.0,
+                ticks_x: delta.x,
+                ticks_y: delta.y,
+                units: ScrollUnits::Pixel,
+                phase: GesturePhase::None,
+                momentum: GesturePhase::None,
             },
+        };
+        let out = self.live.as_mut().and_then(|live| {
+            live.pointer.on_wheel(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                wheel,
+                flags(event.modifiers),
+                routing,
+            )
         });
+        if let Some(out) = out {
+            self.dispatch_pointer_out(out);
+        }
+    }
+
+    fn handle_pinch(&mut self, event: &PinchEvent) {
+        let Some(routing) = self.routing_context() else {
+            return;
+        };
+        let kind = match event.phase {
+            TouchPhase::Started => GestureKind::PinchBegin,
+            TouchPhase::Moved => GestureKind::PinchUpdate {
+                scale: (1.0 + event.delta).clamp(0.05, 20.0),
+            },
+            TouchPhase::Ended | TouchPhase::Cancelled => GestureKind::PinchEnd,
+        };
+        let out = self.live.as_mut().and_then(|live| {
+            live.pointer.on_gesture(
+                f32::from(event.position.x),
+                f32::from(event.position.y),
+                kind,
+                flags(event.modifiers),
+                routing,
+            )
+        });
+        if let Some(out) = out {
+            self.dispatch_pointer_out(out);
+        }
     }
 
     fn page_surface(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
-        let shell = cx.entity().clone();
+        let live = self.live.as_ref().unwrap();
+        let popup_image = live.popup_image.clone();
+        let popup_tracker = live.popup;
+        let cursor = gpui_cursor(live.cursor);
+        let shell = cx.entity().downgrade();
+        let move_shell = shell.clone();
+        let up_shell = shell.clone();
+        let exit_shell = shell.clone();
+
         div()
             .id("web-view")
             .track_focus(&page_focus)
             .key_context(PAGE_KEY_CONTEXT)
             .flex_1()
+            .min_w_0()
             .min_h_0()
-            .w_full()
+            .h_full()
             .overflow_hidden()
             .on_action(cx.listener(|this, _: &PageCopy, window, cx| {
                 this.page_input.update(cx, |p, _| p.copy(window));
@@ -561,79 +1006,35 @@ impl Shell {
                 this.page_input
                     .update(cx, |p, _| p.handle_key_up(e, window));
             }))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.focus_page(window, cx);
-                    this.pointer(
-                        event.position,
-                        event.modifiers,
-                        true,
-                        Pointer::Left {
-                            up: false,
-                            count: event.click_count as i32,
-                        },
-                    );
-                }),
-            )
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
-                    this.pointer(
-                        event.position,
-                        event.modifiers,
-                        false,
-                        Pointer::Left {
-                            up: true,
-                            count: event.click_count as i32,
-                        },
-                    );
-                }),
-            )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
-                this.pointer(
-                    event.position,
-                    event.modifiers,
-                    event.dragging(),
-                    Pointer::Move,
-                );
+            .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                this.handle_mouse_down(event, window, cx);
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
-                if !hovered {
-                    this.pointer(
-                        Point::default(),
-                        Modifiers::default(),
-                        false,
-                        Pointer::Leave,
-                    );
-                }
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
+                this.handle_scroll(event);
             }))
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
-                let delta = event.delta.pixel_delta(px(40.));
-                this.pointer(
-                    event.position,
-                    event.modifiers,
-                    false,
-                    Pointer::Scroll {
-                        dx: f32::from(delta.x).round() as i32,
-                        dy: f32::from(delta.y).round() as i32,
-                    },
-                );
+            .on_pinch(cx.listener(|this, event: &PinchEvent, _, _| {
+                this.handle_pinch(event);
             }))
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        let measured = PageBounds::new(
-                            f32::from(bounds.origin.x),
-                            f32::from(bounds.origin.y),
-                            f32::from(bounds.size.width),
-                            f32::from(bounds.size.height),
-                        );
+                        let measured = page_bounds_from_gpui(bounds);
                         let scale = window.scale_factor();
-                        shell.update(cx, |shell, _| shell.measure_page(measured, scale))
+                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                        let snapshot = shell
+                            .update(cx, |shell, cx| {
+                                let frame = shell.measure_page(measured, scale, window, cx)?;
+                                let live = shell.live.as_ref()?;
+                                Some((frame, live.geometry(), live.surface.is_geometry_synced()))
+                            })
+                            .ok()
+                            .flatten();
+                        (hitbox, snapshot)
                     },
-                    move |_, snapshot, window, cx| {
-                        let Some(snapshot) = snapshot else { return };
+                    move |bounds, (hitbox, snapshot), window, cx| {
+                        let Some((snapshot, geom_snapshot, synced)) = snapshot else {
+                            return;
+                        };
                         let slot = Bounds {
                             origin: point(px(snapshot.slot.x), px(snapshot.slot.y)),
                             size: size(px(snapshot.slot.width), px(snapshot.slot.height)),
@@ -655,14 +1056,70 @@ impl Shell {
                             origin: slot.origin,
                             size: size(px(img_w), px(img_h)),
                         };
-                        let _ = window.paint_image(
-                            slot,
-                            image_bounds,
-                            Default::default(),
-                            snapshot.frame.image,
-                            0,
-                            false,
-                        );
+
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            let _ = window.paint_image(
+                                slot,
+                                image_bounds,
+                                Default::default(),
+                                snapshot.frame.image,
+                                0,
+                                false,
+                            );
+                            if synced
+                                && let (Some(popup_image), Some(placed)) =
+                                    (popup_image, popup_tracker.placement(&geom_snapshot))
+                            {
+                                let drawn =
+                                    gpui_bounds(placed.window_drawn_bounds(geom_snapshot.snapped));
+                                let clipped =
+                                    gpui_bounds(placed.window_clip_bounds(geom_snapshot.snapped))
+                                        .intersect(&bounds);
+                                let _ = window.paint_image(
+                                    clipped,
+                                    drawn,
+                                    Default::default(),
+                                    popup_image,
+                                    0,
+                                    false,
+                                );
+                            }
+                        });
+
+                        window.set_cursor_style(cursor, &hitbox);
+
+                        // Window-level listeners keep captured drags alive across
+                        // the rail, origin bar and inspector, and always release or
+                        // cancel cleanly when leaving the page.
+                        let move_hitbox = hitbox.clone();
+                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let hovered = move_hitbox.is_hovered(window);
+                            let _ = move_shell.update(cx, |this, cx| {
+                                this.handle_window_mouse_move(event, hovered, cx);
+                            });
+                        });
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Capture {
+                                return;
+                            }
+                            let consumed = up_shell
+                                .update(cx, |this, cx| this.handle_window_mouse_up(event, cx))
+                                .unwrap_or(false);
+                            if consumed {
+                                cx.stop_propagation();
+                            }
+                        });
+                        window.on_mouse_event(move |event: &MouseExitEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble {
+                                return;
+                            }
+                            let _ = exit_shell.update(cx, |this, cx| {
+                                this.handle_window_mouse_exit(event, cx);
+                            });
+                        });
                     },
                 )
                 .size_full(),
@@ -675,34 +1132,66 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let viewport_width = f32::from(window.viewport_size().width).round().max(1.) as i32;
         let live = self.live.as_ref().unwrap();
+        let geom = live.geometry();
+        let popup_placement = live.popup.placement(&geom);
         let editing = self.editing(window, cx);
-        let button = |label: &'static str, glyph: &'static str, enabled: bool, action: Control| {
-            div()
-                .id(label)
-                .role(Role::Button)
-                .aria_label(label)
-                .size(px(28.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(18.))
-                .text_color(rgb(if enabled {
-                    theme.foreground
-                } else {
-                    theme.border
-                }))
-                .when(enabled, |button| {
-                    button
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme.selection)))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.navigate(action.clone(), window, cx)
-                        }))
-                })
-                .child(glyph)
-        };
+        let win_width = f32::from(window.viewport_size().width) as i32;
+        let nav_button =
+            |label: &'static str, glyph: &'static str, enabled: bool, action: Control| {
+                div()
+                    .id(label)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(18.))
+                    .text_color(rgb(if enabled {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    }))
+                    .when(enabled, |button| {
+                        button
+                            .cursor_pointer()
+                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.navigate(action.clone(), window, cx)
+                            }))
+                    })
+                    .child(glyph)
+            };
+        let tool_button =
+            |id: &'static str,
+             label: &'static str,
+             glyph: &'static str,
+             active: bool,
+             on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .aria_label(label)
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .bg(rgb(if active {
+                        theme.selection
+                    } else {
+                        theme.background
+                    }))
+                    .text_color(rgb(if active {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    }))
+                    .hover(|s| s.bg(rgb(theme.selection)))
+                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+                    .child(glyph)
+            };
         let status = if self.invalid {
             "Local pages only"
         } else if editing {
@@ -721,14 +1210,22 @@ impl Shell {
             .w_full()
             .h(px(BAR))
             .px(px(8.))
+            .gap(px(2.))
             .border_b_1()
             .border_color(rgb(theme.border))
-            .child(button("Back", "←", live.back, Control::Back))
-            .child(button("Forward", "→", live.forward, Control::Forward))
-            .child(button("Reload", "↻", true, Control::Reload))
+            .child(nav_button("Back", "←", live.back, Control::Back))
+            .child(nav_button("Forward", "→", live.forward, Control::Forward))
+            .child(nav_button("Reload", "↻", true, Control::Reload))
+            .child(tool_button(
+                "rail-toggle",
+                "Toggle rail",
+                "◧",
+                self.chrome.rail_open,
+                |this, window, cx| this.toggle_rail(window, cx),
+            ))
             .child(
                 div()
-                    .ml(px(8.))
+                    .ml(px(6.))
                     .min_w_0()
                     .flex_1()
                     .flex()
@@ -748,18 +1245,93 @@ impl Shell {
                     .child(div().text_color(rgb(theme.accent)).child("›"))
                     .child(div().min_w_0().flex_1().child(Address::new(&self.address))),
             )
-            .when(viewport_width > 660, |bar| {
+            .child(tool_button(
+                "palette-toggle",
+                "Command palette",
+                "⌘",
+                self.chrome.overlay == Some(OverlayKind::Palette),
+                |this, window, cx| this.open_overlay(OverlayKind::Palette, window, cx),
+            ))
+            .child(tool_button(
+                "dialog-toggle",
+                "Browser dialog",
+                "◇",
+                self.chrome.overlay == Some(OverlayKind::Dialog),
+                |this, window, cx| this.open_overlay(OverlayKind::Dialog, window, cx),
+            ))
+            .child(tool_button(
+                "inspector-toggle",
+                "Toggle inspector",
+                "◨",
+                self.chrome.inspector_open,
+                |this, window, cx| this.toggle_inspector(window, cx),
+            ))
+            .when(win_width > 740, |bar| {
                 bar.child(
                     div()
-                        .ml(px(16.))
+                        .ml(px(12.))
                         .mr(px(6.))
-                        .max_w(px(viewport_width as f32 * 0.4))
+                        .max_w(px(win_width as f32 * 0.3))
                         .truncate()
                         .text_color(rgb(theme.secondary))
                         .child(status.to_string()),
                 )
             });
+
+        let workspace = div()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .when(!self.chrome.fullscreen && self.chrome.rail_open, |row| {
+                row.child(overlay::render_rail(self.page, theme, cx))
+            })
+            .map(|row| {
+                if let Some(error) = &live.surface.error {
+                    row.child(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(12.))
+                            .p(px(20.))
+                            .child(error.clone())
+                            .child(
+                                div()
+                                    .id("retry")
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .text_color(rgb(theme.accent))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.navigate(Control::Reload, window, cx)
+                                    }))
+                                    .child("Reload page · Ctrl R"),
+                            ),
+                    )
+                } else {
+                    row.child(self.page_surface(cx))
+                }
+            })
+            .when(
+                !self.chrome.fullscreen && self.chrome.inspector_open,
+                |row| {
+                    row.child(overlay::render_inspector(
+                        geom,
+                        popup_placement,
+                        live.cursor,
+                        live.pointer.is_captured(),
+                        live.surface.document,
+                        theme,
+                        cx,
+                    ))
+                },
+            );
+
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -789,50 +1361,50 @@ impl Shell {
             .on_action(cx.listener(|this, _: &ZoomIn, _, _| this.zoom(Some(0.5))))
             .on_action(cx.listener(|this, _: &ZoomOut, _, _| this.zoom(Some(-0.5))))
             .on_action(cx.listener(|this, _: &ZoomReset, _, _| this.zoom(None)))
+            .on_action(cx.listener(|this, _: &ToggleRail, window, cx| this.toggle_rail(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
+                this.toggle_inspector(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.open_overlay(OverlayKind::Palette, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDialog, window, cx| {
+                this.open_overlay(OverlayKind::Dialog, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
+                this.toggle_fullscreen(window, cx)
+            }))
             .on_action(|_: &Close, window, _| window.remove_window())
-            .child(bar)
-            .when(self.invalid && viewport_width <= 660, |root| {
-                root.child(
-                    div()
-                        .absolute()
-                        .top(px(BAR))
-                        .right_0()
-                        .p(px(8.))
-                        .bg(rgb(theme.background))
-                        .child("Local pages only"),
-                )
-            })
-            .map(|root| {
-                if let Some(error) = &live.surface.error {
+            .when(!self.chrome.fullscreen, |root| root.child(bar))
+            .when(
+                self.invalid && !self.chrome.fullscreen && win_width <= 740,
+                |root| {
                     root.child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(12.))
-                            .p(px(20.))
-                            .child(error.clone())
-                            .child(
-                                div()
-                                    .id("retry")
-                                    .role(Role::Button)
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme.accent))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.navigate(Control::Reload, window, cx)
-                                    }))
-                                    .child("Reload page · Ctrl R"),
-                            ),
+                            .absolute()
+                            .top(px(BAR))
+                            .right_0()
+                            .p(px(8.))
+                            .bg(rgb(theme.background))
+                            .child("Local pages only"),
                     )
-                } else {
-                    root.child(self.page_surface(cx))
-                }
+                },
+            )
+            .child(workspace)
+            // Layer 1: topmost browser dialog or palette overlay.
+            .when_some(self.chrome.overlay, |root, kind| {
+                root.child(overlay::render_overlay(kind, theme, cx))
             })
     }
 }
 
+// Chromium event flags. The window executable has no libcef dependency.
+fn flags(modifiers: Modifiers) -> u32 {
+    (if modifiers.shift { FLAG_SHIFT } else { 0 })
+        | (if modifiers.control { FLAG_CONTROL } else { 0 })
+        | (if modifiers.alt { FLAG_ALT } else { 0 })
+        | (if modifiers.platform { FLAG_COMMAND } else { 0 })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
