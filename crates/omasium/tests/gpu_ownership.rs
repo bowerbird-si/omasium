@@ -177,7 +177,7 @@ fn signature_pattern_catches_channel_swap_flip_and_corrupt_barcode() {
 
     // Swap R and B channels -> corners must fail.
     let mut swapped = bgra.clone();
-    for px in swapped.chunks_exact_mut(4) {
+    for px in swapped.as_chunks_mut::<4>().0 {
         px.swap(0, 2);
     }
     let bad_order = inspect_bgra_frame(&swapped, w, h);

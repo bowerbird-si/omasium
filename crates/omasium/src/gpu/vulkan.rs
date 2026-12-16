@@ -306,17 +306,34 @@ impl VulkanContext {
         }
     }
 
+    // A failed timed wait does not cancel a submission. Do not let the
+    // caller free a temporary import (or return it to CEF) while it is in use.
+    fn finish_submission(&self, fence: vk::Fence, operation: &'static str) -> Result<(), GpuError> {
+        // SAFETY: this context owns the queue and submitted fence. Submission,
+        // waiting and cleanup are serialized by the caller.
+        let result = unsafe {
+            self.device
+                .wait_for_fences(std::slice::from_ref(&fence), true, FENCE_TIMEOUT_NS)
+        };
+        if let Err(reason) = result {
+            if reason != vk::Result::ERROR_DEVICE_LOST {
+                // A lost device has already stopped executing these commands.
+                // With any other error, wait for the queue before teardown.
+                unsafe { self.device.queue_wait_idle(self.queue) }
+                    .map_err(|e| vk_err("vkQueueWaitIdle after failed fence wait", e))?;
+            }
+            return Err(vk_err(operation, reason));
+        }
+        Ok(())
+    }
+
     fn find_memory_type(&self, type_bits: u32, required: vk::MemoryPropertyFlags) -> Option<u32> {
-        for i in 0..self.memory_properties.memory_type_count {
-            if (type_bits & (1u32 << i)) != 0
+        (0..self.memory_properties.memory_type_count).find(|&i| {
+            (type_bits & (1u32 << i)) != 0
                 && self.memory_properties.memory_types[i as usize]
                     .property_flags
                     .contains(required)
-            {
-                return Some(i);
-            }
-        }
-        None
+        })
     }
 
     /// Query every single-plane DRM format modifier reported by this GPU for
@@ -525,8 +542,7 @@ impl VulkanContext {
     fn import_dmabuf_image(
         &self,
         dmabuf_fd: OwnedFd,
-        width: u32,
-        height: u32,
+        (width, height): (u32, u32),
         modifier: u64,
         offset: u64,
         stride: u64,
@@ -1109,8 +1125,7 @@ impl GpuFrameProducer {
 
         let (src_image, src_memory) = match self.ctx.import_dmabuf_image(
             dup_fd,
-            validated.coded_width,
-            validated.coded_height,
+            (validated.coded_width, validated.coded_height),
             validated.modifier,
             validated.offset,
             u64::from(validated.stride),
@@ -1278,8 +1293,16 @@ impl GpuFrameProducer {
                 std::slice::from_ref(&region),
             );
 
-            // Release destination to external/foreign consumer (`GENERAL`) so
-            // another VkDevice (e.g. GPUI's wgpu device) can acquire and sample it.
+            // Return both images to their external owners in GENERAL. CEF
+            // may reuse its source as soon as the callback returns.
+            let release_source = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_READ)
+                .old_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                .new_layout(vk::ImageLayout::GENERAL)
+                .src_queue_family_index(our_qf)
+                .dst_queue_family_index(ext_qf)
+                .image(src_image)
+                .subresource_range(subresource);
             let post_barrier = vk::ImageMemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .dst_access_mask(vk::AccessFlags::empty())
@@ -1296,7 +1319,7 @@ impl GpuFrameProducer {
                 vk::DependencyFlags::empty(),
                 &[],
                 &[],
-                std::slice::from_ref(&post_barrier),
+                &[release_source, post_barrier],
             );
 
             self.ctx
@@ -1324,22 +1347,14 @@ impl GpuFrameProducer {
         }
         .map_err(|e| vk_err("vkQueueSubmit(copy)", e))?;
 
-        // Export readiness sync_file immediately after submission (before fence wait).
-        let ready_sync_fd = if let Some(sem) = self.export_ready_sem {
-            self.ctx.export_sync_fd_semaphore(sem)?
-        } else {
-            None
+        // A failed semaphore export must still wait for the submitted copy.
+        let readiness = match self.export_ready_sem {
+            Some(sem) => self.ctx.export_sync_fd_semaphore(sem),
+            None => Ok(None),
         };
-
-        // Wait for GPU copy completion BEFORE returning CEF's borrowed source!
-        unsafe {
-            self.ctx.device.wait_for_fences(
-                std::slice::from_ref(&self.copy_fence),
-                true,
-                FENCE_TIMEOUT_NS,
-            )
-        }
-        .map_err(|e| vk_err("vkWaitForFences(copy)", e))?;
+        self.ctx
+            .finish_submission(self.copy_fence, "vkWaitForFences(copy)")?;
+        let ready_sync_fd = readiness?;
         let copy_wait_us = wait_start.elapsed().as_micros() as u64;
 
         // Also attach the readiness sync_file to the owned DMA-BUF so both
@@ -1595,8 +1610,7 @@ impl GpuFrameConsumer {
 
         let (image, memory) = self.ctx.import_dmabuf_image(
             export.dmabuf_fd,
-            layout.width,
-            layout.height,
+            (layout.width, layout.height),
             layout.modifier,
             layout.offset,
             layout.stride,
@@ -1809,11 +1823,9 @@ impl GpuFrameConsumer {
                 .device
                 .queue_submit(self.ctx.queue, std::slice::from_ref(&submit), self.fence)
                 .map_err(|e| vk_err("vkQueueSubmit(consumer)", e))?;
-            self.ctx
-                .device
-                .wait_for_fences(std::slice::from_ref(&self.fence), true, FENCE_TIMEOUT_NS)
-                .map_err(|e| vk_err("vkWaitForFences(consumer)", e))?;
         }
+        self.ctx
+            .finish_submission(self.fence, "vkWaitForFences(consumer)")?;
         imported.acquired_by_consumer_queue = true;
 
         let ptr = unsafe {

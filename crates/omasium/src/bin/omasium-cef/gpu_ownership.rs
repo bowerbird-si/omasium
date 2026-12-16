@@ -374,12 +374,16 @@ impl MainRunState {
         // arrive and cycle through the remaining slots.
         let count = self.later_paints_after_hold;
         let target = self.opts.target_later_paints;
-        let warmup_at = target.min(100).max(1);
+        let warmup_at = target.clamp(1, 100);
         if self.fds_after_warmup.is_none() && count >= warmup_at {
             self.fds_after_warmup = open_fd_snapshot().ok();
         }
         let should_sample = count > 0
-            && (count <= 5 || count == 10 || count == 25 || count % 50 == 0 || count >= target);
+            && (count <= 5
+                || count == 10
+                || count == 25
+                || count.is_multiple_of(50)
+                || count >= target);
 
         if should_sample {
             match self
@@ -892,10 +896,10 @@ wrap_task! {
             let id = browser.identifier();
             self.state.borrow_mut().immediate_close_active_id = Some(id);
             let mut deadline = CloseBrowserTask::new(id);
-            if post_delayed_task(ThreadId::UI, Some(&mut deadline), 10_000) == 0 {
-                if let Some(host) = browser.host() {
-                    host.close_browser(1);
-                }
+            if post_delayed_task(ThreadId::UI, Some(&mut deadline), 10_000) == 0
+                && let Some(host) = browser.host()
+            {
+                host.close_browser(1);
             }
         }
     }

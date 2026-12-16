@@ -8,12 +8,42 @@ Phase 2.3 proves Linux DMA-BUF import, producer synchronization, exact single-pl
 
 On the Apple M1 Pro (Asahi Linux, Mesa 26.3.0-devel Borealis / Honeykrisp), an independent verification consumer on a separate Vulkan device imported Omasium-owned `DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED` (`0x0c00000000000002`) BGRA8888 images after `OnAcceleratedPaint` returned, verified exact BGRA channel order, asymmetric corners, premultiplied alpha (transparent, 50% alpha, opaque), moving frame barcode/checksum, and held one owned frame byte-for-byte unchanged across **1,000 subsequent CEF paints** while cycling the remaining two slots of a 3-slot pool.
 
-## Test Environment and Provenance
+## Reproduce the test
+
+Build with `cargo build --locked --features cef -j 1`. The two hardware tests in `cargo test --locked --features cef --test gpu_ownership -- --nocapture` require an accessible Vulkan GPU. The CEF case additionally requires a Wayland display. Check for an explicit `untested` message on machines without hardware access.
+
+For a separate report from a native Wayland session, run the embedded local fixture with a disposable home.
+
+```sh
+(
+  scratch=$(mktemp -d) || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  export HOME="$scratch" TMPDIR="$scratch"
+  export XDG_CONFIG_HOME="$scratch/config" XDG_CACHE_HOME="$scratch/cache"
+  export XDG_DATA_HOME="$scratch/data" XDG_STATE_HOME="$scratch/state"
+  target/debug/omasium-cef --verify-gpu-ownership --ozone-platform=wayland \
+    --disable-background-networking --disable-component-update --disable-sync --no-first-run \
+    --target-later-paints=1000 --deadline-secs=65 --json-out="$PWD/target/gpu-ownership.json"
+)
+```
+
+## Verification after integration with keyboard input and diagnostics
+
+The integrated build used lockfile SHA-256 `6850b0d1b7e96aa5f81290d3b8aadcd96599ce8767d7588cd893debce510176d`. Both sizes passed all 12 checks, including three immediate closes each. Both ended with zero DMA-BUF and sync-file descriptors. The count of all descriptors in the active CEF process varied. The separate synthetic test checks the overall descriptor count after teardown.
+
+| Physical frame | Later paints | Held hash before and after | Copy and wait p50 / p95 | Whole callback p50 / p95 |
+| --- | ---: | --- | --- | --- |
+| 800 × 600 | 1,000 | `0xe2f1e88f42d47c25` | 537 / 637 µs | 631 / 844 µs |
+| 1600 × 1200 | 100 | `0x2b62ead9e1127425` | 590 / 716 µs | 687 / 920 µs |
+
+The larger run used `--width=1600 --height=1200 --target-later-paints=100`. These measurements cover the producer and verification consumer on this machine. A GPUI window, video decoding and GPU contention are separate tests.
+
+## Initial standalone test environment and provenance
 
 | Field | Observed value |
 | --- | --- |
 | Date | 2026-12-16 |
-| Host / Kernel | `Linux mbp 7.3.0-11-1-ARCH aarch64` (Wayland session `wayland-1`, `/dev/dri/renderD128`) |
+| Host / Kernel | `Linux 7.3.0-11-1-ARCH aarch64` (Wayland session `wayland-1`, `/dev/dri/renderD128`) |
 | Runtime | Chromium `158.0.8127.108` · CEF `158.0.7` · API `15800` · `chrome-sandbox` API `1` |
 | GPU | `Apple M1 Pro (G13S C0)` (`vendor=0x10005`, `device=0x6000`, `integrated_gpu`) |
 | Vulkan / Driver | Vulkan `1.4.363` · `Borealis` (`Mesa 26.3.0-devel (git-2ca4e495d9), Borealis, derived from Honeykrisp`) |
@@ -82,4 +112,4 @@ On the Apple M1 Pro (Asahi Linux, Mesa 26.3.0-devel Borealis / Honeykrisp), an i
 - **Non-zero CEF `visible_rect` offset**: Both `800x600` and odd `797x593` CEF runs produced `coded_size == visible_rect` (`x=0, y=0`). Non-zero crop offsets were verified on real Asahi hardware via `SyntheticSourceGenerator`, not yet observed from CEF itself.
 - **CEF log file inspection on clean exit**: `omasium-cef` deletes its temporary `cef.log` directory upon clean shutdown. Zero Skia mailbox errors appeared on stderr across the 3 immediate-close iterations, though `cef.log` contents were not persisted on clean exit.
 - **Phase 2.4 GPUI scene sampling & cross-process `SCM_RIGHTS`**: Intentionally out of scope for Phase 2.3. The owned resource API (`omasium::gpu::{GpuFrameProducer, OwnedSlotDescriptor, OwnedFrameExport, FrameLayout, GpuDeviceIdentity, SlotPool, SlotState}`) provides the exact `(dmabuf_fd, modifier, stride, offset, width, height, ready_sync_fd, device_uuid)` handoff needed by `wgpu-hal`'s `texture_from_dmabuf_fd` in Phase 2.4.
-- **Callback wait vs. production responsiveness**: Per `docs/phase-2.md` §2.3, this proof waits for GPU copy completion inside `OnAcceleratedPaint` (`p50=0.52 ms`, `p95=0.65 ms` at 800×600). At HiDPI sizes (e.g. 1600×1200 or 3456×2234) or under GPU contention, Phase 2.4 should re-measure callback wait time on real pages.
+- **Callback wait vs. production responsiveness**: Per `docs/phase-2.md` §2.3, this proof waits for GPU copy completion inside `OnAcceleratedPaint` (`p50=0.52 ms`, `p95=0.65 ms` at 800×600). At HiDPI sizes (e.g. 1600×1200 or 3456×2234) or under GPU contention, repeat these measurements on real pages during Phase 2.4.
