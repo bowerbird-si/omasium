@@ -237,7 +237,7 @@ mod cef_live {
         CompositionRangeSnapshot, EditCommand, ImeCommand, ImeUnderline, KeyInput,
         SelectionSnapshot, TextDrag, UnderlineStyle, Utf16Range, event_flags, utf16_len,
     };
-    use omasium::{Control, Event, Input, Route, Update, Viewport, pixel_bytes, receive, send};
+    use omasium::{Control, Event, Input, PageLayout, Route, Update, pixel_bytes, receive, send};
 
     const HELPER: &str = env!("CARGO_BIN_EXE_omasium-cef");
 
@@ -264,11 +264,7 @@ mod cef_live {
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             let reader = BufReader::new(socket.try_clone().unwrap());
-            let viewport = Viewport {
-                width: 800,
-                height: 600,
-                scale: 1.0,
-            };
+            let viewport = PageLayout::from_view(1, 800, 600, 1.0);
             send(&socket, &(route, viewport)).unwrap();
 
             let mut cmd = Command::new(Path::new(HELPER));
@@ -316,7 +312,11 @@ mod cef_live {
         }
 
         fn send_input(&self, input: Input) {
-            self.send_cmd(Control::Input(self.document, input));
+            self.send_cmd(Control::Input {
+                document: self.document,
+                layout_revision: 1,
+                input,
+            });
         }
 
         fn next_event(&mut self) -> Option<Event> {
@@ -643,7 +643,11 @@ mod cef_live {
         helper.wait_for_paint(3, Route::Draft);
 
         // Send stale input tagged with document 1 — helper MUST drop it.
-        helper.send_cmd(Control::Input(1, commit_text("STALE")));
+        helper.send_cmd(Control::Input {
+            document: 1,
+            layout_revision: 1,
+            input: commit_text("STALE"),
+        });
         helper.send_input(commit_text("Fresh"));
 
         let selection = helper.read_focused_field_selection("Fresh");

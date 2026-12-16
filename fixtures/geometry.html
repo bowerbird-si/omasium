@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>geometry loading</title>
+<style>
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;width:100%;height:100%;overflow:hidden;background:#f6f3eb;color:#213b35;font:14px/1.4 monospace}
+.corner{position:fixed;width:24px;height:24px;margin:0;padding:0;border:0;cursor:pointer;appearance:none}
+#tl{top:0;left:0;background:#e04040}
+#tr{top:0;right:0;background:#40b050}
+#bl{bottom:0;left:0;background:#3070e0}
+#br{bottom:0;right:0;background:#d8a020}
+.hairline-h{position:fixed;left:24px;right:24px;top:50%;height:1px;background:#213b35;pointer-events:none}
+.hairline-v{position:fixed;top:24px;bottom:24px;left:50%;width:1px;background:#213b35;pointer-events:none}
+main{position:fixed;top:40px;left:40px;right:40px;max-width:440px;padding:12px;border:1px solid #213b35;background:#fffdf6}
+#metrics{margin:8px 0 0}
+#probe{display:block;width:100%;height:32px;padding:4px 8px;font:14px/1.4 monospace;border:1px solid #213b35;background:#ffffff;color:#213b35}
+</style>
+<button id="tl" class="corner" type="button" aria-label="Top left"></button>
+<button id="tr" class="corner" type="button" aria-label="Top right"></button>
+<button id="bl" class="corner" type="button" aria-label="Bottom left"></button>
+<button id="br" class="corner" type="button" aria-label="Bottom right"></button>
+<div class="hairline-h"></div>
+<div class="hairline-v"></div>
+<main>
+  <input id="probe" type="text" value="Omasium scale probe">
+  <p id="metrics">waiting</p>
+</main>
+<script>
+const metrics = document.getElementById('metrics');
+const probe = document.getElementById('probe');
+let lastHit = 'none';
+let hitCount = 0;
+let dprMedia = null;
+
+function fmtDpr(value) {
+  return Number(value.toFixed(4)).toString();
+}
+
+function report() {
+  const selStart = probe.selectionStart ?? 0;
+  const selEnd = probe.selectionEnd ?? 0;
+  const summary =
+    'geometry' +
+    ' dpr=' + fmtDpr(window.devicePixelRatio) +
+    ' view=' + window.innerWidth + 'x' + window.innerHeight +
+    ' hit=' + lastHit + ':' + hitCount +
+    ' sel=' + selStart + ':' + selEnd +
+    ' val=' + probe.value;
+  metrics.textContent = summary;
+  document.title = summary;
+}
+
+function watchDpr() {
+  if (dprMedia) {
+    dprMedia.removeEventListener('change', onDprChange);
+  }
+  dprMedia = window.matchMedia('(resolution: ' + window.devicePixelRatio + 'dppx)');
+  dprMedia.addEventListener('change', onDprChange, { once: true });
+}
+
+function onDprChange() {
+  watchDpr();
+  report();
+}
+
+for (const id of ['tl', 'tr', 'bl', 'br']) {
+  document.getElementById(id).addEventListener('click', () => {
+    lastHit = id;
+    hitCount += 1;
+    report();
+  });
+}
+
+probe.addEventListener('input', report);
+probe.addEventListener('select', report);
+probe.addEventListener('keyup', report);
+probe.addEventListener('mouseup', report);
+document.addEventListener('selectionchange', () => {
+  if (document.activeElement === probe) {
+    report();
+  }
+});
+window.addEventListener('resize', () => {
+  watchDpr();
+  report();
+});
+window.addEventListener('load', () => {
+  watchDpr();
+  report();
+});
+watchDpr();
+report();
+</script>
+</html>

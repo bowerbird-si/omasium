@@ -18,6 +18,7 @@ pub use text_input::{
 pub enum Route {
     Journal,
     Draft,
+    Geometry,
 }
 
 impl Route {
@@ -25,21 +26,371 @@ impl Route {
         match self {
             Self::Journal => "omasium://journal/",
             Self::Draft => "omasium://draft/",
+            Self::Geometry => "omasium://geometry/",
         }
     }
 
     pub fn resolve(url: &str) -> Option<Self> {
-        [Self::Journal, Self::Draft]
+        [Self::Journal, Self::Draft, Self::Geometry]
             .into_iter()
             .find(|r| r.url() == url)
     }
 }
 
+/// Measured GPUI page bounds in logical window coordinates (DIPs).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Viewport {
-    pub width: i32,
-    pub height: i32,
+pub struct PageBounds {
+    pub x: f32,
+    pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl PageBounds {
+    pub const fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    pub fn right(self) -> f32 {
+        self.x + self.width
+    }
+
+    pub fn bottom(self) -> f32 {
+        self.y + self.height
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.width.is_finite()
+            || !self.height.is_finite()
+            || self.width <= 0.0
+            || self.height <= 0.0
+    }
+}
+
+/// How CEF's painted pixel extent relates to the requested layout scale.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ScaleMode {
+    /// Pixel extent matches the requested logical view scaled by `scale`.
+    Exact,
+    /// Scale negotiation did not yield scaled pixels; CEF painted logical 1×
+    /// pixels instead. Retained as a usable software fallback and flagged in
+    /// diagnostics.
+    FallbackLogical,
+}
+
+/// Sanitize an output scale factor into a finite positive range.
+pub fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale.clamp(0.25, 16.0)
+    } else {
+        1.0
+    }
+}
+
+/// Snap a logical coordinate edge to a physical device pixel boundary using
+/// GPUI's half-toward-zero rounding so adjacent browser chrome and the page
+/// slot meet cleanly without seams or overlap at fractional scales.
+pub fn snap_edge(logical: f32, scale: f32) -> i32 {
+    let scaled = logical * sanitize_scale(scale);
+    if !scaled.is_finite() {
+        return 0;
+    }
+    ((scaled.abs() - 0.5).ceil().copysign(scaled)) as i32
+}
+
+/// Expected CEF framebuffer pixel extent for a logical DIP view size at
+/// `scale`, matching Chromium's `gfx::ScaleToCeiledSize`.
+pub fn expected_pixels(logical_width: i32, logical_height: i32, scale: f32) -> (u32, u32) {
+    let scale = sanitize_scale(scale);
+    let width = ((logical_width.max(1) as f32) * scale).ceil().max(1.0) as u32;
+    let height = ((logical_height.max(1) as f32) * scale).ceil().max(1.0) as u32;
+    (width, height)
+}
+
+/// Smallest positive integer logical DIP extent whose CEF pixel output
+/// (`ceil(logical * scale)`) covers `device_pixels`.
+fn logical_extent_for_pixels(device_pixels: u32, scale: f32) -> i32 {
+    let target = device_pixels.max(1);
+    let mut logical = ((target as f32) / scale).floor().max(1.0) as i32;
+    while ((logical as f32) * scale).ceil() < target as f32 {
+        logical += 1;
+    }
+    logical
+}
+
+/// Convert a linear page zoom factor (e.g. `1.0` = 100%, `1.25` = 125%) to
+/// Chromium/CEF's logarithmic zoom level (`1.2^level == factor`).
+pub fn zoom_level_for_factor(factor: f64) -> f64 {
+    if !factor.is_finite() || factor <= 0.0 {
+        return 0.0;
+    }
+    factor.clamp(0.25, 5.0).ln() / 1.2_f64.ln()
+}
+
+/// Convert a Chromium/CEF zoom level back to a linear page zoom factor.
+pub fn zoom_factor_for_level(level: f64) -> f64 {
+    if !level.is_finite() {
+        return 1.0;
+    }
+    1.2_f64.powf(level.clamp(-8.0, 9.0))
+}
+
+/// Single authoritative snapshot of page geometry and output scale.
+///
+/// Shared across the GPUI surface, transport protocol and CEF helper so
+/// hit-testing, paint clipping and Chromium's `GetViewRect`/`GetScreenInfo`
+/// agree on one monotonically increasing revision.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PageLayout {
+    /// Monotonically increasing geometry revision (starts at 1).
+    pub revision: u64,
+    /// Measured GPUI page bounds in logical window coordinates.
+    pub measured: PageBounds,
+    /// Outer-edge-snapped page bounds in logical window coordinates.
+    pub snapped: PageBounds,
+    /// Output scale factor (device pixels per logical DIP).
     pub scale: f32,
+    /// Logical view width sent to CEF `GetViewRect` (DIPs, >= 1).
+    pub logical_width: i32,
+    /// Logical view height sent to CEF `GetViewRect` (DIPs, >= 1).
+    pub logical_height: i32,
+    /// Expected CEF pixel width (`ScaleToCeiledSize`).
+    pub expected_width: u32,
+    /// Expected CEF pixel height (`ScaleToCeiledSize`).
+    pub expected_height: u32,
+    /// Outer-edge-snapped GPUI slot width in device pixels.
+    pub slot_pixel_width: u32,
+    /// Outer-edge-snapped GPUI slot height in device pixels.
+    pub slot_pixel_height: u32,
+}
+
+impl PageLayout {
+    /// Construct a layout snapshot from measured GPUI bounds and output scale.
+    pub fn new(revision: u64, measured: PageBounds, scale: f32) -> Self {
+        let scale = sanitize_scale(scale);
+        let left = if measured.x.is_finite() {
+            measured.x.max(0.0)
+        } else {
+            0.0
+        };
+        let top = if measured.y.is_finite() {
+            measured.y.max(0.0)
+        } else {
+            0.0
+        };
+        let width = if measured.width.is_finite() {
+            measured.width.max(1.0)
+        } else {
+            1.0
+        };
+        let height = if measured.height.is_finite() {
+            measured.height.max(1.0)
+        } else {
+            1.0
+        };
+        let left_px = snap_edge(left, scale).max(0);
+        let top_px = snap_edge(top, scale).max(0);
+        let right_px = snap_edge(left + width, scale).max(left_px + 1);
+        let bottom_px = snap_edge(top + height, scale).max(top_px + 1);
+        let slot_pixel_width = (right_px - left_px) as u32;
+        let slot_pixel_height = (bottom_px - top_px) as u32;
+        let snapped = PageBounds::new(
+            left_px as f32 / scale,
+            top_px as f32 / scale,
+            slot_pixel_width as f32 / scale,
+            slot_pixel_height as f32 / scale,
+        );
+        let logical_width = logical_extent_for_pixels(slot_pixel_width, scale);
+        let logical_height = logical_extent_for_pixels(slot_pixel_height, scale);
+        let (expected_width, expected_height) =
+            expected_pixels(logical_width, logical_height, scale);
+        Self {
+            revision: revision.max(1),
+            measured: PageBounds::new(left, top, width, height),
+            snapped,
+            scale,
+            logical_width,
+            logical_height,
+            expected_width,
+            expected_height,
+            slot_pixel_width,
+            slot_pixel_height,
+        }
+    }
+
+    /// Construct a layout snapshot with origin `(0, 0)` and exact integer
+    /// logical view dimensions, useful for initial layouts and tests.
+    pub fn from_view(revision: u64, width: i32, height: i32, scale: f32) -> Self {
+        let scale = sanitize_scale(scale);
+        let logical_width = width.max(1);
+        let logical_height = height.max(1);
+        let (expected_width, expected_height) =
+            expected_pixels(logical_width, logical_height, scale);
+        let bounds = PageBounds::new(0.0, 0.0, logical_width as f32, logical_height as f32);
+        Self {
+            revision: revision.max(1),
+            measured: bounds,
+            snapped: bounds,
+            scale,
+            logical_width,
+            logical_height,
+            expected_width,
+            expected_height,
+            slot_pixel_width: expected_width,
+            slot_pixel_height: expected_height,
+        }
+    }
+
+    /// True if two layouts agree on every snapped edge, output scale, logical
+    /// CEF view and pixel extent (ignoring revision numbers).
+    pub fn same_geometry(&self, other: &Self) -> bool {
+        self.snapped.x.to_bits() == other.snapped.x.to_bits()
+            && self.snapped.y.to_bits() == other.snapped.y.to_bits()
+            && self.snapped.width.to_bits() == other.snapped.width.to_bits()
+            && self.snapped.height.to_bits() == other.snapped.height.to_bits()
+            && self.scale.to_bits() == other.scale.to_bits()
+            && self.logical_width == other.logical_width
+            && self.logical_height == other.logical_height
+            && self.expected_width == other.expected_width
+            && self.expected_height == other.expected_height
+            && self.slot_pixel_width == other.slot_pixel_width
+            && self.slot_pixel_height == other.slot_pixel_height
+    }
+
+    /// Advance the geometry revision when measured bounds or output scale
+    /// change. Returns `None` if the effective geometry is unchanged.
+    pub fn next(&self, measured: PageBounds, scale: f32) -> Option<Self> {
+        let candidate = Self::new(self.revision.saturating_add(1), measured, scale);
+        (!self.same_geometry(&candidate)).then_some(candidate)
+    }
+
+    pub fn view_changed_from(&self, old: &Self) -> bool {
+        self.logical_width != old.logical_width || self.logical_height != old.logical_height
+    }
+
+    pub fn scale_changed_from(&self, old: &Self) -> bool {
+        self.scale.to_bits() != old.scale.to_bits()
+    }
+
+    pub fn origin_changed_from(&self, old: &Self) -> bool {
+        self.snapped.x.to_bits() != old.snapped.x.to_bits()
+            || self.snapped.y.to_bits() != old.snapped.y.to_bits()
+    }
+
+    /// True when CEF is expected to paint a different pixel extent than the
+    /// logical 1× view.
+    pub fn expects_scaled_pixels(&self) -> bool {
+        (self.expected_width, self.expected_height)
+            != (self.logical_width as u32, self.logical_height as u32)
+    }
+
+    /// Classify a painted BGRA pixel extent against this layout.
+    pub fn classify_paint(&self, width: u32, height: u32) -> Option<ScaleMode> {
+        if (width, height) == (self.expected_width, self.expected_height) {
+            Some(ScaleMode::Exact)
+        } else if (width, height) == (self.logical_width as u32, self.logical_height as u32) {
+            Some(ScaleMode::FallbackLogical)
+        } else {
+            None
+        }
+    }
+
+    /// Logical size in GPUI DIPs to draw a painted frame so `Exact` frames map
+    /// 1:1 to device pixels and `FallbackLogical` frames fill the logical slot.
+    pub fn image_logical_size(
+        pixel_width: u32,
+        pixel_height: u32,
+        scale: f32,
+        scale_mode: ScaleMode,
+    ) -> (f32, f32) {
+        let divisor = match scale_mode {
+            ScaleMode::Exact => sanitize_scale(scale),
+            ScaleMode::FallbackLogical => 1.0,
+        };
+        (pixel_width as f32 / divisor, pixel_height as f32 / divisor)
+    }
+
+    /// Translate a GPUI logical window coordinate into a logical CEF view
+    /// coordinate, subtracting the measured page origin once. Returns `None`
+    /// when the point falls outside the snapped page slot.
+    pub fn hit_test(&self, window_x: f32, window_y: f32) -> Option<(i32, i32)> {
+        if !window_x.is_finite() || !window_y.is_finite() {
+            return None;
+        }
+        let local_x = window_x - self.snapped.x;
+        let local_y = window_y - self.snapped.y;
+        if local_x < 0.0
+            || local_y < 0.0
+            || local_x >= self.snapped.width
+            || local_y >= self.snapped.height
+        {
+            return None;
+        }
+        let x = (local_x.floor() as i32).clamp(0, self.logical_width - 1);
+        let y = (local_y.floor() as i32).clamp(0, self.logical_height - 1);
+        Some((x, y))
+    }
+
+    /// Clamp a GPUI logical window coordinate into logical CEF view
+    /// coordinates (for pointer moves and drags leaving the slot).
+    pub fn pointer_to_view(&self, window_x: f32, window_y: f32) -> (i32, i32) {
+        let local_x = if window_x.is_finite() {
+            window_x - self.snapped.x
+        } else {
+            0.0
+        };
+        let local_y = if window_y.is_finite() {
+            window_y - self.snapped.y
+        } else {
+            0.0
+        };
+        let x = (local_x.floor() as i32).clamp(0, self.logical_width - 1);
+        let y = (local_y.floor() as i32).clamp(0, self.logical_height - 1);
+        (x, y)
+    }
+
+    /// Convert a logical CEF view point to Linux screen device pixel
+    /// coordinates for `CefRenderHandler::GetScreenPoint`.
+    pub fn view_to_screen_pixels(&self, view_x: i32, view_y: i32) -> (i32, i32) {
+        let sx = ((self.snapped.x + view_x as f32) * self.scale).round() as i32;
+        let sy = ((self.snapped.y + view_y as f32) * self.scale).round() as i32;
+        (sx, sy)
+    }
+
+    /// Root screen rectangle in logical DIPs covering the page origin and view.
+    pub fn screen_bounds_dip(&self) -> (i32, i32) {
+        let width = (self.snapped.x.ceil() as i32)
+            .saturating_add(self.logical_width)
+            .max(self.logical_width);
+        let height = (self.snapped.y.ceil() as i32)
+            .saturating_add(self.logical_height)
+            .max(self.logical_height);
+        (width, height)
+    }
+}
+
+/// True when an opaque BGRA software frame is blank or partially uninitialized
+/// (for example, a newly grown compositor surface whose old smaller quad left
+/// transparent gutters along the far edges before the new frame activates).
+pub fn is_incomplete_bgra(pixels: &[u8], width: u32, height: u32) -> bool {
+    let (w, h) = (width as usize, height as usize);
+    let Some(expected) = w.checked_mul(h).and_then(|n| n.checked_mul(4)) else {
+        return true;
+    };
+    if expected == 0 || pixels.len() < expected {
+        return true;
+    }
+    let alpha = |x: usize, y: usize| pixels[(y * w + x) * 4 + 3];
+    alpha(0, 0) == 0
+        || alpha(w - 1, 0) == 0
+        || alpha(0, h - 1) == 0
+        || alpha(w - 1, h - 1) == 0
+        || alpha(w / 2, h / 2) == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,9 +399,14 @@ pub enum Control {
     Back,
     Forward,
     Reload,
-    Resize(Viewport),
+    Resize(PageLayout),
+    SetZoom(f64),
     Focus(bool),
-    Input(u64, Input),
+    Input {
+        document: u64,
+        layout_revision: u64,
+        input: Input,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,7 +450,11 @@ pub enum Update {
     RendererExited(i32),
     // Followed by width * height * 4 bytes, in Chromium's native BGRA order.
     Paint {
-        viewport: Viewport,
+        layout_revision: u64,
+        logical_width: i32,
+        logical_height: i32,
+        scale: f32,
+        scale_mode: ScaleMode,
         width: u32,
         height: u32,
     },
@@ -122,12 +482,17 @@ impl fmt::Debug for Update {
             Self::Failed(reason) => f.debug_tuple("Failed").field(reason).finish(),
             Self::RendererExited(code) => f.debug_tuple("RendererExited").field(code).finish(),
             Self::Paint {
-                viewport,
+                layout_revision,
+                scale,
+                scale_mode,
                 width,
                 height,
+                ..
             } => f
                 .debug_struct("Paint")
-                .field("viewport", viewport)
+                .field("layout_revision", layout_revision)
+                .field("scale", scale)
+                .field("scale_mode", scale_mode)
                 .field("width", width)
                 .field("height", height)
                 .finish(),
@@ -187,7 +552,7 @@ mod tests {
 
     #[test]
     fn only_compiled_documents_resolve() {
-        for route in [Route::Journal, Route::Draft] {
+        for route in [Route::Journal, Route::Draft, Route::Geometry] {
             assert_eq!(Route::resolve(route.url()), Some(route));
         }
         for uri in [
@@ -213,5 +578,132 @@ mod tests {
         assert!(matches!(receive(&mut read).unwrap(), Control::Back));
         assert!(matches!(receive(&mut read).unwrap(), Control::Forward));
         assert!(receive::<Control>(&bytes[..5]).is_err());
+    }
+
+    #[test]
+    fn expected_pixels_at_standard_fractional_and_odd_sizes() {
+        assert_eq!(expected_pixels(800, 600, 1.0), (800, 600));
+        assert_eq!(expected_pixels(800, 600, 1.25), (1000, 750));
+        assert_eq!(expected_pixels(800, 600, 2.0), (1600, 1200));
+        // Odd view dimensions match Chromium's ScaleToCeiledSize.
+        assert_eq!(expected_pixels(777, 533, 1.0), (777, 533));
+        assert_eq!(expected_pixels(777, 533, 1.25), (972, 667));
+        assert_eq!(expected_pixels(777, 533, 2.0), (1554, 1066));
+    }
+
+    #[test]
+    fn outer_edge_snapping_covers_slot_without_seams() {
+        // 42px toolbar at 1.25x snaps its bottom edge to 52 device pixels
+        // (half-toward-zero: 52.5 -> 52). The page slot starts at 52 too.
+        let layout = PageLayout::new(1, PageBounds::new(0.0, 42.0, 800.0, 600.0), 1.25);
+        assert_eq!(layout.slot_pixel_width, 1000);
+        assert_eq!(layout.slot_pixel_height, 750);
+        assert_eq!(layout.logical_width, 800);
+        assert_eq!(layout.logical_height, 600);
+        assert_eq!((layout.expected_width, layout.expected_height), (1000, 750));
+        assert!((layout.snapped.y - 41.6).abs() < 1e-4);
+
+        // Odd width and non-zero rail origin at fractional scales always
+        // produce a CEF pixel extent >= the snapped GPUI slot extent.
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            for (x, y, w, h) in [
+                (0.0, 42.0, 777.0, 533.0),
+                (213.0, 42.0, 601.0, 419.0),
+                (0.0, 0.0, 801.0, 601.0),
+            ] {
+                let l = PageLayout::new(1, PageBounds::new(x, y, w, h), scale);
+                assert!(
+                    l.expected_width >= l.slot_pixel_width
+                        && l.expected_height >= l.slot_pixel_height,
+                    "CEF pixels must cover snapped slot at {scale}x for ({x},{y},{w},{h}): {l:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_revision_advances_monotonically_and_tracks_changes() {
+        let r1 = PageLayout::new(1, PageBounds::new(0.0, 42.0, 800.0, 600.0), 1.0);
+        // Identical measurement produces no new revision.
+        assert!(
+            r1.next(PageBounds::new(0.0, 42.0, 800.0, 600.0), 1.0)
+                .is_none()
+        );
+        // Scale-only change (1x -> 1.25x) bumps revision without changing view.
+        let r2 = r1
+            .next(PageBounds::new(0.0, 42.0, 800.0, 600.0), 1.25)
+            .unwrap();
+        assert_eq!(r2.revision, 2);
+        assert!(r2.scale_changed_from(&r1));
+        assert!(!r2.view_changed_from(&r1));
+        assert_eq!((r2.expected_width, r2.expected_height), (1000, 750));
+
+        // Rail opening shifts origin and narrows view -> revision 3.
+        let r3 = r2
+            .next(PageBounds::new(220.0, 42.0, 580.0, 600.0), 1.25)
+            .unwrap();
+        assert_eq!(r3.revision, 3);
+        assert!(r3.origin_changed_from(&r2));
+        assert!(r3.view_changed_from(&r2));
+
+        // Returning to original bounds/scale still produces a strictly higher
+        // revision (4 > 1) so retired frames from rev 1 cannot match rev 4.
+        let r4 = r3
+            .next(PageBounds::new(0.0, 42.0, 800.0, 600.0), 1.0)
+            .unwrap();
+        assert_eq!(r4.revision, 4);
+        assert!(r4.same_geometry(&r1));
+    }
+
+    #[test]
+    fn logical_hit_testing_subtracts_measured_origin_once() {
+        // Page shifted by a 200px left rail and 42px top bar at 2x scale.
+        let layout = PageLayout::new(1, PageBounds::new(200.0, 42.0, 800.0, 600.0), 2.0);
+        // Points in the rail or top bar miss the page.
+        assert_eq!(layout.hit_test(199.9, 100.0), None);
+        assert_eq!(layout.hit_test(300.0, 41.9), None);
+        assert_eq!(layout.hit_test(1000.0, 100.0), None);
+        assert_eq!(layout.hit_test(300.0, 642.0), None);
+        // Corners land on exact logical view coordinates regardless of scale.
+        assert_eq!(layout.hit_test(200.0, 42.0), Some((0, 0)));
+        assert_eq!(layout.hit_test(999.5, 42.5), Some((799, 0)));
+        assert_eq!(layout.hit_test(200.5, 641.5), Some((0, 599)));
+        assert_eq!(layout.hit_test(999.5, 641.5), Some((799, 599)));
+        // Screen pixels convert only at the CEF GetScreenPoint boundary.
+        assert_eq!(layout.view_to_screen_pixels(0, 0), (400, 84));
+        assert_eq!(layout.view_to_screen_pixels(10, 20), (420, 124));
+    }
+
+    #[test]
+    fn paint_classification_blank_detection_and_zoom_math() {
+        let layout = PageLayout::from_view(1, 800, 600, 2.0);
+        assert_eq!(layout.classify_paint(1600, 1200), Some(ScaleMode::Exact));
+        assert_eq!(
+            layout.classify_paint(800, 600),
+            Some(ScaleMode::FallbackLogical)
+        );
+        assert_eq!(layout.classify_paint(1000, 750), None);
+        assert_eq!(
+            PageLayout::image_logical_size(1600, 1200, 2.0, ScaleMode::Exact),
+            (800.0, 600.0)
+        );
+        assert_eq!(
+            PageLayout::image_logical_size(800, 600, 2.0, ScaleMode::FallbackLogical),
+            (800.0, 600.0)
+        );
+
+        // Completely blank 2x2 frame is incomplete.
+        assert!(is_incomplete_bgra(&[0u8; 16], 2, 2));
+        // Partially painted 2x2 frame with a transparent bottom-right gutter is incomplete.
+        let partial = [1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 0, 0, 0, 0];
+        assert!(is_incomplete_bgra(&partial, 2, 2));
+        // Fully opaque 2x2 frame is complete.
+        let opaque = [1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255, 1, 2, 3, 255];
+        assert!(!is_incomplete_bgra(&opaque, 2, 2));
+        assert!(is_incomplete_bgra(&[], 0, 0));
+
+        let level = zoom_level_for_factor(1.25);
+        assert!((zoom_factor_for_level(level) - 1.25).abs() < 1e-6);
+        assert_eq!(zoom_level_for_factor(1.0), 0.0);
     }
 }

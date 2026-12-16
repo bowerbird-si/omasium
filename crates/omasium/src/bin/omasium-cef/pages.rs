@@ -1,4 +1,4 @@
-//! Serve the two embedded fixtures under real, distinct main-frame origins.
+//! Serve the embedded fixtures under real, distinct main-frame origins.
 use cef::*;
 use omasium::Route;
 use std::sync::{Arc, Mutex};
@@ -31,6 +31,7 @@ wrap_scheme_handler_factory! {
             let bytes: &'static [u8] = match route(request?)? {
                 Route::Journal => include_bytes!("../../../../../fixtures/journal.html"),
                 Route::Draft => include_bytes!("../../../../../fixtures/draft.html"),
+                Route::Geometry => include_bytes!("../../../../../fixtures/geometry.html"),
             };
             Some(Document::new(Arc::new(Mutex::new(bytes))))
         }

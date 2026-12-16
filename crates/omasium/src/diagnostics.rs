@@ -146,8 +146,8 @@ impl CheckFramesOptions {
                             .trim()
                             .parse()
                             .map_err(|_| format!("invalid scale {part:?}"))?;
-                        if !parsed.is_finite() || parsed <= 0.0 || parsed > 8.0 {
-                            return Err(format!("scale {parsed} out of supported range (0, 8]"));
+                        if !(0.25..=8.0).contains(&parsed) {
+                            return Err(format!("scale {parsed} out of supported range [0.25, 8]"));
                         }
                         scales.push(parsed);
                     }
@@ -270,9 +270,10 @@ impl FrameCaseRequest {
 }
 
 pub fn expected_pixels(logical_view: Extent, scale: f32) -> Extent {
+    let (width, height) = crate::expected_pixels(logical_view.width, logical_view.height, scale);
     Extent {
-        width: (logical_view.width as f32 * scale).round() as i32,
-        height: (logical_view.height as f32 * scale).round() as i32,
+        width: width as i32,
+        height: height as i32,
     }
 }
 
@@ -815,8 +816,7 @@ fn evaluate_resolution(
     let dpr_ok = (page.device_pixel_ratio - f64::from(request.scale)).abs() <= 0.01;
     let css_ok = (page.css_width - f64::from(request.logical_view.width)).abs() <= 1.0
         && (page.css_height - f64::from(request.logical_view.height)).abs() <= 1.0;
-    let pixels_ok = (frame.visible_size.width - request.expected_pixels.width).abs() <= 1
-        && (frame.visible_size.height - request.expected_pixels.height).abs() <= 1;
+    let pixels_ok = frame.visible_size == request.expected_pixels;
 
     if dpr_ok && css_ok && pixels_ok {
         AssertionResult::new(
@@ -1238,6 +1238,19 @@ mod tests {
             callback_duration_us: 42,
             corners_bgra: None,
         }
+    }
+
+    #[test]
+    fn diagnostic_and_live_layout_agree_on_fractional_extents() {
+        let options = CheckFramesOptions::parse(["--size", "777x533", "--scales", "1.25"]).unwrap();
+        let request = &options.requests()[0];
+        assert_eq!(
+            request.expected_pixels,
+            Extent {
+                width: 972,
+                height: 667
+            }
+        );
     }
 
     #[test]

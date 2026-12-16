@@ -163,25 +163,8 @@ pub struct ViewRect {
     pub height: i32,
 }
 
-/// Logical rectangle in GPUI window coordinates (DIPs relative to the window origin).
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct PageRect {
-    pub x: f32,
-    pub y: f32,
-    pub width: f32,
-    pub height: f32,
-}
-
-impl PageRect {
-    pub fn new(x: f32, y: f32, width: f32, height: f32) -> Self {
-        Self {
-            x,
-            y,
-            width: width.max(0.0),
-            height: height.max(0.0),
-        }
-    }
-}
+/// Candidate rectangles and rendered page bounds use the same logical units.
+pub use crate::PageBounds as PageRect;
 
 /// Translate a CEF view-local rectangle into GPUI window logical coordinates
 /// using the explicitly measured `page_bounds`.
