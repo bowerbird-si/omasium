@@ -26,11 +26,13 @@ fn partial_package() -> tempfile::TempDir {
 #[test]
 fn missing_helper_gives_build_instructions() {
     let dir = partial_package();
-    let output = check(&dir.path().join("omasium"), "--check-engine");
-    assert!(!output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stderr).contains("cargo build --locked --features cef")
-    );
+    for flag in ["--check-engine", "--check-frames"] {
+        let output = check(&dir.path().join("omasium"), flag);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("cargo build --locked --features cef")
+        );
+    }
 }
 
 #[cfg(feature = "cef")]
@@ -83,4 +85,108 @@ fn software_renderer_paints_the_review_and_shuts_down() {
         "{report}"
     );
     assert!(report.contains("CEF shut down cleanly"), "{report}");
+}
+
+#[cfg(feature = "cef")]
+fn check_args(app: &Path, args: &[&str]) -> Output {
+    Command::new(app)
+        .args(args)
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("WAYLAND_SOCKET")
+        .env_remove("DISPLAY")
+        .env_remove("LD_LIBRARY_PATH")
+        .output()
+        .unwrap()
+}
+
+#[cfg(feature = "cef")]
+#[test]
+fn check_frames_reports_software_1x_and_marks_headless_accelerated_untested() {
+    use omasium::diagnostics::{
+        AssertionStatus, FRAMES_FIXTURE_SHA256, FrameDiagnosticsReport, FrameMode, LOCK_SHA256,
+        ObservedCallback,
+    };
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let report_path = out_dir.path().join("frames.json");
+    let output = check_args(
+        Path::new(APP),
+        &[
+            "--check-frames",
+            "--mode",
+            "both",
+            "--scales",
+            "1",
+            "--output",
+            report_path.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(output.status.success(), "{output:?}");
+
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let saved = fs::read_to_string(&report_path).unwrap();
+    assert_eq!(stdout.trim(), saved.trim());
+    assert!(!saved.contains("\"fd\""));
+    assert!(!saved.contains("Frame production diagnostic"));
+    assert!(!saved.contains("Static typography"));
+
+    let report: FrameDiagnosticsReport = serde_json::from_str(&saved).unwrap();
+    assert_eq!(report.inputs.lock_sha256, LOCK_SHA256);
+    assert_eq!(report.inputs.fixture_sha256, FRAMES_FIXTURE_SHA256);
+    assert_eq!(report.environment.ozone_platform, "headless");
+    assert_eq!(report.cases.len(), 2);
+
+    let sw = &report.cases[0];
+    assert_eq!(sw.id, "software@1x");
+    assert_eq!(sw.assertions.fixture.status, AssertionStatus::Pass);
+    assert_eq!(sw.assertions.callback.status, AssertionStatus::Pass);
+    assert_eq!(sw.assertions.resolution.status, AssertionStatus::Pass);
+    assert_eq!(sw.assertions.import.status, AssertionStatus::Unsupported);
+    assert_eq!(sw.assertions.presentation.status, AssertionStatus::Untested);
+    assert_eq!(sw.first_failing_stage, None);
+
+    let cef = sw.cef.as_ref().unwrap();
+    assert_eq!(cef.actual_callback, ObservedCallback::Software);
+    assert!(cef.clean_shutdown);
+    let page = cef.page.as_ref().unwrap();
+    assert!(page.ready);
+    assert!(page.has_select_menu);
+    assert_eq!(page.corner_count, 4);
+    assert!(page.frame_number >= 2);
+    assert_eq!(page.css_width, 800.0);
+    assert_eq!(page.css_height, 600.0);
+    assert_eq!(page.device_pixel_ratio, 1.0);
+
+    let frame = cef.frame.as_ref().unwrap();
+    assert_eq!(frame.callback, FrameMode::Software);
+    assert_eq!(frame.visible_size.width, 800);
+    assert_eq!(frame.visible_size.height, 600);
+    assert_eq!(frame.format, "BGRA_8888");
+    assert_eq!(frame.plane_count, 1);
+    assert_eq!(frame.planes[0].stride, 3200);
+    assert_eq!(frame.planes[0].offset, 0);
+    assert_eq!(frame.planes[0].size, 800 * 600 * 4);
+    assert!(!frame.planes[0].has_fd);
+    let corners = frame.corners_bgra.as_ref().unwrap();
+    assert_eq!(corners.top_left, "313ce0ff");
+    assert_eq!(corners.top_right, "5b9e2eff");
+    assert_eq!(corners.bottom_left, "d27d2dff");
+    assert_eq!(corners.bottom_right, "4ec1f2ff");
+
+    let accel = &report.cases[1];
+    assert_eq!(accel.id, "accelerated@1x");
+    assert!(accel.skipped_reason.is_some());
+    assert!(accel.cef.is_none());
+    assert_eq!(accel.assertions.fixture.status, AssertionStatus::Untested);
+    assert_eq!(accel.assertions.callback.status, AssertionStatus::Untested);
+    assert_eq!(
+        accel.assertions.resolution.status,
+        AssertionStatus::Untested
+    );
+    assert_eq!(accel.assertions.import.status, AssertionStatus::Untested);
+    assert_eq!(
+        accel.assertions.presentation.status,
+        AssertionStatus::Untested
+    );
 }

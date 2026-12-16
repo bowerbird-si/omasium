@@ -1,5 +1,7 @@
 //! Private one-tab transport between the two executables. Each new helper gets
 //! a fresh socket, so a document number is meaningful only on that socket.
+pub mod diagnostics;
+
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::io::{self, Read, Write};
 

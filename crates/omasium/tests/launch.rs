@@ -13,10 +13,22 @@ fn without_display() -> Command {
 fn help_and_argument_validation_do_not_require_a_display() {
     let help = without_display().arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("omasium://about"));
+    let help_stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(help_stdout.contains("omasium://about"));
+    assert!(help_stdout.contains("--check-frames"));
+
+    let frames_help = without_display()
+        .args(["--check-frames", "--help"])
+        .output()
+        .unwrap();
+    assert!(frames_help.status.success());
+    assert!(String::from_utf8_lossy(&frames_help.stdout).contains("--scales"));
+
     for args in [
         vec!["https://example.com"],
         vec!["omasium://start", "extra"],
+        vec!["--check-frames", "--unknown-flag"],
+        vec!["--check-frames", "--scales", "0"],
     ] {
         let output = without_display().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));

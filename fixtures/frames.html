@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<title>Omasium frame diagnostic</title>
+<style>
+  * { box-sizing: border-box }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #1d2021;
+    color: #ebdbb2;
+    font: 15px/1.5 system-ui, sans-serif;
+  }
+  .corner {
+    position: fixed;
+    width: 24px;
+    height: 24px;
+    z-index: 10;
+  }
+  #corner-tl { top: 0; left: 0; background: #e03c31 }
+  #corner-tr { top: 0; right: 0; background: #2e9e5b }
+  #corner-bl { bottom: 0; left: 0; background: #2d7dd2 }
+  #corner-br { bottom: 0; right: 0; background: #f2c14e }
+  main {
+    padding: 40px 44px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    border-bottom: 1px solid #665c54;
+    padding-bottom: 10px;
+  }
+  h1 {
+    margin: 0;
+    font-size: 20px;
+    font-weight: 600;
+  }
+  #frame-readout {
+    font: 14px/1.2 monospace;
+    color: #8ec07c;
+  }
+  .static-panel {
+    border: 1px solid #504945;
+    padding: 12px 14px;
+    background: #282828;
+  }
+  .hairlines {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    margin-top: 8px;
+  }
+  .hairline {
+    height: 1px;
+    background: #ebdbb2;
+  }
+  .track {
+    position: relative;
+    height: 14px;
+    background: #282828;
+    border: 1px solid #504945;
+  }
+  #motion-marker {
+    position: absolute;
+    top: 1px;
+    left: 0;
+    width: 28px;
+    height: 10px;
+    background: #83a598;
+  }
+  .controls {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+  select {
+    background: #282828;
+    color: #ebdbb2;
+    border: 1px solid #665c54;
+    padding: 4px 8px;
+    font: inherit;
+  }
+</style>
+<div id="corner-tl" class="corner" aria-hidden="true"></div>
+<div id="corner-tr" class="corner" aria-hidden="true"></div>
+<div id="corner-bl" class="corner" aria-hidden="true"></div>
+<div id="corner-br" class="corner" aria-hidden="true"></div>
+<main>
+  <header>
+    <h1 id="static-heading">Frame production diagnostic</h1>
+    <div id="frame-readout">frame <output id="frame-number">0</output></div>
+  </header>
+  <section class="static-panel" id="static-panel">
+    <p>Static typography and one-pixel rules for scale and geometry verification.</p>
+    <div class="hairlines">
+      <div class="hairline"></div>
+      <div class="hairline"></div>
+    </div>
+  </section>
+  <div class="track" aria-label="Moving frame indicator">
+    <div id="motion-marker"></div>
+  </div>
+  <div class="controls">
+    <label for="region-select">Popup menu target</label>
+    <select id="region-select">
+      <option value="alpha">Alpha</option>
+      <option value="beta">Beta</option>
+      <option value="gamma">Gamma</option>
+    </select>
+  </div>
+</main>
+<script>
+  const find = selector => document.querySelector(selector);
+  const frameEl = find('#frame-number');
+  const marker = find('#motion-marker');
+  const corners = ['#corner-tl', '#corner-tr', '#corner-bl', '#corner-br'].map(find);
+  const select = find('#region-select');
+  let frame = 0;
+  let lastGeometry = '';
+
+  function publish(ready) {
+    const payload = {
+      ready,
+      css_width: window.innerWidth,
+      css_height: window.innerHeight,
+      device_pixel_ratio: window.devicePixelRatio,
+      frame_number: frame,
+      has_select_menu: Boolean(select && select.options.length >= 2),
+      corner_count: corners.filter(el => el && el.offsetWidth === 24 && el.offsetHeight === 24).length,
+    };
+    document.title = 'omasium:frames:' + JSON.stringify(payload);
+  }
+
+  function geometryKey() {
+    return [window.innerWidth, window.innerHeight, window.devicePixelRatio].join(',');
+  }
+
+  function step() {
+    frame += 1;
+    frameEl.textContent = String(frame);
+    marker.style.left = ((frame * 12) % 240) + 'px';
+    const currentGeometry = geometryKey();
+    if (frame <= 3 || currentGeometry !== lastGeometry) {
+      lastGeometry = currentGeometry;
+      publish(true);
+    }
+    requestAnimationFrame(step);
+  }
+
+  function start() {
+    if (!find('#static-heading') || find('#static-panel').offsetWidth <= 0) {
+      document.title = 'omasium:frames:failed:static_content';
+      return;
+    }
+    if (corners.some(el => !el || el.offsetWidth !== 24 || el.offsetHeight !== 24)) {
+      document.title = 'omasium:frames:failed:corners';
+      return;
+    }
+    if (!select || select.options.length < 2) {
+      document.title = 'omasium:frames:failed:select';
+      return;
+    }
+    lastGeometry = geometryKey();
+    publish(false);
+    requestAnimationFrame(step);
+  }
+
+  window.addEventListener('load', start);
+</script>
+</html>

@@ -2,6 +2,8 @@
 //! window out of this process so a loader or initialization failure is visible.
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
+#[path = "omasium-cef/frames.rs"]
+mod frames;
 #[path = "omasium-cef/live.rs"]
 mod live;
 #[path = "omasium-cef/pages.rs"]
@@ -155,7 +157,10 @@ fn main() -> Result<()> {
     }
     let mode = env::args().nth(1).context("missing helper mode")?;
     ensure!(
-        matches!(mode.as_str(), "--probe" | "--fixture" | "--live"),
+        matches!(
+            mode.as_str(),
+            "--probe" | "--fixture" | "--frames" | "--live"
+        ),
         "unknown helper mode"
     );
     println!("{version} · API {}", cef::api_version());
@@ -188,6 +193,7 @@ fn main() -> Result<()> {
         .and_then(|_| check_zygote(&exe, dir))
         .and_then(|_| match mode.as_str() {
             "--fixture" => fixture::run(),
+            "--frames" => frames::run(),
             "--live" => live::run(),
             _ => Ok(()),
         });

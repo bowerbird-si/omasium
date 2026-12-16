@@ -15,6 +15,7 @@ path = "src/bin/omasium-cef.rs"
 required-features = ["cef"]
 
 [dependencies]
+ash = "0.38"
 gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 gpui-base = "=1.0.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }

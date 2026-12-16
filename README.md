@@ -38,6 +38,16 @@ The check starts CEF with a disposable profile, verifies the Chromium subprocess
 
 The [verification record](docs/implementation.md#phase-02-verification) lists package revisions, checksums and test limits. The helper loads its sibling `libcef.so` directly. No system install or loader configuration is required.
 
+## Check frame production
+
+After building with `--features cef`, run the opt-in offscreen frame diagnostic:
+
+```sh
+target/debug/omasium --check-frames --output target/frame-diagnostics.json
+```
+
+It runs independent software and shared-texture CEF cases against the embedded [frame fixture](fixtures/frames.html) at 1×, 1.25× and 2× in disposable profiles without opening a GPUI window. Each case reports CEF observations separately from host Vulkan adapter capabilities, excludes raw file descriptors and page text, and records `pass`, `fail`, `unsupported` or `untested` for `fixture`, `callback`, `resolution`, `import` and `presentation`. Use `--check-frames --help` for `--mode`, `--scales`, `--size`, `--deadline-ms` and `--json`. Exit code 0 means no assertion failed; exit code 1 reports at least one `fail` assertion (the JSON report is still written).
+
 ## Reproduce the smoke test
 
 After building with `--features cef`, run `target/debug/omasium --check-fixture`. Chromium opens the embedded [review page](fixtures/review.html) offscreen in a disposable profile. A pass requires the page's DOM checks, an 800 × 600 frame with the expected green border, and a clean browser close. The command accepts no URL.
