@@ -15,7 +15,8 @@ use gpui::{
 };
 use gpui_base::input::Input as Address;
 use omasium::frame_protocol::{
-    DocumentId, GeometryRevision, ProducerMessage, SessionId, SurfaceKind,
+    ConsumerMessage, DocumentId, FramePublication, GeometryRevision, PoolRebuildReason,
+    ProducerMessage, SessionId, SurfaceKind,
 };
 use omasium::geometry::{PageBounds, PageGeometry};
 use omasium::gpu_surface::{
@@ -255,11 +256,16 @@ pub(super) struct Live {
     // before a replacement helper can start numbering documents from one.
     listener: Option<Task<()>>,
     frame_listener: Option<Task<()>>,
+    release_listener: Option<Task<()>>,
     mode: RenderMode,
     surface: SurfaceState,
     image: Option<Arc<RenderImage>>,
     gpu_consumer: Option<OwnedFrameConsumer>,
     gpu_token: Option<GpuSurfaceToken>,
+    // Holds at most one FrameReady whose document > live.document when the
+    // separate frame socket slightly beats Update::Committed on the control
+    // socket; never presented before commit.
+    pending_future_frame: Option<FramePublication>,
     accelerated_unavailable: Option<(String, Vec<String>)>,
     logged_revision: u64,
     logged_fallback_revision: u64,
@@ -297,8 +303,22 @@ impl Live {
 
     fn clear_surface(&mut self, window: &mut Window) {
         self.surface.presented = None;
+        self.release_pending_future_frame();
         self.set_image(None, window);
         self.set_gpu_token(None, window);
+    }
+
+    fn release_pending_future_frame(&mut self) {
+        if let Some(frame) = self.pending_future_frame.take()
+            && let Some(session) = &self.session
+        {
+            session.send_frame_control(&ConsumerMessage::SlotReleased {
+                session: frame.session,
+                pool: frame.pool,
+                slot: frame.slot,
+                sequence: frame.sequence,
+            });
+        }
     }
 
     fn flush_frame_control(&mut self) {
@@ -308,6 +328,16 @@ impl Live {
         let messages = consumer.drain_outgoing();
         if let Some(session) = &self.session {
             for msg in &messages {
+                if matches!(
+                    msg,
+                    ConsumerMessage::RequestPoolRebuild {
+                        reason: PoolRebuildReason::DeviceLost,
+                        ..
+                    }
+                ) {
+                    let caps = consumer.capabilities();
+                    session.send_frame_control(&ConsumerMessage::Capabilities(caps));
+                }
                 session.send_frame_control(msg);
             }
         }
@@ -334,6 +364,7 @@ impl Live {
         self.cursor = CursorKind::Default;
         self.pointer.reset_document();
         self.clear_popup(window);
+        self.release_pending_future_frame();
         self.set_image(None, window);
         self.set_gpu_token(None, window);
     }
@@ -424,15 +455,21 @@ impl Shell {
         let mut gpu_consumer = None;
         let mut capabilities = None;
         let mut accelerated_unavailable = None;
+        let mut release_rx = None;
 
         if mode == RenderMode::Accelerated {
             if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
-                let consumer = OwnedFrameConsumer::new(
+                let mut consumer = OwnedFrameConsumer::new(
                     registry,
                     session_id,
                     SurfaceKind::MainPage,
                     geometry_rev,
                 );
+                let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
+                consumer.set_release_waker(Arc::new(move || {
+                    let _ = wake_tx.try_send(());
+                }));
+                release_rx = Some(wake_rx);
                 let caps = consumer.capabilities();
                 if let AcceleratedStatus::Unavailable {
                     reason,
@@ -457,11 +494,13 @@ impl Shell {
             session: None,
             listener: None,
             frame_listener: None,
+            release_listener: None,
             mode,
             surface: SurfaceState::new(layout),
             image: None,
             gpu_consumer,
             gpu_token: None,
+            pending_future_frame: None,
             accelerated_unavailable,
             logged_revision: 0,
             logged_fallback_revision: 0,
@@ -522,6 +561,20 @@ impl Shell {
                         }
                     }));
                 }
+                if let Some(wake_rx) = release_rx {
+                    live.release_listener = Some(cx.spawn_in(window, async move |this, cx| {
+                        while wake_rx.recv().await.is_ok() {
+                            if this
+                                .update_in(cx, |shell, window, cx| {
+                                    shell.flush_gpu_releases(window, cx)
+                                })
+                                .is_err()
+                            {
+                                return;
+                            }
+                        }
+                    }));
+                }
             }
             Err(error) => live.fail(error.to_string(), window),
         }
@@ -560,7 +613,42 @@ impl Shell {
         })
     }
 
+    fn flush_gpu_releases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(live) = &mut self.live else { return };
+        if let Some(consumer) = &mut live.gpu_consumer {
+            if let Some(old) = consumer.sync_device_generation() {
+                let _ = window.drop_image(old.image());
+                live.gpu_token = None;
+                live.surface.presented = None;
+                self.page_input.update(cx, |p, _| p.set_ready(false));
+            }
+            live.flush_frame_control();
+        }
+    }
+
     fn update_gpu_frame(
+        &mut self,
+        message: ProducerMessage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(live) = &mut self.live else { return };
+        // If FrameReady on the private frame socket arrives slightly ahead of
+        // Update::Committed on the control socket, hold at most one future
+        // frame without presenting it until the document commits.
+        if let ProducerMessage::FrameReady(frame) = message {
+            if frame.document.0 > live.surface.document {
+                live.release_pending_future_frame();
+                live.pending_future_frame = Some(frame);
+                return;
+            }
+            self.apply_gpu_frame_message(ProducerMessage::FrameReady(frame), window, cx);
+        } else {
+            self.apply_gpu_frame_message(message, window, cx);
+        }
+    }
+
+    fn apply_gpu_frame_message(
         &mut self,
         message: ProducerMessage,
         window: &mut Window,
@@ -574,18 +662,21 @@ impl Shell {
             let _ = window.drop_image(old.image());
             live.gpu_token = None;
             live.surface.presented = None;
+            self.page_input.update(cx, |p, _| p.set_ready(false));
         }
         let mut became_ready = false;
+        let mut became_unavailable = false;
         match consumer.handle_producer_message(message) {
             Ok(()) => {
                 if let Some((token, previous)) = consumer.acquire_next_token() {
                     if live.gpu_token.is_none() {
                         eprintln!(
-                            "omasium: tab 1 document {} · first GPU frame {}×{} at {} ms (cpu_upload_bytes=0)",
+                            "omasium: tab 1 document {} · first GPU frame {}×{} at {} ms (cpu_upload_bytes={})",
                             live.surface.document,
                             token.width(),
                             token.height(),
-                            live.started.elapsed().as_millis()
+                            live.started.elapsed().as_millis(),
+                            consumer.gpu_counters().cpu_upload_bytes,
                         );
                     }
                     let doc = live.surface.document;
@@ -611,11 +702,14 @@ impl Shell {
                 eprintln!("omasium: accelerated surface unavailable · {reason}");
                 live.accelerated_unavailable = Some((reason, missing));
                 live.clear_surface(window);
+                became_unavailable = true;
             }
         }
         live.flush_frame_control();
         if became_ready {
             self.page_input.update(cx, |p, _| p.set_ready(true));
+        } else if became_unavailable {
+            self.page_input.update(cx, |p, _| p.set_ready(false));
         }
         cx.notify();
     }
@@ -649,6 +743,16 @@ impl Shell {
                     }
                     live.flush_frame_control();
                 }
+                let deferred_frame = match live.pending_future_frame.as_ref() {
+                    Some(frame) if frame.document.0 == event.document => {
+                        live.pending_future_frame.take()
+                    }
+                    Some(frame) if frame.document.0 < event.document => {
+                        live.release_pending_future_frame();
+                        None
+                    }
+                    _ => None,
+                };
                 eprintln!(
                     "omasium: tab 1 document {} · committed {}",
                     event.document,
@@ -661,6 +765,9 @@ impl Shell {
                 if self.chrome.overlay.is_none() && !self.editing(window, cx) {
                     self.restore_address(window, cx);
                     self.focus_page(window, cx);
+                }
+                if let Some(frame) = deferred_frame {
+                    self.apply_gpu_frame_message(ProducerMessage::FrameReady(frame), window, cx);
                 }
             }
             Update::Failed(reason) => {
@@ -1395,6 +1502,7 @@ impl Shell {
                 let _ = window.drop_image(old.image());
                 live.gpu_token = None;
                 live.surface.presented = None;
+                self.page_input.update(cx, |p, _| p.set_ready(false));
             }
             live.flush_frame_control();
         }

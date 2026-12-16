@@ -206,6 +206,7 @@ pub struct OwnedFrameConsumer {
     pool: SlotPool,
     imported_slots: Vec<Option<Arc<ImportedGpuTexture>>>,
     completed_releases: Arc<Mutex<Vec<CompletedRelease>>>,
+    release_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     active_token: Option<(PresentedFrame, GpuSurfaceToken)>,
     unavailable_override: Option<(String, Vec<String>)>,
 }
@@ -224,9 +225,19 @@ impl OwnedFrameConsumer {
             pool,
             imported_slots: Vec::new(),
             completed_releases: Arc::new(Mutex::new(Vec::new())),
+            release_waker: None,
             active_token: None,
             unavailable_override: None,
         }
+    }
+
+    /// Registers a wake callback invoked whenever a GPU submission completes
+    /// or device loss occurs, so the host can promptly flush `SlotReleased` /
+    /// `RequestPoolRebuild` back to the producer without polling.
+    pub fn set_release_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        let device_waker = Arc::clone(&waker);
+        self.registry.on_device_lost(move |_| device_waker());
+        self.release_waker = Some(waker);
     }
 
     pub fn registry(&self) -> &Arc<ExternalSurfaceRegistry> {
@@ -280,12 +291,25 @@ impl OwnedFrameConsumer {
     pub fn handle_producer_message(&mut self, msg: ProducerMessage) -> Result<(), String> {
         self.drain_gpu_completions();
         match msg {
-            ProducerMessage::PoolAllocate(alloc) => self.accept_pool(alloc).map_err(|err| {
-                let reason = err.to_string();
-                let missing = self.capabilities().missing_guarantees;
-                self.unavailable_override = Some((reason.clone(), missing));
-                reason
-            }),
+            ProducerMessage::PoolAllocate(alloc) => match self.accept_pool(alloc) {
+                Ok(()) => Ok(()),
+                Err(PoolAcceptError::Rejected(
+                    RejectReason::StaleGeometry
+                    | RejectReason::StalePool
+                    | RejectReason::WrongSession
+                    | RejectReason::WrongSurface,
+                )) => {
+                    // Benign stale pool allocation (e.g. resize raced in-flight
+                    // PoolAllocate); transferred OwnedFds were already closed on drop.
+                    Ok(())
+                }
+                Err(err) => {
+                    let reason = err.to_string();
+                    let missing = self.capabilities().missing_guarantees;
+                    self.unavailable_override = Some((reason.clone(), missing));
+                    Err(reason)
+                }
+            },
             ProducerMessage::FrameReady(frame) => match self.publish_frame(frame) {
                 FrameConsumeOutcome::Accepted { .. } => Ok(()),
                 FrameConsumeOutcome::Rejected(_) => Ok(()),
@@ -339,6 +363,7 @@ impl OwnedFrameConsumer {
 
         let image = allocate_surface_token_image();
         let completed_releases = Arc::clone(&self.completed_releases);
+        let waker = self.release_waker.clone();
         let pool_gen = presented.pool;
         let slot_idx = presented.slot;
         let sequence = presented.sequence;
@@ -350,6 +375,9 @@ impl OwnedFrameConsumer {
                     sequence,
                     reason,
                 });
+            }
+            if let Some(wake) = &waker {
+                wake();
             }
         });
 

@@ -2,7 +2,7 @@
 //! pump. The socket reader only posts UI tasks, including the final close.
 use std::io::{self, Write};
 use std::net::Shutdown;
-use std::os::fd::{AsFd, FromRawFd, OwnedFd, RawFd};
+use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc, Mutex,
@@ -13,13 +13,16 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cef::*;
-use omasium::frame_channel::FrameChannel;
-use omasium::frame_protocol::{ConsumerMessage, ProducerMessage, SessionId};
+use omasium::frame_protocol::{ConsumerMessage, GeometryRevision};
+use omasium::geometry::LogicalRect;
+use omasium::pointer::CursorKind;
 use omasium::{
-    Control, Event, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, Input, PageLayout, Route, ScaleMode,
-    Update, is_incomplete_bgra, pixel_bytes, receive, send,
+    Control, Event, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra, pixel_bytes,
+    receive, send,
 };
 
+#[cfg(target_os = "linux")]
+use super::accelerated;
 use super::{input, pages, pointer};
 
 // Wait briefly after a scale change before accepting logical 1× frames as a
@@ -82,8 +85,7 @@ impl LayoutState {
         }
     }
 }
-use omasium::geometry::LogicalRect;
-use omasium::pointer::CursorKind;
+
 #[derive(Default)]
 struct PopupState {
     id: u64,
@@ -99,7 +101,8 @@ struct Bridge {
     cursor: Mutex<CursorKind>,
     document: AtomicU64,
     ime: Mutex<input::ImeTracker>,
-    accelerated_only: bool,
+    #[cfg(target_os = "linux")]
+    accelerated: Option<Mutex<accelerated::AcceleratedBridge>>,
 }
 
 impl Bridge {
@@ -171,13 +174,13 @@ wrap_client! {
         fn display_handler(&self) -> Option<DisplayHandler> { Some(Display::new(self.state.clone())) }
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Requests::new(self.state.clone())) }
-        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(Lifetime::new()) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(Lifetime::new(self.state.clone())) }
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenus::new()) }
     }
 }
 
 wrap_life_span_handler! {
-    struct Lifetime;
+    struct Lifetime { state: Arc<Bridge> }
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
@@ -200,6 +203,10 @@ wrap_life_span_handler! {
             1
         }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.accelerated {
+                accel.lock().unwrap().shutdown();
+            }
             quit_message_loop();
         }
     }
@@ -254,15 +261,25 @@ wrap_request_handler! {
 wrap_load_handler! {
     struct Loads { state: Arc<Bridge> }
     impl LoadHandler {
-        fn on_loading_state_change(&self, _browser: Option<&mut Browser>, busy: i32, back: i32, forward: i32) {
+        fn on_loading_state_change(&self, browser: Option<&mut Browser>, busy: i32, back: i32, forward: i32) {
             self.state.report(Update::Loading { busy: busy != 0, back: back != 0, forward: forward != 0 }, &[]);
+            #[cfg(target_os = "linux")]
+            if busy == 0
+                && let Some(accel) = &self.state.accelerated
+            {
+                let doc = self.state.document();
+                accel
+                    .lock()
+                    .unwrap()
+                    .on_document_loaded(doc, browser.as_deref());
+            }
         }
         // OnLoadStart fires after commit. Never publish a requested or provisional URL.
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             _transition: TransitionType) {
             let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
             let url = CefString::from(&frame.url()).to_string();
-            self.state.document.fetch_add(1, Ordering::Relaxed);
+            let doc = self.state.document.fetch_add(1, Ordering::Relaxed) + 1;
             self.state.ime.lock().unwrap().reset_for_document();
             let zoom_level = self.state.state.lock().unwrap().zoom_level;
             if zoom_level != 0.0
@@ -271,9 +288,26 @@ wrap_load_handler! {
                 host.set_zoom_level(zoom_level);
             }
             self.state.reset_document_state();
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.accelerated {
+                accel.lock().unwrap().on_document_committed(doc);
+            }
             let update = Route::resolve(&url).map(Update::Committed)
                 .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
             self.state.report(update, &[]);
+        }
+        fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _http_status: i32) {
+            if !frame.is_some_and(|f| f.is_main() != 0) {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.accelerated {
+                let doc = self.state.document();
+                accel
+                    .lock()
+                    .unwrap()
+                    .on_document_loaded(doc, browser.as_deref());
+            }
         }
         fn on_load_error(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             code: Errorcode, error: Option<&CefString>, _url: Option<&CefString>) {
@@ -422,7 +456,14 @@ wrap_render_handler! {
                 return;
             }
             // Never mask incomplete GPU acceleration with software CPU pixels.
-            if self.state.accelerated_only || kind != PaintElementType::VIEW { return; }
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.accelerated {
+                if kind == PaintElementType::VIEW {
+                    accel.lock().unwrap().on_unexpected_software_paint();
+                }
+                return;
+            }
+            if kind != PaintElementType::VIEW { return; }
             let (width, height) = (width as u32, height as u32);
             let Some((layout, scale_mode, first_fallback)) =
                 self.state.state.lock().unwrap().accept_paint(width, height, Instant::now())
@@ -474,6 +515,23 @@ wrap_render_handler! {
         ) -> i32 {
             // Abort native OS drag cleanly; cross-window drag-and-drop is Phase 2.6.
             0
+        }
+        fn on_accelerated_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            kind: PaintElementType,
+            _dirty: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.accelerated {
+                let layout = self.state.layout();
+                let doc = self.state.document();
+                accel
+                    .lock()
+                    .unwrap()
+                    .on_accelerated_paint(kind, info, layout, doc);
+            }
         }
         fn on_ime_composition_range_changed(
             &self,
@@ -550,6 +608,10 @@ wrap_task! {
                     let Some(prev) = self.state.state.lock().unwrap().apply_resize(*next) else {
                         return;
                     };
+                    #[cfg(target_os = "linux")]
+                    if let Some(accel) = &self.state.accelerated {
+                        accel.lock().unwrap().on_resize(GeometryRevision(next.revision));
+                    }
                     let scale_changed = next.scale_changed_from(&prev);
                     let view_changed = next.view_changed_from(&prev);
                     let origin_changed = next.origin_changed_from(&prev);
@@ -605,26 +667,37 @@ wrap_task! {
     }
 }
 
+#[cfg(target_os = "linux")]
+wrap_task! {
+    struct DispatchFrameControl { id: i32, state: Arc<Bridge>, message: ConsumerMessage }
+    impl Task {
+        fn execute(&self) {
+            let browser = browser_host_get_browser_by_identifier(self.id);
+            if let Some(accel) = &self.state.accelerated {
+                accel
+                    .lock()
+                    .unwrap()
+                    .handle_consumer_message(self.message.clone(), browser.as_ref());
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<()> {
     ensure!(pages::register(), "could not register local pages");
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let (route, layout): (Route, PageLayout) = receive(&socket)?;
-    let frame_channel = open_inherited_frame_channel()?;
-    let accelerated_only = frame_channel.is_some();
-    if let Some((channel, session)) = frame_channel {
-        let mut missing = vec![
-            "Phase 2.3 CEF OnAcceleratedPaint owned-slot Vulkan producer is implemented in a separate PR and not yet wired into omasium-cef"
-                .to_string(),
-        ];
-        if let Ok(ConsumerMessage::Capabilities(caps)) = channel.recv_consumer() {
-            missing.extend(caps.missing_guarantees);
-        }
-        let _ = channel.send_producer(ProducerMessage::AcceleratedUnavailable {
-            session,
-            reason: "Accelerated helper producer unavailable until Phase 2.3 integration".into(),
-            missing_guarantees: missing,
-        });
-    }
+    #[cfg(target_os = "linux")]
+    let (accelerated_bridge, frame_reader, shared_texture_enabled) =
+        match accelerated::AcceleratedBridge::try_init_from_env()? {
+            Some(init) => {
+                let enabled = init.producer.shared_texture_enabled();
+                (Some(Mutex::new(init.producer)), init.reader, enabled)
+            }
+            None => (None, None, false),
+        };
+    #[cfg(not(target_os = "linux"))]
+    let shared_texture_enabled = false;
     let state = Arc::new(Bridge {
         socket,
         state: Mutex::new(LayoutState::new(layout)),
@@ -632,11 +705,14 @@ pub fn run() -> Result<()> {
         cursor: Mutex::new(CursorKind::Default),
         document: AtomicU64::new(0),
         ime: Mutex::new(input::ImeTracker::default()),
-        accelerated_only,
+        #[cfg(target_os = "linux")]
+        accelerated: accelerated_bridge,
     });
     let mut client = LiveClient::new(state.clone());
+    let mut window_info = WindowInfo::default().set_as_windowless(0);
+    window_info.shared_texture_enabled = i32::from(shared_texture_enabled);
     let browser = browser_host_create_browser_sync(
-        Some(&WindowInfo::default().set_as_windowless(0)),
+        Some(&window_info),
         Some(&mut client),
         Some(&route.url().into()),
         Some(&BrowserSettings {
@@ -652,6 +728,21 @@ pub fn run() -> Result<()> {
     host.notify_screen_info_changed();
     host.set_focus(1);
     state.schedule_fallback_check(id, layout);
+    #[cfg(target_os = "linux")]
+    let frame_input = frame_reader.map(|channel| {
+        let frame_state = state.clone();
+        thread::Builder::new()
+            .name("omasium-frame-rx".into())
+            .spawn(move || {
+                while let Ok(message) = channel.recv_consumer() {
+                    let mut task = DispatchFrameControl::new(id, frame_state.clone(), message);
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn frame consumer reader thread")
+    });
     let reader = state.clone();
     let input = thread::spawn(move || {
         loop {
@@ -665,32 +756,17 @@ pub fn run() -> Result<()> {
     });
     run_message_loop();
     let _ = state.socket.shutdown(Shutdown::Both);
+    #[cfg(target_os = "linux")]
+    if let Some(accel) = &state.accelerated {
+        accel.lock().unwrap().shutdown();
+    }
     let _ = input.join();
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = frame_input {
+        let _ = handle.join();
+    }
     Ok(())
 }
-
-fn open_inherited_frame_channel() -> Result<Option<(FrameChannel, SessionId)>> {
-    let Some(raw) = std::env::var_os(FRAME_SOCKET_FD_ENV) else {
-        return Ok(None);
-    };
-    let fd: RawFd = raw
-        .to_string_lossy()
-        .parse()
-        .context("invalid OMASIUM_FRAME_SOCKET_FD")?;
-    ensure!(fd > 2, "invalid inherited frame socket fd {fd}");
-    let session = std::env::var(FRAME_SESSION_ID_ENV)
-        .ok()
-        .and_then(|s| s.parse::<u64>().ok())
-        .map(SessionId)
-        .unwrap_or(SessionId(1));
-    // SAFETY: GPUI passed this newly duplicated, inheritable `SOCK_SEQPACKET`
-    // descriptor solely to this helper process.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
-    // Mark FD_CLOEXEC so Chromium's own subprocesses never inherit the frame channel.
-    let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
-    Ok(Some((FrameChannel::from_owned_fd(owned), session)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

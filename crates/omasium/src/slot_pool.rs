@@ -622,6 +622,18 @@ impl SlotPool {
         sequence: FrameSequence,
     ) {
         if self.active_pool != Some(pool) {
+            // A retired pool generation from this session finished GPU work
+            // after a newer pool replaced it. Still notify the producer so its
+            // retired GPU image and DMA-BUF fd are destroyed promptly.
+            if pool.0 > 0 && pool.0 < self.highest_pool {
+                self.stats.slots_released += 1;
+                self.outgoing.push(ConsumerMessage::SlotReleased {
+                    session: self.session,
+                    pool,
+                    slot,
+                    sequence,
+                });
+            }
             return;
         }
         let Some(entry) = self.slots.get_mut(slot.0 as usize) else {

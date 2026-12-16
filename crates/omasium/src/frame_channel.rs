@@ -227,6 +227,20 @@ impl FrameChannel {
     /// Passing by value ensures the caller releases its local `OwnedFd`s after
     /// `sendmsg` duplicates them into the kernel socket queue.
     pub fn send_producer(&self, message: ProducerMessage) -> io::Result<()> {
+        self.send_producer_with_flags(message, 0)
+    }
+
+    /// Non-blocking variant of [`Self::send_producer`] using `MSG_DONTWAIT` so
+    /// a cloned blocking reader on the same socket description is unaffected.
+    pub fn send_producer_nonblocking(&self, message: ProducerMessage) -> io::Result<()> {
+        self.send_producer_with_flags(message, libc::MSG_DONTWAIT)
+    }
+
+    fn send_producer_with_flags(
+        &self,
+        message: ProducerMessage,
+        flags: libc::c_int,
+    ) -> io::Result<()> {
         let mut fds = Vec::new();
         let wire = match &message {
             ProducerMessage::PoolAllocate(alloc) => {
@@ -307,7 +321,7 @@ impl FrameChannel {
             },
         };
         let payload = serde_json::to_vec(&wire)?;
-        send_packet(self.fd.as_raw_fd(), &payload, &fds)
+        send_packet(self.fd.as_raw_fd(), &payload, &fds, flags)
     }
 
     /// Receives one producer message and validates that its attached descriptor
@@ -451,7 +465,7 @@ impl FrameChannel {
 
     pub fn send_consumer(&self, message: &ConsumerMessage) -> io::Result<()> {
         let payload = serde_json::to_vec(message)?;
-        send_packet(self.fd.as_raw_fd(), &payload, &[])
+        send_packet(self.fd.as_raw_fd(), &payload, &[], 0)
     }
 
     pub fn recv_consumer(&self) -> io::Result<ConsumerMessage> {
@@ -467,7 +481,12 @@ impl FrameChannel {
     }
 }
 
-fn send_packet(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
+fn send_packet(
+    sock: RawFd,
+    payload: &[u8],
+    fds: &[RawFd],
+    extra_flags: libc::c_int,
+) -> io::Result<()> {
     if payload.is_empty() || payload.len() > MAX_FRAME_MSG_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -519,7 +538,7 @@ fn send_packet(sock: RawFd, payload: &[u8], fds: &[RawFd]) -> io::Result<()> {
 
     loop {
         // SAFETY: `msg` and its buffers are valid for the duration of `sendmsg`.
-        let sent = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL) };
+        let sent = unsafe { libc::sendmsg(sock, &msg, libc::MSG_NOSIGNAL | extra_flags) };
         if sent < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -777,7 +796,7 @@ mod tests {
             has_sync_file: true,
         })
         .unwrap();
-        send_packet(producer.as_raw_fd(), &bad, &[]).unwrap();
+        send_packet(producer.as_raw_fd(), &bad, &[], 0).unwrap();
         assert_eq!(
             consumer.recv_producer().unwrap_err().kind(),
             io::ErrorKind::InvalidData
@@ -790,7 +809,7 @@ mod tests {
             pool: PoolGeneration(1),
         })
         .unwrap();
-        send_packet(producer.as_raw_fd(), &bad_destroy, &[r.as_raw_fd()]).unwrap();
+        send_packet(producer.as_raw_fd(), &bad_destroy, &[r.as_raw_fd()], 0).unwrap();
         assert_eq!(
             consumer.recv_producer().unwrap_err().kind(),
             io::ErrorKind::InvalidData
