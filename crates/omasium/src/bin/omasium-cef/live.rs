@@ -12,16 +12,15 @@ use std::thread;
 
 use anyhow::{Context, Result, ensure};
 use cef::*;
-use omasium::{
-    Control, Event, Input, Pointer, Route, Update, Viewport, pixel_bytes, receive, send,
-};
+use omasium::{Control, Event, Route, Update, Viewport, pixel_bytes, receive, send};
 
-use super::pages;
+use super::{input, pages};
 
 struct Bridge {
     socket: UnixStream,
     viewport: Mutex<Viewport>,
     document: AtomicU64,
+    ime: Mutex<input::ImeTracker>,
 }
 
 impl Bridge {
@@ -101,6 +100,7 @@ wrap_load_handler! {
             let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
             let url = CefString::from(&frame.url()).to_string();
             self.state.document.fetch_add(1, Ordering::Relaxed);
+            self.state.ime.lock().unwrap().reset_for_document();
             let update = Route::resolve(&url).map(Update::Committed)
                 .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
             self.state.report(update, &[]);
@@ -159,6 +159,45 @@ wrap_render_handler! {
             let bytes = unsafe { std::slice::from_raw_parts(buffer, size) };
             self.state.report(Update::Paint { viewport, width, height }, bytes);
         }
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_ime_composition_range_changed(
+                selected_range,
+                character_bounds,
+                |update| self.state.report(update, &[]),
+            );
+        }
+        fn on_text_selection_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            selected_text: Option<&CefString>,
+            selected_range: Option<&Range>,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_text_selection_changed(
+                selected_text,
+                selected_range,
+                &self.state.ime,
+                |update| self.state.report(update, &[]),
+            );
+        }
+        fn on_virtual_keyboard_requested(
+            &self,
+            _browser: Option<&mut Browser>,
+            input_mode: TextInputMode,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_virtual_keyboard_requested(
+                input_mode,
+                &self.state.ime,
+                |update| self.state.report(update, &[]),
+            );
+        }
     }
 }
 
@@ -184,98 +223,19 @@ wrap_task! {
                 Some(Control::Back) => browser.go_back(),
                 Some(Control::Forward) => browser.go_forward(),
                 Some(Control::Focus(focused)) => host.set_focus(i32::from(*focused)),
-                Some(Control::Input(document, input)) => {
-                    if *document == self.state.document() { dispatch_input(&host, input); }
+                Some(Control::Input(document, input_event)) => {
+                    if *document == self.state.document() {
+                        input::dispatch_input(
+                            &browser,
+                            &host,
+                            input_event,
+                            &self.state.ime,
+                            |update| self.state.report(update, &[]),
+                        );
+                    }
                 }
             }
         }
-    }
-}
-
-fn dispatch_input(host: &BrowserHost, input: &Input) {
-    match input {
-        Input::Pointer {
-            x,
-            y,
-            modifiers,
-            action,
-        } => {
-            let event = MouseEvent {
-                x: *x,
-                y: *y,
-                modifiers: *modifiers,
-            };
-            match *action {
-                Pointer::Move | Pointer::Leave => host.send_mouse_move_event(
-                    Some(&event),
-                    i32::from(matches!(action, Pointer::Leave)),
-                ),
-                Pointer::Left { up, count } => host.send_mouse_click_event(
-                    Some(&event),
-                    MouseButtonType::LEFT,
-                    i32::from(up),
-                    count,
-                ),
-                Pointer::Scroll { dx, dy } => host.send_mouse_wheel_event(Some(&event), dx, dy),
-            }
-        }
-        Input::Key {
-            down,
-            key,
-            text,
-            modifiers,
-        } => {
-            let mut event = KeyEvent {
-                type_: if *down {
-                    KeyEventType::RAWKEYDOWN
-                } else {
-                    KeyEventType::KEYUP
-                },
-                windows_key_code: virtual_key(key),
-                modifiers: *modifiers,
-                ..Default::default()
-            };
-            host.send_key_event(Some(&event));
-            if *down
-                && modifiers
-                    & (sys::cef_event_flags_t::EVENTFLAG_CONTROL_DOWN.0
-                        | sys::cef_event_flags_t::EVENTFLAG_ALT_DOWN.0)
-                    == 0
-            {
-                for unit in text.encode_utf16() {
-                    event.type_ = KeyEventType::CHAR;
-                    event.windows_key_code = unit.into();
-                    event.character = unit;
-                    event.unmodified_character = unit;
-                    host.send_key_event(Some(&event));
-                }
-            }
-        }
-    }
-}
-
-fn virtual_key(key: &str) -> i32 {
-    match key {
-        "backspace" => 8,
-        "tab" => 9,
-        "enter" => 13,
-        "escape" => 27,
-        "space" => 32,
-        "pageup" => 33,
-        "pagedown" => 34,
-        "end" => 35,
-        "home" => 36,
-        "left" => 37,
-        "up" => 38,
-        "right" => 39,
-        "down" => 40,
-        "delete" => 46,
-        // Punctuation must never alias navigation keys (e.g. '.' is 46,
-        // which is VK_DELETE). Printable characters arrive via CHAR.
-        _ if key.len() == 1 && key.as_bytes()[0].is_ascii_alphanumeric() => {
-            key.as_bytes()[0].to_ascii_uppercase().into()
-        }
-        _ => 0,
     }
 }
 
@@ -287,6 +247,7 @@ pub fn run() -> Result<()> {
         socket,
         viewport: Mutex::new(viewport),
         document: AtomicU64::new(0),
+        ime: Mutex::new(input::ImeTracker::default()),
     });
     let mut client = LiveClient::new(state.clone());
     let browser = browser_host_create_browser_sync(
@@ -320,18 +281,4 @@ pub fn run() -> Result<()> {
     let _ = state.socket.shutdown(Shutdown::Both);
     let _ = input.join();
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn punctuation_cannot_become_a_navigation_key() {
-        for key in ["!", "(", ")", ".", "%", "#", "é"] {
-            assert_eq!(virtual_key(key), 0);
-        }
-        assert_eq!(virtual_key("delete"), 46);
-        assert_eq!(virtual_key("a"), 65);
-    }
 }

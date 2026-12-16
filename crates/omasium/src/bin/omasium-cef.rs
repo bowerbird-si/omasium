@@ -4,6 +4,8 @@
 mod fixture;
 #[path = "omasium-cef/frames.rs"]
 mod frames;
+#[path = "omasium-cef/input.rs"]
+mod input;
 #[path = "omasium-cef/live.rs"]
 mod live;
 #[path = "omasium-cef/pages.rs"]

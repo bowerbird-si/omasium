@@ -1,9 +1,16 @@
 //! Private one-tab transport between the two executables. Each new helper gets
 //! a fresh socket, so a document number is meaningful only on that socket.
 pub mod diagnostics;
+pub mod text_input;
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::fmt;
 use std::io::{self, Read, Write};
+
+pub use text_input::{
+    CompositionRangeSnapshot, EditCommand, ImeCommand, KeyInput, SelectionSnapshot, TextDrag,
+    TextInputModeState,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
@@ -46,18 +53,16 @@ pub enum Control {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Input {
-    Key {
-        down: bool,
-        key: String,
-        text: String,
-        modifiers: u32,
-    },
+    Key(KeyInput),
     Pointer {
         x: i32,
         y: i32,
         modifiers: u32,
         action: Pointer,
     },
+    Ime(ImeCommand),
+    Edit(EditCommand),
+    Drag(TextDrag),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -74,7 +79,7 @@ pub struct Event {
     pub kind: Update,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 pub enum Update {
     Committed(Route),
     Title(String),
@@ -91,6 +96,48 @@ pub enum Update {
         width: u32,
         height: u32,
     },
+    Selection(SelectionSnapshot),
+    CompositionRange(CompositionRangeSnapshot),
+    TextInputState(TextInputModeState),
+    ClipboardText(String),
+}
+
+impl fmt::Debug for Update {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Committed(route) => f.debug_tuple("Committed").field(route).finish(),
+            Self::Title(title) => f.debug_tuple("Title").field(title).finish(),
+            Self::Loading {
+                busy,
+                back,
+                forward,
+            } => f
+                .debug_struct("Loading")
+                .field("busy", busy)
+                .field("back", back)
+                .field("forward", forward)
+                .finish(),
+            Self::Failed(reason) => f.debug_tuple("Failed").field(reason).finish(),
+            Self::RendererExited(code) => f.debug_tuple("RendererExited").field(code).finish(),
+            Self::Paint {
+                viewport,
+                width,
+                height,
+            } => f
+                .debug_struct("Paint")
+                .field("viewport", viewport)
+                .field("width", width)
+                .field("height", height)
+                .finish(),
+            Self::Selection(s) => f.debug_tuple("Selection").field(s).finish(),
+            Self::CompositionRange(c) => f.debug_tuple("CompositionRange").field(c).finish(),
+            Self::TextInputState(m) => f.debug_tuple("TextInputState").field(m).finish(),
+            Self::ClipboardText(text) => f
+                .debug_struct("ClipboardText")
+                .field("len", &text.len())
+                .finish(),
+        }
+    }
 }
 
 pub fn pixel_bytes(width: u32, height: u32) -> io::Result<usize> {
@@ -103,7 +150,7 @@ pub fn pixel_bytes(width: u32, height: u32) -> io::Result<usize> {
     }
 }
 
-const HEADER_LIMIT: usize = 16 * 1024;
+const HEADER_LIMIT: usize = 256 * 1024;
 
 pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;
