@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>Omasium Phase 2.3 GPU Ownership Fixture</title>
+<style>
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: transparent;
+  }
+  canvas {
+    position: fixed;
+    inset: 0;
+    display: block;
+    background: transparent;
+  }
+</style>
+<canvas id="stage"></canvas>
+<script>
+  const canvas = document.getElementById('stage');
+  const ctx = canvas.getContext('2d', { alpha: true });
+  let frame = 0;
+
+  function draw() {
+    frame += 1;
+    const w = Math.max(512, window.innerWidth | 0);
+    const h = Math.max(360, window.innerHeight | 0);
+    if (canvas.width !== w || canvas.height !== h) {
+      canvas.width = w;
+      canvas.height = h;
+      canvas.style.width = w + 'px';
+      canvas.style.height = h + 'px';
+    }
+
+    // Preserve true alpha = 0 across the transparent canvas.
+    ctx.clearRect(0, 0, w, h);
+
+    // 4 asymmetric 48x48 corner blocks with distinct R, G, B values.
+    ctx.fillStyle = 'rgb(224, 48, 16)';
+    ctx.fillRect(0, 0, 48, 48);
+    ctx.fillStyle = 'rgb(32, 208, 96)';
+    ctx.fillRect(w - 48, 0, 48, 48);
+    ctx.fillStyle = 'rgb(24, 80, 232)';
+    ctx.fillRect(0, h - 48, 48, 48);
+    ctx.fillStyle = 'rgb(192, 64, 176)';
+    ctx.fillRect(w - 48, h - 48, 48, 48);
+
+    // Alpha strip at y = 64..112: transparent (left clear), 50% alpha, opaque.
+    ctx.fillStyle = 'rgba(64, 160, 224, 0.5)';
+    ctx.fillRect(160, 64, 80, 48);
+    ctx.fillStyle = 'rgb(208, 160, 48)';
+    ctx.fillRect(256, 64, 80, 48);
+
+    // 20-bit moving frame barcode (y = 144..168) + complement row (y = 176..200).
+    for (let bit = 0; bit < 20; bit++) {
+      const on = ((frame >>> bit) & 1) !== 0;
+      const x = 64 + bit * 20;
+      ctx.fillStyle = on ? 'rgb(240, 248, 255)' : 'rgb(16, 20, 28)';
+      ctx.fillRect(x, 144, 20, 24);
+      ctx.fillStyle = on ? 'rgb(16, 20, 28)' : 'rgb(240, 248, 255)';
+      ctx.fillRect(x, 176, 20, 24);
+    }
+
+    // Moving indicator bar (y = 220..252).
+    ctx.fillStyle = 'rgb(24, 28, 36)';
+    ctx.fillRect(64, 220, 392, 32);
+    const barX = 64 + ((frame * 17) % 360);
+    ctx.fillStyle = 'rgb(240, 144, 24)';
+    ctx.fillRect(barX, 220, 32, 32);
+
+    // Dynamic full-width band so every paint mutates the bulk of the surface.
+    const bandH = h - 340;
+    if (bandH > 0 && w > 128) {
+      const r = (frame * 37) % 200 + 30;
+      const g = (frame * 73) % 200 + 30;
+      const b = (frame * 113) % 200 + 30;
+      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+      ctx.fillRect(64, 276, w - 128, bandH);
+    }
+
+    if (frame === 1) {
+      document.title = 'omasium:gpu-ownership:ready';
+    }
+    requestAnimationFrame(draw);
+  }
+
+  window.addEventListener('load', () => {
+    draw();
+  });
+</script>
+</html>
