@@ -1,6 +1,6 @@
 # omasium
 
-A keyboard-first browser for Omarchy, planned for [Bowerbird](https://github.com/bowerbird-si).
+Omasium is a keyboard-first Wayland browser for Omarchy, built with Rust, GPUI and Chromium. The project lives at [bowerbird-si/omasium](https://github.com/bowerbird-si/omasium).
 
 **Phase 1** puts one interactive Chromium page in the native GPUI window. You can read a journal, follow a link, fill in a note and go back. The two web documents are bundled with Omasium. Public web browsing is still disabled.
 
