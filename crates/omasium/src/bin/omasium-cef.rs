@@ -3,6 +3,8 @@
 #[cfg(target_os = "linux")]
 #[path = "omasium-cef/accelerated.rs"]
 mod accelerated;
+#[path = "omasium-cef/accessibility.rs"]
+mod accessibility;
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
 #[path = "omasium-cef/frames.rs"]

@@ -1,3 +1,4 @@
+mod a11y_view;
 mod adapter;
 mod engine;
 mod overlay;
@@ -95,6 +96,7 @@ struct Shell {
     page: Page,
     render_mode: RenderMode,
     focus: FocusHandle,
+    dialog_close_focus: FocusHandle,
     address: Entity<InputState>,
     page_input: Entity<PageInput>,
     invalid: bool,
@@ -112,6 +114,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Self {
         let focus = cx.focus_handle();
+        let dialog_close_focus = cx.focus_handle();
         focus.focus(window, cx);
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
         let address = cx.new(|cx| {
@@ -179,6 +182,7 @@ impl Shell {
             page,
             render_mode,
             focus,
+            dialog_close_focus,
             address,
             page_input,
             invalid: false,
@@ -215,6 +219,7 @@ impl Shell {
     }
 
     fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.chrome.overlay = None;
         if page != Page::SurfaceTest {
             self.clear_synthetic_surface(window);
         }

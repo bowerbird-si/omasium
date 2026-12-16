@@ -1,0 +1,717 @@
+#!/usr/bin/env python3
+"""Exercise live GPUI + AccessKit + AT-SPI + CEF accessibility and recovery
+inside a private headless Wayland compositor and private D-Bus / AT-SPI bus.
+
+No user compositor, desktop D-Bus session, Orca instance, or network is touched.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import resource
+import signal
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def require(condition, reason):
+    if not condition:
+        raise RuntimeError(reason)
+
+
+def until(test, reason, timeout=10.0, interval=0.05):
+    deadline = time.monotonic() + timeout
+    last_err = None
+    while time.monotonic() < deadline:
+        try:
+            res = test()
+            if res:
+                return res
+        except Exception as exc:
+            last_err = exc
+        time.sleep(interval)
+    if last_err is not None:
+        raise RuntimeError(f"{reason} (last error: {last_err})")
+    raise RuntimeError(reason)
+
+
+def descendants(pid):
+    for path in Path(f"/proc/{pid}/task").glob("*/children"):
+        try:
+            children = path.read_text().split()
+        except FileNotFoundError:
+            continue
+        for child in children:
+            yield int(child)
+            yield from descendants(child)
+
+
+def fields(path):
+    return dict(line.split(":", 1) for line in path.read_text().splitlines() if ":" in line)
+
+
+def direct_helper_pid(app_pid):
+    for path in Path(f"/proc/{app_pid}/task").glob("*/children"):
+        try:
+            children = path.read_text().split()
+        except FileNotFoundError:
+            continue
+        for child in children:
+            pid = int(child)
+            try:
+                if (Path(f"/proc/{pid}/comm").read_text().strip() == "omasium-cef"):
+                    return pid
+            except FileNotFoundError:
+                continue
+    return None
+
+
+def renderers(pid):
+    found = {}
+    for child in descendants(pid):
+        proc = Path("/proc") / str(child)
+        try:
+            if (proc / "comm").read_text().strip() != "omasium-cef":
+                continue
+            if not any(t.read_text().strip() == "Compositor" for t in proc.glob("task/*/comm")):
+                continue
+            status = fields(proc / "status")
+            found[child] = int(status["VmRSS"].split()[0])
+        except FileNotFoundError:
+            continue
+    return found
+
+
+def session_exists(leader):
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdecimal():
+            try:
+                if os.getsid(int(entry.name)) == leader:
+                    return True
+            except (ProcessLookupError, PermissionError):
+                continue
+    return False
+
+
+def start_private_atspi(runtime, base_env):
+    """Start an isolated D-Bus session bus + AT-SPI bus launcher inside `runtime`.
+
+    Uses a minimal bus config without system service directories so no desktop
+    portals, gvfs mounts, or user services can auto-activate.
+    """
+    bus_sock = runtime / "session.bus"
+    bus_addr = f"unix:path={bus_sock}"
+    bus_conf = runtime / "session-dbus.conf"
+    bus_conf.write_text(
+        """<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:path="""
+        + str(bus_sock)
+        + """</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"""
+    )
+    dbus = sp.Popen(
+        [
+            "dbus-daemon",
+            f"--config-file={bus_conf}",
+            "--nofork",
+            "--nopidfile",
+        ],
+        env=base_env,
+        stdout=sp.DEVNULL,
+        stderr=sp.DEVNULL,
+    )
+    bus_procs = [dbus]
+    try:
+        until(lambda: bus_sock.is_socket(), "private session dbus failed to start", timeout=5)
+
+        env = dict(base_env, DBUS_SESSION_BUS_ADDRESS=bus_addr)
+        launcher = sp.Popen(
+            ["/usr/lib/at-spi-bus-launcher", "--launch-immediately"],
+            env=env,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        bus_procs.insert(0, launcher)
+
+        def get_atspi_address():
+            out = sp.check_output(
+                [
+                    "gdbus",
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.a11y.Bus",
+                    "--object-path",
+                    "/org/a11y/bus",
+                    "--method",
+                    "org.a11y.Bus.GetAddress",
+                ],
+                env=env,
+                text=True,
+                stderr=sp.DEVNULL,
+                timeout=3,
+            ).strip()
+            m = re.search(r"'([^']+)'", out)
+            return m.group(1) if m else None
+
+        atspi_addr = until(
+            get_atspi_address,
+            "private at-spi-bus-launcher did not answer GetAddress",
+            timeout=6,
+        )
+
+        sp.check_call(
+            [
+                "gdbus",
+                "call",
+                "--session",
+                "--dest",
+                "org.a11y.Bus",
+                "--object-path",
+                "/org/a11y/bus",
+                "--method",
+                "org.freedesktop.DBus.Properties.Set",
+                "org.a11y.Status",
+                "IsEnabled",
+                "<true>",
+            ],
+            env=env,
+            stdout=sp.DEVNULL,
+            timeout=3,
+        )
+
+        env["AT_SPI_BUS_ADDRESS"] = atspi_addr
+        registryd = sp.Popen(
+            ["/usr/lib/at-spi2-registryd"],
+            env=env,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        bus_procs.insert(0, registryd)
+
+        def registry_ready():
+            out = sp.check_output(
+                [
+                    "gdbus",
+                    "call",
+                    "--address",
+                    atspi_addr,
+                    "--dest",
+                    "org.freedesktop.DBus",
+                    "--object-path",
+                    "/org/freedesktop/DBus",
+                    "--method",
+                    "org.freedesktop.DBus.NameHasOwner",
+                    "org.a11y.atspi.Registry",
+                ],
+                env=env,
+                text=True,
+                stderr=sp.DEVNULL,
+                timeout=3,
+            ).strip()
+            return "true" in out
+
+        until(registry_ready, "private at-spi2-registryd did not register", timeout=5)
+        return env, bus_procs
+    except Exception:
+        for proc in bus_procs:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=3)
+                except sp.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=3)
+        raise
+
+
+def run_atspi_checks(app_bin, out, env):
+    os.environ["DBUS_SESSION_BUS_ADDRESS"] = env["DBUS_SESSION_BUS_ADDRESS"]
+    os.environ["AT_SPI_BUS_ADDRESS"] = env["AT_SPI_BUS_ADDRESS"]
+
+    import gi
+
+    gi.require_version("Atspi", "2.0")
+    from gi.repository import Atspi
+
+    Atspi.init()
+
+    log = out / "a11y-window.log"
+
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=6)
+
+    def keys(*args):
+        run("wtype", "-s", "120", *args, "-s", "120")
+
+    def chord(modifier, key):
+        return ("-M", modifier, "-s", "60", "-k", key, "-s", "60", "-m", modifier)
+
+    def expect_log(text, timeout=10.0):
+        until(lambda: text in log.read_text(errors="replace"), f"missing {text!r} in {log}", timeout=timeout)
+
+    def expect_title(text, timeout=10.0):
+        until(lambda: text.encode() in run("swaymsg", "-r", "-t", "get_tree"), f"missing title {text!r}", timeout=timeout)
+
+    def find_app():
+        desktop = Atspi.get_desktop(0)
+        for i in range(desktop.get_child_count()):
+            child = desktop.get_child_at_index(i)
+            if child is not None and "omasium" in (child.get_name() or "").lower():
+                return child
+        return None
+
+    def walk(node, limit=600):
+        try:
+            node.clear_cache()
+        except Exception:
+            pass
+        results = []
+        stack = [node]
+        while stack and len(results) < limit:
+            cur = stack.pop()
+            if cur is None:
+                continue
+            try:
+                cur.clear_cache()
+            except Exception:
+                pass
+            results.append(cur)
+            try:
+                count = cur.get_child_count()
+            except Exception:
+                count = 0
+            for idx in range(count - 1, -1, -1):
+                try:
+                    c = cur.get_child_at_index(idx)
+                    if c is not None:
+                        stack.append(c)
+                except Exception:
+                    continue
+        return results
+
+    def dump_tree(app):
+        lines = []
+        for node in walk(app):
+            try:
+                lines.append(f"{node.get_role_name()}: name={node.get_name()!r}")
+            except Exception:
+                continue
+        return "\n".join(lines)
+
+    def find_nodes(app, role=None, name_contains=None):
+        matches = []
+        for node in walk(app):
+            try:
+                r = node.get_role()
+                name = node.get_name() or ""
+                text = ""
+                try:
+                    t = node.get_text_iface()
+                    if t is not None:
+                        text = t.get_text(0, t.get_character_count()) or ""
+                except Exception:
+                    pass
+            except Exception:
+                continue
+            if role is not None and r != role:
+                continue
+            if name_contains is not None and (name_contains not in name and name_contains not in text):
+                continue
+            matches.append(node)
+        return matches
+
+    def has_focused(node):
+        try:
+            node.clear_cache()
+            return node.get_state_set().contains(Atspi.StateType.FOCUSED)
+        except Exception:
+            return False
+
+    def states_of(node):
+        try:
+            node.clear_cache()
+            return [s.value_nick for s in node.get_state_set().get_states()]
+        except Exception:
+            return []
+
+    def window_extents(node):
+        comp = node.get_component_iface()
+        require(comp is not None, "node missing Atspi Component interface")
+        rect = comp.get_extents(Atspi.CoordType.WINDOW)
+        return (rect.x, rect.y, rect.width, rect.height)
+
+    def do_click(node):
+        act = node.get_action_iface()
+        require(act is not None and act.get_n_actions() > 0, f"node {node.get_name()!r} has no AT-SPI actions")
+        require(act.do_action(0), f"AT-SPI do_action(0) failed on {node.get_name()!r}")
+
+    def do_focus(node):
+        comp = node.get_component_iface()
+        require(comp is not None, f"node {node.get_name()!r} has no AT-SPI Component interface")
+        require(comp.grab_focus(), f"AT-SPI grab_focus() failed on {node.get_name()!r}")
+
+    # Compact 800x260 output so draft.html's submit button is genuinely offscreen.
+    run("swaymsg", "output HEADLESS-1 mode 800x260 scale 1")
+    time.sleep(0.15)
+
+    results = {
+        "atspi_tree_and_bounds": "untested",
+        "dialog_focus_and_return": "untested",
+        "offscreen_form_reverse_interaction": "untested",
+        "scale_change_bounds": "untested",
+        "document_change_invalidation": "untested",
+        "renderer_exit_recovery": "untested",
+        "helper_disconnect_recovery": "untested",
+        "clean_shutdown": "untested",
+        "orca_screen_reader": "untested (orca binary not installed in this environment)",
+        "gpu_device_loss_integration": "untested (software surface; GPU surface arrives in Phase 2.3/2.4)",
+    }
+
+    with log.open("wb") as stream:
+        app_proc = sp.Popen(
+            [str(app_bin), "omasium://draft/"],
+            env=env,
+            stdout=stream,
+            stderr=sp.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            expect_log("document 1 · committed omasium://draft/")
+            expect_log("document 1 · first frame")
+            expect_title("Write a note")
+
+            atspi_app = until(find_app, "omasium did not register on private AT-SPI bus", timeout=10)
+
+            # 1. Verify chrome + real CEF subtree + bounds.
+            def initial_nodes_ready():
+                heading = find_nodes(atspi_app, Atspi.Role.HEADING, "Write a note")
+                link = find_nodes(atspi_app, Atspi.Role.LINK, "Back to journal")
+                field = find_nodes(atspi_app, Atspi.Role.ENTRY, "Heading")
+                submit = find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Keep on this page")
+                details = find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Page details")
+                if heading and link and field and submit and details:
+                    return (heading[0], link[0], field[0], submit[0], details[0])
+                return None
+
+            try:
+                heading, back_link, heading_field, submit_btn, details_btn = until(
+                    initial_nodes_ready,
+                    "live CEF accessibility nodes did not appear in GPUI AT-SPI tree",
+                    timeout=12,
+                )
+            except Exception:
+                print("AT-SPI tree snapshot:\n" + dump_tree(atspi_app), file=sys.stderr, flush=True)
+                raise
+            heading_rect_1x = window_extents(heading)
+            submit_rect_1x = window_extents(submit_btn)
+            require(heading_rect_1x[2] > 10 and heading_rect_1x[3] > 10, f"bad heading extents: {heading_rect_1x}")
+            require(submit_rect_1x[1] >= 260, f"expected submit button offscreen (y>=260), got {submit_rect_1x}")
+            results["atspi_tree_and_bounds"] = "pass"
+
+            # Headless Sway starts without any keyboard on seat0; keep a virtual
+            # keyboard attached for the duration of the private test session so
+            # wl_keyboard::enter stays active (matching a physical desktop seat).
+            vkbd = sp.Popen(
+                ["wtype", "-s", "60000", "-k", "Shift_L"],
+                env=env,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            try:
+                time.sleep(0.15)
+
+                # 2. Browser dialog focus capture, page-input suspension, and clean return via AT-SPI.
+                do_click(details_btn)
+                close_btn = until(
+                    lambda: (find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Close dialog") or [None])[0],
+                    "browser dialog did not expose Close dialog button in AT-SPI",
+                    timeout=6,
+                )
+                try:
+                    until(lambda: has_focused(close_btn), "Close dialog button did not receive AT-SPI focus", timeout=5)
+                except Exception:
+                    print("Close dialog states:", states_of(close_btn), file=sys.stderr, flush=True)
+                    print("Focused nodes:", [(n.get_role_name(), n.get_name()) for n in walk(atspi_app) if has_focused(n)], file=sys.stderr, flush=True)
+                    raise
+                # Typing while dialog is open must NOT reach the underlying page form.
+                keys("-d", "20", "blocked")
+                time.sleep(0.25)
+                require(
+                    not find_nodes(atspi_app, name_contains="Editing · Only on this page"),
+                    "keystrokes leaked to underlying page while browser dialog was open",
+                )
+                do_click(close_btn)
+                until(
+                    lambda: not find_nodes(atspi_app, Atspi.Role.DIALOG, "Page details"),
+                    "browser dialog did not dismiss from AT-SPI tree",
+                    timeout=6,
+                )
+                # Also verify keyboard shortcut open + Escape dismissal restores focus.
+                keys("-M", "ctrl", "-M", "shift", "-k", "d", "-m", "shift", "-m", "ctrl")
+                until(
+                    lambda: bool(find_nodes(atspi_app, Atspi.Role.DIALOG, "Page details")),
+                    "Ctrl+Shift+D did not open browser dialog",
+                    timeout=6,
+                )
+                keys("-k", "Escape")
+                until(
+                    lambda: not find_nodes(atspi_app, Atspi.Role.DIALOG, "Page details"),
+                    "Escape did not dismiss browser dialog",
+                    timeout=6,
+                )
+                results["dialog_focus_and_return"] = "pass"
+
+                # 3. Focus Heading input via AT-SPI, verify AT-SPI FOCUSED state on
+                #    the live CEF form control, enter text, then activate OFFSCREEN
+                #    submit button via AT-SPI Action.do_action(0) and verify real DOM state.
+                do_focus(heading_field)
+                until(
+                    lambda: any(
+                        has_focused(n) for n in find_nodes(atspi_app, Atspi.Role.ENTRY, "Heading")
+                    ),
+                    "Heading input did not report AT-SPI FOCUSED state after grab_focus",
+                    timeout=6,
+                )
+                keys("-d", "25", "Wetteren bridge")
+                try:
+                    until(
+                        lambda: bool(find_nodes(atspi_app, name_contains="Editing · Only on this page")),
+                        "typing after AT-SPI grab_focus did not update form state",
+                        timeout=8,
+                    )
+                except Exception:
+                    print("AT-SPI tree after typing:\n" + dump_tree(atspi_app), file=sys.stderr, flush=True)
+                    raise
+                do_click(submit_btn)
+                expect_title("Note kept · Low Tide")
+                until(
+                    lambda: bool(find_nodes(atspi_app, name_contains="Kept here · Wetteren bridge")),
+                    "offscreen AT-SPI submit did not update live output node",
+                    timeout=8,
+                )
+                results["offscreen_form_reverse_interaction"] = "pass"
+
+                # 4. Change compositor scale 1x -> 2x and verify AT-SPI bounds update cleanly.
+                run("swaymsg", "output HEADLESS-1 mode 1600x520 scale 2")
+
+                def scaled_bounds_visible():
+                    nodes = find_nodes(atspi_app, Atspi.Role.HEADING, "Write a note")
+                    if not nodes:
+                        return False
+                    rect = window_extents(nodes[0])
+                    return rect[2] > heading_rect_1x[2] * 1.5
+
+                until(scaled_bounds_visible, "AT-SPI heading bounds did not update on 2x scale", timeout=8)
+                results["scale_change_bounds"] = "pass"
+
+                # 5. Navigate via AT-SPI link activation and verify old document nodes vanish.
+                link_now = until(
+                    lambda: (find_nodes(atspi_app, Atspi.Role.LINK, "Back to journal") or [None])[0],
+                    "Back to journal link missing before navigation",
+                    timeout=6,
+                )
+                do_click(link_now)
+                expect_log("document 2 · committed omasium://journal/")
+                expect_title("Following the Scheldt")
+                until(
+                    lambda: (
+                        bool(find_nodes(atspi_app, Atspi.Role.HEADING, "Following the Scheldt"))
+                        and not find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Keep on this page")
+                    ),
+                    "document change did not replace draft AT-SPI nodes with journal nodes",
+                    timeout=10,
+                )
+                results["document_change_invalidation"] = "pass"
+
+                # 6. Renderer exit clears stale web AT-SPI nodes; AT-SPI Reload recovers.
+                checked = until(lambda: renderers(app_proc.pid), "no renderer found before crash test", timeout=6)
+                victim = max(checked, key=checked.get)
+                fd = os.pidfd_open(victim)
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+                expect_log("Page renderer exited")
+                until(
+                    lambda: (
+                        not find_nodes(atspi_app, Atspi.Role.HEADING, "Following the Scheldt")
+                        and bool(find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Reload page"))
+                    ),
+                    "stale web nodes remained or Reload page button missing after renderer exit",
+                    timeout=8,
+                )
+                retry_btn = find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Reload page")[0]
+                do_click(retry_btn)
+                expect_log("document 3 · committed omasium://journal/")
+                until(
+                    lambda: bool(find_nodes(atspi_app, Atspi.Role.HEADING, "Following the Scheldt")),
+                    "journal AT-SPI tree did not recover after renderer exit reload",
+                    timeout=10,
+                )
+                results["renderer_exit_recovery"] = "pass"
+
+                # 7. Helper disconnect clears stale web AT-SPI nodes; AT-SPI Reload recovers.
+                helper_pid = until(
+                    lambda: direct_helper_pid(app_proc.pid),
+                    "could not locate omasium-cef helper pid",
+                    timeout=5,
+                )
+                fd = os.pidfd_open(helper_pid)
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                finally:
+                    os.close(fd)
+                expect_log("Browser engine disconnected")
+                until(
+                    lambda: (
+                        not find_nodes(atspi_app, Atspi.Role.HEADING, "Following the Scheldt")
+                        and bool(find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Reload page"))
+                    ),
+                    "stale web nodes remained after helper disconnect",
+                    timeout=8,
+                )
+                retry_btn = find_nodes(atspi_app, Atspi.Role.PUSH_BUTTON, "Reload page")[0]
+                do_click(retry_btn)
+                until(
+                    lambda: bool(find_nodes(atspi_app, Atspi.Role.HEADING, "Following the Scheldt")),
+                    "journal AT-SPI tree did not recover after helper disconnect reload",
+                    timeout=12,
+                )
+                results["helper_disconnect_recovery"] = "pass"
+
+                # 8. Clean shutdown with zero orphan helpers.
+                seen = set(descendants(app_proc.pid))
+                keys(*chord("ctrl", "w"))
+                require(app_proc.wait(timeout=8) == 0, "omasium exited with non-zero status")
+                expect_log("CEF shut down cleanly")
+                until(
+                    lambda: not session_exists(app_proc.pid) and not any(Path(f"/proc/{p}").exists() for p in seen),
+                    "child process survived close",
+                    timeout=8,
+                )
+                results["clean_shutdown"] = "pass"
+                return results
+            finally:
+                if vkbd.poll() is None:
+                    vkbd.terminate()
+                    try:
+                        vkbd.wait(timeout=2)
+                    except sp.TimeoutExpired:
+                        vkbd.kill()
+                        vkbd.wait(timeout=2)
+        finally:
+            if app_proc.poll() is None:
+                os.killpg(app_proc.pid, signal.SIGTERM)
+                try:
+                    app_proc.wait(timeout=5)
+                except sp.TimeoutExpired:
+                    os.killpg(app_proc.pid, signal.SIGKILL)
+                    app_proc.wait(timeout=5)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    default_target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
+    parser.add_argument("--bin", type=Path, default=default_target / "debug/omasium")
+    args = parser.parse_args()
+
+    os.chdir(ROOT)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    for key in (
+        "SWAYSOCK",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "AT_SPI_BUS_ADDRESS",
+    ):
+        os.environ.pop(key, None)
+
+    dest = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")) / "a11y-smoke"
+    dest.mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(prefix=platform.machine() + "-", dir=dest))
+    print(out, flush=True)
+
+    with tempfile.TemporaryDirectory(prefix="omasium-a11y-wl.", dir="/tmp") as directory, (
+        out / "sway.log"
+    ).open("wb") as sway_log:
+        runtime = Path(directory)
+        config = runtime / "sway.conf"
+        config.write_text(
+            "output * mode 800x260 scale 1\nxwayland disable\ndefault_border none\nfocus_follows_mouse no\n"
+        )
+        base_env = dict(
+            os.environ,
+            HOME=directory,
+            XDG_RUNTIME_DIR=directory,
+            XDG_CONFIG_HOME=f"{directory}/config",
+            XDG_CACHE_HOME=f"{directory}/cache",
+            XDG_DATA_HOME=f"{directory}/data",
+            XDG_STATE_HOME=f"{directory}/state",
+            XDG_CURRENT_DESKTOP="sway",
+            XDG_SESSION_TYPE="wayland",
+            WLR_BACKENDS="headless",
+            WLR_RENDERER="pixman",
+            WLR_HEADLESS_OUTPUTS="1",
+            GVFS_DISABLE_FUSE="1",
+            GIO_USE_VFS="local",
+        )
+        env, bus_procs = start_private_atspi(runtime, base_env)
+        sway = sp.Popen(
+            ["sway", "--unsupported-gpu", "-c", str(config)],
+            env=env,
+            stdout=sway_log,
+            stderr=sp.STDOUT,
+        )
+        try:
+            ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
+            until(
+                lambda: ipc.is_socket() and (runtime / "wayland-1").is_socket(),
+                "private sway compositor failed",
+                timeout=8,
+            )
+            env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
+            results = run_atspi_checks(args.bin, out, env)
+            report = dict(
+                arch=platform.machine(),
+                page_bytes=os.sysconf("SC_PAGE_SIZE"),
+                kernel=platform.release(),
+                compositor=sp.check_output(["sway", "--version"], text=True).strip(),
+                results=results,
+            )
+            (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            print(json.dumps(report, indent=2), flush=True)
+        finally:
+            if sway.poll() is None:
+                sway.terminate()
+                sway.wait(timeout=6)
+            for proc in bus_procs:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=4)
+                    except sp.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=4)
+
+
+if __name__ == "__main__":
+    main()

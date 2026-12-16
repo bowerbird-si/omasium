@@ -1,18 +1,19 @@
 //! Private one-tab transport between the two executables. Each new helper gets
 //! a fresh socket, so a document number is meaningful only on that socket.
+pub mod accessibility;
 pub mod diagnostics;
 pub mod frame_channel;
 pub mod frame_protocol;
+pub mod geometry;
 #[cfg(target_os = "linux")]
 pub mod gpu;
 pub mod gpu_surface;
+pub mod pointer;
 pub mod slot_pool;
 pub mod surface_check;
 pub mod text_input;
 
-pub mod geometry;
-pub mod pointer;
-
+use accessibility::{A11yActionOutcome, A11yActionRequest, A11yLocationChange, A11yTreeDelta};
 use geometry::LogicalRect;
 use pointer::{CursorKind, PointerAction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -441,6 +442,8 @@ pub enum Control {
     },
     DismissPopup,
     CancelCapture,
+    SetAccessibility(bool),
+    A11yAction(A11yActionRequest),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -505,6 +508,9 @@ pub enum Update {
     CompositionRange(CompositionRangeSnapshot),
     TextInputState(TextInputModeState),
     ClipboardText(String),
+    A11yTree(A11yTreeDelta),
+    A11yLocations(Vec<A11yLocationChange>),
+    A11yActionResult(A11yActionOutcome),
 }
 
 impl fmt::Debug for Update {
@@ -570,6 +576,18 @@ impl fmt::Debug for Update {
                 .debug_struct("ClipboardText")
                 .field("len", &text.len())
                 .finish(),
+            Self::A11yTree(delta) => f
+                .debug_struct("A11yTree")
+                .field("tree_id", &delta.tree_id)
+                .field("nodes", &delta.nodes.len())
+                .finish(),
+            Self::A11yLocations(changes) => f
+                .debug_struct("A11yLocations")
+                .field("count", &changes.len())
+                .finish(),
+            Self::A11yActionResult(outcome) => {
+                f.debug_tuple("A11yActionResult").field(outcome).finish()
+            }
         }
     }
 }
@@ -584,7 +602,9 @@ pub fn pixel_bytes(width: u32, height: u32) -> io::Result<usize> {
     }
 }
 
-const HEADER_LIMIT: usize = 256 * 1024;
+// Cap framed JSON control/event messages (including full-page AX tree deltas)
+// without allowing unbounded allocations from a corrupt length prefix.
+const HEADER_LIMIT: usize = 2 * 1024 * 1024;
 
 pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
     let bytes = serde_json::to_vec(value)?;

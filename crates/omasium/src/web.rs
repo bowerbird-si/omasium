@@ -7,6 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
+use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
     Bounds, ContentMask, Context, CursorStyle, DispatchPhase, HitboxBehavior, KeyDownEvent,
     KeyUpEvent, Modifiers, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
@@ -14,6 +15,7 @@ use gpui::{
     canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_base::input::Input as Address;
+use omasium::accessibility::{A11yAction, A11yNodeKey};
 use omasium::frame_protocol::{
     ConsumerMessage, DocumentId, FramePublication, GeometryRevision, PoolRebuildReason,
     ProducerMessage, SessionId, SurfaceKind,
@@ -31,6 +33,7 @@ use omasium::{
     Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, is_incomplete_bgra,
 };
 
+use super::a11y_view::PageA11yBridge;
 use super::overlay::{self, INSPECTOR_WIDTH, OverlayKind, RAIL_WIDTH, pointer_button};
 use super::{
     Back, Close, Forward, Page, Reload, Shell, Theme, ToggleDialog, ToggleFullscreen,
@@ -278,6 +281,7 @@ pub(super) struct Live {
     back: bool,
     forward: bool,
     started: Instant,
+    a11y: PageA11yBridge,
 }
 
 impl Live {
@@ -367,6 +371,7 @@ impl Live {
         self.release_pending_future_frame();
         self.set_image(None, window);
         self.set_gpu_token(None, window);
+        self.a11y.clear();
     }
 
     fn presented_frame(&self) -> Option<PresentedFrame> {
@@ -419,10 +424,42 @@ impl Shell {
         }
     }
 
+    fn dispatch_a11y_action(
+        &mut self,
+        key: A11yNodeKey,
+        action: A11yAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.overlay.is_some() {
+            return;
+        }
+        let Some(live) = &mut self.live else { return };
+        if live.surface.error.is_some() {
+            return;
+        }
+        let needs_focus = matches!(
+            action,
+            A11yAction::Focus | A11yAction::Activate | A11yAction::SetValue(_)
+        );
+        match live.a11y.build_action_request(key, action) {
+            Ok(command) => {
+                if needs_focus {
+                    self.focus_page(window, cx);
+                }
+                self.send(command);
+            }
+            Err(status) => {
+                eprintln!("omasium: rejected local a11y action -> {status:?}");
+            }
+        }
+    }
+
     pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chrome.overlay = None;
         self.page_input.update(cx, |p, _| p.detach_sink());
         if let Some(mut live) = self.live.take() {
+            live.a11y.clear();
             live.clear_popup(window);
             live.clear_surface(window);
         }
@@ -513,6 +550,7 @@ impl Shell {
             back: false,
             forward: false,
             started: Instant::now(),
+            a11y: PageA11yBridge::new(),
         };
         match engine::Session::start(route, layout, mode, session_id, capabilities) {
             Ok((session, channels)) => {
@@ -520,6 +558,9 @@ impl Shell {
                 self.page_input.update(cx, |p, _| {
                     p.attach_sink(Rc::new(move |cmd| sender.send(&cmd)));
                 });
+                if let Some(cmd) = live.a11y.sync_active(window.is_a11y_active()) {
+                    session.send(&cmd);
+                }
                 live.session = Some(session);
                 let rx = channels.control;
                 live.listener = Some(cx.spawn_in(window, async move |this, cx| {
@@ -539,9 +580,10 @@ impl Shell {
                             .update(cx, |p, cx| p.on_document_invalidated(window, cx));
                         if let Some(live) = &mut shell.live {
                             live.session.take();
+                            live.a11y.reset_sync_for_new_session();
                             live.fail("Browser engine disconnected".into(), window);
                         }
-                        if !shell.editing(window, cx) {
+                        if !shell.editing(window, cx) && shell.chrome.overlay.is_none() {
                             shell.focus.focus(window, cx);
                         }
                         cx.notify();
@@ -753,6 +795,7 @@ impl Shell {
                     }
                     _ => None,
                 };
+                live.a11y.on_committed(event.document);
                 eprintln!(
                     "omasium: tab 1 document {} · committed {}",
                     event.document,
@@ -774,7 +817,7 @@ impl Shell {
                 live.fail(reason, window);
                 self.page_input
                     .update(cx, |p, cx| p.on_document_invalidated(window, cx));
-                if !self.editing(window, cx) {
+                if !self.editing(window, cx) && self.chrome.overlay.is_none() {
                     self.focus.focus(window, cx);
                 }
             }
@@ -782,7 +825,7 @@ impl Shell {
                 live.fail(format!("Page renderer exited ({code})"), window);
                 self.page_input
                     .update(cx, |p, cx| p.on_document_invalidated(window, cx));
-                if !self.editing(window, cx) {
+                if !self.editing(window, cx) && self.chrome.overlay.is_none() {
                     self.focus.focus(window, cx);
                 }
             }
@@ -950,6 +993,19 @@ impl Shell {
                 self.page_input
                     .update(cx, |p, cx| p.on_clipboard_text(event.document, text, cx));
             }
+            Update::A11yTree(delta) => {
+                if !live.a11y.on_tree_delta(event.document, delta) {
+                    return;
+                }
+            }
+            Update::A11yLocations(changes) => {
+                if !live.a11y.on_locations(event.document, &changes) {
+                    return;
+                }
+            }
+            Update::A11yActionResult(outcome) => {
+                live.a11y.on_action_outcome(outcome);
+            }
         }
         cx.notify();
     }
@@ -1001,7 +1057,11 @@ impl Shell {
         self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        self.focus.focus(window, cx);
+        if kind == OverlayKind::Dialog {
+            self.dialog_close_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -1324,15 +1384,26 @@ impl Shell {
         let popup_image = live.popup_image.clone();
         let popup_tracker = live.popup;
         let cursor = gpui_cursor(live.cursor);
+        let geometry_cell = live.a11y.geometry_cell();
+        let bindings_cell = live.a11y.bindings_cell();
+        let a11y_label = if live.title.is_empty() {
+            "Web page".to_owned()
+        } else {
+            live.title.clone()
+        };
         let shell = cx.entity().downgrade();
+        let a11y_shell = shell.clone();
         let move_shell = shell.clone();
         let up_shell = shell.clone();
         let exit_shell = shell.clone();
 
         div()
             .id("web-view")
+            .role(Role::WebView)
+            .aria_label(a11y_label)
             .track_focus(&page_focus)
             .key_context(PAGE_KEY_CONTEXT)
+            .a11y_synthetic_children(live.a11y.subtree_builder(self.chrome.overlay.is_some()))
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1383,6 +1454,7 @@ impl Shell {
                     move |bounds, window, cx| {
                         let measured = page_bounds_from_gpui(bounds);
                         let scale = window.scale_factor();
+                        PageA11yBridge::record_measured_bounds(&geometry_cell, bounds, scale);
                         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                         let snapshot = shell
                             .update(cx, |shell, cx| {
@@ -1395,6 +1467,18 @@ impl Shell {
                         (hitbox, snapshot)
                     },
                     move |bounds, (hitbox, snapshot), window, cx| {
+                        if window.is_a11y_active() {
+                            let entity = a11y_shell.clone();
+                            PageA11yBridge::register_frame_actions(
+                                &bindings_cell,
+                                window,
+                                move |key, action, window, cx| {
+                                    let _ = entity.update(cx, |shell, cx| {
+                                        shell.dispatch_a11y_action(key, action, window, cx);
+                                    });
+                                },
+                            );
+                        }
                         let Some((snapshot, geom_snapshot, synced)) = snapshot else {
                             return;
                         };
@@ -1495,16 +1579,22 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        if let Some(live) = &mut self.live
-            && let Some(consumer) = &mut live.gpu_consumer
-        {
-            if let Some(old) = consumer.sync_device_generation() {
-                let _ = window.drop_image(old.image());
-                live.gpu_token = None;
-                live.surface.presented = None;
-                self.page_input.update(cx, |p, _| p.set_ready(false));
+        let a11y_sync = if let Some(live) = &mut self.live {
+            if let Some(consumer) = &mut live.gpu_consumer {
+                if let Some(old) = consumer.sync_device_generation() {
+                    let _ = window.drop_image(old.image());
+                    live.gpu_token = None;
+                    live.surface.presented = None;
+                    self.page_input.update(cx, |p, _| p.set_ready(false));
+                }
+                live.flush_frame_control();
             }
-            live.flush_frame_control();
+            live.a11y.sync_active(window.is_a11y_active())
+        } else {
+            None
+        };
+        if let Some(cmd) = a11y_sync {
+            self.send(cmd);
         }
         let live = self.live.as_ref().unwrap();
         let geom = live.geometry();
@@ -1594,6 +1684,30 @@ impl Shell {
             .child(nav_button("Back", "←", live.back, Control::Back))
             .child(nav_button("Forward", "→", live.forward, Control::Forward))
             .child(nav_button("Reload", "↻", true, Control::Reload))
+            .child({
+                let dialog_entity = cx.entity().downgrade();
+                div()
+                    .id("Page details")
+                    .role(Role::Button)
+                    .aria_label("Page details")
+                    .size(px(28.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(15.))
+                    .text_color(rgb(theme.foreground))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(theme.selection)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_overlay(OverlayKind::Dialog, window, cx)
+                    }))
+                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
+                        let _ = dialog_entity.update(cx, |this, cx| {
+                            this.open_overlay(OverlayKind::Dialog, window, cx)
+                        });
+                    })
+                    .child("ⓘ")
+            })
             .child(tool_button(
                 "rail-toggle",
                 "Toggle rail",
@@ -1670,17 +1784,24 @@ impl Shell {
                             .gap(px(12.))
                             .p(px(20.))
                             .child(error.clone())
-                            .child(
+                            .child({
+                                let retry_entity = cx.entity().downgrade();
                                 div()
                                     .id("retry")
                                     .role(Role::Button)
+                                    .aria_label("Reload page")
                                     .cursor_pointer()
                                     .text_color(rgb(theme.accent))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.navigate(Control::Reload, window, cx)
                                     }))
-                                    .child("Reload page · Ctrl R"),
-                            ),
+                                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
+                                        let _ = retry_entity.update(cx, |this, cx| {
+                                            this.navigate(Control::Reload, window, cx)
+                                        });
+                                    })
+                                    .child("Reload page · Ctrl R")
+                            }),
                     )
                 } else if let Some((reason, missing)) = &live.accelerated_unavailable {
                     row.child(
@@ -1762,6 +1883,9 @@ impl Shell {
                     ))
                 },
             );
+
+        let a11y_nodes = live.a11y.document_state().node_count();
+        let doc_id = live.surface.document;
 
         div()
             .relative()
@@ -1852,6 +1976,10 @@ impl Shell {
                 root.child(overlay::render_overlay(
                     kind,
                     self.chrome.selection(),
+                    self.committed_address(),
+                    doc_id,
+                    a11y_nodes,
+                    &self.dialog_close_focus,
                     theme,
                     cx,
                 ))

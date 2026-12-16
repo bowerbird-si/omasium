@@ -1,7 +1,10 @@
 //! Browser-owned overlays (palette and dialog) and foldable chrome panels
 //! (rail and inspector). Kept separate from the page surface so paint order
 //! and top-down occlusion remain explicit.
-use gpui::{Context, MouseButton, MouseDownEvent, Role, div, prelude::*, px, rgb, rgba};
+use gpui::accesskit::Action as A11yActionKind;
+use gpui::{
+    Context, FocusHandle, MouseButton, MouseDownEvent, Role, div, prelude::*, px, rgb, rgba,
+};
 use omasium::Route;
 use omasium::geometry::{PageGeometry, PopupPlacement};
 use omasium::pointer::{CursorKind, PointerButton};
@@ -209,26 +212,39 @@ pub fn render_inspector(
         }))
 }
 
-/// Topmost Layer 1 overlay (Palette or Dialog). Uses `occlude()` plus explicit
-/// pointer suppression so dismissing it never clicks through to the page.
+/// Topmost Layer 1 overlay (Palette or accessible Page details dialog). Uses
+/// `occlude()` plus explicit pointer suppression so dismissing it never clicks
+/// through to the page.
+#[allow(clippy::too_many_arguments)]
 pub fn render_overlay(
     kind: OverlayKind,
     selected: Route,
+    address: &str,
+    document: u64,
+    a11y_nodes: usize,
+    dialog_close_focus: &FocusHandle,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
     let title = match kind {
         OverlayKind::Palette => "Command palette",
-        OverlayKind::Dialog => "Browser dialog",
+        OverlayKind::Dialog => "Page details",
     };
     let subtitle = match kind {
         OverlayKind::Palette => "↑ ↓ to choose · Enter to open",
         OverlayKind::Dialog => "Page input is paused while this dialog is open.",
     };
+    let dismiss_entity = cx.entity().downgrade();
     let card = div()
-        .id("browser-overlay-card")
+        .id(match kind {
+            OverlayKind::Palette => "browser-overlay-card",
+            OverlayKind::Dialog => "browser-dialog",
+        })
         .role(Role::Dialog)
         .aria_label(title)
+        .a11y_synthetic_children(|builder| {
+            builder.parent_node().set_modal();
+        })
         .w(px(400.))
         .max_w(px(420.))
         .p(px(18.))
@@ -243,8 +259,25 @@ pub fn render_overlay(
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-        .child(div().text_size(px(theme.size + 3.)).child(title))
+        .child(
+            div()
+                .id("browser-overlay-heading")
+                .role(Role::Heading)
+                .aria_label(title)
+                .text_size(px(theme.size + 3.))
+                .child(title),
+        )
         .child(div().text_color(rgb(theme.secondary)).child(subtitle))
+        .when(kind == OverlayKind::Dialog, |card| {
+            card.child(
+                div()
+                    .text_color(rgb(theme.secondary))
+                    .child(format!("Origin: {address}")),
+            )
+            .child(div().text_color(rgb(theme.secondary)).child(format!(
+                "Document {document} · {a11y_nodes} accessible nodes"
+            )))
+        })
         .when(kind == OverlayKind::Palette, |card| {
             card.child(
                 div()
@@ -284,8 +317,8 @@ pub fn render_overlay(
             )
         })
         .child(
-            div().flex().justify_end().gap(px(8.)).child(
-                div()
+            div().flex().justify_end().gap(px(8.)).child(match kind {
+                OverlayKind::Palette => div()
                     .id("overlay-dismiss")
                     .role(Role::Button)
                     .aria_label("Dismiss overlay")
@@ -298,8 +331,32 @@ pub fn render_overlay(
                         cx.stop_propagation();
                         this.dismiss_overlay(Some(pointer_button(event.button)), window, cx);
                     }))
+                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
+                        let _ = dismiss_entity
+                            .update(cx, |this, cx| this.dismiss_overlay(None, window, cx));
+                    })
                     .child("Dismiss · Esc"),
-            ),
+                OverlayKind::Dialog => div()
+                    .id("browser-dialog-close")
+                    .role(Role::Button)
+                    .aria_label("Close dialog")
+                    .track_focus(dialog_close_focus)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .px(px(12.))
+                    .py(px(6.))
+                    .bg(rgb(theme.accent))
+                    .text_color(rgb(theme.background))
+                    .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.dismiss_overlay(Some(pointer_button(event.button)), window, cx);
+                    }))
+                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
+                        let _ = dismiss_entity
+                            .update(cx, |this, cx| this.dismiss_overlay(None, window, cx));
+                    })
+                    .child("Close dialog"),
+            }),
         );
 
     div()

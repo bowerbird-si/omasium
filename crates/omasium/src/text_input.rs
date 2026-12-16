@@ -8,10 +8,14 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+/// Keep text and clipboard payloads bounded to 256 KiB even though the shared
+/// transport allows larger accessibility tree deltas.
+pub const TEXT_MESSAGE_LIMIT: usize = 256 * 1024;
+
 /// Leave space for the enclosing control/event, ranges and underline. Check
 /// escaped length for long strings so a paste cannot tear down the transport.
 pub fn text_fits_message(text: &str) -> bool {
-    const BUDGET: usize = crate::HEADER_LIMIT - 1024;
+    const BUDGET: usize = TEXT_MESSAGE_LIMIT - 1024;
     text.len() <= (BUDGET - 2) / 6
         || (text.len() <= BUDGET
             && serde_json::to_vec(text).is_ok_and(|bytes| bytes.len() <= BUDGET))
@@ -1236,7 +1240,7 @@ mod tests {
     #[test]
     fn text_budget_includes_json_escaping() {
         assert!(text_fits_message(&"日".repeat(65_536)));
-        assert!(!text_fits_message(&"x".repeat(crate::HEADER_LIMIT)));
+        assert!(!text_fits_message(&"x".repeat(TEXT_MESSAGE_LIMIT)));
         assert!(!text_fits_message(&"\0".repeat(50_000)));
     }
 
