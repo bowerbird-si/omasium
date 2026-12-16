@@ -194,6 +194,17 @@ impl CheckFramesOptions {
                 other => return Err(format!("unknown option for --check-frames: {other}")),
             }
         }
+        // The size and scale can be individually valid and together require
+        // gigabytes for a single frame. Apply the live view's pixel budget.
+        for &scale in &opts.scales {
+            let pixels = expected_pixels(opts.logical_view, scale);
+            if crate::pixel_bytes(pixels.width as u32, pixels.height as u32).is_err() {
+                return Err(format!(
+                    "expected frame {}x{} at {scale}x must contain 1..=16777216 pixels",
+                    pixels.width, pixels.height
+                ));
+            }
+        }
         Ok(opts)
     }
 
@@ -266,8 +277,7 @@ pub fn expected_pixels(logical_view: Extent, scale: f32) -> Extent {
 }
 
 pub fn format_scale(scale: f32) -> String {
-    let text = format!("{scale:.2}");
-    text.trim_end_matches('0').trim_end_matches('.').to_owned()
+    scale.to_string()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -879,7 +889,12 @@ fn evaluate_import(
         );
     }
     if let Some(modifier) = frame.modifier.as_deref() {
-        let vk_format = cef_to_vk_format_name(&frame.format);
+        let Some(vk_format) = cef_to_vk_format_name(&frame.format) else {
+            return AssertionResult::new(
+                AssertionStatus::Unsupported,
+                format!("no Vulkan mapping for CEF format {}", frame.format),
+            );
+        };
         if let Some(cap) = adapter.modifier_capability(vk_format, modifier) {
             if !cap.supported || !cap.dma_buf_importable {
                 return AssertionResult::new(
@@ -904,10 +919,11 @@ fn evaluate_import(
     )
 }
 
-pub fn cef_to_vk_format_name(cef_format: &str) -> &'static str {
+pub fn cef_to_vk_format_name(cef_format: &str) -> Option<&'static str> {
     match cef_format {
-        "RGBA_8888" => "R8G8B8A8_UNORM",
-        _ => "B8G8R8A8_UNORM",
+        "RGBA_8888" => Some("R8G8B8A8_UNORM"),
+        "BGRA_8888" => Some("B8G8R8A8_UNORM"),
+        _ => None,
     }
 }
 
@@ -1299,6 +1315,13 @@ mod tests {
     }
 
     #[test]
+    fn unknown_formats_are_never_probed_as_bgra() {
+        assert_eq!(cef_to_vk_format_name("UNKNOWN(17)"), None);
+        assert_eq!(cef_to_vk_format_name("BGRA_8888"), Some("B8G8R8A8_UNORM"));
+        assert_eq!(cef_to_vk_format_name("RGBA_8888"), Some("R8G8B8A8_UNORM"));
+    }
+
+    #[test]
     fn unsupported_vulkan_modifier_marks_import_unsupported() {
         let request = FrameCaseRequest::new(
             FrameMode::Accelerated,
@@ -1386,6 +1409,8 @@ mod tests {
             vec!["--mode", "invalid"],
             vec!["--scales", "0"],
             vec!["--scales", "nan"],
+            vec!["--size", "4096x4096", "--scales", "8"],
+            vec!["--scales", "0.00001"],
             vec!["--size", "10x10"],
             vec!["--size", "800"],
             vec!["--deadline-ms", "50"],

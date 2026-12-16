@@ -485,8 +485,9 @@ fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
                 if let Some(frame) = &obs.frame
                     && let Some(hex) = frame.modifier.as_deref()
                     && let Some(modifier) = parse_modifier(hex)
+                    && let Some(format) = cef_to_vk_format_name(&frame.format)
                 {
-                    modifier_targets.push((cef_to_vk_format_name(&frame.format), modifier));
+                    modifier_targets.push((format, modifier));
                 }
                 raw_cases.push((request, Some(obs), None));
             }

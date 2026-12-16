@@ -40,13 +40,15 @@ The [verification record](docs/implementation.md#phase-02-verification) lists pa
 
 ## Check frame production
 
-After building with `--features cef`, run the opt-in offscreen frame diagnostic:
+Build with `--features cef` and run the opt-in offscreen diagnostic.
 
 ```sh
 target/debug/omasium --check-frames --output target/frame-diagnostics.json
 ```
 
-It runs independent software and shared-texture CEF cases against the embedded [frame fixture](fixtures/frames.html) at 1×, 1.25× and 2× in disposable profiles without opening a GPUI window. Each case reports CEF observations separately from host Vulkan adapter capabilities, excludes raw file descriptors and page text, and records `pass`, `fail`, `unsupported` or `untested` for `fixture`, `callback`, `resolution`, `import` and `presentation`. Use `--check-frames --help` for `--mode`, `--scales`, `--size`, `--deadline-ms` and `--json`. Exit code 0 means no assertion failed; exit code 1 reports at least one `fail` assertion (the JSON report is still written).
+This runs the embedded [frame fixture](fixtures/frames.html) in disposable software and shared-texture sessions at 1×, 1.25× and 2×. It opens no GPUI window. Use `--check-frames --help` to select modes, scales, logical size, deadline and JSON output.
+
+Read [the verification record](docs/phase-2.md#21-make-frame-production-observable) to interpret the results. Exit 0 allows untested or unsupported stages. A failed assertion writes the report and exits 1. Setup and output errors also exit 1. Invalid arguments exit 2.
 
 ## Reproduce the smoke test
 

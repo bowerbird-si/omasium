@@ -65,13 +65,6 @@ impl ProbeState {
             .is_some_and(|p| p.ready && p.frame_number >= 2)
     }
 
-    fn has_requested_frame(&self) -> bool {
-        self.frame
-            .borrow()
-            .as_ref()
-            .is_some_and(|f| f.callback == self.request.mode)
-    }
-
     fn request_close(&self, browser: &Browser) {
         if !self.closing.replace(true) {
             close_after_callback(browser);
@@ -192,13 +185,12 @@ wrap_display_handler! {
                 if let Ok(page) = serde_json::from_str::<PageObservation>(json) {
                     let ready_moved = page.ready && page.frame_number >= 2;
                     self.state.page.replace(Some(page));
+                    // An earlier paint can be the blank initial document. Only
+                    // close from a paint after the fixture signals readiness.
                     if ready_moved && !self.state.invalidated_after_ready.replace(true)
                         && let Some(host) = browser.host()
                     {
                         host.invalidate(PaintElementType::VIEW);
-                    }
-                    if ready_moved && self.state.has_requested_frame() {
-                        self.state.request_close(browser);
                     }
                 }
             }
