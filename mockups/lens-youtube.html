@@ -1,0 +1,445 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Omasium · YouTube VideoLens (youtube.lua)</title>
+<style>
+*{box-sizing:border-box}
+:root{
+  --c-bg:var(--background,#161616);
+  --c-card:var(--card,#242424);
+  --c-pop:var(--popover,#1d1d1d);
+  --c-sec:var(--secondary,#312e2c);
+  --c-fg:var(--foreground,#e6dcc8);
+  --c-mut:var(--muted-foreground,#9e9587);
+  --c-line:var(--border,#3d3834);
+  --c-pri:var(--primary,#7daea3);
+  --c-pri-fg:var(--primary-foreground,#161616);
+  --c-acc-surf:var(--accent-surface,color-mix(in srgb,var(--primary,#7daea3) 14%,transparent));
+  --c-ok:var(--success,#a9b665);
+  --c-warn:var(--warning,#d8a657);
+  --c-warn-surf:var(--warning-surface,color-mix(in srgb,var(--warning,#d8a657) 16%,transparent));
+  --c-bad:var(--destructive,#ea6962);
+  --c-code:var(--code-background,#1b1a18);
+  --r:var(--radius,8px);
+  --sans:var(--font-sans,system-ui,-apple-system,sans-serif);
+  --mono:var(--font-mono,"JetBrains Mono","Cascadia Mono",ui-monospace,monospace);
+  --ease:cubic-bezier(0.22,1,0.36,1);
+}
+@media(prefers-reduced-motion:reduce){*{animation-duration:0ms!important;transition-duration:0ms!important}}
+html,body{margin:0;padding:0;font:12px/1.45 var(--sans);color:var(--c-fg);-webkit-font-smoothing:antialiased}
+h1,h2,h3,p{margin:0}
+button,input,textarea{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0}
+button{cursor:pointer;text-align:left}
+svg{display:block;flex:none}
+[hidden]{display:none!important}
+.ico{width:14px;height:14px}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.mono{font-family:var(--mono)}
+.mut{color:var(--c-mut)}
+kbd{font:10px/1.3 var(--mono);padding:1px 4px;border-radius:4px;border:1px solid var(--c-line);background:var(--c-code);color:var(--c-mut);white-space:nowrap}
+
+.app{display:flex;flex-direction:column;gap:8px;width:100%}
+
+/* Top Demo Switcher */
+.deck{display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:5px 8px;border-radius:var(--r);background:var(--c-card);border:1px solid var(--c-line)}
+.seg{display:inline-flex;padding:2px;border-radius:6px;background:var(--c-code);border:1px solid var(--c-line);gap:2px}
+.segBtn{padding:4px 9px;border-radius:4px;font-size:11px;font-weight:550;color:var(--c-mut);white-space:nowrap;transition:background 120ms ease,color 120ms ease}
+.segBtn.on{background:var(--c-acc-surf);color:var(--c-pri);font-weight:650}
+.miniBtn{display:inline-flex;align-items:center;gap:4px;padding:4px 8px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-sec);font-size:10.5px;color:var(--c-fg);white-space:nowrap}
+.miniBtn:hover{border-color:var(--c-pri);color:var(--c-pri)}
+.miniBtn.hot{background:var(--c-pri);border-color:var(--c-pri);color:var(--c-pri-fg);font-weight:650}
+
+/* Simulated Omasium Frame */
+.sim{position:relative;display:flex;flex-direction:column;width:100%;height:468px;border-radius:var(--r);background:var(--c-card);border:1px solid color-mix(in srgb,var(--c-pri) 50%,var(--c-line));overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.22)}
+
+/* Fixed 32px Top Chrome Bar */
+.topBar{display:flex;align-items:center;gap:6px;height:32px;padding:0 7px;background:var(--c-code);border-bottom:1px solid var(--c-line);flex:none}
+.topBtn{position:relative;width:25px;height:23px;border-radius:5px;display:grid;place-items:center;color:var(--c-mut);flex:none}
+.topBtn:hover{background:var(--c-sec);color:var(--c-fg)}
+.topBtn.on{background:var(--c-acc-surf);color:var(--c-pri)}
+.addrPill{flex:1;min-width:0;display:flex;align-items:center;gap:6px;height:23px;padding:0 8px;border-radius:5px;background:var(--c-card);border:1px solid var(--c-line);font:10.5px/1 var(--mono)}
+.lensPill{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:99px;background:var(--c-acc-surf);border:1px solid color-mix(in srgb,var(--c-pri) 50%,transparent);color:var(--c-pri);font:600 9.5px/1 var(--mono);white-space:nowrap}
+.lensPill.off{background:var(--c-sec);border-color:var(--c-line);color:var(--c-mut)}
+
+.shell{position:relative;display:flex;flex:1;min-height:0;overflow:hidden}
+
+/* Compact Left Rail */
+.rail{display:flex;flex-direction:column;width:134px;flex:none;background:var(--c-card);border-right:1px solid var(--c-line);padding:6px;overflow:hidden;transition:width 200ms var(--ease),padding 200ms var(--ease),opacity 160ms ease}
+.sim.folded .rail{width:0;padding:0;opacity:0;border-right-color:transparent;pointer-events:none}
+.rItem{display:flex;align-items:center;gap:5px;padding:5px 6px;border-radius:4px;font-size:11px;color:var(--c-mut)}
+.rItem.on{background:var(--c-sec);color:var(--c-fg);box-shadow:inset 2px 0 var(--c-pri);font-weight:550}
+.plusRow{display:flex;align-items:center;justify-content:center;height:24px;margin-top:3px;border-radius:4px;color:var(--c-mut)}
+.plusRow:hover{background:var(--c-sec);color:var(--c-fg)}
+.railFoot{margin-top:auto;display:flex;gap:4px;padding-top:6px;border-top:1px solid var(--c-line);font:10px/1 var(--mono);color:var(--c-mut)}
+.railFoot span{flex:1;text-align:center;padding:4px;border-radius:4px}
+
+/* Center Surface */
+.center{flex:1;min-width:0;display:flex;background:var(--c-bg);overflow:hidden}
+.mainCol{flex:1;min-width:0;overflow:auto;padding:10px 12px;display:flex;flex-direction:column;gap:8px}
+
+/* Native GPUI VideoLens Stage */
+.videoFrame{position:relative;aspect-ratio:16/9;width:100%;border-radius:7px;background:radial-gradient(circle at 28% 35%,color-mix(in srgb,var(--c-pri) 22%,#0e1112),#0b0d0e 75%);border:1px solid var(--c-line);overflow:hidden;display:flex;flex-direction:column;justify-content:space-between;padding:9px 11px}
+.vidTop{display:flex;align-items:center;justify-content:space-between;gap:6px;font:9.5px/1 var(--mono)}
+.hwBadge{padding:3px 6px;border-radius:4px;background:rgba(0,0,0,.55);border:1px solid rgba(255,255,255,.12);color:#d4e7df}
+.shieldBadge{padding:3px 6px;border-radius:4px;background:rgba(169,182,101,.18);border:1px solid rgba(169,182,101,.4);color:#c7d87a}
+.vidMid{display:flex;flex-direction:column;align-items:center;gap:4px;text-align:center}
+.vidCh{font:600 13px/1.2 var(--sans);color:#f3eee2}
+.vidCap{padding:3px 8px;border-radius:4px;background:rgba(0,0,0,.68);font:11px/1.3 var(--sans);color:#fff;max-width:92%}
+.vidWave{display:flex;align-items:center;gap:4px;height:10px;opacity:.65}
+.vidWave i{display:block;width:3px;border-radius:2px;background:var(--c-pri);animation:eq 1.1s ease-in-out infinite alternate}
+.vidWave i:nth-child(2){animation-delay:.2s}.vidWave i:nth-child(3){animation-delay:.45s}.vidWave i:nth-child(4){animation-delay:.15s}
+.paused .vidWave i{animation-play-state:paused;height:3px!important}
+@keyframes eq{0%{height:3px}100%{height:11px}}
+
+/* GPUI Scrubber Bar with Chapter Ticks & SponsorBlock Segment */
+.scrubWrap{display:flex;flex-direction:column;gap:5px}
+.track{position:relative;height:8px;border-radius:99px;background:var(--c-sec);cursor:pointer;overflow:hidden}
+.fill{position:absolute;top:0;left:0;bottom:0;background:var(--c-pri);border-radius:99px;transition:width 120ms linear}
+.sbSeg{position:absolute;top:0;bottom:0;background:var(--c-warn);opacity:.85}
+.tick{position:absolute;top:0;bottom:0;width:2px;background:var(--c-bg);z-index:2}
+.ctrlRow{display:flex;align-items:center;gap:5px;flex-wrap:wrap;font:10.5px/1 var(--mono);color:var(--c-mut)}
+.ctlChip{padding:3px 6px;border-radius:4px;background:var(--c-card);border:1px solid var(--c-line);color:var(--c-fg);font:10px/1 var(--mono)}
+.ctlChip:hover,.ctlChip.on{border-color:var(--c-pri);color:var(--c-pri)}
+.sbLegend{margin-left:auto;color:var(--c-warn);font-size:9.5px}
+
+/* Video Metadata & Real Signed-In Actions */
+.metaHead{display:flex;flex-direction:column;gap:5px}
+.metaHead h2{font-size:13.5px;line-height:1.25}
+.actBar{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+.chanTag{font:600 11px/1 var(--sans);color:var(--c-fg);margin-right:auto}
+.actBtn{padding:3.5px 8px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-card);font-size:10.5px;color:var(--c-fg)}
+.actBtn:hover{border-color:var(--c-pri)}
+.actBtn.on{background:var(--c-acc-surf);border-color:var(--c-pri);color:var(--c-pri);font-weight:600}
+
+.collapseBox{border:1px solid var(--c-line);border-radius:6px;background:var(--c-card);overflow:hidden}
+.collapseHead{display:flex;align-items:center;justify-content:space-between;width:100%;padding:6px 9px;font-size:11px;color:var(--c-mut)}
+.collapseHead:hover{color:var(--c-fg)}
+.commentList{border-top:1px solid var(--c-line);padding:7px 9px;display:flex;flex-direction:column;gap:6px;font-size:11px}
+.comment b{color:var(--c-fg);font-weight:600}
+
+/* Raw Cluttered YouTube Comparison View */
+.rawWrap{display:grid;grid-template-columns:1.5fr 1fr;gap:8px;font-size:11px}
+.rawAd{padding:7px 9px;border-radius:6px;background:color-mix(in srgb,var(--c-bad) 15%,var(--c-card));border:1px dashed var(--c-bad);color:var(--c-bad);font:10.5px/1.35 var(--mono)}
+.rawSlop{display:flex;flex-direction:column;gap:6px}
+.slopCard{padding:6px 8px;border-radius:5px;background:var(--c-card);border:1px solid var(--c-line);color:var(--c-mut);font-size:10.5px}
+.slopCard b{display:block;color:var(--c-fg);margin-bottom:2px}
+.slopTag{display:inline-block;font:9px/1 var(--mono);padding:2px 4px;border-radius:3px;background:var(--c-warn-surf);color:var(--c-warn);margin-right:4px}
+
+/* Right Panel: Chapters + Searchable Transcript / Note */
+.drawer{display:flex;flex-direction:column;width:236px;flex:none;background:var(--c-card);border-left:1px solid var(--c-line);overflow:hidden;transition:width 200ms var(--ease),opacity 160ms ease}
+.drawer.closed{width:0;border-left-color:transparent;opacity:0;pointer-events:none}
+.dHead{display:flex;align-items:center;gap:2px;padding:5px 6px;border-bottom:1px solid var(--c-line)}
+.dTab{padding:3px 6px;border-radius:5px;font-size:10.5px;color:var(--c-mut)}
+.dTab.on{background:var(--c-acc-surf);color:var(--c-pri);font-weight:650}
+.dBody{flex:1;min-height:0;overflow:auto;padding:8px;display:flex;flex-direction:column;gap:7px}
+.dLabel{font:9.5px/1 var(--mono);text-transform:uppercase;color:var(--c-mut);letter-spacing:.04em}
+.chItem{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;font-size:11px;color:var(--c-mut);width:100%}
+.chItem:hover,.chItem.on{background:var(--c-sec);color:var(--c-fg)}
+.chItem .ts{font:10px/1 var(--mono);color:var(--c-pri);width:34px;flex:none}
+.trSearch{width:100%;padding:4px 7px;border-radius:4px;background:var(--c-code);border:1px solid var(--c-line);font:10.5px/1.2 var(--mono);outline:none}
+.trSearch:focus{border-color:var(--c-pri)}
+.trRow{display:flex;gap:6px;padding:4px 6px;border-radius:4px;font-size:10.5px;line-height:1.35;color:var(--c-mut);width:100%}
+.trRow:hover,.trRow.on{background:var(--c-sec);color:var(--c-fg)}
+.trRow .ts{font:9.5px/1.4 var(--mono);color:var(--c-pri);flex:none}
+.notePre{flex:1;min-height:180px;padding:7px;border-radius:5px;background:var(--c-code);border:1px solid var(--c-line);font:10px/1.5 var(--mono);white-space:pre-wrap;overflow:auto}
+
+.toast{position:absolute;left:50%;bottom:10px;transform:translateX(-50%) translateY(8px);display:flex;align-items:center;gap:8px;padding:5px 10px;border-radius:6px;background:var(--c-pop);border:1px solid var(--c-pri);font:10.5px/1.2 var(--mono);color:var(--c-fg);box-shadow:0 6px 18px rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity 160ms ease,transform 160ms var(--ease);z-index:10}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="deck">
+    <div class="seg" role="tablist">
+      <button class="segBtn on" id="modeLens" type="button">✦ Omarchy VideoLens (youtube.lua)</button>
+      <button class="segBtn" id="modeRaw" type="button">Raw YouTube (CEF)</button>
+    </div>
+    <button class="miniBtn" id="demoSponsor" type="button">Test SponsorBlock Skip</button>
+    <button class="miniBtn hot" id="copyMdBtn" type="button" style="margin-left:auto">Copy .md → Note</button>
+  </div>
+
+  <div class="sim" id="sim">
+    <header class="topBar">
+      <button class="topBtn on" id="btnRail" type="button" title="Toggle Left Rail">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+      </button>
+      <div class="addrPill">
+        <svg class="ico mut" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 11h14v9H5zM8 11V8a4 4 0 0 1 8 0v3"/></svg>
+        <span class="clip"><strong>youtube.com</strong><span class="mut">/watch?v=9xK2dmaBuf</span></span>
+        <button class="lensPill" id="lensBadge" type="button" title="Toggle Lens (Ctrl+Alt+R)">Lens: YouTube</button>
+      </div>
+      <button class="topBtn on" id="btnRight" type="button" title="Toggle Right Panel">
+        <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+      </button>
+    </header>
+
+    <div class="shell">
+      <aside class="rail" id="rail">
+        <div class="rItem on"><span class="clip">▶ Zero-Copy Wayland</span></div>
+        <div class="rItem"><span class="clip">#482 · hotplug</span></div>
+        <div class="rItem"><span class="clip">QScreen Docs</span></div>
+        <button class="plusRow" type="button" title="New tab · Ctrl+T">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+        </button>
+        <div class="railFoot"><span>Archive</span><span>Tabs</span></div>
+      </aside>
+
+      <div class="center">
+        <div class="mainCol" id="mainCol"></div>
+
+        <aside class="drawer" id="drawer">
+          <div class="dHead">
+            <button class="dTab on" data-dtab="about" type="button">About</button>
+            <button class="dTab" data-dtab="note" type="button">Note</button>
+            <button class="dTab" data-dtab="lua" type="button">youtube.lua</button>
+          </div>
+          <div class="dBody" id="dBody"></div>
+        </aside>
+      </div>
+
+      <div class="toast" id="toast"><span id="toastText"></span><button class="ctlChip" id="undoBtn" hidden type="button">Undo</button></div>
+    </div>
+  </div>
+</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+const DURATION=862; // 14:22
+const SB={start:250,end:318,label:'sponsor'}; // 04:10 - 05:18
+
+const CHAPTERS=[
+  {sec:0,   title:'Why software copies bottleneck 120Hz'},
+  {sec:134, title:'CEF OnAcceleratedPaint -> DMA-BUF'},
+  {sec:320, title:'GPUI Vulkan single-plane import'},
+  {sec:540, title:'M1 Pro Asahi benchmarks'}
+];
+const TRANSCRIPT=[
+  {sec:12,  text:'Every software frame copy at 4K burns 33 MB per paint.'},
+  {sec:134, text:'When CEF emits OnAcceleratedPaint, we copy into an owned Vulkan slot.'},
+  {sec:252, text:'[Sponsor segment · auto-skipped by SponsorBlock]'},
+  {sec:322, text:'GPUI imports the DMA-BUF plane once per resize with zero CPU upload.'},
+  {sec:544, text:'On Asahi M1 Pro, steady-state scroll hits 0 cpu_upload_bytes.'}
+];
+
+const state={
+  lens:true,
+  playing:true,
+  sec:142,
+  rate:1.25,
+  cc:true,
+  liked:false,
+  subbed:true,
+  commentsOpen:false,
+  folded:false,
+  rightOpen:true,
+  dtab:'about',
+  trQuery:'',
+  undoSec:null,
+  noteMd:'# Wayland Zero-Copy Explained\n- Channel: Omarchy Systems\n- `02:14` Owned Vulkan slot prevents CEF buffer races'
+};
+
+function fmt(s){const m=Math.floor(s/60), r=Math.floor(s%60); return `${String(m).padStart(2,'0')}:${String(r).padStart(2,'0')}`}
+let toastT;
+function toast(msg, undoSec=null){
+  $('#toastText').textContent=msg;
+  state.undoSec=undoSec;
+  $('#undoBtn').hidden=(undoSec===null);
+  $('#toast').classList.add('show');
+  clearTimeout(toastT);
+  toastT=setTimeout(()=>$('#toast').classList.remove('show'),3500);
+}
+function currentChapter(){
+  let cur=CHAPTERS[0];
+  for(const c of CHAPTERS) if(state.sec>=c.sec) cur=c;
+  return cur;
+}
+function currentCaption(){
+  let cur=TRANSCRIPT[0];
+  for(const t of TRANSCRIPT) if(state.sec>=t.sec) cur=t;
+  return cur.text;
+}
+function seekTo(sec, allowSkip=true){
+  let target=Math.max(0,Math.min(DURATION,sec));
+  if(allowSkip && state.lens && target>=SB.start && target<SB.end){
+    const prev=target;
+    target=SB.end+2;
+    toast(`SponsorBlock skipped 04:10–05:18 (sponsor)`, prev);
+  }
+  state.sec=target;
+  render();
+}
+
+function render(){
+  $('#modeLens').classList.toggle('on',state.lens);
+  $('#modeRaw').classList.toggle('on',!state.lens);
+  const lb=$('#lensBadge');
+  lb.textContent=state.lens?'Lens: YouTube':'Raw CEF';
+  lb.classList.toggle('off',!state.lens);
+  $('#sim').classList.toggle('folded',state.folded);
+  $('#btnRail').classList.toggle('on',!state.folded);
+  $('#btnRight').classList.toggle('on',state.rightOpen);
+  $('#drawer').classList.toggle('closed',!state.rightOpen);
+  $$('[data-dtab]').forEach(b=>b.classList.toggle('on',b.dataset.dtab===state.dtab));
+
+  renderMain();
+  renderDrawer();
+}
+
+function renderMain(){
+  const m=$('#mainCol');
+  const ch=currentChapter();
+  const pct=(state.sec/DURATION)*100;
+  const sbL=(SB.start/DURATION)*100;
+  const sbW=((SB.end-SB.start)/DURATION)*100;
+
+  if(!state.lens){
+    m.innerHTML=`
+      <div class="rawWrap">
+        <div style="display:flex;flex-direction:column;gap:7px">
+          <div class="videoFrame${state.playing?'':' paused'}" style="aspect-ratio:16/9">
+            <div class="vidTop"><span class="hwBadge">YouTube Web Player</span><span class="hwBadge" style="color:#f0c674">At ${fmt(state.sec)} · zero reload</span></div>
+            <div class="vidMid"><div class="vidCh">${ch.title}</div><div class="vidCap">Same live CEF video — press Ctrl+Alt+R to return to Omarchy Lens</div></div>
+            <div class="vidTop"><span class="mut">Standard YouTube DOM</span><span class="mut">${fmt(state.sec)} / ${fmt(DURATION)}</span></div>
+          </div>
+          <div class="rawAd">AD / PROMO BANNER · "Try YouTube Premium" · Shorts shelf · 18 DOM tracker hooks</div>
+          <div class="slopCard"><b>Wayland Zero-Copy Explained</b>24K views · Subscribe · Share · Clip · Download · Thanks · 148 comments expanded below…</div>
+        </div>
+        <div class="rawSlop">
+          <div class="slopCard"><span class="slopTag">SHORTS</span><b>Recommended Shorts (6)</b>Algorithmic clickbait rail</div>
+          <div class="slopCard"><span class="slopTag">SPONSORED</span><b>Cloud VPN Deal 82% Off</b>Ad card in #secondary</div>
+          <div class="slopCard"><b>10 Shocking Rust Mistakes!</b>Up Next autoplay clutter</div>
+          <div class="slopCard"><b>I Replaced My OS Again</b>Recommended sidebar</div>
+        </div>
+      </div>`;
+    return;
+  }
+
+  m.innerHTML=`
+    <div class="videoFrame${state.playing?'':' paused'}">
+      <div class="vidTop">
+        <span class="hwBadge">DMA-BUF · 4K60 AV1</span>
+        <span class="shieldBadge">Shield · 0 ads · 11 pruned</span>
+      </div>
+      <div class="vidMid">
+        <div class="vidWave"><i></i><i></i><i></i><i></i></div>
+        <div class="vidCh">${ch.title}</div>
+        ${state.cc?`<div class="vidCap">${currentCaption()}</div>`:''}
+      </div>
+      <div class="vidTop">
+        <span class="hwBadge">Signed in · Main (@ruttydm)</span>
+        <span class="hwBadge">${fmt(state.sec)} / ${fmt(DURATION)}</span>
+      </div>
+    </div>
+
+    <div class="scrubWrap">
+      <div class="track" id="scrubTrack" title="Click to seek (gold = SponsorBlock segment)">
+        <div class="fill" style="width:${pct}%"></div>
+        <div class="sbSeg" style="left:${sbL}%;width:${sbW}%" title="SponsorBlock: Sponsor (04:10–05:18)"></div>
+        ${CHAPTERS.slice(1).map(c=>`<div class="tick" style="left:${(c.sec/DURATION)*100}%"></div>`).join('')}
+      </div>
+      <div class="ctrlRow">
+        <button class="ctlChip" id="btnPlay" type="button">${state.playing?'⏸ Pause':'▶ Play'}</button>
+        <button class="ctlChip" id="btnRate" type="button">${state.rate}×</button>
+        <button class="ctlChip${state.cc?' on':''}" id="btnCc" type="button">CC</button>
+        <button class="ctlChip" id="btnPip" type="button">PiP</button>
+        <span class="sbLegend">■ SponsorBlock auto-skip</span>
+      </div>
+    </div>
+
+    <div class="metaHead">
+      <h2>Wayland Zero-Copy Explained (CEF + GPUI DMA-BUF)</h2>
+      <div class="actBar">
+        <span class="chanTag">Omarchy Systems</span>
+        <button class="actBtn${state.subbed?' on':''}" id="btnSub" type="button">${state.subbed?'✓ Subscribed':'Subscribe'}</button>
+        <button class="actBtn${state.liked?' on':''}" id="btnLike" type="button">👍 ${state.liked?'4.2k+':'4.2k'}</button>
+        <button class="actBtn" id="btnSave" type="button">+ Save</button>
+      </div>
+    </div>
+
+    <div class="collapseBox">
+      <button class="collapseHead" id="btnComments" type="button">
+        <span>${state.commentsOpen?'▾':'▸'} Comments (148) · collapsed by default</span>
+        <span class="mono">youtube.lua</span>
+      </button>
+      ${state.commentsOpen?`<div class="commentList">
+        <div class="comment"><b>@mira</b> · 3h ago — Zero software paints on Asahi M1 Pro is wild.</div>
+        <div class="comment"><b>@kieran</b> · 5h ago — Does the DMA-BUF slot pool survive Hyprland monitor hotplug?</div>
+      </div>`:''}
+    </div>`;
+}
+
+function renderDrawer(){
+  const b=$('#dBody');
+  if(state.dtab==='note'){
+    b.innerHTML=`<div class="dLabel">Page Note (notes/youtube-9xK2.md)</div><div class="notePre">${state.noteMd.replace(/</g,'&lt;')}</div>`;
+    return;
+  }
+  if(state.dtab==='lua'){
+    b.innerHTML=`<div class="dLabel">~/.config/omasium/lenses/youtube.lua</div><div class="notePre">return lens.define({
+  id = "youtube",
+  template = "video",
+  mount = {
+    video_selector = "video.html5-main-video",
+    fallback_on_missing_video = true,
+  },
+  actions = {
+    toggle_like = page.click_aria(...),
+    toggle_sub  = page.click_aria(...),
+  },
+  on_timeupdate = auto_skip_sponsorblock,
+  to_markdown   = export_chapters_transcript,
+})</div>`;
+    return;
+  }
+  const q=state.trQuery.toLowerCase();
+  const curCh=currentChapter();
+  const rows=TRANSCRIPT.filter(r=>!q||r.text.toLowerCase().includes(q));
+  b.innerHTML=`
+    <div class="dLabel">Chapters (click to seek)</div>
+    <div>${CHAPTERS.map(c=>`<button class="chItem${c.sec===curCh.sec?' on':''}" data-seek="${c.sec}" type="button"><span class="ts">${fmt(c.sec)}</span><span class="clip">${c.title}</span></button>`).join('')}</div>
+    <div class="dLabel" style="margin-top:4px">Transcript</div>
+    <input class="trSearch" id="trSearch" value="${state.trQuery.replace(/"/g,'&quot;')}" placeholder="Filter transcript…">
+    <div>${rows.map(r=>`<button class="trRow${Math.abs(state.sec-r.sec)<15?' on':''}" data-seek="${r.sec}" type="button"><span class="ts">${fmt(r.sec)}</span><span>${r.text}</span></button>`).join('')}</div>`;
+}
+
+document.addEventListener('click',e=>{
+  if(e.target.closest('#modeLens')){state.lens=true;render();return}
+  if(e.target.closest('#modeRaw')){state.lens=false;render();return}
+  if(e.target.closest('#lensBadge')){state.lens=!state.lens;render();toast(state.lens?'Ctrl+Alt+R → Omarchy VideoLens (0 reload)':'Ctrl+Alt+R → Raw YouTube CEF (0 reload)');return}
+  if(e.target.closest('#demoSponsor')){state.lens=true;seekTo(255,true);return}
+  if(e.target.closest('#undoBtn') && state.undoSec!==null){seekTo(state.undoSec,false);$('#toast').classList.remove('show');return}
+  if(e.target.closest('#btnRail')){state.folded=!state.folded;render();return}
+  if(e.target.closest('#btnRight')){state.rightOpen=!state.rightOpen;render();return}
+  if(e.target.closest('#btnPlay')){state.playing=!state.playing;render();return}
+  if(e.target.closest('#btnRate')){const r=[1,1.25,1.5,2];state.rate=r[(r.indexOf(state.rate)+1)%r.length];render();return}
+  if(e.target.closest('#btnCc')){state.cc=!state.cc;render();return}
+  if(e.target.closest('#btnPip')){toast('Spawned Hyprland floating PiP window (zero-copy DMA-BUF)');return}
+  if(e.target.closest('#btnSub')){state.subbed=!state.subbed;render();toast(state.subbed?'Clicked real YouTube Subscribe via signed-in CEF':'Unsubscribed via signed-in CEF');return}
+  if(e.target.closest('#btnLike')){state.liked=!state.liked;render();return}
+  if(e.target.closest('#btnSave')){toast('Opened real YouTube playlist picker via CEF');return}
+  if(e.target.closest('#btnComments')){state.commentsOpen=!state.commentsOpen;render();return}
+  const dt=e.target.closest('[data-dtab]');
+  if(dt){state.dtab=dt.dataset.dtab;render();return}
+  const sk=e.target.closest('[data-seek]');
+  if(sk){seekTo(Number(sk.dataset.seek),true);return}
+  if(e.target.closest('#copyMdBtn')){
+    state.noteMd='# Wayland Zero-Copy Explained\n- Channel: Omarchy Systems\n\n## Chapters\n'+CHAPTERS.map(c=>`- \`${fmt(c.sec)}\` ${c.title}`).join('\n')+'\n\n## Transcript\n'+TRANSCRIPT.map(t=>`- \`[${fmt(t.sec)}]\` ${t.text}`).join('\n');
+    state.rightOpen=true;state.dtab='note';render();toast('Exported chapters + transcript Markdown → Page Note');return;
+  }
+  const tr=e.target.closest('#scrubTrack');
+  if(tr){
+    const rect=tr.getBoundingClientRect();
+    const ratio=Math.max(0,Math.min(1,(e.clientX-rect.left)/rect.width));
+    seekTo(ratio*DURATION,true);
+  }
+});
+document.addEventListener('input',e=>{
+  if(e.target.id==='trSearch'){state.trQuery=e.target.value;renderDrawer();$('#trSearch').focus();$('#trSearch').setSelectionRange(state.trQuery.length,state.trQuery.length)}
+});
+
+render();
+</script>
+</body>
+</html>

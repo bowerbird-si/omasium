@@ -62,6 +62,17 @@ Navigation / Subresource Request
 
 ---
 
+## 2.5 YouTube ad blocking & opt-in SponsorBlock
+
+YouTube requires all layers working together because ad schedules are embedded inside player JSON and hard `ERR_BLOCKED_BY_CLIENT` responses trigger artificial buffering or *"Experiencing interruptions?"* walls:
+
+1. **Player JSON pruning *before* execution:** `CefRenderProcessHandler::OnContextCreated` (`json-prune` / `set-constant`) paired with `CefResponseFilter` strips `adPlacements`, `playerAds`, and `adSlots` from `/youtubei/v1/player` and `ytInitialPlayerResponse` before YouTube's player parses them.
+2. **`200 OK` `$redirect` surrogates:** Ad/telemetry requests (`doubleclick.net`, `/api/stats/ads`, `pagead/*`) resolve to in-memory 0 ms no-op stubs so player integrity checks see clean `200 OK` replies.
+3. **Rapid Quick-Fix swaps:** Background ETag fetches of `uBlock Quick Fixes` + `Brave Unbreak` every 4–6 hours hot-swap `ArcSwap<Engine>` atomically whenever YouTube rotates player obfuscation — no browser binary update required.
+4. **SSAI & opt-in SponsorBlock:** Server-Side Ad Injection (SSAI) mitigations ride on rapid Quick-Fix playback-skip scriptlets. Separately, opt-in **SponsorBlock** (`shield.sponsorblock = true`) queries segment timestamps using only a **privacy-preserving 4-character SHA-256 prefix** of the video ID, auto-skipping sponsor reads/intros/self-promo and feeding segment ranges directly into the [YouTube VideoLens](lenses.md#3-flagship-example-youtube-videolens) scrubber bar.
+
+---
+
 ## 3. Quiet UX (fits Omasium's minimal top bar)
 
 - **Zero permanent top-bar clutter:** Never add a noisy red blocked-count badge to the 30 px top chrome bar ([right-panel.md](right-panel.md)).
