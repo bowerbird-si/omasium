@@ -1,0 +1,663 @@
+#!/usr/bin/env python3
+"""Record X-ready 1080p 60 fps H.264 showcase videos of Omasium.
+
+Examples:
+  # Automated 120 Hz headless Wikipedia inertia + Inspector + omnibox showcase
+  scripts/record-demo
+
+  # Automated inertia scroll showcase on any URL
+  scripts/record-demo https://en.wikipedia.org/wiki/Linux
+
+  # Interactive capture of the live Omasium window on Hyprland (Ctrl+C or close window to finish)
+  scripts/record-demo --live https://en.wikipedia.org/wiki/Rust_(programming_language)
+
+  # Save directly to a custom path
+  scripts/record-demo --out ~/Videos/omasium-scroll.mp4
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import socket
+import struct
+import subprocess as sp
+import sys
+import tempfile
+import time
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_WIKI_URL = "https://en.wikipedia.org/wiki/Rust_(programming_language)"
+SECONDARY_WIKI_URL = "en.wikipedia.org/wiki/Wayland_(protocol)"
+
+
+def default_binary() -> Path:
+    release = REPO_ROOT / "target/release/omasium"
+    if release.is_file():
+        return release
+    debug = REPO_ROOT / "target/debug/omasium"
+    if debug.is_file():
+        return debug
+    raise SystemExit(
+        "No omasium binary found. Build one first with:\n"
+        "  CARGO_BUILD_JOBS=1 CEF_PATH=$PWD/target/cef cargo build --release --locked --features cef --bins"
+    )
+
+
+def require_tools(*names: str) -> None:
+    missing = [name for name in names if shutil.which(name) is None]
+    if missing:
+        raise SystemExit(f"Missing required tool(s) in PATH: {', '.join(missing)}")
+
+
+class WaylandVirtualPointer:
+    """Minimal raw-socket client for wlroots zwlr_virtual_pointer_manager_v1."""
+
+    def __init__(self, sock_path: str):
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.connect(sock_path)
+        self.sock.settimeout(2.0)
+        self.next_id = 2
+        self.mgr_global: int | None = None
+        self.mgr_version = 1
+        self.t0 = time.monotonic()
+
+        reg_id = self._alloc_id()
+        cb_id = self._alloc_id()
+        self._send(1, 1, struct.pack("<I", reg_id))  # wl_display.get_registry
+        self._send(1, 0, struct.pack("<I", cb_id))  # wl_display.sync
+        self._pump_until_callback(cb_id)
+
+        if self.mgr_global is None:
+            raise RuntimeError("compositor does not advertise zwlr_virtual_pointer_manager_v1")
+
+        mgr_id = self._alloc_id()
+        iface = b"zwlr_virtual_pointer_manager_v1\x00"
+        pad = (4 - (len(iface) % 4)) % 4
+        ver = min(self.mgr_version, 2)
+        payload = (
+            struct.pack("<II", self.mgr_global, len(iface))
+            + iface
+            + (b"\x00" * pad)
+            + struct.pack("<II", ver, mgr_id)
+        )
+        self._send(reg_id, 0, payload)  # wl_registry.bind
+
+        self.vp_id = self._alloc_id()
+        self._send(mgr_id, 0, struct.pack("<II", 0, self.vp_id))  # create_virtual_pointer
+
+        cb2 = self._alloc_id()
+        self._send(1, 0, struct.pack("<I", cb2))
+        self._pump_until_callback(cb2)
+
+    def _alloc_id(self) -> int:
+        val = self.next_id
+        self.next_id += 1
+        return val
+
+    def _ms(self) -> int:
+        return int((time.monotonic() - self.t0) * 1000) & 0xFFFFFFFF
+
+    def _send(self, obj_id: int, opcode: int, payload: bytes) -> None:
+        size = 8 + len(payload)
+        hdr = struct.pack("<II", obj_id, (size << 16) | (opcode & 0xFFFF))
+        self.sock.sendall(hdr + payload)
+
+    def _pump_until_callback(self, cb_id: int) -> None:
+        buf = b""
+        while True:
+            chunk = self.sock.recv(8192)
+            if not chunk:
+                raise RuntimeError("Wayland socket closed")
+            buf += chunk
+            off = 0
+            while len(buf) - off >= 8:
+                obj_id, size_op = struct.unpack_from("<II", buf, off)
+                size = size_op >> 16
+                opcode = size_op & 0xFFFF
+                if size < 8 or len(buf) - off < size:
+                    break
+                body = buf[off + 8 : off + size]
+                off += size
+                if obj_id == 2 and opcode == 0 and len(body) >= 12:
+                    name, slen = struct.unpack_from("<II", body, 0)
+                    iface = body[8 : 8 + slen - 1].decode("utf-8", errors="replace")
+                    pad = (4 - (slen % 4)) % 4
+                    ver_off = 8 + slen + pad
+                    if ver_off + 4 <= len(body):
+                        (ver,) = struct.unpack_from("<I", body, ver_off)
+                        if iface == "zwlr_virtual_pointer_manager_v1":
+                            self.mgr_global = name
+                            self.mgr_version = ver
+                if obj_id == cb_id and opcode == 0:
+                    return
+            buf = buf[off:]
+
+    def move_abs(self, x: int, y: int, width: int, height: int) -> None:
+        self._send(self.vp_id, 1, struct.pack("<IIIII", self._ms(), x, y, width, height))
+        self._send(self.vp_id, 4, b"")
+
+    def finger_scroll(self, dy_wayland: float, dx_wayland: float = 0.0) -> None:
+        # WL_POINTER_AXIS_SOURCE_FINGER = 1; positive vertical value scrolls down in GPUI Wayland.
+        self._send(self.vp_id, 5, struct.pack("<I", 1))
+        if dy_wayland != 0.0:
+            fixed_y = int(round(dy_wayland * 256.0))
+            self._send(self.vp_id, 3, struct.pack("<IIi", self._ms(), 0, fixed_y))
+        if dx_wayland != 0.0:
+            fixed_x = int(round(dx_wayland * 256.0))
+            self._send(self.vp_id, 3, struct.pack("<IIi", self._ms(), 1, fixed_x))
+        self._send(self.vp_id, 4, b"")
+
+    def finger_stop(self) -> None:
+        self._send(self.vp_id, 6, struct.pack("<II", self._ms(), 0))
+        self._send(self.vp_id, 4, b"")
+
+    def flick(self, steps: list[float], step_s: float = 0.008) -> None:
+        for dy in steps:
+            self.finger_scroll(dy)
+            time.sleep(step_s)
+        self.finger_stop()
+
+    def close(self) -> None:
+        self.sock.close()
+
+
+def wait_for(pred, timeout: float, label: str) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if pred():
+            return
+        time.sleep(0.05)
+    raise RuntimeError(f"Timed out waiting for: {label}")
+
+
+def transcode_for_x(raw_mp4: Path, out_mp4: Path, fps: int, crf: int) -> None:
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    sp.run(
+        [
+            "ffmpeg",
+            "-y",
+            "-i",
+            str(raw_mp4),
+            "-vf",
+            "scale=trunc(iw/2)*2:trunc(ih/2)*2,format=yuv420p",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-color_range",
+            "tv",
+            "-profile:v",
+            "high",
+            "-level:v",
+            "4.2",
+            "-crf",
+            str(crf),
+            "-preset",
+            "medium",
+            "-r",
+            str(fps),
+            "-movflags",
+            "+faststart",
+            str(out_mp4),
+        ],
+        check=True,
+        stdout=sp.DEVNULL,
+        stderr=sp.PIPE,
+    )
+
+
+def print_probe(out_mp4: Path) -> None:
+    if shutil.which("ffprobe"):
+        probe = sp.check_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,pix_fmt,r_frame_rate,nb_frames,duration",
+                "-of",
+                "default=noprint_wrappers=1",
+                str(out_mp4),
+            ],
+            text=True,
+        ).strip()
+        print(probe)
+    size_mb = out_mp4.stat().st_size / (1024 * 1024)
+    print(f"Saved X-ready video: {out_mp4} ({size_mb:.2f} MiB)")
+
+
+def extract_keyframes(out_mp4: Path, frames_dir: Path, timestamps: list[str]) -> None:
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    for idx, ts in enumerate(timestamps):
+        sp.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                ts,
+                "-i",
+                str(out_mp4),
+                "-frames:v",
+                "1",
+                str(frames_dir / f"frame_{idx}.png"),
+            ],
+            check=False,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+
+
+def stop_proc(proc: sp.Popen | None, sig: int = signal.SIGTERM, timeout: float = 5.0) -> None:
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, sig)
+        proc.wait(timeout=timeout)
+    except Exception:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=2)
+        except Exception:
+            pass
+
+
+def record_headless(args: argparse.Namespace, binary: Path, out_mp4: Path) -> None:
+    require_tools("sway", "wf-recorder", "ffmpeg", "wtype")
+    width, height = (int(part) for part in args.resolution.lower().split("x", 1))
+    url = args.url or DEFAULT_WIKI_URL
+    preset = args.preset
+    if preset == "auto":
+        preset = "wiki" if args.url is None else "scroll"
+
+    with tempfile.TemporaryDirectory(prefix="omasium-demo.") as tmp:
+        root = Path(tmp)
+        os.chmod(root, 0o700)
+        env = dict(
+            PATH=os.environ["PATH"],
+            HOME=os.environ["HOME"],
+            LANG=os.environ.get("LANG", "en_US.UTF-8"),
+            XDG_RUNTIME_DIR=str(root),
+            WLR_BACKENDS="headless",
+            WLR_RENDERER="gles2",
+            WLR_HEADLESS_OUTPUTS="1",
+            XDG_CURRENT_DESKTOP="sway",
+            XDG_SESSION_TYPE="wayland",
+        )
+
+        sway_cfg = root / "sway.cfg"
+        sway_cfg.write_text(
+            f"output HEADLESS-1 mode {width}x{height}@{args.refresh}Hz scale {args.scale}\n"
+            "xwayland disable\n"
+            "default_border none\n"
+            "seat * hide_cursor 0\n"
+        )
+        sway = sp.Popen(
+            ["sway", "--unsupported-gpu", "-c", str(sway_cfg)],
+            env=env,
+            stdout=(root / "sway.log").open("wb"),
+            stderr=sp.STDOUT,
+            start_new_session=True,
+        )
+
+        app = None
+        rec = None
+        vp = None
+        kb = None
+        try:
+            wait_for(lambda: (root / "wayland-1").is_socket(), 6.0, "headless Wayland socket")
+            env["WAYLAND_DISPLAY"] = "wayland-1"
+            ipcs = list(root.glob("sway-ipc.*.sock"))
+            if ipcs:
+                env["SWAYSOCK"] = str(ipcs[0])
+
+            # Keep a virtual keyboard attached across wtype invocations so Sway
+            # retains WL_SEAT_CAPABILITY_KEYBOARD and GPUI never tears down its
+            # wl_keyboard between shortcuts.
+            kb = sp.Popen(
+                ["wtype", "-s", "90000", "-k", "Shift_L"],
+                env=env,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+                start_new_session=True,
+            )
+            time.sleep(0.1)
+
+            def send_keys(*wtype_args: str, timeout: float = 8.0) -> None:
+                sp.run(
+                    ["wtype", "-s", "80", *wtype_args, "-s", "80"],
+                    env=env,
+                    check=False,
+                    stdout=sp.DEVNULL,
+                    stderr=sp.DEVNULL,
+                    timeout=timeout,
+                )
+
+            vp = WaylandVirtualPointer(str(root / "wayland-1"))
+            cx_mid, cy_mid = width // 2, height // 2
+            vp.move_abs(cx_mid, cy_mid, width, height)
+
+            app_log_path = root / "app.log"
+            cmd = [str(binary)]
+            if args.software:
+                cmd.append("--software")
+            cmd.append(url)
+            app = sp.Popen(
+                cmd,
+                env=env,
+                stdout=app_log_path.open("wb"),
+                stderr=sp.STDOUT,
+                start_new_session=True,
+            )
+
+            try:
+                wait_for(
+                    lambda: "first frame" in app_log_path.read_text(errors="replace"),
+                    20.0,
+                    f"first frame on {url}",
+                )
+            except Exception:
+                print(app_log_path.read_text(errors="replace"), file=sys.stderr)
+                raise
+
+            time.sleep(args.settle)
+
+            raw_mp4 = root / "raw.mp4"
+            rec = sp.Popen(
+                [
+                    "wf-recorder",
+                    "-D",
+                    "-o",
+                    "HEADLESS-1",
+                    "-r",
+                    str(args.fps),
+                    "-c",
+                    "libx264",
+                    "-p",
+                    "crf=14",
+                    "-p",
+                    "preset=ultrafast",
+                    "-p",
+                    "tune=zerolatency",
+                    "-p",
+                    "threads=2",
+                    "-x",
+                    "yuv420p",
+                    "-f",
+                    str(raw_mp4),
+                ],
+                env=env,
+                stdout=(root / "wf.log").open("wb"),
+                stderr=sp.STDOUT,
+                start_new_session=True,
+            )
+            time.sleep(0.85)
+
+            # Beat 1: Single smooth downward flick -> full exponential kinetic coast
+            vp.move_abs(cx_mid, cy_mid, width, height)
+            vp.flick([5.5, 8.5, 10.5, 11.5, 11.0, 10.0, 9.0], step_s=0.008)
+            time.sleep(1.85)
+
+            # Beat 2: Rapid double downward flick (momentum carryover boost)
+            vp.flick([6.5, 9.5, 11.5, 12.5, 11.5, 10.0], step_s=0.008)
+            time.sleep(0.28)
+            vp.flick([7.5, 11.0, 13.0, 13.5, 12.0, 10.5], step_s=0.008)
+            time.sleep(1.9)
+
+            # Beat 3: Fast upward flick -> gentle mid-coast finger catch & brake
+            vp.flick([-7.5, -11.0, -13.5, -14.5, -13.0, -11.5], step_s=0.008)
+            time.sleep(0.45)
+            vp.flick([-3.0, -1.5, -0.6, -0.2], step_s=0.012)
+            time.sleep(0.75)
+
+            # Beat 4: Optional Inspector overlay showing live GPU DMA-BUF · 120 Hz
+            if not args.no_inspector:
+                send_keys("-M", "ctrl", "-M", "shift", "-s", "50", "-k", "i", "-s", "50", "-m", "shift", "-m", "ctrl")
+                time.sleep(0.55)
+                vp.move_abs(int(width * 0.35), cy_mid, width, height)
+                vp.flick([5.5, 8.5, 10.5, 10.5, 9.5, 8.5], step_s=0.008)
+                time.sleep(1.7)
+                send_keys("-M", "ctrl", "-M", "shift", "-s", "50", "-k", "i", "-s", "50", "-m", "shift", "-m", "ctrl")
+                time.sleep(0.45)
+
+            # Beat 5 (wiki preset): Omnibox Ctrl+L navigation to a second Wikipedia page + final glide
+            if preset == "wiki":
+                send_keys("-M", "ctrl", "-s", "50", "-k", "l", "-s", "50", "-m", "ctrl")
+                time.sleep(0.25)
+                send_keys("-d", "24", SECONDARY_WIKI_URL, "-s", "60", "-k", "Return")
+                time.sleep(2.4)
+                vp.move_abs(cx_mid, cy_mid, width, height)
+                vp.flick([6.5, 10.0, 12.0, 12.5, 11.5, 10.0], step_s=0.008)
+                time.sleep(1.85)
+
+            os.killpg(rec.pid, signal.SIGINT)
+            time.sleep(0.05)
+            vp.move_abs(cx_mid + 2, cy_mid, width, height)
+            rec.wait(timeout=15)
+            rec = None
+
+            log_text = app_log_path.read_text(errors="replace")
+            for line in log_text.splitlines():
+                if any(k in line for k in ("omasium:", "Vulkan", "unavailable", "fell back")):
+                    print(line)
+            if not args.software and (
+                "unavailable" in log_text
+                or "Vulkan error" in log_text
+                or "fell back to Gl" in log_text
+            ):
+                raise RuntimeError("GPU surface error occurred during recording (see log above)")
+
+            transcode_for_x(raw_mp4, out_mp4, fps=args.fps, crf=args.crf)
+            if args.keyframes_dir:
+                stamps = (
+                    ["00:00:00.5", "00:00:02.4", "00:00:08.0", "00:00:13.2", "00:00:15.2"]
+                    if preset == "wiki"
+                    else ["00:00:00.5", "00:00:02.4", "00:00:05.5", "00:00:08.0"]
+                )
+                extract_keyframes(out_mp4, Path(args.keyframes_dir), stamps)
+            print_probe(out_mp4)
+        finally:
+            if vp is not None:
+                vp.close()
+            stop_proc(kb)
+            stop_proc(rec, signal.SIGINT)
+            stop_proc(app)
+            stop_proc(sway)
+
+
+def find_hypr_omasium_window() -> tuple[int, int, int, int, str | None] | None:
+    try:
+        clients = json.loads(sp.check_output(["hyprctl", "clients", "-j"], text=True, timeout=3))
+        monitors = json.loads(sp.check_output(["hyprctl", "monitors", "-j"], text=True, timeout=3))
+    except Exception:
+        return None
+    mon_names = {m.get("id"): m.get("name") for m in monitors if "id" in m and "name" in m}
+    matches = [
+        c
+        for c in clients
+        if (c.get("class") or "").lower() == "omasium"
+        or (c.get("initialClass") or "").lower() == "omasium"
+    ]
+    matches.sort(key=lambda c: c.get("focusHistoryID", 9999))
+    for client in matches:
+        x, y = client.get("at", [0, 0])
+        w, h = client.get("size", [0, 0])
+        if w > 0 and h > 0:
+            return int(x), int(y), int(w), int(h), mon_names.get(client.get("monitor"))
+    return None
+
+
+def record_live_hyprland(args: argparse.Namespace, binary: Path, out_mp4: Path) -> None:
+    require_tools("hyprctl", "wf-recorder", "ffmpeg")
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        raise SystemExit("--live requires an active Wayland/Hyprland session")
+
+    launched_app: sp.Popen | None = None
+    win = find_hypr_omasium_window()
+    if win is None or args.url is not None:
+        cmd = [str(binary)]
+        if args.software:
+            cmd.append("--software")
+        if args.url:
+            cmd.append(args.url)
+        launched_app = sp.Popen(cmd, start_new_session=True)
+        wait_for(lambda: find_hypr_omasium_window() is not None, 12.0, "Omasium window on Hyprland")
+        time.sleep(0.8)
+        win = find_hypr_omasium_window()
+
+    assert win is not None
+    x, y, w, h, monitor = win
+    geometry_arg = f"{x},{y} {w}x{h}"
+
+    with tempfile.TemporaryDirectory(prefix="omasium-live-rec.") as tmp:
+        raw_mp4 = Path(tmp) / "raw.mp4"
+        rec_cmd = ["wf-recorder", "-D"]
+        if monitor:
+            rec_cmd += ["-o", monitor]
+        rec_cmd += [
+            "-g",
+            geometry_arg,
+            "-r",
+            str(args.fps),
+            "-c",
+            "libx264",
+            "-p",
+            "crf=14",
+            "-p",
+            "preset=ultrafast",
+            "-p",
+            "tune=zerolatency",
+            "-p",
+            "threads=2",
+            "-x",
+            "yuv420p",
+            "-f",
+            str(raw_mp4),
+        ]
+        rec = sp.Popen(
+            rec_cmd,
+            stdin=sp.DEVNULL,
+            start_new_session=True,
+        )
+        print(f"Recording Omasium window ({geometry_arg}) at {args.fps} fps...")
+        print("Press Ctrl+C (or close Omasium) to stop and export X-ready MP4.")
+        try:
+            while rec.poll() is None:
+                if launched_app is not None and launched_app.poll() is not None:
+                    break
+                if launched_app is None and find_hypr_omasium_window() is None:
+                    break
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop_proc(rec, signal.SIGINT, timeout=15.0)
+            stop_proc(launched_app)
+
+        if not raw_mp4.is_file() or raw_mp4.stat().st_size == 0:
+            raise SystemExit("No video frames were captured.")
+        transcode_for_x(raw_mp4, out_mp4, fps=args.fps, crf=args.crf)
+        print_probe(out_mp4)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Record X-ready 1080p 60 fps showcase videos of Omasium."
+    )
+    parser.add_argument(
+        "url",
+        nargs="?",
+        help="Optional URL to open (default: Rust Wikipedia article).",
+    )
+    parser.add_argument(
+        "--preset",
+        choices=["auto", "wiki", "scroll"],
+        default="auto",
+        help="Automated choreography preset (default: wiki when no URL, scroll when URL given).",
+    )
+    parser.add_argument(
+        "--live",
+        action="store_true",
+        help="Record the live interactive Omasium window on Hyprland until Ctrl+C or window close.",
+    )
+    parser.add_argument(
+        "--out",
+        "-o",
+        type=Path,
+        help="Output MP4 path (default: target/demos/omasium-demo-<timestamp>.mp4).",
+    )
+    parser.add_argument(
+        "--bin",
+        type=Path,
+        help="Path to omasium executable (defaults to target/release/omasium, then debug).",
+    )
+    parser.add_argument(
+        "--resolution",
+        default="1920x1080",
+        help="Headless capture resolution WxH (default: 1920x1080).",
+    )
+    parser.add_argument(
+        "--scale",
+        type=float,
+        default=1.5,
+        help="Headless Wayland output scale (default: 1.5).",
+    )
+    parser.add_argument(
+        "--refresh",
+        type=int,
+        default=120,
+        help="Headless Wayland output refresh rate in Hz (default: 120).",
+    )
+    parser.add_argument(
+        "--fps",
+        type=int,
+        default=60,
+        help="Output MP4 framerate (default: 60).",
+    )
+    parser.add_argument(
+        "--crf",
+        type=int,
+        default=18,
+        help="x264 CRF quality for final X-ready MP4 (lower = sharper, default: 18).",
+    )
+    parser.add_argument(
+        "--settle",
+        type=float,
+        default=2.0,
+        help="Seconds to let page assets settle before starting automated capture (default: 2.0).",
+    )
+    parser.add_argument(
+        "--no-inspector",
+        action="store_true",
+        help="Skip opening the live GPU Inspector overlay during automated capture.",
+    )
+    parser.add_argument(
+        "--software",
+        action="store_true",
+        help="Launch Omasium with --software instead of hardware GPU DMA-BUF.",
+    )
+    parser.add_argument(
+        "--keyframes-dir",
+        help="Optional directory to extract PNG inspection keyframes.",
+    )
+    args = parser.parse_args()
+
+    binary = args.bin or default_binary()
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_mp4 = args.out or (REPO_ROOT / "target/demos" / f"omasium-demo-{stamp}.mp4")
+
+    if args.live:
+        record_live_hyprland(args, binary, out_mp4)
+    else:
+        record_headless(args, binary, out_mp4)
+
+
+if __name__ == "__main__":
+    main()
