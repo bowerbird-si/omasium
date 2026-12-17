@@ -2157,6 +2157,8 @@ struct LiveViewEntry {
 
 struct MultiTabRegistry {
     views: HashMap<u64, LiveViewEntry>,
+    private_views: std::collections::BTreeSet<u64>,
+    private_request_context: Option<RequestContext>,
     shutting_down: bool,
 }
 
@@ -2444,6 +2446,10 @@ wrap_life_span_handler! {
             let should_quit = {
                 let mut reg = self.state.ctx.registry.lock().unwrap();
                 reg.views.remove(&self.state.view_id);
+                reg.private_views.remove(&self.state.view_id);
+                if reg.private_views.is_empty() {
+                    reg.private_request_context = None;
+                }
                 reg.shutting_down && reg.views.is_empty()
             };
             write_helper_message(
@@ -3197,8 +3203,28 @@ wrap_task! {
                     target_fps,
                     initially_hidden,
                     a11y_enabled,
+                    is_private,
                 } => {
                     let view_id = *view_id;
+                    let is_private = *is_private;
+                    if is_private {
+                        self.ctx.downloads_media.set_view_private(view_id, true);
+                    }
+                    let mut private_ctx: Option<RequestContext> = if is_private {
+                        let mut reg = self.ctx.registry.lock().unwrap();
+                        if reg.private_request_context.is_none() {
+                            let settings = RequestContextSettings {
+                                cache_path: CefString::default(),
+                                persist_session_cookies: 0,
+                                ..Default::default()
+                            };
+                            reg.private_request_context =
+                                request_context_create_context(Some(&settings), None);
+                        }
+                        reg.private_request_context.clone()
+                    } else {
+                        None
+                    };
                     let a11y_socket = Arc::clone(&self.ctx.socket);
                     let a11y = A11yBridge::new(Arc::new(move |document, kind| {
                         let msg = HelperMessage::ViewEvent {
@@ -3242,7 +3268,7 @@ wrap_task! {
                             ..Default::default()
                         }),
                         None,
-                        None,
+                        private_ctx.as_mut(),
                     ) {
                         Some(browser) => {
                             let bid = browser.identifier();
@@ -3296,18 +3322,24 @@ wrap_task! {
                                 }
                             };
                             bridge.schedule_fallback_check(bid, *layout);
-                            self.ctx.registry.lock().unwrap().views.insert(
-                                view_id,
-                                LiveViewEntry {
-                                    browser_id: bid,
-                                    bridge,
-                                    _cdp_observer: cdp_observer,
-                                    _shield_cdp_observer: shield_cdp_observer,
-                                    _media_cdp_observer: media_cdp_observer,
-                                    _webauthn_cdp_observer: webauthn_cdp_observer,
-                                    _reader_cdp_observer: reader_cdp_observer,
-                                },
-                            );
+                            {
+                                let mut reg = self.ctx.registry.lock().unwrap();
+                                reg.views.insert(
+                                    view_id,
+                                    LiveViewEntry {
+                                        browser_id: bid,
+                                        bridge,
+                                        _cdp_observer: cdp_observer,
+                                        _shield_cdp_observer: shield_cdp_observer,
+                                        _media_cdp_observer: media_cdp_observer,
+                                        _webauthn_cdp_observer: webauthn_cdp_observer,
+                                        _reader_cdp_observer: reader_cdp_observer,
+                                    },
+                                );
+                                if is_private {
+                                    reg.private_views.insert(view_id);
+                                }
+                            }
                             write_helper_message(
                                 &self.ctx.socket,
                                 &HelperMessage::ViewCreated { view_id },
@@ -3859,6 +3891,8 @@ fn run_multi_tab() -> Result<()> {
         reader,
         registry: Arc::new(Mutex::new(MultiTabRegistry {
             views: HashMap::new(),
+            private_views: std::collections::BTreeSet::new(),
+            private_request_context: None,
             shutting_down: false,
         })),
         favicon_cache: Arc::new(Mutex::new(HashMap::new())),

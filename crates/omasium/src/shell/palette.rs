@@ -154,6 +154,7 @@ pub enum PaletteAction {
         is_workspace: bool,
     },
     RunCommand(String),
+    MoveActiveTabToWorkspace(usize),
     OpenAgentTab,
 }
 
@@ -208,6 +209,9 @@ pub struct PaletteSources {
     pub recent_visits: Vec<(String, String, String)>, // (url, title, host)
     pub search_url_template: String,
     pub default_agent_name: Option<String>,
+    pub other_workspaces: Vec<(usize, String)>,
+    pub is_private_workspace: bool,
+    pub is_split_active: bool,
     pub connected_agents: Vec<ConnectedAgentSession>,
     pub user_commands: Vec<(String, String)>, // (action_id, title)
 }
@@ -289,6 +293,14 @@ impl PaletteSources {
             .iter()
             .map(|(name, cmd)| (format!("user.{name}"), cmd.title.clone()))
             .collect();
+        let other_workspaces = controller
+            .workspace_items()
+            .into_iter()
+            .filter(|w| !w.is_active)
+            .map(|w| (w.index, w.name))
+            .collect();
+        let is_private_workspace = controller.is_private_workspace_active();
+        let is_split_active = controller.active_split().is_some();
 
         Self {
             open_tabs,
@@ -300,6 +312,9 @@ impl PaletteSources {
             recent_visits,
             search_url_template: config.browsing.search_url.clone(),
             default_agent_name,
+            other_workspaces,
+            is_private_workspace,
+            is_split_active,
             connected_agents,
             user_commands,
         }
@@ -632,6 +647,36 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
+        id: "workspace.private",
+        title: "Open Private workspace",
+        subtitle: "Switch to an ephemeral incognito workspace (not saved)",
+        shortcut: Some("Ctrl+Shift+N"),
+    },
+    ShellCommandDef {
+        id: "workspace.end_private",
+        title: "End Private session",
+        subtitle: "Close all private tabs and purge ephemeral cookies/storage",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "split.close",
+        title: "Close split view",
+        subtitle: "Return to a single pane keeping both tabs open",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "split.swap",
+        title: "Swap split panes",
+        subtitle: "Swap primary and secondary panes in split view",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "split.flip",
+        title: "Flip split layout",
+        subtitle: "Toggle split view between side-by-side and stacked",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "passkey.preview",
         title: "Preview Passkey Modal",
         subtitle: "Open integrated passkey prompt with live QR code and security key",
@@ -690,11 +735,40 @@ fn format_shortcut_spaced(shortcut: &str) -> String {
         .join(" ")
 }
 
-fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<PaletteItem> {
+fn build_dynamic_workspace_commands(query: &str, sources: &PaletteSources) -> Vec<PaletteItem> {
+    let mut items = Vec::new();
+    if !sources.is_private_workspace {
+        for (idx, ws_name) in &sources.other_workspaces {
+            let title = format!("Move tab to {ws_name}");
+            let sub = format!("Transfer active tab to workspace {ws_name} without reloading");
+            if let Some(m) = score_match(query, &title, &sub) {
+                items.push(PaletteItem {
+                    kind: PaletteItemKind::Command,
+                    title,
+                    subtitle: sub,
+                    enter_label: PaletteItemKind::Command.enter_label(),
+                    shortcut: None,
+                    action: PaletteAction::MoveActiveTabToWorkspace(*idx),
+                    score: 520 + m,
+                });
+            }
+        }
+    }
+    items
+}
+
+fn build_command_items(query: &str, sources: &PaletteSources) -> Vec<PaletteItem> {
     let mut items = Vec::new();
     let mut seen_ids = std::collections::BTreeSet::new();
 
     for cmd in SHELL_COMMANDS {
+        if cmd.id == "workspace.end_private" && !sources.is_private_workspace {
+            continue;
+        }
+        if matches!(cmd.id, "split.close" | "split.swap" | "split.flip") && !sources.is_split_active
+        {
+            continue;
+        }
         seen_ids.insert(cmd.id.to_owned());
         if let Some(m) = score_match(query, cmd.title, &format!("{} {}", cmd.id, cmd.subtitle)) {
             items.push(PaletteItem {
@@ -709,8 +783,10 @@ fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<P
         }
     }
 
+    items.extend(build_dynamic_workspace_commands(query, sources));
+
     // User-defined Lua commands (`config.commands`).
-    for (id, title) in user_commands {
+    for (id, title) in &sources.user_commands {
         if !seen_ids.insert(id.clone()) {
             continue;
         }
@@ -814,7 +890,7 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
     let (mode, query) = parse_palette_query(raw_query);
 
     match mode {
-        PaletteMode::Commands => return build_command_items(query, &sources.user_commands),
+        PaletteMode::Commands => return build_command_items(query, sources),
         PaletteMode::Agents => return build_agent_items(query, sources),
         PaletteMode::Mixed => {}
     }
@@ -1049,6 +1125,13 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
 
     // 9. Matching shell & protocol commands.
     for cmd in SHELL_COMMANDS {
+        if cmd.id == "workspace.end_private" && !sources.is_private_workspace {
+            continue;
+        }
+        if matches!(cmd.id, "split.close" | "split.swap" | "split.flip") && !sources.is_split_active
+        {
+            continue;
+        }
         if let Some(m) = score_match(query, cmd.title, &format!("{} {}", cmd.id, cmd.subtitle)) {
             ranked.push(PaletteItem {
                 kind: PaletteItemKind::Command,
@@ -1060,6 +1143,10 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
                 score: 5_000 + m,
             });
         }
+    }
+    for mut item in build_dynamic_workspace_commands(query, sources) {
+        item.score += 4_500;
+        ranked.push(item);
     }
 
     ranked.sort_by(|a, b| {
@@ -1187,7 +1274,9 @@ fn palette_item_url<'a>(item: &'a PaletteItem, shell: &'a Shell) -> Option<Strin
         PaletteAction::ActivatePin(pid) => shell.controller_pin_url(*pid),
         PaletteAction::OpenReadingItem { url, .. } => Some(url.clone()),
         PaletteAction::OpenNote { canonical_url, .. } => canonical_url.clone(),
-        PaletteAction::RunCommand(_) | PaletteAction::OpenAgentTab => None,
+        PaletteAction::RunCommand(_)
+        | PaletteAction::OpenAgentTab
+        | PaletteAction::MoveActiveTabToWorkspace(_) => None,
     }
 }
 
@@ -1806,6 +1895,9 @@ mod tests {
             default_agent_name: Some("claude".into()),
             connected_agents: Vec::new(),
             user_commands: vec![("user.deploy_docs".into(), "Deploy Docs".into())],
+            other_workspaces: Vec::new(),
+            is_private_workspace: false,
+            is_split_active: false,
         }
     }
 

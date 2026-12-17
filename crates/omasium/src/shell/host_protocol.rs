@@ -164,6 +164,11 @@ pub enum HostCommand {
         target_fps: u32,
         initially_hidden: bool,
         a11y_enabled: bool,
+        /// When `true`, launches inside an isolated in-memory incognito
+        /// `CefRequestContext` (`cache_path = ""`, `persist_session_cookies = 0`)
+        /// shared only with the ephemeral Private workspace and purged when closed.
+        #[serde(default)]
+        is_private: bool,
     },
     /// Close an existing view cleanly (or forcefully during teardown).
     CloseView { view_id: u64, forced: bool },

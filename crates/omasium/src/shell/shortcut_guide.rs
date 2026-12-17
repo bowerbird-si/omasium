@@ -61,6 +61,10 @@ const MOVE_GROUP: ShortcutGroup = ShortcutGroup {
             keys: &["Ctrl", "⇧", "J"],
         },
         ShortcutEntry {
+            label: "Private workspace",
+            keys: &["Ctrl", "⇧", "N"],
+        },
+        ShortcutEntry {
             label: "Workspace 1–9",
             keys: &["Alt", "1–9"],
         },

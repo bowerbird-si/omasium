@@ -232,7 +232,7 @@ fn gpui_cursor(kind: CursorKind) -> CursorStyle {
     }
 }
 
-fn touch_phase(phase: TouchPhase) -> GesturePhase {
+pub(crate) fn touch_phase(phase: TouchPhase) -> GesturePhase {
     match phase {
         TouchPhase::Started => GesturePhase::Began,
         TouchPhase::Moved => GesturePhase::Changed,
@@ -460,6 +460,10 @@ pub(super) struct TabSurface {
 }
 
 impl TabSurface {
+    pub(super) fn document_id(&self) -> u64 {
+        self.surface.document
+    }
+
     fn new(
         view_id: ViewId,
         layout: PageLayout,
@@ -1374,6 +1378,7 @@ impl Shell {
                                     target_fps,
                                     initially_hidden,
                                     a11y_enabled,
+                                    is_private,
                                 });
                                 if is_private {
                                     host.set_view_privacy(view_id, true);
@@ -1652,14 +1657,14 @@ impl Shell {
         }
     }
 
-    fn measure_page(
+    fn measure_view(
         &mut self,
+        vid: ViewId,
         measured: PageBounds,
         scale: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaintSnapshot> {
-        let vid = self.controller.active_view_id()?;
         if self.right_panel.resize_drag.is_some() {
             if let Some(quantized) =
                 self.right_panel
@@ -1834,6 +1839,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> bool {
         let is_active = self.controller.active_view_id() == Some(view_id);
+        let is_visible = self.controller.is_view_visible(view_id);
         let tab_num = self.controller.tab_number_for_view(view_id);
         let host_ref = self.host.as_ref();
         let Some(view) = self.views.get_mut(&view_id) else {
@@ -1903,7 +1909,7 @@ impl Shell {
             view.gpu_token = Some(token);
             view.set_retained_gpu_token(None, window);
             became_ready = true;
-            changed = is_active;
+            changed = is_visible;
             if let Some(old) = previous {
                 let _ = window.drop_image(old.image());
             }
@@ -2014,6 +2020,7 @@ impl Shell {
             return false;
         }
         let is_active = self.controller.active_view_id() == Some(view_id);
+        let is_visible = self.controller.is_view_visible(view_id);
         let tab_num = self.controller.tab_number_for_view(view_id);
 
         if event.document < self.views[&view_id].surface.document {
@@ -2076,6 +2083,7 @@ impl Shell {
                 self.controller
                     .on_cef_committed(view_id, event.document, &route);
                 self.controller.save_session_snapshot();
+                self.on_reader_nav_committed(view_id, event.document, route.url(), window, cx);
                 eprintln!(
                     "omasium: tab {tab_num} document {} · committed {}",
                     event.document,
@@ -2124,6 +2132,7 @@ impl Shell {
             }
             Update::Failed(reason) => {
                 self.invalidate_reader_snapshot_for_view(view_id);
+                self.on_reader_nav_failed(view_id, window, cx);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(tab_num, reason, host_ref, window);
@@ -2138,6 +2147,7 @@ impl Shell {
             }
             Update::RendererExited(code) => {
                 self.invalidate_reader_snapshot_for_view(view_id);
+                self.on_reader_nav_failed(view_id, window, cx);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(
@@ -2168,6 +2178,9 @@ impl Shell {
                 }
                 self.controller
                     .on_cef_loading_state(view_id, busy, back, forward);
+                if !busy {
+                    self.on_reader_nav_load_finished(view_id, window, cx);
+                }
             }
             Update::Title(title) => {
                 {
@@ -2192,7 +2205,7 @@ impl Shell {
                     return false;
                 }
                 view.cursor = cursor;
-                return is_active;
+                return is_visible;
             }
             Update::Fullscreen(fullscreen) => {
                 if !is_active {
@@ -2355,7 +2368,7 @@ impl Shell {
                 if is_active {
                     self.page_input.update(cx, |p, _| p.set_ready(true));
                 }
-                return is_active;
+                return is_visible;
             }
             Update::Selection(snapshot) => {
                 if is_active {
@@ -2602,7 +2615,7 @@ impl Shell {
         self.send_to_view(vid, Control::SetZoom(level));
     }
 
-    fn dispatch_pointer_out(&self, out: PointerEventOut) {
+    fn dispatch_pointer_out_for_view(&self, vid: ViewId, out: PointerEventOut) {
         match out {
             PointerEventOut::Input {
                 x,
@@ -2610,22 +2623,31 @@ impl Shell {
                 modifiers,
                 action,
             } => {
-                if let Some(view) = self.active_view()
+                if let Some(view) = self.views.get(&vid)
                     && view.surface.is_geometry_synced()
                 {
-                    self.send_active(Control::Input {
-                        document: view.surface.document,
-                        layout_revision: view.surface.layout.revision,
-                        input: Input::Pointer {
-                            x,
-                            y,
-                            modifiers,
-                            action,
+                    self.send_to_view(
+                        vid,
+                        Control::Input {
+                            document: view.surface.document,
+                            layout_revision: view.surface.layout.revision,
+                            input: Input::Pointer {
+                                x,
+                                y,
+                                modifiers,
+                                action,
+                            },
                         },
-                    });
+                    );
                 }
             }
-            PointerEventOut::CancelCapture => self.send_active(Control::CancelCapture),
+            PointerEventOut::CancelCapture => self.send_to_view(vid, Control::CancelCapture),
+        }
+    }
+
+    fn dispatch_pointer_out(&self, out: PointerEventOut) {
+        if let Some(vid) = self.controller.active_view_id() {
+            self.dispatch_pointer_out_for_view(vid, out);
         }
     }
 
@@ -2648,8 +2670,8 @@ impl Shell {
         }
     }
 
-    fn routing_context(&self) -> Option<RoutingContext> {
-        let view = self.active_view()?;
+    fn routing_context_for_view(&self, vid: ViewId) -> Option<RoutingContext> {
+        let view = self.views.get(&vid)?;
         if !view.surface.is_geometry_synced() {
             return None;
         }
@@ -2662,18 +2684,21 @@ impl Shell {
         })
     }
 
-    fn handle_mouse_down(
+    fn handle_mouse_down_for_view(
         &mut self,
+        vid: ViewId,
+        tab_id: omasium_core::TabId,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.cancel_scroll_inertia();
-        let Some(routing) = self.routing_context() else {
+        self.focus_tab_pane_if_split(tab_id, window, cx);
+        self.cancel_scroll_inertia_for_view(vid);
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
         let out = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return;
             };
             let (_, out) = view.pointer.on_mouse_down(
@@ -2694,13 +2719,14 @@ impl Shell {
             } else {
                 self.focus_page(window, cx);
             }
-            self.dispatch_pointer_out(out);
+            self.dispatch_pointer_out_for_view(vid, out);
             cx.notify();
         }
     }
 
-    fn handle_window_mouse_move(
+    fn handle_window_mouse_move_for_view(
         &mut self,
+        vid: ViewId,
         event: &MouseMoveEvent,
         hovered: bool,
         cx: &mut Context<Self>,
@@ -2711,11 +2737,14 @@ impl Shell {
             cx.notify();
             return;
         }
-        let Some(routing) = self.routing_context() else {
+        if self.update_split_divider_drag(event.position, cx) {
+            return;
+        }
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
         let outputs = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return;
             };
             let pressed = event.pressed_button.map(pointer_button);
@@ -2742,27 +2771,29 @@ impl Shell {
             }
         };
         for out in outputs {
-            self.dispatch_pointer_out(out);
+            self.dispatch_pointer_out_for_view(vid, out);
         }
         if self.right_panel.open {
             cx.notify();
         }
     }
 
-    fn handle_window_mouse_up(
+    fn handle_window_mouse_up_for_view(
         &mut self,
+        vid: ViewId,
         event: &MouseUpEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.finish_right_panel_resize(window, cx) {
+        if self.finish_right_panel_resize(window, cx) || self.finish_split_divider_drag(window, cx)
+        {
             return true;
         }
-        let Some(routing) = self.routing_context() else {
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return false;
         };
         let (was_captured, out) = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return false;
             };
             let was_captured = view.pointer.is_captured();
@@ -2777,16 +2808,21 @@ impl Shell {
             (was_captured, out)
         };
         if let Some(out) = out {
-            self.dispatch_pointer_out(out);
+            self.dispatch_pointer_out_for_view(vid, out);
             cx.notify();
         }
         was_captured
     }
 
-    fn handle_window_mouse_exit(&mut self, event: &MouseExitEvent, cx: &mut Context<Self>) {
-        self.cancel_scroll_inertia();
+    fn handle_window_mouse_exit_for_view(
+        &mut self,
+        vid: ViewId,
+        event: &MouseExitEvent,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_scroll_inertia_for_view(vid);
         let outputs = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return;
             };
             let geom = view.geometry();
@@ -2799,21 +2835,21 @@ impl Shell {
         };
         if !outputs.is_empty() {
             for out in outputs {
-                self.dispatch_pointer_out(out);
+                self.dispatch_pointer_out_for_view(vid, out);
             }
             cx.notify();
         }
     }
 
-    fn dispatch_kinetic_events(&mut self, events: Vec<KineticWheelEvent>) {
+    fn dispatch_kinetic_events_for_view(&mut self, vid: ViewId, events: Vec<KineticWheelEvent>) {
         if events.is_empty() {
             return;
         }
-        let Some(routing) = self.routing_context() else {
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
         let outputs: Vec<PointerEventOut> = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return;
             };
             events
@@ -2825,23 +2861,30 @@ impl Shell {
                 .collect()
         };
         for out in outputs {
-            self.dispatch_pointer_out(out);
+            self.dispatch_pointer_out_for_view(vid, out);
         }
     }
 
-    fn cancel_scroll_inertia(&mut self) {
+    fn cancel_scroll_inertia_for_view(&mut self, vid: ViewId) {
         let events = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return;
             };
             view.scroll_inertia_task = None;
             view.kinetic.cancel()
         };
-        self.dispatch_kinetic_events(events);
+        self.dispatch_kinetic_events_for_view(vid, events);
     }
 
-    fn step_scroll_inertia(
+    fn cancel_scroll_inertia(&mut self) {
+        if let Some(vid) = self.controller.active_view_id() {
+            self.cancel_scroll_inertia_for_view(vid);
+        }
+    }
+
+    fn step_scroll_inertia_for_view(
         &mut self,
+        vid: ViewId,
         now: Instant,
         window: &Window,
         cx: &gpui::App,
@@ -2850,28 +2893,30 @@ impl Shell {
             .refresh_interval(cx)
             .unwrap_or(Duration::from_micros(16_667));
         let (events, next) = {
-            let Some(view) = self.active_view_mut() else {
+            let Some(view) = self.views.get_mut(&vid) else {
                 return KineticNext::Idle;
             };
             view.kinetic.tick(now, frame_interval)
         };
-        self.dispatch_kinetic_events(events);
+        self.dispatch_kinetic_events_for_view(vid, events);
         if next == KineticNext::Idle
-            && let Some(view) = self.active_view_mut()
+            && let Some(view) = self.views.get_mut(&vid)
         {
             view.scroll_inertia_task = None;
         }
         next
     }
 
-    fn ensure_scroll_inertia_task(
+    fn ensure_scroll_inertia_task_for_view(
         &mut self,
+        vid: ViewId,
         initial_wait: Duration,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let already_running = self
-            .active_view()
+            .views
+            .get(&vid)
             .is_some_and(|view| view.scroll_inertia_task.is_some());
         if already_running {
             return;
@@ -2886,7 +2931,7 @@ impl Shell {
                 let now = Instant::now();
                 let next = this
                     .update_in(cx, |shell, window, cx| {
-                        shell.step_scroll_inertia(now, window, cx)
+                        shell.step_scroll_inertia_for_view(vid, now, window, cx)
                     })
                     .unwrap_or(KineticNext::Idle);
                 match next {
@@ -2897,13 +2942,19 @@ impl Shell {
                 }
             }
         });
-        if let Some(view) = self.active_view_mut() {
+        if let Some(view) = self.views.get_mut(&vid) {
             view.scroll_inertia_task = Some(task);
         }
     }
 
-    fn handle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(routing) = self.routing_context() else {
+    fn handle_scroll_for_view(
+        &mut self,
+        vid: ViewId,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
         let window_x = f32::from(event.position.x);
@@ -2914,7 +2965,7 @@ impl Shell {
                 let dx = f32::from(delta.x);
                 let dy = f32::from(delta.y);
                 let (events, next) = {
-                    let Some(view) = self.active_view_mut() else {
+                    let Some(view) = self.views.get_mut(&vid) else {
                         return;
                     };
                     view.kinetic.on_pixel_scroll(
@@ -2927,20 +2978,20 @@ impl Shell {
                         mods,
                     )
                 };
-                self.dispatch_kinetic_events(events);
+                self.dispatch_kinetic_events_for_view(vid, events);
                 match next {
                     KineticNext::Idle => {
-                        if let Some(view) = self.active_view_mut() {
+                        if let Some(view) = self.views.get_mut(&vid) {
                             view.scroll_inertia_task = None;
                         }
                     }
                     KineticNext::Wait(delay) => {
-                        self.ensure_scroll_inertia_task(delay, window, cx);
+                        self.ensure_scroll_inertia_task_for_view(vid, delay, window, cx);
                     }
                 }
             }
             ScrollDelta::Lines(delta) => {
-                self.cancel_scroll_inertia();
+                self.cancel_scroll_inertia_for_view(vid);
                 let dx = delta.x * 40.0;
                 let dy = delta.y * 40.0;
                 let wheel = WheelInput {
@@ -2955,23 +3006,23 @@ impl Shell {
                 if wheel.dx == 0.0 && wheel.dy == 0.0 {
                     return;
                 }
-                let out = self.active_view_mut().and_then(|view| {
+                let out = self.views.get_mut(&vid).and_then(|view| {
                     view.pointer
                         .on_wheel(window_x, window_y, wheel, mods, routing)
                 });
                 if let Some(out) = out {
-                    self.dispatch_pointer_out(out);
+                    self.dispatch_pointer_out_for_view(vid, out);
                 }
             }
         }
     }
 
-    fn handle_pinch(&mut self, event: &PinchEvent) {
-        self.cancel_scroll_inertia();
-        let Some(routing) = self.routing_context() else {
+    fn handle_pinch_for_view(&mut self, vid: ViewId, event: &PinchEvent) {
+        self.cancel_scroll_inertia_for_view(vid);
+        let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
-        let out = self.active_view_mut().and_then(|view| {
+        let out = self.views.get_mut(&vid).and_then(|view| {
             let kind = match event.phase {
                 TouchPhase::Started => {
                     view.pinch_scale = 1.0;
@@ -2999,14 +3050,20 @@ impl Shell {
             )
         });
         if let Some(out) = out {
-            self.dispatch_pointer_out(out);
+            self.dispatch_pointer_out_for_view(vid, out);
         }
     }
 
-    fn page_surface(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+    fn page_surface_for_view(
+        &self,
+        vid: ViewId,
+        tab_id: omasium_core::TabId,
+        is_focused_pane: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
-        let view = self.active_view().expect("active web view exists");
+        let view = &self.views[&vid];
         let popup_image = view.popup_surface_image();
         let popup_tracker = view.popup;
         let cursor = gpui_cursor(view.cursor);
@@ -3025,12 +3082,13 @@ impl Shell {
         let exit_shell = shell.clone();
 
         div()
-            .id("web-view")
+            .id(("web-view", vid.raw()))
             .role(Role::WebView)
             .aria_label(a11y_label)
-            .track_focus(&page_focus)
-            .key_context(PAGE_KEY_CONTEXT)
-            .when(has_a11y_nodes, |el| {
+            .when(is_focused_pane, |el| {
+                el.track_focus(&page_focus).key_context(PAGE_KEY_CONTEXT)
+            })
+            .when(is_focused_pane && has_a11y_nodes, |el| {
                 el.a11y_synthetic_children(view.a11y.subtree_builder(self.chrome.overlay.is_some()))
             })
             .flex_1()
@@ -3038,70 +3096,86 @@ impl Shell {
             .min_h_0()
             .h_full()
             .overflow_hidden()
-            .on_action(cx.listener(|this, _: &PageCopy, window, cx| {
-                this.page_input.update(cx, |p, _| p.copy(window));
+            .when(is_focused_pane, |el| {
+                el.on_action(cx.listener(|this, _: &PageCopy, window, cx| {
+                    this.page_input.update(cx, |p, _| p.copy(window));
+                }))
+                .on_action(cx.listener(|this, _: &PageCut, window, cx| {
+                    this.page_input.update(cx, |p, _| p.cut(window));
+                }))
+                .on_action(cx.listener(|this, _: &PagePaste, window, cx| {
+                    this.page_input
+                        .update(cx, |p, cx| p.paste_from_clipboard(false, window, cx));
+                }))
+                .on_action(cx.listener(|this, _: &PagePastePlain, window, cx| {
+                    this.page_input
+                        .update(cx, |p, cx| p.paste_from_clipboard(true, window, cx));
+                }))
+                .on_action(cx.listener(|this, _: &PageSelectAll, window, cx| {
+                    this.page_input.update(cx, |p, _| p.select_all(window));
+                }))
+                .on_action(cx.listener(|this, _: &PageUndo, window, cx| {
+                    this.page_input.update(cx, |p, _| p.undo(window));
+                }))
+                .on_action(cx.listener(|this, _: &PageRedo, window, cx| {
+                    this.page_input.update(cx, |p, _| p.redo(window));
+                }))
+                .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                    let m = e.keystroke.modifiers;
+                    let allow_ctrl_k = m.control
+                        && !m.shift
+                        && !m.alt
+                        && !m.platform
+                        && e.keystroke.key.eq_ignore_ascii_case("k")
+                        && this.is_ctrl_k_passthrough_active();
+                    if !allow_ctrl_k
+                        && is_shell_shortcut(
+                            &e.keystroke.key,
+                            m.control,
+                            m.shift,
+                            m.alt,
+                            m.platform,
+                        )
+                    {
+                        return;
+                    }
+                    this.cancel_scroll_inertia();
+                    this.page_input
+                        .update(cx, |p, cx| p.handle_key_down(e, window, cx));
+                }))
+                .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| {
+                    let m = e.keystroke.modifiers;
+                    let allow_ctrl_k = m.control
+                        && !m.shift
+                        && !m.alt
+                        && !m.platform
+                        && e.keystroke.key.eq_ignore_ascii_case("k")
+                        && this.is_ctrl_k_passthrough_active();
+                    if !allow_ctrl_k
+                        && is_shell_shortcut(
+                            &e.keystroke.key,
+                            m.control,
+                            m.shift,
+                            m.alt,
+                            m.platform,
+                        )
+                    {
+                        return;
+                    }
+                    this.page_input
+                        .update(cx, |p, _| p.handle_key_up(e, window));
+                }))
+            })
+            .on_any_mouse_down(
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    this.handle_mouse_down_for_view(vid, tab_id, event, window, cx);
+                }),
+            )
+            .on_scroll(cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                this.handle_scroll_for_view(vid, event, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &PageCut, window, cx| {
-                this.page_input.update(cx, |p, _| p.cut(window));
-            }))
-            .on_action(cx.listener(|this, _: &PagePaste, window, cx| {
-                this.page_input
-                    .update(cx, |p, cx| p.paste_from_clipboard(false, window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &PagePastePlain, window, cx| {
-                this.page_input
-                    .update(cx, |p, cx| p.paste_from_clipboard(true, window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &PageSelectAll, window, cx| {
-                this.page_input.update(cx, |p, _| p.select_all(window));
-            }))
-            .on_action(cx.listener(|this, _: &PageUndo, window, cx| {
-                this.page_input.update(cx, |p, _| p.undo(window));
-            }))
-            .on_action(cx.listener(|this, _: &PageRedo, window, cx| {
-                this.page_input.update(cx, |p, _| p.redo(window));
-            }))
-            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
-                let m = e.keystroke.modifiers;
-                let allow_ctrl_k = m.control
-                    && !m.shift
-                    && !m.alt
-                    && !m.platform
-                    && e.keystroke.key.eq_ignore_ascii_case("k")
-                    && this.is_ctrl_k_passthrough_active();
-                if !allow_ctrl_k
-                    && is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform)
-                {
-                    return;
-                }
-                this.cancel_scroll_inertia();
-                this.page_input
-                    .update(cx, |p, cx| p.handle_key_down(e, window, cx));
-            }))
-            .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| {
-                let m = e.keystroke.modifiers;
-                let allow_ctrl_k = m.control
-                    && !m.shift
-                    && !m.alt
-                    && !m.platform
-                    && e.keystroke.key.eq_ignore_ascii_case("k")
-                    && this.is_ctrl_k_passthrough_active();
-                if !allow_ctrl_k
-                    && is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform)
-                {
-                    return;
-                }
-                this.page_input
-                    .update(cx, |p, _| p.handle_key_up(e, window));
-            }))
-            .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                this.handle_mouse_down(event, window, cx);
-            }))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                this.handle_scroll(event, window, cx);
-            }))
-            .on_pinch(cx.listener(|this, event: &PinchEvent, _, _| {
-                this.handle_pinch(event);
+            .on_pinch(cx.listener(move |this, event: &PinchEvent, _, _| {
+                this.handle_pinch_for_view(vid, event);
             }))
             .child(
                 canvas(
@@ -3112,8 +3186,8 @@ impl Shell {
                         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
                         let snapshot = shell
                             .update(cx, |shell, cx| {
-                                let frame = shell.measure_page(measured, scale, window, cx)?;
-                                let view = shell.active_view()?;
+                                let frame = shell.measure_view(vid, measured, scale, window, cx)?;
+                                let view = shell.views.get(&vid)?;
                                 Some((frame, view.geometry(), view.surface.is_geometry_synced()))
                             })
                             .ok()
@@ -3121,7 +3195,7 @@ impl Shell {
                         (hitbox, snapshot)
                     },
                     move |bounds, (hitbox, snapshot), window, cx| {
-                        if window.is_a11y_active() {
+                        if is_focused_pane && window.is_a11y_active() {
                             let entity = a11y_shell.clone();
                             PageA11yBridge::register_frame_actions(
                                 &bindings_cell,
@@ -3140,13 +3214,15 @@ impl Shell {
                             origin: point(px(snapshot.slot.x), px(snapshot.slot.y)),
                             size: size(px(snapshot.slot.width), px(snapshot.slot.height)),
                         };
-                        page_input::register_input_handler(
-                            &page_input,
-                            slot,
-                            snapshot.frame.meta.layout_revision,
-                            window,
-                            cx,
-                        );
+                        if is_focused_pane {
+                            page_input::register_input_handler(
+                                &page_input,
+                                slot,
+                                snapshot.frame.meta.layout_revision,
+                                window,
+                                cx,
+                            );
+                        }
                         let (img_w, img_h) = PageLayout::image_logical_size(
                             snapshot.frame.meta.width,
                             snapshot.frame.meta.height,
@@ -3196,7 +3272,7 @@ impl Shell {
                             }
                             let hovered = move_hitbox.is_hovered(window);
                             let _ = move_shell.update(cx, |this, cx| {
-                                this.handle_window_mouse_move(event, hovered, cx);
+                                this.handle_window_mouse_move_for_view(vid, event, hovered, cx);
                             });
                         });
                         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
@@ -3205,7 +3281,7 @@ impl Shell {
                             }
                             let consumed = up_shell
                                 .update(cx, |this, cx| {
-                                    this.handle_window_mouse_up(event, window, cx)
+                                    this.handle_window_mouse_up_for_view(vid, event, window, cx)
                                 })
                                 .unwrap_or(false);
                             if consumed {
@@ -3217,7 +3293,7 @@ impl Shell {
                                 return;
                             }
                             let _ = exit_shell.update(cx, |this, cx| {
-                                this.handle_window_mouse_exit(event, cx);
+                                this.handle_window_mouse_exit_for_view(vid, event, cx);
                             });
                         });
                     },
@@ -3226,24 +3302,26 @@ impl Shell {
             )
     }
 
-    pub(super) fn render_active_web_viewport(
+    pub(super) fn render_web_viewport_for_tab(
         &mut self,
+        tab_id: omasium_core::TabId,
+        is_focused_pane: bool,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // Keep GPU device generation and AT-SPI active flag synced for the active view.
-        let a11y_sync = if let Some(active_vid) = self.controller.active_view_id() {
+        let view_id = self.controller.tab(tab_id).and_then(|t| t.view_id);
+        let a11y_sync = if let Some(vid) = view_id {
             let host_ref = self.host.as_ref();
             let mut active_device_lost = false;
-            let cmd = if let Some(view) = self.views.get_mut(&active_vid) {
+            let cmd = if let Some(view) = self.views.get_mut(&vid) {
                 if let Some(consumer) = &mut view.gpu_consumer {
                     if let Some(old) = consumer.sync_device_generation() {
                         let _ = window.drop_image(old.image());
                         view.gpu_token = None;
                         view.set_retained_gpu_token(None, window);
                         view.surface.presented = None;
-                        active_device_lost = true;
+                        active_device_lost = is_focused_pane;
                     }
                     if let Some(popup_consumer) = &mut view.popup_gpu_consumer
                         && let Some(old) = popup_consumer.sync_device_generation()
@@ -3260,7 +3338,7 @@ impl Shell {
             if active_device_lost {
                 self.page_input.update(cx, |p, _| p.set_ready(false));
             }
-            cmd.map(|c| (active_vid, c))
+            cmd.map(|c| (vid, c))
         } else {
             None
         };
@@ -3268,7 +3346,22 @@ impl Shell {
             self.send_to_view(vid, cmd);
         }
 
-        if let Some(error) = self.active_view_error() {
+        let view_error = view_id
+            .and_then(|vid| self.views.get(&vid))
+            .and_then(|v| v.surface.error.clone())
+            .or_else(|| {
+                is_focused_pane
+                    .then(|| self.last_disconnect_error.clone())
+                    .flatten()
+            });
+
+        let tab_key = {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            tab_id.hash(&mut h);
+            h.finish() as usize
+        };
+        if let Some(error) = view_error {
             let retry_entity = cx.entity().downgrade();
             return div()
                 .flex_1()
@@ -3284,16 +3377,18 @@ impl Shell {
                 .child(error)
                 .child(
                     div()
-                        .id("retry")
+                        .id(("retry", tab_key))
                         .role(Role::Button)
                         .aria_label("Reload page")
                         .cursor_pointer()
                         .text_color(rgb(theme.accent))
-                        .on_click(cx.listener(|this, _, window, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.focus_tab_pane_if_split(tab_id, window, cx);
                             this.reload_active_tab(window, cx);
                         }))
                         .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
                             let _ = retry_entity.update(cx, |this, cx| {
+                                this.focus_tab_pane_if_split(tab_id, window, cx);
                                 this.reload_active_tab(window, cx);
                             });
                         })
@@ -3302,8 +3397,8 @@ impl Shell {
                 .into_any_element();
         }
 
-        if let Some((reason, missing)) = self
-            .active_view()
+        if let Some((reason, missing)) = view_id
+            .and_then(|vid| self.views.get(&vid))
             .and_then(|v| v.accelerated_unavailable.clone())
         {
             return div()
@@ -3344,7 +3439,7 @@ impl Shell {
                 )
                 .child(
                     div()
-                        .id("reload-software")
+                        .id(("reload-software", tab_key))
                         .role(Role::Button)
                         .mt(px(4.))
                         .px(px(12.))
@@ -3362,8 +3457,12 @@ impl Shell {
                 .into_any_element();
         }
 
-        if self.active_view().is_some() {
-            return self.page_surface(cx).into_any_element();
+        if let Some(vid) = view_id
+            && self.views.contains_key(&vid)
+        {
+            return self
+                .page_surface_for_view(vid, tab_id, is_focused_pane, cx)
+                .into_any_element();
         }
 
         div()
@@ -3378,10 +3477,27 @@ impl Shell {
             .child("Waking tab…")
             .into_any_element()
     }
+
+    pub(super) fn render_active_web_viewport(
+        &mut self,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(tab_id) = self.controller.active_tab_id() else {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .into_any_element();
+        };
+        self.render_web_viewport_for_tab(tab_id, true, theme, window, cx)
+    }
 }
 
 // Chromium event flags. The window executable has no libcef dependency.
-fn flags(modifiers: Modifiers) -> u32 {
+pub(crate) fn flags(modifiers: Modifiers) -> u32 {
     (if modifiers.shift { FLAG_SHIFT } else { 0 })
         | (if modifiers.control { FLAG_CONTROL } else { 0 })
         | (if modifiers.alt { FLAG_ALT } else { 0 })
