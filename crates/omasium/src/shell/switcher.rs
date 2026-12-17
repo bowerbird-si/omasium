@@ -7,7 +7,9 @@
 //! - Zero search input box (search lives in `Ctrl+K`).
 //! - `Esc` cancels without switching; releasing `Ctrl` commits the highlighted tab.
 
-use gpui::{FontWeight, Role, div, prelude::*, px, rgb};
+use std::time::Duration;
+
+use gpui::{Role, ScrollHandle, div, prelude::*, px, rgb};
 use omasium_core::TabId;
 
 use crate::Theme;
@@ -15,7 +17,27 @@ use crate::Theme;
 use super::cef_engine::ShellController;
 use super::origin::{OriginSecurity, classify_origin, tab_display_label};
 
-const INSECURE_RED: u32 = 0xea6962;
+thread_local! {
+    static SWITCHER_SCROLL: ScrollHandle = ScrollHandle::new();
+}
+
+/// Format elapsed duration since a tab was last focused for the fixed-width recency column.
+#[must_use]
+pub fn format_tab_recency(is_current: bool, elapsed: Duration) -> String {
+    if is_current {
+        return "Now".to_owned();
+    }
+    let secs = elapsed.as_secs();
+    if secs < 60 {
+        "<1 min".to_owned()
+    } else if secs < 3600 {
+        format!("{} min", secs / 60)
+    } else if secs < 86_400 {
+        format!("{} hr", secs / 3600)
+    } else {
+        format!("{} d", secs / 86_400)
+    }
+}
 
 /// Single row inside the frozen single-column `Ctrl+Tab` switcher card.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +51,7 @@ pub struct SwitcherRow {
     pub is_pinned: bool,
     pub is_current: bool,
     pub is_selected: bool,
+    pub recency: String,
 }
 
 /// Pure view-model snapshot of an active `Ctrl+Tab` MRU switcher gesture.
@@ -47,6 +70,7 @@ impl SwitcherSnapshot {
             return None;
         }
         let active_id = controller.active_tab_id();
+        let now = controller.state().now_monotonic();
         let rows: Vec<SwitcherRow> = cycle
             .frozen_order
             .iter()
@@ -54,6 +78,8 @@ impl SwitcherSnapshot {
             .filter_map(|(idx, &tid)| {
                 let tab = controller.tab(tid)?;
                 let origin = classify_origin(&tab.current_url);
+                let is_current = active_id == Some(tid);
+                let elapsed = now.saturating_sub(tab.lifecycle.last_focused_at);
                 Some(SwitcherRow {
                     index: idx,
                     tab_id: tid,
@@ -63,13 +89,13 @@ impl SwitcherSnapshot {
                         OriginSecurity::Internal => "◎",
                         OriginSecurity::Insecure => "⚠",
                         OriginSecurity::LocalHttp => "⌂",
-                        OriginSecurity::Secure => "🔒",
-                        OriginSecurity::Blank => "○",
+                        OriginSecurity::Secure | OriginSecurity::Blank => "·",
                     },
                     insecure: origin.is_insecure_warning(),
                     is_pinned: tab.is_pinned(),
-                    is_current: active_id == Some(tid),
+                    is_current,
                     is_selected: idx == cycle.cursor,
+                    recency: format_tab_recency(is_current, elapsed),
                 })
             })
             .collect();
@@ -88,6 +114,20 @@ impl SwitcherSnapshot {
     }
 }
 
+fn switcher_keycap(label: &'static str, theme: &Theme) -> impl IntoElement + use<> {
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(rgb(theme.background))
+        .border_1()
+        .border_color(rgb(theme.hairline))
+        .font_family(theme.font_mono.clone())
+        .text_size(px(theme.text_meta()))
+        .text_color(rgb(theme.secondary))
+        .child(label)
+}
+
 /// Render the compact single-column `Ctrl+Tab` recent-tab switcher overlay (no search box).
 pub fn render_mru_switcher(
     controller: &ShellController,
@@ -95,6 +135,12 @@ pub fn render_mru_switcher(
 ) -> Option<impl IntoElement + use<>> {
     let snapshot = SwitcherSnapshot::from_controller(controller)?;
     let selected_id = snapshot.selected_tab_id();
+    let selected_index = snapshot.selected_index;
+    let scroll_handle = SWITCHER_SCROLL.with(|h| {
+        h.scroll_to_item(selected_index);
+        h.clone()
+    });
+
     Some(
         div()
             .id("mru-switcher")
@@ -103,138 +149,197 @@ pub fn render_mru_switcher(
             .absolute()
             .inset_0()
             .flex()
-            .items_center()
+            .items_start()
             .justify_center()
+            .pt(px(156.))
+            .px(px(14.))
             .child(
                 div()
-                    .w(px(420.))
-                    .max_w(px(460.))
-                    .p(px(12.))
+                    .w(px(560.))
+                    .max_w_full()
                     .rounded(px(8.))
+                    .overflow_hidden()
                     .bg(rgb(theme.background))
                     .border_1()
-                    .border_color(rgb(theme.accent))
+                    .border_color(rgb(theme.hairline))
+                    .shadow(theme.card_shadow())
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
                     .child(
                         div()
-                            .pb(px(4.))
+                            .px(px(14.))
+                            .py(px(8.))
                             .border_b_1()
-                            .border_color(rgb(theme.border))
+                            .border_color(rgb(theme.hairline))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(theme.size))
-                                    .text_color(rgb(theme.foreground))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
                                     .child("Recent tabs"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme.secondary))
-                                    .child("Release Ctrl to switch · Esc to cancel"),
                             ),
                     )
-                    .children(snapshot.rows.into_iter().map(|row| {
-                        let is_selected = row.is_selected || selected_id == Some(row.tab_id);
+                    .child(
                         div()
-                            .id(("mru-row", row.index))
-                            .px(px(8.))
-                            .py(px(6.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(rgb(if is_selected {
-                                theme.accent
-                            } else {
-                                theme.background
-                            }))
-                            .bg(rgb(if is_selected {
-                                theme.selection
-                            } else {
-                                theme.background
-                            }))
+                            .id("mru-switcher-list")
+                            .p(px(6.))
+                            .max_h(px(372.))
+                            .overflow_y_scroll()
+                            .track_scroll(&scroll_handle)
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
+                            .flex_col()
+                            .gap(px(0.))
+                            .children(snapshot.rows.into_iter().map(|row| {
+                                let is_selected =
+                                    row.is_selected || selected_id == Some(row.tab_id);
+                                let has_host = !row.host.is_empty();
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
+                                    .id(("mru-row", row.index))
+                                    .flex_none()
+                                    .relative()
+                                    .overflow_hidden()
+                                    .h(px(31.))
+                                    .px(px(12.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if is_selected {
+                                        theme.wash
+                                    } else {
+                                        theme.background
+                                    }))
                                     .flex()
                                     .items_center()
-                                    .gap(px(7.))
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .text_size(px(11.))
-                                            .text_color(rgb(if row.insecure {
-                                                INSECURE_RED
-                                            } else if is_selected {
-                                                theme.accent
-                                            } else {
-                                                theme.secondary
-                                            }))
-                                            .child(if row.is_pinned {
-                                                "◈"
-                                            } else {
-                                                row.badge_glyph
-                                            }),
-                                    )
+                                    .justify_between()
+                                    .gap(px(10.))
+                                    .when(is_selected, |el| {
+                                        el.child(
+                                            div()
+                                                .absolute()
+                                                .left_0()
+                                                .top_0()
+                                                .bottom_0()
+                                                .w(px(3.))
+                                                .bg(rgb(theme.accent)),
+                                        )
+                                    })
                                     .child(
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .truncate()
-                                            .text_color(rgb(if is_selected {
-                                                theme.foreground
-                                            } else {
-                                                theme.secondary
-                                            }))
-                                            .when(is_selected, |t| {
-                                                t.font_weight(FontWeight::SEMIBOLD)
-                                            })
-                                            .child(row.title),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.))
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .w(px(16.))
+                                                    .h(px(16.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(11.))
+                                                    .text_color(rgb(if row.insecure {
+                                                        theme.danger
+                                                    } else if is_selected {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.muted
+                                                    }))
+                                                    .child(if row.is_pinned {
+                                                        "◈"
+                                                    } else {
+                                                        row.badge_glyph
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .items_baseline()
+                                                    .gap(px(10.))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .when(has_host, |el| {
+                                                                el.flex_none().max_w(px(280.))
+                                                            })
+                                                            .when(!has_host, |el| {
+                                                                el.flex_1().min_w_0()
+                                                            })
+                                                            .truncate()
+                                                            .text_size(px(theme.text_ui().max(13.)))
+                                                            .text_color(rgb(theme.foreground))
+                                                            .child(row.title),
+                                                    )
+                                                    .when(has_host, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_size(px(theme.text_meta()))
+                                                                .text_color(rgb(theme.muted))
+                                                                .child(row.host),
+                                                        )
+                                                    }),
+                                            ),
+                                    )
                                     .child(
                                         div()
-                                            .text_size(px(10.))
-                                            .text_color(rgb(theme.secondary))
-                                            .child(row.host),
+                                            .flex_none()
+                                            .w(px(56.))
+                                            .flex()
+                                            .justify_end()
+                                            .font_family(theme.font_mono.clone())
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(if is_selected {
+                                                theme.accent
+                                            } else {
+                                                theme.muted
+                                            }))
+                                            .child(row.recency),
                                     )
-                                    .when(row.is_current && !row.is_selected, |el| {
-                                        el.child(
-                                            div()
-                                                .px(px(4.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
-                                                .bg(rgb(theme.field))
-                                                .text_size(px(9.))
-                                                .text_color(rgb(theme.secondary))
-                                                .child("Current"),
-                                        )
-                                    })
-                                    .when(row.is_selected, |el| {
-                                        el.child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.accent))
-                                                .child("Switch ↵"),
-                                        )
-                                    }),
+                            })),
+                    )
+                    .child(
+                        div()
+                            .px(px(14.))
+                            .py(px(8.))
+                            .bg(rgb(theme.field))
+                            .border_t_1()
+                            .border_color(rgb(theme.hairline))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(switcher_keycap("Tab", theme))
+                                            .child("Next"),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(switcher_keycap("Esc", theme))
+                                            .child("Cancel"),
+                                    ),
                             )
-                    })),
+                            .child("Release Ctrl to switch"),
+                    ),
             ),
     )
 }
@@ -289,5 +394,27 @@ mod tests {
         let _ = ctrl.commit_mru().unwrap();
         assert_eq!(ctrl.active_tab_id(), Some(t1));
         assert!(SwitcherSnapshot::from_controller(&ctrl).is_none());
+    }
+
+    #[test]
+    fn switcher_formats_recency_and_uses_monochrome_rail_glyphs() {
+        assert_eq!(format_tab_recency(true, Duration::from_secs(0)), "Now");
+        assert_eq!(format_tab_recency(false, Duration::from_secs(12)), "<1 min");
+        assert_eq!(format_tab_recency(false, Duration::from_secs(240)), "4 min");
+        assert_eq!(format_tab_recency(false, Duration::from_secs(7200)), "2 hr");
+
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://example.com".into())),
+            None,
+        );
+        let t1 = ctrl.active_tab_id().unwrap();
+        let _ = ctrl
+            .open_new_tab(Page::Web(Route::Journal), Some(t1), true)
+            .unwrap();
+        ctrl.begin_or_step_mru(true);
+        let snap = SwitcherSnapshot::from_controller(&ctrl).expect("switcher open");
+        assert_eq!(snap.rows[0].recency, "Now");
+        assert!(snap.rows.iter().all(|r| r.badge_glyph != "🔒"));
+        assert_eq!(snap.rows[1].badge_glyph, "·");
     }
 }

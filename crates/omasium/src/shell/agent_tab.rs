@@ -17,6 +17,7 @@ use std::env;
 use std::ffi::CStr;
 use std::fs;
 use std::io::{Read, Write};
+use std::ops::Range;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -25,7 +26,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use gpui::{
-    AnyElement, Context, FocusHandle, FontWeight, KeyDownEvent, Role, div, prelude::*, px, rgb,
+    AnyElement, Context, FocusHandle, FontStyle, FontWeight, HighlightStyle, Hsla, KeyDownEvent,
+    Role, StyledText, UnderlineStyle, div, prelude::*, px, rgb,
 };
 use omasium_config::AgentConfig;
 use omasium_notes::expand_notes_dir;
@@ -157,12 +159,133 @@ pub fn parse_agent_command(cmd: &str) -> Option<(String, Vec<String>)> {
     Some((program, args))
 }
 
+/// ANSI color value parsed from SGR escape sequences (`\x1b[...m`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnsiColor {
+    /// Standard 16-color palette (`0..16` mapped to `theme.ansi`) or xterm 256-color index.
+    Indexed(u8),
+    /// 24-bit truecolor (`0xRRGGBB`).
+    Rgb(u32),
+}
+
+/// Per-cell text attributes parsed from ANSI SGR escape sequences.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnsiCellStyle {
+    pub fg: Option<AnsiColor>,
+    pub bg: Option<AnsiColor>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub inverse: bool,
+}
+
+impl AnsiCellStyle {
+    fn is_plain(self) -> bool {
+        self == Self::default()
+    }
+
+    fn apply_sgr_params(&mut self, params: &str) {
+        let nums: Vec<u16> = if params.trim().is_empty() {
+            vec![0]
+        } else {
+            params
+                .split(';')
+                .map(|part| part.trim().parse::<u16>().unwrap_or(0))
+                .collect()
+        };
+        let mut i = 0;
+        while i < nums.len() {
+            match nums[i] {
+                0 => *self = Self::default(),
+                1 => self.bold = true,
+                2 => self.dim = true,
+                3 => self.italic = true,
+                4 => self.underline = true,
+                7 => self.inverse = true,
+                22 => {
+                    self.bold = false;
+                    self.dim = false;
+                }
+                23 => self.italic = false,
+                24 => self.underline = false,
+                27 => self.inverse = false,
+                30..=37 => self.fg = Some(AnsiColor::Indexed((nums[i] - 30) as u8)),
+                38 => {
+                    if let Some((color, consumed)) = parse_extended_sgr_color(&nums[i + 1..]) {
+                        self.fg = Some(color);
+                        i += consumed;
+                    }
+                }
+                39 => self.fg = None,
+                40..=47 => self.bg = Some(AnsiColor::Indexed((nums[i] - 40) as u8)),
+                48 => {
+                    if let Some((color, consumed)) = parse_extended_sgr_color(&nums[i + 1..]) {
+                        self.bg = Some(color);
+                        i += consumed;
+                    }
+                }
+                49 => self.bg = None,
+                90..=97 => self.fg = Some(AnsiColor::Indexed((nums[i] - 90 + 8) as u8)),
+                100..=107 => self.bg = Some(AnsiColor::Indexed((nums[i] - 100 + 8) as u8)),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn parse_extended_sgr_color(rest: &[u16]) -> Option<(AnsiColor, usize)> {
+    match rest.first().copied()? {
+        5 => {
+            let idx = (*rest.get(1)?).min(255) as u8;
+            Some((AnsiColor::Indexed(idx), 2))
+        }
+        2 => {
+            let r = (*rest.get(1)?).min(255) as u32;
+            let g = (*rest.get(2)?).min(255) as u32;
+            let b = (*rest.get(3)?).min(255) as u32;
+            Some((AnsiColor::Rgb((r << 16) | (g << 8) | b), 4))
+        }
+        _ => None,
+    }
+}
+
+fn resolve_ansi_color(color: AnsiColor, theme: &Theme) -> u32 {
+    match color {
+        AnsiColor::Rgb(hex) => hex,
+        AnsiColor::Indexed(idx) if idx < 16 => theme.ansi[idx as usize],
+        AnsiColor::Indexed(idx) if idx < 232 => {
+            let n = idx - 16;
+            let cube = |v: u8| -> u32 { if v == 0 { 0 } else { 55 + u32::from(v) * 40 } };
+            let r = cube(n / 36);
+            let g = cube((n / 6) % 6);
+            let b = cube(n % 6);
+            (r << 16) | (g << 8) | b
+        }
+        AnsiColor::Indexed(idx) => {
+            let gray = 8 + u32::from(idx - 232) * 10;
+            (gray << 16) | (gray << 8) | gray
+        }
+    }
+}
+
+/// Snapshot of a single rendered terminal row with coalesced byte-range SGR spans.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StyledTerminalLine {
+    pub text: String,
+    pub spans: Vec<(Range<usize>, AnsiCellStyle)>,
+}
+
 /// Minimal ANSI/VT100 line buffer backing the embedded GPUI coding-agent terminal.
 #[derive(Clone, Debug, Default)]
 pub struct TerminalBuffer {
     lines: Vec<String>,
+    line_styles: Vec<Vec<AnsiCellStyle>>,
     cursor_col: usize,
     parser: AnsiState,
+    csi_buf: String,
+    current_style: AnsiCellStyle,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,36 +303,44 @@ impl TerminalBuffer {
     pub fn new() -> Self {
         Self {
             lines: vec![String::new()],
+            line_styles: vec![Vec::new()],
             cursor_col: 0,
             parser: AnsiState::Normal,
+            csi_buf: String::new(),
+            current_style: AnsiCellStyle::default(),
         }
     }
 
     pub fn clear(&mut self) {
         self.lines.clear();
         self.lines.push(String::new());
+        self.line_styles.clear();
+        self.line_styles.push(Vec::new());
         self.cursor_col = 0;
         self.parser = AnsiState::Normal;
+        self.csi_buf.clear();
     }
 
-    /// Feed raw UTF-8/byte stream chunks from the PTY master fd, stripping ANSI/CSI/OSC
-    /// escape sequences cleanly while handling `\r`, `\n`, `\x08`, and screen clears.
+    /// Feed raw UTF-8/byte stream chunks from the PTY master fd, parsing ANSI SGR
+    /// color/attribute sequences while handling `\r`, `\n`, `\x08`, and screen clears.
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         let text = String::from_utf8_lossy(bytes);
         if self.lines.is_empty() {
             self.lines.push(String::new());
+            self.line_styles.push(Vec::new());
         }
-        let mut csi_buf = String::new();
         for ch in text.chars() {
             match self.parser {
                 AnsiState::Normal => match ch {
                     '\x1b' => self.parser = AnsiState::Esc,
                     '\n' => {
                         self.lines.push(String::new());
+                        self.line_styles.push(Vec::new());
                         self.cursor_col = 0;
                         if self.lines.len() > MAX_SCROLLBACK_LINES {
                             let excess = self.lines.len() - MAX_SCROLLBACK_LINES;
                             self.lines.drain(0..excess);
+                            self.line_styles.drain(0..excess);
                         }
                     }
                     '\r' => {
@@ -220,6 +351,9 @@ impl TerminalBuffer {
                             self.cursor_col -= 1;
                             if let Some(last) = self.lines.last_mut() {
                                 truncate_to_char_col(last, self.cursor_col);
+                            }
+                            if let Some(styles) = self.line_styles.last_mut() {
+                                styles.truncate(self.cursor_col);
                             }
                         }
                     }
@@ -234,7 +368,7 @@ impl TerminalBuffer {
                 },
                 AnsiState::Esc => match ch {
                     '[' => {
-                        csi_buf.clear();
+                        self.csi_buf.clear();
                         self.parser = AnsiState::Csi;
                     }
                     ']' => self.parser = AnsiState::Osc,
@@ -242,17 +376,29 @@ impl TerminalBuffer {
                 },
                 AnsiState::Csi => {
                     if ('@'..='~').contains(&ch) {
-                        if ch == 'J' && (csi_buf == "2" || csi_buf == "3") {
-                            self.clear();
-                        } else if ch == 'K'
-                            && let Some(last) = self.lines.last_mut()
-                        {
-                            truncate_to_char_col(last, self.cursor_col);
+                        match ch {
+                            'm' => self.current_style.apply_sgr_params(&self.csi_buf),
+                            'J' if self.csi_buf == "2" || self.csi_buf == "3" => {
+                                self.clear();
+                            }
+                            'K' => {
+                                if let Some(last) = self.lines.last_mut() {
+                                    truncate_to_char_col(last, self.cursor_col);
+                                }
+                                if let Some(styles) = self.line_styles.last_mut() {
+                                    styles.truncate(self.cursor_col);
+                                }
+                            }
+                            'G' => {
+                                let col_1 = self.csi_buf.trim().parse::<usize>().unwrap_or(1);
+                                self.cursor_col = col_1.saturating_sub(1);
+                            }
+                            _ => {}
                         }
-                        csi_buf.clear();
+                        self.csi_buf.clear();
                         self.parser = AnsiState::Normal;
                     } else {
-                        csi_buf.push(ch);
+                        self.csi_buf.push(ch);
                     }
                 }
                 AnsiState::Osc => match ch {
@@ -270,22 +416,80 @@ impl TerminalBuffer {
     fn write_char(&mut self, ch: char) {
         if self.lines.is_empty() {
             self.lines.push(String::new());
+            self.line_styles.push(Vec::new());
         }
         let line = self.lines.last_mut().expect("non-empty");
+        let styles = self.line_styles.last_mut().expect("non-empty");
         let char_count = line.chars().count();
-        if self.cursor_col >= char_count {
+        if self.cursor_col > char_count {
+            let pad = self.cursor_col - char_count;
+            for _ in 0..pad {
+                line.push(' ');
+                styles.push(AnsiCellStyle::default());
+            }
+        }
+        if self.cursor_col >= line.chars().count() {
             line.push(ch);
+            styles.push(self.current_style);
         } else {
             let mut chars: Vec<char> = line.chars().collect();
             chars[self.cursor_col] = ch;
             *line = chars.into_iter().collect();
+            if self.cursor_col < styles.len() {
+                styles[self.cursor_col] = self.current_style;
+            } else {
+                styles.push(self.current_style);
+            }
         }
         self.cursor_col += 1;
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub fn lines(&self) -> &[String] {
         &self.lines
+    }
+
+    /// Active `(line_index, column)` cursor coordinates inside the scrollback buffer.
+    #[must_use]
+    pub fn cursor_position(&self) -> (usize, usize) {
+        (self.lines.len().saturating_sub(1), self.cursor_col)
+    }
+
+    /// Snapshot all lines with coalesced byte-range SGR style spans.
+    #[must_use]
+    pub fn styled_lines(&self) -> Vec<StyledTerminalLine> {
+        self.lines
+            .iter()
+            .enumerate()
+            .map(|(line_idx, text)| {
+                let styles = self
+                    .line_styles
+                    .get(line_idx)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let mut spans: Vec<(Range<usize>, AnsiCellStyle)> = Vec::new();
+                for (char_idx, (byte_start, ch)) in text.char_indices().enumerate() {
+                    let style = styles.get(char_idx).copied().unwrap_or_default();
+                    if style.is_plain() {
+                        continue;
+                    }
+                    let byte_end = byte_start + ch.len_utf8();
+                    if let Some((prev_range, prev_style)) = spans.last_mut()
+                        && *prev_style == style
+                        && prev_range.end == byte_start
+                    {
+                        prev_range.end = byte_end;
+                    } else {
+                        spans.push((byte_start..byte_end, style));
+                    }
+                }
+                StyledTerminalLine {
+                    text: text.clone(),
+                    spans,
+                }
+            })
+            .collect()
     }
 }
 
@@ -734,8 +938,9 @@ impl AgentTabController {
 
     pub fn resize_for_pixels(&mut self, width_px: f32, height_px: f32, font_size: f32) {
         if let Some(pty) = &mut self.pty {
-            let char_w = (font_size * 0.62).max(6.0);
-            let line_h = (font_size * 1.38).max(12.0);
+            let cell_font = (font_size - 0.5).max(11.0).round();
+            let char_w = (cell_font * 0.62).max(6.0);
+            let line_h = (cell_font * 1.35).round().max(16.0);
             let cols = ((width_px - 20.0).max(120.0) / char_w).floor() as u16;
             let rows = ((height_px - 80.0).max(120.0) / line_h).floor() as u16;
             pty.resize(cols, rows);
@@ -749,11 +954,20 @@ impl AgentTabController {
     }
 
     #[must_use]
+    #[allow(dead_code)]
     pub fn visible_lines(&self) -> Vec<String> {
         self.buffer
             .lock()
             .map(|b| b.lines().to_vec())
             .unwrap_or_default()
+    }
+
+    #[must_use]
+    fn visible_styled_snapshot(&self) -> (Vec<StyledTerminalLine>, (usize, usize)) {
+        self.buffer
+            .lock()
+            .map(|b| (b.styled_lines(), b.cursor_position()))
+            .unwrap_or_else(|_| (Vec::new(), (0, 0)))
     }
 
     /// Launch `omarchy-shell omarchy.agents open` detached (`Choose default agent` button).
@@ -794,6 +1008,132 @@ impl AgentTabController {
     }
 }
 
+fn abbreviate_home_path(path: &Path) -> String {
+    if let Some(home) = env::home_dir()
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        let rel_str = rel.display().to_string();
+        return if rel_str.is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~/{rel_str}")
+        };
+    }
+    path.display().to_string()
+}
+
+fn ansi_style_to_highlight(style: AnsiCellStyle, theme: &Theme) -> HighlightStyle {
+    let mut fg_rgb = style.fg.map(|c| resolve_ansi_color(c, theme));
+    let mut bg_rgb = style.bg.map(|c| resolve_ansi_color(c, theme));
+    if style.inverse {
+        let swapped_fg = bg_rgb.unwrap_or(theme.background);
+        let swapped_bg = fg_rgb.unwrap_or(theme.foreground);
+        fg_rgb = Some(swapped_fg);
+        bg_rgb = Some(swapped_bg);
+    }
+    let mut hl = HighlightStyle::default();
+    if let Some(fg) = fg_rgb {
+        let mut hsla: Hsla = rgb(fg).into();
+        if style.dim {
+            hsla = hsla.opacity(0.65);
+        }
+        hl.color = Some(hsla);
+    } else if style.dim {
+        hl.color = Some(rgb(theme.muted).into());
+    }
+    if let Some(bg) = bg_rgb {
+        hl.background_color = Some(rgb(bg).into());
+    }
+    if style.bold {
+        hl.font_weight = Some(FontWeight::BOLD);
+    }
+    if style.italic {
+        hl.font_style = Some(FontStyle::Italic);
+    }
+    if style.underline {
+        hl.underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            color: hl.color,
+            wavy: false,
+        });
+    }
+    hl
+}
+
+fn render_styled_terminal_line(
+    line: StyledTerminalLine,
+    cursor_col: Option<usize>,
+    theme: &Theme,
+) -> AnyElement {
+    let mut text = line.text;
+    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = line
+        .spans
+        .into_iter()
+        .map(|(range, style)| (range, ansi_style_to_highlight(style, theme)))
+        .collect();
+
+    if let Some(col) = cursor_col {
+        let cursor_bg: Hsla = Hsla::from(rgb(theme.accent)).opacity(0.65);
+        let cursor_style = HighlightStyle {
+            color: Some(rgb(theme.background).into()),
+            background_color: Some(cursor_bg),
+            ..Default::default()
+        };
+        let char_count = text.chars().count();
+        if col >= char_count {
+            let pad = col - char_count;
+            for _ in 0..pad {
+                text.push(' ');
+            }
+            let start = text.len();
+            text.push(' ');
+            let end = text.len();
+            highlights.push((start..end, cursor_style));
+        } else if let Some((byte_start, ch)) = text.char_indices().nth(col) {
+            let byte_end = byte_start + ch.len_utf8();
+            // Split any existing highlight overlapping the cursor cell so ranges stay disjoint & sorted.
+            let mut updated = Vec::with_capacity(highlights.len() + 2);
+            let mut inserted = false;
+            for (r, st) in highlights {
+                if r.end <= byte_start {
+                    updated.push((r, st));
+                } else if r.start >= byte_end {
+                    if !inserted {
+                        updated.push((byte_start..byte_end, cursor_style));
+                        inserted = true;
+                    }
+                    updated.push((r, st));
+                } else {
+                    if r.start < byte_start {
+                        updated.push((r.start..byte_start, st));
+                    }
+                    if !inserted {
+                        updated.push((byte_start..byte_end, cursor_style));
+                        inserted = true;
+                    }
+                    if r.end > byte_end {
+                        updated.push((byte_end..r.end, st));
+                    }
+                }
+            }
+            if !inserted {
+                updated.push((byte_start..byte_end, cursor_style));
+            }
+            highlights = updated;
+        }
+    }
+
+    if text.is_empty() {
+        return div().child(" ").into_any_element();
+    }
+    if highlights.is_empty() {
+        return div().child(text).into_any_element();
+    }
+    StyledText::new(text)
+        .with_highlights(highlights)
+        .into_any_element()
+}
+
 /// Render the minimal coding-agent PTY surface inside the Right Panel `Agent` tab.
 pub fn render_agent_tab(
     agent: &AgentTabController,
@@ -813,7 +1153,7 @@ pub fn render_agent_tab(
             .gap(px(10.))
             .child(
                 div()
-                    .text_color(rgb(theme.secondary))
+                    .text_color(rgb(theme.muted))
                     .child("Starting Omarchy default agent…"),
             )
             .into_any_element(),
@@ -832,14 +1172,15 @@ pub fn render_agent_tab(
                 .gap(px(10.))
                 .child(
                     div()
+                        .text_size(px(theme.text_title()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.foreground))
                         .child("Omarchy Agent"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.secondary))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
                         .child(reason_text),
                 )
                 .child(
@@ -859,7 +1200,7 @@ pub fn render_agent_tab(
                                 .bg(rgb(theme.accent))
                                 .text_color(rgb(theme.background))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(12.))
+                                .text_size(px(theme.text_ui()))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.choose_default_agent(cx);
                                 }))
@@ -875,10 +1216,10 @@ pub fn render_agent_tab(
                                 .py(px(6.))
                                 .rounded(px(5.))
                                 .border_1()
-                                .border_color(rgb(theme.border))
-                                .text_size(px(11.5))
+                                .border_color(rgb(theme.hairline))
+                                .text_size(px(theme.text_meta()))
                                 .text_color(rgb(theme.foreground))
-                                .hover(|s| s.bg(rgb(theme.selection)))
+                                .hover(|s| s.bg(rgb(theme.hover_fill())))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.restart_agent_tab(window, cx);
                                 }))
@@ -908,20 +1249,17 @@ pub fn render_agent_tab(
                 } => *private_suspended,
                 _ => false,
             };
-            let header_label = match agent.status() {
-                AgentStatus::Running {
-                    pinned_workspace, ..
-                } => format!("{agent_name} · {pinned_workspace}"),
-                AgentStatus::Exited { code, .. } => format!("{agent_name} · exited ({code})"),
-                _ => agent_name.clone(),
+            let dir_display = abbreviate_home_path(project_dir);
+            let subheader_label = match exited_code {
+                Some(code) => format!("{agent_name} · exited ({code}) · {dir_display}"),
+                None => format!("{agent_name} · {dir_display}"),
             };
-            let dir_short = project_dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_owned)
-                .unwrap_or_else(|| project_dir.display().to_string());
-            let lines = agent.visible_lines();
+            let (styled_lines, (cursor_row, cursor_col)) = agent.visible_styled_snapshot();
+            let show_cursor = exited_code.is_none();
             let focus_handle = agent_focus.clone();
+            let cell_font = (theme.size - 0.5).max(11.0).round();
+            let cell_lh = (cell_font * 1.35).round().max(16.0);
+            let hover_bg = theme.hover_fill();
 
             div()
                 .id("agent-terminal-pane")
@@ -932,35 +1270,23 @@ pub fn render_agent_tab(
                 .child(
                     div()
                         .flex_none()
-                        .px(px(8.))
-                        .py(px(5.))
+                        .h(px(30.))
+                        .px(px(10.))
                         .border_b_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(rgb(theme.hairline))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.))
+                        .gap(px(8.))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(theme.foreground))
-                                        .child(header_label),
-                                )
-                                .child(
-                                    div()
-                                        .truncate()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.secondary))
-                                        .child(format!("cwd: {dir_short}")),
-                                ),
+                                .truncate()
+                                .font_family(theme.font_mono.clone())
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child(subheader_label),
                         )
                         .child(
                             div()
@@ -975,15 +1301,14 @@ pub fn render_agent_tab(
                                         .aria_label("Restart agent")
                                         .cursor_pointer()
                                         .px(px(6.))
-                                        .py(px(3.))
+                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .border_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.secondary))
-                                        .hover(|s| {
-                                            s.bg(rgb(theme.selection))
-                                                .text_color(rgb(theme.foreground))
+                                        .border_color(rgb(theme.hairline))
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
+                                        .hover(move |s| {
+                                            s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
                                         })
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.restart_agent_tab(window, cx);
@@ -997,13 +1322,13 @@ pub fn render_agent_tab(
                                         .aria_label("Pop out agent terminal")
                                         .cursor_pointer()
                                         .px(px(7.))
-                                        .py(px(3.))
+                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .border_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_size(px(10.))
+                                        .border_color(rgb(theme.hairline))
+                                        .text_size(px(theme.text_meta()))
                                         .text_color(rgb(theme.accent))
-                                        .hover(|s| s.bg(rgb(theme.selection)))
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pop_out_agent_tab(cx);
                                         }))
@@ -1015,12 +1340,14 @@ pub fn render_agent_tab(
                     pane.child(
                         div()
                             .flex_none()
-                            .px(px(8.))
-                            .py(px(4.))
-                            .bg(rgb(theme.selection))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.sun))
-                            .child("Private tab · OMASIUM_SESSION_TOKEN suspended"),
+                            .px(px(10.))
+                            .py(px(5.))
+                            .bg(rgb(theme.wash))
+                            .border_b_1()
+                            .border_color(rgb(theme.hairline))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.warning))
+                            .child("Private tab · page access paused"),
                     )
                 })
                 .child(
@@ -1031,11 +1358,11 @@ pub fn render_agent_tab(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .p(px(8.))
+                        .p(px(10.))
                         .bg(rgb(theme.background))
-                        .font_family(theme.font.clone())
-                        .text_size(px((theme.size - 0.5).max(11.)))
-                        .line_height(px((theme.size - 0.5).max(11.) * 1.4))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(cell_font))
+                        .line_height(px(cell_lh))
                         .text_color(rgb(theme.foreground))
                         .flex()
                         .flex_col()
@@ -1051,22 +1378,21 @@ pub fn render_agent_tab(
                                 cx.stop_propagation();
                             }
                         }))
-                        .children(lines.into_iter().enumerate().map(|(idx, line)| {
+                        .children(styled_lines.into_iter().enumerate().map(|(idx, line)| {
+                            let active_col =
+                                (show_cursor && idx == cursor_row).then_some(cursor_col);
                             div()
                                 .id(("pty-line", idx))
-                                .min_h(px(15.))
-                                .child(if line.is_empty() {
-                                    " ".to_owned()
-                                } else {
-                                    line
-                                })
+                                .flex_none()
+                                .min_h(px(cell_lh))
+                                .child(render_styled_terminal_line(line, active_col, theme))
                         }))
                         .when_some(exited_code, |scr, code| {
                             scr.child(
                                 div()
                                     .mt(px(8.))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(theme.secondary))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
                                     .child(format!(
                                         "[Agent exited with status {code} · click ↻ to restart]"
                                     )),
@@ -1155,5 +1481,30 @@ mod tests {
 
         fs::write(&path, "claude\n").unwrap();
         assert_eq!(read_default_agent_file(&path), Some("claude".to_owned()));
+    }
+
+    #[test]
+    fn terminal_buffer_parses_ansi_sgr_colors_attributes_and_cursor_position() {
+        let mut buf = TerminalBuffer::new();
+        buf.push_bytes(b"\x1b[1;32mclaude\x1b[0m \x1b[91merr\x1b[0m");
+        assert_eq!(buf.lines(), &["claude err"]);
+        assert_eq!(buf.cursor_position(), (0, 10));
+
+        let styled = buf.styled_lines();
+        assert_eq!(styled.len(), 1);
+        assert_eq!(styled[0].spans.len(), 2);
+        assert_eq!(&styled[0].text[styled[0].spans[0].0.clone()], "claude");
+        assert!(styled[0].spans[0].1.bold);
+        assert_eq!(styled[0].spans[0].1.fg, Some(AnsiColor::Indexed(2)));
+        assert_eq!(&styled[0].text[styled[0].spans[1].0.clone()], "err");
+        assert_eq!(styled[0].spans[1].1.fg, Some(AnsiColor::Indexed(9)));
+
+        // Split-chunk CSI SGR sequence should parse cleanly across reads.
+        buf.push_bytes(b"\n\x1b[38;2;10;");
+        buf.push_bytes(b"20;30mhi\x1b[0m");
+        let styled2 = buf.styled_lines();
+        assert_eq!(styled2[1].text, "hi");
+        assert_eq!(styled2[1].spans[0].1.fg, Some(AnsiColor::Rgb(0x0a141e)));
+        assert_eq!(buf.cursor_position(), (1, 2));
     }
 }

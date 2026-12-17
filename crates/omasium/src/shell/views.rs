@@ -7,10 +7,12 @@
 //! - Tab Overview Grid (`Ctrl+Shift+A` / `▦`)
 //! - Frozen `Ctrl+Tab` MRU Switcher card -> [`super::switcher`]
 
+use std::cell::Cell;
+
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
-    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, div,
-    prelude::*, px, rgb, rgba,
+    Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role,
+    ScrollHandle, div, point, prelude::*, px, rgb,
 };
 use gpui_base::input::InputState;
 use omasium::Route;
@@ -26,7 +28,7 @@ use super::archive::{ArchiveEntry, render_archive_card};
 use super::cef_engine::ShellController;
 use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide};
 use super::origin::{classify_origin, tab_display_label};
-use super::palette::{PaletteItem, render_palette_card};
+use super::palette::{PaletteItem, render_palette_card_with_scroll};
 
 pub fn pointer_button(button: MouseButton) -> PointerButton {
     match button {
@@ -68,7 +70,7 @@ impl OverlayKind {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default)]
 pub struct ShellChromeState {
     pub fullscreen: bool,
     pub fullscreen_bar_revealed: bool,
@@ -80,7 +82,26 @@ pub struct ShellChromeState {
     pub peek_open: bool,
     pub ultra_narrow_active_side: UltraNarrowSide,
     pub toast_message: Option<String>,
+    palette_scroll: ScrollHandle,
+    palette_last_scrolled: Cell<Option<(usize, usize)>>,
 }
+
+impl PartialEq for ShellChromeState {
+    fn eq(&self, other: &Self) -> bool {
+        self.fullscreen == other.fullscreen
+            && self.fullscreen_bar_revealed == other.fullscreen_bar_revealed
+            && self.overlay == other.overlay
+            && self.archive_scope == other.archive_scope
+            && self.palette_selected == other.palette_selected
+            && self.archive_selected == other.archive_selected
+            && self.workspace_selected == other.workspace_selected
+            && self.peek_open == other.peek_open
+            && self.ultra_narrow_active_side == other.ultra_narrow_active_side
+            && self.toast_message == other.toast_message
+    }
+}
+
+impl Eq for ShellChromeState {}
 
 impl ShellChromeState {
     pub fn open_overlay(&mut self, kind: OverlayKind) {
@@ -88,15 +109,19 @@ impl ShellChromeState {
         self.palette_selected = 0;
         self.archive_selected = 0;
         self.workspace_selected = 0;
+        self.palette_last_scrolled.set(None);
+        self.palette_scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub fn step_palette(&mut self, reverse: bool, count: usize) {
         if count == 0 {
             self.palette_selected = 0;
+            self.palette_last_scrolled.set(None);
             return;
         }
         let current = self.palette_selected.min(count - 1);
         self.palette_selected = (current + if reverse { count - 1 } else { 1 }) % count;
+        self.palette_last_scrolled.set(None);
     }
 
     pub fn step_archive(&mut self, reverse: bool, count: usize) {
@@ -147,11 +172,13 @@ pub fn render_overlay(
     }
 
     let card = match kind {
-        OverlayKind::Palette => render_palette_card(
+        OverlayKind::Palette => render_palette_card_with_scroll(
             palette_query,
             palette_items,
             chrome.palette_selected,
             palette_input,
+            &chrome.palette_scroll,
+            &chrome.palette_last_scrolled,
             theme,
             cx,
         )
@@ -182,15 +209,19 @@ pub fn render_overlay(
         OverlayKind::WorkspaceDropdown => unreachable!("handled above"),
     };
 
+    let top_anchored = kind == OverlayKind::Palette;
+
     div()
         .id("browser-overlay-backdrop")
         .absolute()
         .inset_0()
         .occlude()
-        .bg(rgba(0x00000088))
+        .bg(theme.scrim_warm())
         .flex()
-        .items_center()
         .justify_center()
+        .px(px(14.))
+        .when(top_anchored, |el| el.items_start().pt(px(96.)))
+        .when(!top_anchored, |el| el.items_center())
         .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
             cx.stop_propagation();
             this.dismiss_overlay(Some(pointer_button(event.button)), window, cx);

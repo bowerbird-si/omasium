@@ -14,10 +14,12 @@
 //! - `@` prefix narrows strictly to agents (embedded Omarchy default agent + any connected
 //!   external CLI sessions).
 
+use std::cell::Cell;
+
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
-    Context, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, div, prelude::*,
-    px, rgb,
+    AnyElement, App, Context, Entity, KeyDownEvent, MouseButton, MouseDownEvent, RenderOnce, Role,
+    ScrollHandle, SharedString, Window, div, prelude::*, px, rgb,
 };
 use gpui_base::input::{Input as SearchInput, InputState};
 use omasium::Route;
@@ -65,6 +67,7 @@ pub enum PaletteItemKind {
 
 impl PaletteItemKind {
     #[must_use]
+    #[allow(dead_code)]
     pub const fn badge(self) -> &'static str {
         match self {
             Self::NavigateUrl => "URL",
@@ -95,6 +98,56 @@ impl PaletteItemKind {
             Self::Visited => "Open visit ↵",
             Self::Command => "Run command ↵",
             Self::Agent => "Open Agent ↵",
+        }
+    }
+
+    #[must_use]
+    pub const fn short_verb(self) -> &'static str {
+        match self {
+            Self::NavigateUrl
+            | Self::LocalFixture
+            | Self::Pin
+            | Self::Bookmark
+            | Self::Note
+            | Self::Visited
+            | Self::Agent => "Open",
+            Self::WebSearch => "Search web",
+            Self::OpenTab => "Switch",
+            Self::ReadingItem => "Read",
+            Self::Command => "Run",
+        }
+    }
+
+    #[must_use]
+    pub const fn section_title(self) -> Option<&'static str> {
+        match self {
+            Self::NavigateUrl | Self::WebSearch => None,
+            Self::LocalFixture => Some("Local pages"),
+            Self::OpenTab
+            | Self::Pin
+            | Self::Bookmark
+            | Self::ReadingItem
+            | Self::Note
+            | Self::Visited => Some("Tabs & memory"),
+            Self::Command => Some("Commands"),
+            Self::Agent => Some("Agents"),
+        }
+    }
+
+    #[must_use]
+    pub const fn lead_glyph(self) -> &'static str {
+        match self {
+            Self::NavigateUrl => "↗",
+            Self::WebSearch => "⌕",
+            Self::LocalFixture => "◎",
+            Self::OpenTab => "·",
+            Self::Pin => "◈",
+            Self::Bookmark => "☆",
+            Self::ReadingItem => "▤",
+            Self::Note => "✎",
+            Self::Visited => "◷",
+            Self::Command => ">",
+            Self::Agent => "@",
         }
     }
 }
@@ -417,148 +470,199 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
     ShellCommandDef {
         id: "page.copy_address",
         title: "Copy address",
-        subtitle: "Copy focused page exact URL to clipboard",
+        subtitle: "Copy current page URL",
         shortcut: Some("Ctrl+Shift+C"),
     },
     ShellCommandDef {
         id: "reader.toggle",
         title: "Toggle Reader Mode",
-        subtitle: "Render current page natively in GPUI Reader Mode",
+        subtitle: "Read current page without clutter",
         shortcut: Some("Ctrl+Alt+R"),
     },
     ShellCommandDef {
         id: "reader.view",
-        title: "Toggle Raw Markdown view",
-        subtitle: "Switch Reader Mode between Rendered and Raw Markdown",
+        title: "Toggle Raw Markdown",
+        subtitle: "Switch between formatted reader and Markdown",
         shortcut: Some("Ctrl+Alt+M"),
     },
     ShellCommandDef {
         id: "page.copy_markdown",
         title: "Copy as Markdown",
-        subtitle: "Extract active page as canonical GFM Markdown to clipboard",
+        subtitle: "Copy page content as Markdown",
         shortcut: Some("Ctrl+Shift+M"),
     },
     ShellCommandDef {
         id: "note.open",
-        title: "Open Note editor",
-        subtitle: "Open Right Panel Note tab for active page or workspace",
+        title: "Open Note",
+        subtitle: "Open note for this page or workspace",
         shortcut: Some("Ctrl+Alt+N"),
     },
     ShellCommandDef {
         id: "note.append_selection",
         title: "Add selection to note",
-        subtitle: "Append page quote + source citation to owner-only Markdown note",
+        subtitle: "Append copied quote and source link to note",
         shortcut: None,
     },
     ShellCommandDef {
         id: "panel.open:agent",
-        title: "Open Agent terminal",
-        subtitle: "Launch lazy omarchy agent --inline inside Right Panel",
+        title: "Open Agent",
+        subtitle: "Open coding agent terminal in right panel",
         shortcut: Some("Ctrl+Alt+A"),
     },
     ShellCommandDef {
         id: "panel.maximize",
-        title: "Maximize / Restore Right Panel",
-        subtitle: "Expand active Right Panel surface across content width",
+        title: "Maximize right panel",
+        subtitle: "Expand right panel across window width",
         shortcut: Some("Ctrl+Alt+E"),
     },
     ShellCommandDef {
         id: "panel.toggle",
-        title: "Toggle Right Panel",
-        subtitle: "Show or hide the T3-style Right Panel",
+        title: "Toggle right panel",
+        subtitle: "Show or hide the right panel",
         shortcut: Some("Ctrl+Alt+B"),
     },
     ShellCommandDef {
         id: "reading_list.save",
         title: "Save to Reading List",
-        subtitle: "Save active page as plain .md with YAML frontmatter",
+        subtitle: "Save page offline for later reading",
         shortcut: Some("Ctrl+Alt+D"),
     },
     ShellCommandDef {
         id: "reading_list.open",
         title: "Open Reading List",
-        subtitle: "Open Right Panel Read queue",
+        subtitle: "View saved offline articles",
         shortcut: Some("Ctrl+Shift+L"),
     },
     ShellCommandDef {
         id: "panel.open:saved",
         title: "Open Saved bookmarks",
-        subtitle: "Search and open Saved bookmarks in Right Panel",
+        subtitle: "Search saved bookmarks",
         shortcut: None,
     },
     ShellCommandDef {
         id: "panel.open:about",
-        title: "Open About inspector",
-        subtitle: "Inspect tab details, Shield posture, or Reader outline TOC",
+        title: "Open Tab details",
+        subtitle: "Page details, Shield status, and Reader outline",
         shortcut: None,
     },
     ShellCommandDef {
         id: "bookmark.add",
-        title: "Save / Unsave Bookmark",
-        subtitle: "Toggle active page in flat searchable Saved bookmarks",
+        title: "Save bookmark",
+        subtitle: "Save or remove current page from bookmarks",
         shortcut: Some("Ctrl+D"),
     },
     ShellCommandDef {
         id: "archive.visited",
-        title: "Open Archive (Visited)",
-        subtitle: "Open unified full-width Archive at Visited scope",
+        title: "Open History",
+        subtitle: "Browse visited pages",
         shortcut: Some("Ctrl+H"),
     },
     ShellCommandDef {
         id: "archive.downloads",
-        title: "Open Downloads Archive",
-        subtitle: "Open unified full-width Archive directly at Downloads",
+        title: "Open Downloads",
+        subtitle: "Browse recent downloads",
         shortcut: Some("Ctrl+J"),
     },
     ShellCommandDef {
         id: "overview.toggle",
-        title: "Toggle Tab Overview",
-        subtitle: "Open Safari-style Tab Overview grid",
+        title: "Tab Overview",
+        subtitle: "View all open tabs in a grid",
         shortcut: Some("Ctrl+Shift+A"),
     },
     ShellCommandDef {
         id: "workspace.switch",
-        title: "Switch Workspace",
-        subtitle: "Open workspace & profile switcher dropdown",
+        title: "Switch workspace",
+        subtitle: "Switch workspace or profile",
         shortcut: Some("Ctrl+Shift+J"),
     },
     ShellCommandDef {
         id: "rail.toggle",
-        title: "Toggle Left Rail",
-        subtitle: "Fold or unfold the vertical left rail (0 px jump)",
+        title: "Toggle sidebar",
+        subtitle: "Show or hide the tab sidebar",
         shortcut: Some("Ctrl+Shift+B"),
     },
     ShellCommandDef {
         id: "pin.toggle",
-        title: "Pin / Unpin active tab",
-        subtitle: "Pin or unpin the active tab in the vertical left rail",
+        title: "Pin active tab",
+        subtitle: "Pin or unpin the current tab",
         shortcut: None,
     },
     ShellCommandDef {
         id: "tab.open",
-        title: "New Tab",
-        subtitle: "Open a fresh browser tab",
+        title: "New tab",
+        subtitle: "Open a new browser tab",
         shortcut: Some("Ctrl+T"),
     },
     ShellCommandDef {
         id: "tab.close",
-        title: "Close Tab",
-        subtitle: "Close active tab and return focus cleanly",
+        title: "Close tab",
+        subtitle: "Close the current tab",
         shortcut: Some("Ctrl+W"),
     },
     ShellCommandDef {
         id: "tab.reload",
-        title: "Reload Tab",
-        subtitle: "Reload active tab",
+        title: "Reload page",
+        subtitle: "Reload the current tab",
         shortcut: Some("Ctrl+R"),
     },
     ShellCommandDef {
         id: "config.reload",
-        title: "Reload Lua configuration",
-        subtitle: "Validate and atomically reload ~/.config/omasium/config.lua",
+        title: "Reload configuration",
+        subtitle: "Reload config.lua settings",
         shortcut: None,
     },
 ];
+
+fn humanize_action_id(id: &str) -> String {
+    match id {
+        "tab.back" => return "Go back".to_owned(),
+        "tab.forward" => return "Go forward".to_owned(),
+        "tab.reopen" => return "Reopen closed tab".to_owned(),
+        "tab.duplicate" => return "Duplicate tab".to_owned(),
+        "tab.detach" => return "Detach tab to window".to_owned(),
+        "tab.mute" => return "Mute or unmute tab".to_owned(),
+        "panel.restore" => return "Restore right panel".to_owned(),
+        "window.new" => return "New window".to_owned(),
+        "window.new_private" => return "New private window".to_owned(),
+        "window.fullscreen" => return "Toggle fullscreen".to_owned(),
+        "pin.reset" => return "Reset pin to home URL".to_owned(),
+        _ => {}
+    }
+    let words: Vec<String> = id
+        .split(['.', '_', ':'])
+        .filter(|part| !part.is_empty())
+        .enumerate()
+        .map(|(idx, part)| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) if idx == 0 => {
+                    let mut s = first.to_uppercase().to_string();
+                    s.push_str(&chars.as_str().to_ascii_lowercase());
+                    s
+                }
+                _ => part.to_ascii_lowercase(),
+            }
+        })
+        .collect();
+    if words.is_empty() {
+        id.to_owned()
+    } else {
+        words.join(" ")
+    }
+}
+
+fn format_shortcut_spaced(shortcut: &str) -> String {
+    shortcut
+        .split('+')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .map(|part| match part {
+            "Shift" | "shift" => "⇧",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
 
 fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<PaletteItem> {
     let mut items = Vec::new();
@@ -570,7 +674,7 @@ fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<P
             items.push(PaletteItem {
                 kind: PaletteItemKind::Command,
                 title: cmd.title.to_owned(),
-                subtitle: format!("{} · {}", cmd.id, cmd.subtitle),
+                subtitle: cmd.subtitle.to_owned(),
                 enter_label: PaletteItemKind::Command.enter_label(),
                 shortcut: cmd.shortcut.map(str::to_owned),
                 action: PaletteAction::RunCommand(cmd.id.to_owned()),
@@ -588,7 +692,7 @@ fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<P
             items.push(PaletteItem {
                 kind: PaletteItemKind::Command,
                 title: title.clone(),
-                subtitle: format!("{id} · Lua user command"),
+                subtitle: "User command".to_owned(),
                 enter_label: PaletteItemKind::Command.enter_label(),
                 shortcut: None,
                 action: PaletteAction::RunCommand(id.clone()),
@@ -603,10 +707,11 @@ fn build_command_items(query: &str, user_commands: &[(String, String)]) -> Vec<P
         if seen_ids.contains(id) {
             continue;
         }
-        if let Some(m) = score_match(query, id, &spec.summary) {
+        let title = humanize_action_id(id);
+        if let Some(m) = score_match(query, &title, &format!("{id} {}", spec.summary)) {
             items.push(PaletteItem {
                 kind: PaletteItemKind::Command,
-                title: id.to_owned(),
+                title,
                 subtitle: spec.summary.clone(),
                 enter_label: PaletteItemKind::Command.enter_label(),
                 shortcut: spec.default_shortcut.clone(),
@@ -626,11 +731,11 @@ fn build_agent_items(query: &str, sources: &PaletteSources) -> Vec<PaletteItem> 
 
     let default_label = match sources.default_agent_name.as_deref() {
         Some(name) if !name.trim().is_empty() => format!("Omarchy Agent ({name})"),
-        _ => "Omarchy Agent (choose default)".to_owned(),
+        _ => "Omarchy Agent".to_owned(),
     };
     let default_sub = match sources.default_agent_name.as_deref() {
-        Some(_) => "omarchy agent --inline · scoped to open page, workspace & project".to_owned(),
-        None => "No default agent configured · open Agent tab to choose default".to_owned(),
+        Some(_) => "Scoped to current page, workspace, and project".to_owned(),
+        None => "Choose a default coding agent in the Agent tab".to_owned(),
     };
     if let Some(m) = score_match(query, &default_label, &default_sub) {
         items.push(PaletteItem {
@@ -654,7 +759,7 @@ fn build_agent_items(query: &str, sources: &PaletteSources) -> Vec<PaletteItem> 
             items.push(PaletteItem {
                 kind: PaletteItemKind::Agent,
                 title: format!("@{}", session.label),
-                subtitle: format!("Connected CLI session · {}", session.origin),
+                subtitle: format!("Connected session · {}", session.origin),
                 enter_label: "Focus agent tab ↵",
                 shortcut: None,
                 action,
@@ -739,8 +844,8 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
         let addr = page.address().to_owned();
         PaletteItem {
             kind: PaletteItemKind::NavigateUrl,
-            title: addr.clone(),
-            subtitle: format!("Navigate directly to {addr}"),
+            title: addr,
+            subtitle: String::new(),
             enter_label: PaletteItemKind::NavigateUrl.enter_label(),
             shortcut: None,
             action: PaletteAction::Navigate(page),
@@ -752,7 +857,7 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
         PaletteItem {
             kind: PaletteItemKind::WebSearch,
             title: format!("Search web for \"{query}\""),
-            subtitle: format!("Web search via {engine_host} · no remote query suggestions"),
+            subtitle: engine_host,
             enter_label: PaletteItemKind::WebSearch.enter_label(),
             shortcut: None,
             action: PaletteAction::Navigate(search_page),
@@ -931,7 +1036,26 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
         }
     }
 
-    ranked.sort_by(|a, b| b.score.cmp(&a.score).then_with(|| a.title.cmp(&b.title)));
+    ranked.sort_by(|a, b| {
+        let section_rank = |k: PaletteItemKind| -> u8 {
+            match k {
+                PaletteItemKind::OpenTab
+                | PaletteItemKind::Pin
+                | PaletteItemKind::Bookmark
+                | PaletteItemKind::ReadingItem
+                | PaletteItemKind::Note
+                | PaletteItemKind::Visited => 0,
+                PaletteItemKind::LocalFixture => 1,
+                PaletteItemKind::Command => 2,
+                PaletteItemKind::Agent => 3,
+                PaletteItemKind::NavigateUrl | PaletteItemKind::WebSearch => 0,
+            }
+        };
+        section_rank(a.kind)
+            .cmp(&section_rank(b.kind))
+            .then_with(|| b.score.cmp(&a.score))
+            .then_with(|| a.title.cmp(&b.title))
+    });
     let mut out = Vec::with_capacity(MAX_PALETTE_RESULTS);
     out.push(primary_row);
     out.extend(ranked.into_iter().take(MAX_PALETTE_RESULTS - 1));
@@ -957,13 +1081,83 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+thread_local! {
+    static PALETTE_PLACEHOLDER_ENTITY: Cell<Option<gpui::EntityId>> = const { Cell::new(None) };
+}
+
+#[derive(IntoElement)]
+struct PaletteSearchInput {
+    state: Entity<InputState>,
+    placeholder: SharedString,
+}
+
+impl RenderOnce for PaletteSearchInput {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.state.entity_id();
+        let needs_sync = PALETTE_PLACEHOLDER_ENTITY.with(|cell| {
+            if cell.get() == Some(id) {
+                false
+            } else {
+                cell.set(Some(id));
+                true
+            }
+        });
+        if needs_sync {
+            self.state.update(cx, |state, cx| {
+                state.set_placeholder(self.placeholder, window, cx);
+            });
+        }
+        SearchInput::new(&self.state)
+    }
+}
+
+fn palette_keycap(label: &'static str, theme: &Theme) -> impl IntoElement + use<> {
+    div()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(rgb(theme.background))
+        .border_1()
+        .border_color(rgb(theme.hairline))
+        .font_family(theme.font_mono.clone())
+        .text_size(px(theme.text_meta()))
+        .text_color(rgb(theme.secondary))
+        .child(label)
+}
+
 /// Render the `Ctrl+K` / `Ctrl+Shift+P` mixed search & command palette modal card.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn render_palette_card(
     query: &str,
     items: &[PaletteItem],
     selected_idx: usize,
     input_entity: &Entity<InputState>,
+    theme: &Theme,
+    cx: &Context<Shell>,
+) -> impl IntoElement + use<> {
+    let ephemeral_scroll = ScrollHandle::new();
+    let ephemeral_last = Cell::new(None);
+    render_palette_card_with_scroll(
+        query,
+        items,
+        selected_idx,
+        input_entity,
+        &ephemeral_scroll,
+        &ephemeral_last,
+        theme,
+        cx,
+    )
+}
+
+/// Stateful-scroll palette card renderer used by [`super::views::render_overlay`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_palette_card_with_scroll(
+    query: &str,
+    items: &[PaletteItem],
+    selected_idx: usize,
+    input_entity: &Entity<InputState>,
+    scroll_handle: &ScrollHandle,
+    last_scrolled: &Cell<Option<(usize, usize)>>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -974,39 +1168,231 @@ pub fn render_palette_card(
     } else {
         selected_idx.min(items.len() - 1)
     };
-    let active_enter_label = items
-        .get(active_idx)
-        .map_or("Enter", |item| item.enter_label);
-
-    let mode_chip =
-        |id: &'static str, label: &'static str, target_prefix: &'static str, active: bool| {
-            div()
-                .id(id)
-                .role(Role::Button)
-                .cursor_pointer()
-                .px(px(6.))
-                .py(px(2.))
-                .rounded(px(4.))
-                .text_size(px(10.))
-                .bg(rgb(if active { theme.selection } else { theme.field }))
-                .text_color(rgb(if active {
-                    theme.accent
-                } else {
-                    theme.secondary
-                }))
-                .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
-                .on_any_mouse_down(
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        if event.button == MouseButton::Left {
-                            this.set_palette_query(target_prefix.to_owned(), window, cx);
-                        }
-                    }),
-                )
-                .child(label)
-        };
-
     let rows: Vec<PaletteItem> = items.to_vec();
+    let total_rows = rows.len();
+
+    let mut list_children: Vec<AnyElement> = Vec::with_capacity(total_rows + 4);
+    let mut prev_section: Option<&'static str> = None;
+    let mut active_child_ix: Option<usize> = None;
+
+    if rows.is_empty() {
+        list_children.push(
+            div()
+                .px(px(12.))
+                .py(px(20.))
+                .text_size(px(theme.text_ui()))
+                .text_color(rgb(theme.muted))
+                .child("No matches here.")
+                .into_any_element(),
+        );
+    } else {
+        for (idx, item) in rows.into_iter().enumerate() {
+            let section = item.kind.section_title();
+            if let Some(sec_label) = section
+                && prev_section != Some(sec_label)
+            {
+                let is_first = list_children.is_empty();
+                list_children.push(
+                    div()
+                        .flex_none()
+                        .mt(px(if is_first { 2. } else { 8. }))
+                        .mb(px(2.))
+                        .px(px(12.))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(sec_label)
+                        .into_any_element(),
+                );
+                prev_section = Some(sec_label);
+            }
+
+            let is_selected = idx == active_idx;
+            if is_selected {
+                // When returning to index 0, reveal its leading section header if present.
+                active_child_ix = Some(if idx == 0 { 0 } else { list_children.len() });
+            }
+
+            let action = item.action.clone();
+            let lead_glyph = item.kind.lead_glyph();
+            let is_mono_lead =
+                matches!(item.kind, PaletteItemKind::Command | PaletteItemKind::Agent);
+            let title = item.title;
+            let subtitle = item.subtitle;
+            let cmd_id_suffix: Option<String> = if mode == PaletteMode::Commands {
+                match &item.action {
+                    PaletteAction::RunCommand(id) => Some(id.clone()),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let verb = match (&item.kind, &item.action) {
+                (PaletteItemKind::Agent, PaletteAction::ActivateTab(_)) => "Focus",
+                (kind, _) => kind.short_verb(),
+            };
+            let action_text = match item.shortcut.as_deref() {
+                Some(sc) => {
+                    let pretty = format_shortcut_spaced(sc);
+                    if is_selected {
+                        format!("{verb} · {pretty} ↵")
+                    } else {
+                        format!("{verb} · {pretty}")
+                    }
+                }
+                None => {
+                    if is_selected {
+                        format!("{verb} ↵")
+                    } else {
+                        verb.to_owned()
+                    }
+                }
+            };
+            let has_secondary = !subtitle.is_empty() || cmd_id_suffix.is_some();
+            let hover_bg = theme.hover_fill();
+
+            list_children.push(
+                div()
+                    .id(("palette-row", idx))
+                    .role(Role::Button)
+                    .aria_label(title.clone())
+                    .cursor_pointer()
+                    .flex_none()
+                    .relative()
+                    .overflow_hidden()
+                    .h(px(34.))
+                    .px(px(12.))
+                    .rounded(px(4.))
+                    .bg(rgb(if is_selected {
+                        theme.wash
+                    } else {
+                        theme.background
+                    }))
+                    .when(!is_selected, |el| el.hover(move |s| s.bg(rgb(hover_bg))))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .when(is_selected, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top_0()
+                                .bottom_0()
+                                .w(px(3.))
+                                .bg(rgb(theme.accent)),
+                        )
+                    })
+                    .on_any_mouse_down(cx.listener(
+                        move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            if event.button != MouseButton::Left {
+                                return;
+                            }
+                            this.execute_palette_action(
+                                action.clone(),
+                                Some(pointer_button(event.button)),
+                                window,
+                                cx,
+                            );
+                        },
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(16.))
+                                    .h(px(16.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(is_mono_lead, |el| {
+                                        el.font_family(theme.font_mono.clone())
+                                    })
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.muted
+                                    }))
+                                    .child(lead_glyph),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(10.))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .when(has_secondary, |el| {
+                                                el.flex_none().max_w(px(300.))
+                                            })
+                                            .when(!has_secondary, |el| el.flex_1().min_w_0())
+                                            .truncate()
+                                            .text_size(px(theme.text_ui().max(13.)))
+                                            .text_color(rgb(theme.foreground))
+                                            .child(title),
+                                    )
+                                    .when(!subtitle.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .when(cmd_id_suffix.is_none(), |el| {
+                                                    el.flex_1().min_w_0()
+                                                })
+                                                .when(cmd_id_suffix.is_some(), |el| {
+                                                    el.min_w_0().flex_shrink(1.0)
+                                                })
+                                                .truncate()
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.muted))
+                                                .child(subtitle),
+                                        )
+                                    })
+                                    .when_some(cmd_id_suffix, |row, cmd_id| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(theme.font_mono.clone())
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.muted))
+                                                .child(cmd_id),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(if is_selected {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            }))
+                            .child(action_text),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    if let Some(child_ix) = active_child_ix {
+        let key = (active_idx, total_rows);
+        if last_scrolled.get() != Some(key) {
+            scroll_handle.scroll_to_item(child_ix);
+            last_scrolled.set(Some(key));
+        }
+    }
 
     div()
         .id("browser-overlay-card")
@@ -1015,16 +1401,16 @@ pub fn render_palette_card(
         .a11y_synthetic_children(|builder| {
             builder.parent_node().set_modal();
         })
-        .w(px(580.))
-        .max_w(px(640.))
-        .p(px(14.))
+        .w(px(670.))
+        .max_w_full()
         .rounded(px(8.))
+        .overflow_hidden()
         .flex()
         .flex_col()
-        .gap(px(8.))
         .bg(rgb(theme.background))
         .border_1()
-        .border_color(rgb(theme.accent))
+        .border_color(rgb(theme.hairline))
+        .shadow(theme.card_shadow())
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -1055,247 +1441,56 @@ pub fn render_palette_card(
                 _ => {}
             }
         }))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .id("browser-overlay-heading")
-                        .role(Role::Heading)
-                        .aria_label("Command palette")
-                        .text_size(px(theme.size + 1.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(match mode {
-                            PaletteMode::Mixed => "Command & Search Palette",
-                            PaletteMode::Commands => "> Commands",
-                            PaletteMode::Agents => "@ Agents",
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(mode_chip(
-                            "palette-mode-all",
-                            "All",
-                            "",
-                            mode == PaletteMode::Mixed,
-                        ))
-                        .child(mode_chip(
-                            "palette-mode-cmd",
-                            "> Commands",
-                            "> ",
-                            mode == PaletteMode::Commands,
-                        ))
-                        .child(mode_chip(
-                            "palette-mode-agent",
-                            "@ Agents",
-                            "@",
-                            mode == PaletteMode::Agents,
-                        )),
-                ),
-        )
+        // Input IS the header: clean borderless search input + quiet Esc keycap + hairline underneath.
         .child(
             div()
                 .w_full()
-                .px(px(8.))
-                .py(px(5.))
-                .rounded(px(5.))
-                .bg(rgb(theme.field))
-                .border_1()
-                .border_color(rgb(theme.accent))
+                .px(px(16.))
+                .py(px(12.))
+                .border_b_1()
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .child(div().text_color(rgb(theme.accent)).child(match mode {
-                    PaletteMode::Mixed => "⌕",
-                    PaletteMode::Commands => ">",
-                    PaletteMode::Agents => "@",
-                }))
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(18.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(theme.size + 3.))
+                        .text_color(rgb(theme.accent))
+                        .child("⌕"),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .child(SearchInput::new(input_entity)),
+                        .text_size(px(theme.size + 3.))
+                        .text_color(rgb(theme.foreground))
+                        .child(PaletteSearchInput {
+                            state: input_entity.clone(),
+                            placeholder: "Search or enter an address".into(),
+                        }),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
-                        .child(active_enter_label),
-                ),
-        )
-        .child(
-            div()
-                .id("palette-results")
-                .max_h(px(340.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(3.))
-                .map(|list| {
-                    if rows.is_empty() {
-                        list.child(
-                            div()
-                                .py(px(18.))
-                                .text_color(rgb(theme.secondary))
-                                .child("No matching results."),
-                        )
-                    } else {
-                        list.children(rows.into_iter().enumerate().map(|(idx, item)| {
-                            let is_selected = idx == active_idx;
-                            let action = item.action.clone();
-                            let badge = item.kind.badge();
-                            let enter_label = item.enter_label;
-                            let title = item.title;
-                            let subtitle = item.subtitle;
-                            let shortcut = item.shortcut;
-                            div()
-                                .id(("palette-row", idx))
-                                .role(Role::Button)
-                                .aria_label(title.clone())
-                                .cursor_pointer()
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(rgb(if is_selected {
-                                    theme.accent
-                                } else {
-                                    theme.background
-                                }))
-                                .bg(rgb(if is_selected {
-                                    theme.selection
-                                } else {
-                                    theme.background
-                                }))
-                                .hover(|s| s.bg(rgb(theme.selection)))
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.))
-                                .on_any_mouse_down(cx.listener(
-                                    move |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        if event.button != MouseButton::Left {
-                                            return;
-                                        }
-                                        this.execute_palette_action(
-                                            action.clone(),
-                                            Some(pointer_button(event.button)),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .flex_none()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
-                                                .bg(rgb(theme.field))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(if is_selected {
-                                                    theme.accent
-                                                } else {
-                                                    theme.secondary
-                                                }))
-                                                .child(badge),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .when(is_selected, |t| {
-                                                            t.font_weight(FontWeight::SEMIBOLD)
-                                                        })
-                                                        .text_color(rgb(theme.foreground))
-                                                        .child(title),
-                                                )
-                                                .when(!subtitle.is_empty(), |col| {
-                                                    col.child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_size(px(10.))
-                                                            .text_color(rgb(theme.secondary))
-                                                            .child(subtitle),
-                                                    )
-                                                }),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.))
-                                        .when_some(shortcut, |right, sc| {
-                                            right.child(
-                                                div()
-                                                    .px(px(4.))
-                                                    .py(px(1.))
-                                                    .rounded(px(3.))
-                                                    .bg(rgb(theme.field))
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.secondary))
-                                                    .child(sc),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(if is_selected {
-                                                    theme.accent
-                                                } else {
-                                                    theme.secondary
-                                                }))
-                                                .child(enter_label),
-                                        ),
-                                )
-                        }))
-                    }
-                }),
-        )
-        .child(
-            div()
-                .pt(px(4.))
-                .border_t_1()
-                .border_color(rgb(theme.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(10.))
-                .text_color(rgb(theme.secondary))
-                .child("↑ ↓ choose · > commands · @ agents · Enter run · Esc dismiss")
                 .child(
                     div()
                         .id("overlay-dismiss")
                         .role(Role::Button)
                         .aria_label("Dismiss overlay")
                         .cursor_pointer()
-                        .px(px(8.))
-                        .py(px(3.))
+                        .flex_none()
+                        .px(px(6.))
+                        .py(px(2.))
                         .rounded(px(4.))
-                        .bg(rgb(theme.selection))
-                        .text_color(rgb(theme.foreground))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .hover(|s| s.text_color(rgb(theme.foreground)))
                         .on_any_mouse_down(cx.listener(
                             |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
@@ -1311,6 +1506,98 @@ pub fn render_palette_card(
                                 .update(cx, |this, cx| this.dismiss_overlay(None, window, cx));
                         })
                         .child("Esc"),
+                ),
+        )
+        .child(
+            div()
+                .id("palette-results")
+                .max_h(px(396.))
+                .overflow_y_scroll()
+                .track_scroll(scroll_handle)
+                .p(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(0.))
+                .children(list_children),
+        )
+        .child(
+            div()
+                .px(px(16.))
+                .py(px(9.))
+                .bg(rgb(theme.field))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(palette_keycap("↑ ↓", theme))
+                                .child("Move"),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(palette_keycap("↵", theme))
+                                .child("Choose"),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(14.))
+                        .child(
+                            div()
+                                .id("palette-hint-commands")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .hover(|s| s.text_color(rgb(theme.foreground)))
+                                .on_any_mouse_down(cx.listener(
+                                    |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.button == MouseButton::Left {
+                                            this.set_palette_query("> ".to_owned(), window, cx);
+                                        }
+                                    },
+                                ))
+                                .child(palette_keycap(">", theme))
+                                .child("Commands"),
+                        )
+                        .child(
+                            div()
+                                .id("palette-hint-agents")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .hover(|s| s.text_color(rgb(theme.foreground)))
+                                .on_any_mouse_down(cx.listener(
+                                    |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        if event.button == MouseButton::Left {
+                                            this.set_palette_query("@".to_owned(), window, cx);
+                                        }
+                                    },
+                                ))
+                                .child(palette_keycap("@", theme))
+                                .child("Agents"),
+                        ),
                 ),
         )
 }
@@ -1497,5 +1784,23 @@ mod tests {
         let agents_connected = build_palette_results("@codex", &sources);
         assert_eq!(agents_connected.len(), 1);
         assert_eq!(agents_connected[0].title, "@codex-t3");
+    }
+
+    #[test]
+    fn command_copy_shortcuts_and_action_titles_are_clean_user_facing() {
+        assert_eq!(format_shortcut_spaced("Ctrl+Shift+C"), "Ctrl ⇧ C");
+        assert_eq!(format_shortcut_spaced("Ctrl+Alt+R"), "Ctrl Alt R");
+        assert_eq!(humanize_action_id("tab.back"), "Go back");
+        assert_eq!(humanize_action_id("shield.set_mode"), "Shield set mode");
+
+        for cmd in SHELL_COMMANDS {
+            for forbidden in ["T3-style", "0 px jump", "GPUI Reader Mode", "Safari-style"] {
+                assert!(
+                    !cmd.title.contains(forbidden) && !cmd.subtitle.contains(forbidden),
+                    "command {} leaked internal jargon {forbidden:?}",
+                    cmd.id
+                );
+            }
+        }
     }
 }
