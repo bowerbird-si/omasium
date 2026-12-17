@@ -10,7 +10,7 @@
 
 | # | Area | Decide before | Priority |
 | --- | --- | --- | --- |
-| 1 | [Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`)](#1-native-ad-tracker--cookie-banner-shield-adblock-rust) | Phase 3 / 5 | High |
+| 1 | ~~Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`)~~ → **Locked in [shield.md](shield.md)** | Locked | Done |
 | 2 | [External Links, "Little Omasium" & Site Routing Rules](#2-external-links-little-omasium--site-routing-rules) | Phase 6 / 7 | High |
 | 3 | [Downloads, Media Controls & Auto Picture-in-Picture](#3-downloads-media-controls--auto-picture-in-picture) | Phase 5 / 6 | High |
 | 4 | [DevTools, "Inspect → Agent" Bridge & Native Page Capture](#4-devtools-inspect--agent-bridge--native-page-capture) | Phase 5 / 9 | High |
@@ -25,12 +25,8 @@
 
 ## Tier 1 · Highest-leverage daily-driver gaps
 
-### 1. Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`)
-- **Current state:** Relying on Phase 3 proving uBlock Origin Lite works inside windowless CEF ([implementation.md](implementation.md#phase-3-compatibility-decisions)).
-- **Why decide:** Windowless CEF Alloy mode has known extension-UI limitations. Embedding Brave's pure-Rust filter crate (`adblock-rust`) directly in CEF's `CefResourceRequestHandler` provides zero-JS-overhead network & cosmetic filtering out of the box, cuts per-tab RAM/CPU by ~15–30% (synergizing with [memory.md](memory.md)), and removes annoying cookie banners automatically.
-- **Options to decide later:**
-  - Built-in Rust Shield **on by default** (EasyList + EasyPrivacy + cookie-consent list, auto-updating locally) with a quiet per-site toggle in the Right Panel's `About` tab + `omasium shield toggle` + Lua `sites["example.com"].shield = false`.
-  - Or strictly extension-only (uBlock Origin Lite) if Phase 3 proves flawless Alloy extension support.
+### 1. Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`) — **Locked**
+- **Decision:** Locked in [shield.md](shield.md) (`omasium-shield` crate backed by `adblock-rust`, 6-layer pipeline, quiet `About`-tab UX, `omasium shield` CLI, `config.lua`, and syncable `custom-filters.txt`). Kept here only as a breadcrumb.
 
 ### 2. External Links, "Little Omasium" & Site Routing Rules
 - **Current state:** Marked *"Explore"* in [decisions.md](decisions.md#arc-workflows) and [features.md](features.md#11-later-and-exploratory-work).
