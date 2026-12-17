@@ -656,6 +656,8 @@ fn wikipedia_and_spa_extraction_stay_under_15ms_budget() {
     };
     let _ = extract_html(&big_wiki, &wiki_opts).expect("wiki warmup");
 
+    let budget_ms = if cfg!(debug_assertions) { 60.0 } else { 15.0 };
+
     let runs = 5u32;
     let start = Instant::now();
     for _ in 0..runs {
@@ -664,8 +666,8 @@ fn wikipedia_and_spa_extraction_stay_under_15ms_budget() {
     }
     let wiki_avg_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
     assert!(
-        wiki_avg_ms < 15.0,
-        "Wikipedia extraction took {wiki_avg_ms:.2} ms (budget < 15.0 ms)"
+        wiki_avg_ms < budget_ms,
+        "Wikipedia extraction took {wiki_avg_ms:.2} ms (budget < {budget_ms:.1} ms)"
     );
 
     let spa_opts = ExtractOptions {
@@ -682,8 +684,8 @@ fn wikipedia_and_spa_extraction_stay_under_15ms_budget() {
     }
     let spa_avg_ms = start_spa.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
     assert!(
-        spa_avg_ms < 15.0,
-        "SPA extraction took {spa_avg_ms:.2} ms (budget < 15.0 ms)"
+        spa_avg_ms < budget_ms,
+        "SPA extraction took {spa_avg_ms:.2} ms (budget < {budget_ms:.1} ms)"
     );
 }
 

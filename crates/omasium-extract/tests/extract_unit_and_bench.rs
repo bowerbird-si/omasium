@@ -317,9 +317,10 @@ fn extraction_performance_budget_under_15ms_per_typical_article() {
         let res = extract_html(&html, &opts).expect("bench run");
         assert_eq!(res.report.confidence, Confidence::High);
     }
+    let budget_ms = if cfg!(debug_assertions) { 60.0 } else { 15.0 };
     let avg_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(runs);
     assert!(
-        avg_ms < 15.0,
-        "typical article extraction took {avg_ms:.2} ms (budget < 15.0 ms)"
+        avg_ms < budget_ms,
+        "typical article extraction took {avg_ms:.2} ms (budget < {budget_ms:.1} ms)"
     );
 }
