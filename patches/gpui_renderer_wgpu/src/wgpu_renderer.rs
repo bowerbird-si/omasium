@@ -2261,8 +2261,12 @@ impl WgpuRenderer {
         let surface = if needs_new_context {
             log::warn!("GPU device lost, recreating context...");
 
-            // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
+            // Drop old resources (including atlas textures and imported
+            // DMA-BUF surfaces) before recreating the Vulkan device so peak
+            // unified GPU memory does not starve device creation.
             self.state = RendererState::Released;
+            self.atlas.clear();
+            self.atlas.external_surfaces().release_all_for_recovery();
             *gpu_context.borrow_mut() = None;
 
             // Wait briefly for the GPU driver to stabilize, then try to

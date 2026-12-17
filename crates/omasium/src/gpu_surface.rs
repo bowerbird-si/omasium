@@ -264,7 +264,15 @@ impl OwnedFrameConsumer {
 
     pub fn set_geometry(&mut self, geometry: GeometryRevision) -> Option<GpuSurfaceToken> {
         self.drain_gpu_completions();
+        let advanced = geometry > self.pool.active_geometry();
         let retired = self.pool.set_geometry(geometry);
+        if advanced {
+            // Release all idle old-geometry DMA-BUF imports immediately so the
+            // kernel can reclaim their memory before the resized pool allocates.
+            // Any displayed retained frame holds its own Arc<ImportedGpuTexture>
+            // inside ExternalSurfaceRegistry until dropped by GPUI.
+            self.imported_slots.clear();
+        }
         self.take_retired_token(retired)
     }
 
@@ -505,6 +513,10 @@ impl GpuFrameConsumer for OwnedFrameConsumer {
                 slot_count,
             )
             .map_err(PoolAcceptError::Rejected)?;
+
+        // Drop previous pool imports before importing the replacement pool so
+        // rebuilds never hold 2× imported DMA-BUFs simultaneously.
+        self.imported_slots.clear();
 
         let expected_uuid = allocation.device.map(|d| d.device_uuid);
         let mut imported: Vec<Option<Arc<ImportedGpuTexture>>> = vec![None; slot_count];

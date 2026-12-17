@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use omasium::geometry::{LogicalRect, PageBounds, PageGeometry};
 use omasium::pointer::{
-    CursorKind, GestureKind, GesturePhase, LayerHit, PointerButton, PointerEventOut, PointerRouter,
-    PopupTracker, RoutingContext, ScrollUnits, WheelInput,
+    CursorKind, GestureKind, GesturePhase, KineticNext, KineticScroller, LayerHit, PointerButton,
+    PointerEventOut, PointerRouter, PopupTracker, RoutingContext, ScrollUnits, WheelInput,
 };
 use omasium::{Control, Event, Input, Route, Update, pixel_bytes, receive, send};
 use serde_json::Value;
@@ -493,6 +493,64 @@ fn controls_fixture_targets_buttons_multiclick_hover_cursors_wheel_and_gestures(
                 && h.metric_i64("scrollTop") > 0
         },
         "high-precision wheel delta and scrollTop",
+    );
+
+    // 6b. Kinetic scroll inertia (finger flick -> Ended -> momentum Began/Changed/Ended).
+    let scroll_before_kinetic = h.metric_i64("scrollTop");
+    let mut kinetic = KineticScroller::default();
+    let t0 = Instant::now();
+    let frame = Duration::from_micros(8333);
+    for i in 0..4u64 {
+        let (events, _) = kinetic.on_pixel_scroll(
+            t0 + Duration::from_millis(i * 8),
+            wheel_x,
+            wheel_y,
+            0.0,
+            -14.0,
+            GesturePhase::Changed,
+            0,
+        );
+        for ev in events {
+            if let Some(out) = router.on_wheel(
+                ev.window_x,
+                ev.window_y,
+                ev.wheel,
+                ev.modifiers,
+                h.routing(false),
+            ) {
+                h.send_out(out);
+            }
+        }
+    }
+    let mut now = t0 + Duration::from_millis(60);
+    let mut next = KineticNext::Wait(Duration::ZERO);
+    let mut momentum_ticks = 0usize;
+    while let KineticNext::Wait(delay) = next {
+        now += delay;
+        let (events, n) = kinetic.tick(now, frame);
+        next = n;
+        for ev in events {
+            if ev.wheel.momentum == GesturePhase::Began
+                || ev.wheel.momentum == GesturePhase::Changed
+            {
+                momentum_ticks += 1;
+            }
+            if let Some(out) = router.on_wheel(
+                ev.window_x,
+                ev.window_y,
+                ev.wheel,
+                ev.modifiers,
+                h.routing(false),
+            ) {
+                h.send_out(out);
+            }
+        }
+    }
+    assert!(momentum_ticks >= 10, "expected kinetic momentum ticks");
+    h.wait_until(
+        Duration::from_secs(4),
+        |h| h.metric_i64("scrollTop") > scroll_before_kinetic + 100,
+        "kinetic scroll inertia advances scrollTop in Chromium",
     );
 
     // 7. Touchpad pinch gesture dispatches through CEF SendGestureEvent.

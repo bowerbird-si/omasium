@@ -560,6 +560,23 @@ impl ExternalSurfaceRegistry {
         (was_external, needs_poll)
     }
 
+    /// Drops all imported GPU surface bindings prior to device-loss recovery so
+    /// old DMA-BUF allocations are freed before creating the replacement device.
+    pub(crate) fn release_all_for_recovery(&self) {
+        let callbacks: Vec<ReleaseCallback> = {
+            let mut state = self.state.lock();
+            state.image_by_texture.clear();
+            state
+                .bindings_by_image
+                .drain()
+                .filter_map(|(_, entry)| entry.on_released)
+                .collect()
+        };
+        for cb in callbacks {
+            cb(SurfaceReleaseReason::DeviceLost);
+        }
+    }
+
     pub(crate) fn handle_device_lost(&self, context: &WgpuContext) {
         let (new_generation, callbacks, listeners_notify) = {
             let mut state = self.state.lock();

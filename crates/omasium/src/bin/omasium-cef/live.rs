@@ -582,7 +582,7 @@ wrap_render_handler! {
         }
         fn on_accelerated_paint(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             kind: PaintElementType,
             _dirty: Option<&[Rect]>,
             info: Option<&AcceleratedPaintInfo>,
@@ -597,10 +597,14 @@ wrap_render_handler! {
                 } else {
                     None
                 };
-                accel
+                let retry_oom = accel
                     .lock()
                     .unwrap()
                     .on_accelerated_paint(kind, info, layout, doc, popup_snapshot);
+                if retry_oom && let Some(browser) = browser {
+                    let mut task = OomRetryInvalidate::new(browser.identifier());
+                    let _ = post_delayed_task(ThreadId::UI, Some(&mut task), 60);
+                }
             }
         }
         fn on_ime_composition_range_changed(
@@ -641,6 +645,19 @@ wrap_render_handler! {
                 &self.state.ime,
                 |update| self.state.report(update, &[]),
             );
+        }
+    }
+}
+
+wrap_task! {
+    struct OomRetryInvalidate { id: i32 }
+    impl Task {
+        fn execute(&self) {
+            if let Some(browser) = browser_host_get_browser_by_identifier(self.id)
+                && let Some(host) = browser.host()
+            {
+                host.invalidate(PaintElementType::VIEW);
+            }
         }
     }
 }

@@ -1108,6 +1108,27 @@ impl GpuFrameProducer {
         }
     }
 
+    /// Immediately retire and destroy all idle (`Free`/`Ready`) slots in the
+    /// active pool while preserving any `InUse` slots in `retired_in_use`.
+    /// Call on resize so old DMA-BUFs are released before Chromium finishes
+    /// rasterizing the resized viewport.
+    pub fn retire_idle_slots(&mut self) {
+        let old_active = self.live_owned_slot_images;
+        let idle_old = self.pool.retire_active();
+        let moved_to_retired = old_active.saturating_sub(idle_old.len());
+        self.live_retired_slot_images += moved_to_retired;
+        self.live_owned_slot_images = 0;
+        self.active_extent = None;
+        for slot in idle_old {
+            unsafe {
+                self.ctx.device.destroy_image(slot.image, None);
+                self.ctx.device.free_memory(slot.memory, None);
+            }
+            drop(slot.dmabuf_fd);
+            drop(slot.ready_sync_fd);
+        }
+    }
+
     fn ensure_pool_for(
         &mut self,
         width: u32,
@@ -1142,20 +1163,7 @@ impl GpuFrameProducer {
 
         // Free idle slots from the previous pool BEFORE allocating the new
         // pool so resizes never double peak GPU memory.
-        let old_active = self.live_owned_slot_images;
-        let idle_old = self.pool.retire_active();
-        let moved_to_retired = old_active.saturating_sub(idle_old.len());
-        self.live_retired_slot_images += moved_to_retired;
-        self.live_owned_slot_images = 0;
-        self.active_extent = None;
-        for slot in idle_old {
-            unsafe {
-                self.ctx.device.destroy_image(slot.image, None);
-                self.ctx.device.free_memory(slot.memory, None);
-            }
-            drop(slot.dmabuf_fd);
-            drop(slot.ready_sync_fd);
-        }
+        self.retire_idle_slots();
 
         let min_viable_slots = target_slots.min(2);
         let mut new_slots = Vec::with_capacity(target_slots);

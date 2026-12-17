@@ -5,7 +5,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
@@ -26,8 +26,8 @@ use omasium::gpu_surface::{
 };
 use omasium::pointer::{
     CursorKind, FLAG_ALT, FLAG_COMMAND, FLAG_CONTROL, FLAG_SHIFT, GestureKind, GesturePhase,
-    PointerButton, PointerEventOut, PointerRouter, PopupTracker, RoutingContext, ScrollUnits,
-    WheelInput,
+    KineticNext, KineticScroller, KineticWheelEvent, PointerButton, PointerEventOut, PointerRouter,
+    PopupTracker, RoutingContext, ScrollUnits, WheelInput,
 };
 use omasium::{
     Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, frame_rate_from_interval,
@@ -284,6 +284,8 @@ pub(super) struct Live {
     popup_image: Option<Arc<RenderImage>>,
     cursor: CursorKind,
     pointer: PointerRouter,
+    kinetic: KineticScroller,
+    scroll_inertia_task: Option<Task<()>>,
     pinch_scale: f32,
     title: String,
     busy: bool,
@@ -402,6 +404,8 @@ impl Live {
         self.busy = false;
         self.cursor = CursorKind::Default;
         self.pointer.reset_document();
+        self.kinetic.reset();
+        self.scroll_inertia_task = None;
         self.pinch_scale = 1.0;
         self.clear_popup(window);
         self.release_pending_future_frame();
@@ -466,6 +470,9 @@ impl Shell {
     }
 
     pub(super) fn set_view_visible(&mut self, visible: bool) {
+        if !visible {
+            self.cancel_scroll_inertia();
+        }
         if let Some(live) = &mut self.live
             && let Some(consumer) = &mut live.gpu_consumer
         {
@@ -611,6 +618,8 @@ impl Shell {
             popup_image: None,
             cursor: CursorKind::Default,
             pointer: PointerRouter::default(),
+            kinetic: KineticScroller::default(),
+            scroll_inertia_task: None,
             pinch_scale: 1.0,
             title: String::new(),
             busy: true,
@@ -840,6 +849,14 @@ impl Shell {
         let mut became_unavailable = false;
         let mut failure = None;
         for message in messages {
+            if matches!(message, ProducerMessage::ProducerCongested { .. })
+                && !live.surface.is_geometry_synced()
+                && let Some(retained) = live.retained_gpu_token.take()
+            {
+                // Release the final old-geometry DMA-BUF slot immediately if
+                // the producer hit congestion or transient OOM mid-resize.
+                let _ = window.drop_image(retained.image());
+            }
             if let Err(reason) = consumer.handle_producer_message(message) {
                 let missing = match consumer.status() {
                     AcceleratedStatus::Unavailable {
@@ -965,6 +982,8 @@ impl Shell {
                 live.title.clear();
                 live.cursor = CursorKind::Default;
                 live.pointer.reset_document();
+                live.kinetic.reset();
+                live.scroll_inertia_task = None;
                 live.pinch_scale = 1.0;
                 live.clear_popup(window);
                 live.set_image(None, window);
@@ -1246,6 +1265,7 @@ impl Shell {
     }
 
     pub(super) fn suspend_page_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_scroll_inertia();
         let events = self
             .live
             .as_mut()
@@ -1415,6 +1435,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_scroll_inertia();
         let Some(routing) = self.routing_context() else {
             return;
         };
@@ -1511,6 +1532,7 @@ impl Shell {
     }
 
     fn handle_window_mouse_exit(&mut self, event: &MouseExitEvent, cx: &mut Context<Self>) {
+        self.cancel_scroll_inertia();
         let outputs = {
             let Some(live) = &mut self.live else { return };
             let geom = live.geometry();
@@ -1529,28 +1551,140 @@ impl Shell {
         }
     }
 
-    fn handle_scroll(&mut self, event: &ScrollEvent) {
+    fn dispatch_kinetic_events(&mut self, events: Vec<KineticWheelEvent>) {
+        if events.is_empty() {
+            return;
+        }
         let Some(routing) = self.routing_context() else {
             return;
         };
-        let wheel = match event.delta {
+        let outputs: Vec<PointerEventOut> = {
+            let Some(live) = &mut self.live else { return };
+            events
+                .into_iter()
+                .filter_map(|ev| {
+                    live.pointer
+                        .on_wheel(ev.window_x, ev.window_y, ev.wheel, ev.modifiers, routing)
+                })
+                .collect()
+        };
+        for out in outputs {
+            self.dispatch_pointer_out(out);
+        }
+    }
+
+    fn cancel_scroll_inertia(&mut self) {
+        let events = {
+            let Some(live) = &mut self.live else { return };
+            live.scroll_inertia_task = None;
+            live.kinetic.cancel()
+        };
+        self.dispatch_kinetic_events(events);
+    }
+
+    fn step_scroll_inertia(
+        &mut self,
+        now: Instant,
+        window: &Window,
+        cx: &gpui::App,
+    ) -> KineticNext {
+        let frame_interval = window
+            .refresh_interval(cx)
+            .unwrap_or(Duration::from_micros(16_667));
+        let (events, next) = {
+            let Some(live) = &mut self.live else {
+                return KineticNext::Idle;
+            };
+            live.kinetic.tick(now, frame_interval)
+        };
+        self.dispatch_kinetic_events(events);
+        if next == KineticNext::Idle
+            && let Some(live) = &mut self.live
+        {
+            live.scroll_inertia_task = None;
+        }
+        next
+    }
+
+    fn ensure_scroll_inertia_task(
+        &mut self,
+        initial_wait: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let already_running = self
+            .live
+            .as_ref()
+            .is_some_and(|live| live.scroll_inertia_task.is_some());
+        if already_running {
+            return;
+        }
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut next_deadline = Instant::now() + initial_wait;
+            loop {
+                let wait = next_deadline.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let now = Instant::now();
+                let next = this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.step_scroll_inertia(now, window, cx)
+                    })
+                    .unwrap_or(KineticNext::Idle);
+                match next {
+                    KineticNext::Idle => break,
+                    KineticNext::Wait(delay) => {
+                        next_deadline = (next_deadline + delay).max(Instant::now());
+                    }
+                }
+            }
+        });
+        if let Some(live) = &mut self.live {
+            live.scroll_inertia_task = Some(task);
+        }
+    }
+
+    fn handle_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(routing) = self.routing_context() else {
+            return;
+        };
+        let window_x = f32::from(event.position.x);
+        let window_y = f32::from(event.position.y);
+        let mods = flags(event.modifiers);
+        match event.delta {
             ScrollDelta::Pixels(delta) => {
                 let dx = f32::from(delta.x);
                 let dy = f32::from(delta.y);
-                WheelInput {
-                    dx,
-                    dy,
-                    ticks_x: dx / 120.0,
-                    ticks_y: dy / 120.0,
-                    units: ScrollUnits::PrecisePixel,
-                    phase: touch_phase(event.touch_phase),
-                    momentum: GesturePhase::None,
+                let (events, next) = {
+                    let Some(live) = &mut self.live else { return };
+                    live.kinetic.on_pixel_scroll(
+                        Instant::now(),
+                        window_x,
+                        window_y,
+                        dx,
+                        dy,
+                        touch_phase(event.touch_phase),
+                        mods,
+                    )
+                };
+                self.dispatch_kinetic_events(events);
+                match next {
+                    KineticNext::Idle => {
+                        if let Some(live) = &mut self.live {
+                            live.scroll_inertia_task = None;
+                        }
+                    }
+                    KineticNext::Wait(delay) => {
+                        self.ensure_scroll_inertia_task(delay, window, cx);
+                    }
                 }
             }
             ScrollDelta::Lines(delta) => {
+                self.cancel_scroll_inertia();
                 let dx = delta.x * 40.0;
                 let dy = delta.y * 40.0;
-                WheelInput {
+                let wheel = WheelInput {
                     dx,
                     dy,
                     ticks_x: dx / 120.0,
@@ -1558,27 +1692,23 @@ impl Shell {
                     units: ScrollUnits::Pixel,
                     phase: GesturePhase::None,
                     momentum: GesturePhase::None,
+                };
+                if wheel.dx == 0.0 && wheel.dy == 0.0 {
+                    return;
+                }
+                let out = self.live.as_mut().and_then(|live| {
+                    live.pointer
+                        .on_wheel(window_x, window_y, wheel, mods, routing)
+                });
+                if let Some(out) = out {
+                    self.dispatch_pointer_out(out);
                 }
             }
-        };
-        if wheel.dx == 0.0 && wheel.dy == 0.0 && wheel.phase == GesturePhase::None {
-            return;
-        }
-        let out = self.live.as_mut().and_then(|live| {
-            live.pointer.on_wheel(
-                f32::from(event.position.x),
-                f32::from(event.position.y),
-                wheel,
-                flags(event.modifiers),
-                routing,
-            )
-        });
-        if let Some(out) = out {
-            self.dispatch_pointer_out(out);
         }
     }
 
     fn handle_pinch(&mut self, event: &PinchEvent) {
+        self.cancel_scroll_inertia();
         let Some(routing) = self.routing_context() else {
             return;
         };
@@ -1673,6 +1803,7 @@ impl Shell {
                 this.page_input.update(cx, |p, _| p.redo(window));
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                this.cancel_scroll_inertia();
                 this.page_input
                     .update(cx, |p, cx| p.handle_key_down(e, window, cx));
             }))
@@ -1683,8 +1814,8 @@ impl Shell {
             .on_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 this.handle_mouse_down(event, window, cx);
             }))
-            .on_scroll(cx.listener(|this, event: &ScrollEvent, _, _| {
-                this.handle_scroll(event);
+            .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
+                this.handle_scroll(event, window, cx);
             }))
             .on_pinch(cx.listener(|this, event: &PinchEvent, _, _| {
                 this.handle_pinch(event);
