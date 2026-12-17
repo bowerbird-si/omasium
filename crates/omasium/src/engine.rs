@@ -1,6 +1,6 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
-use omasium::{Control, Event, Route, Update, Viewport, pixel_bytes, receive, send};
+use omasium::{Control, Event, PageLayout, Route, Update, pixel_bytes, receive, send};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
@@ -60,7 +60,15 @@ fn launch(mode: &str) -> io::Result<(Command, tempfile::TempDir)> {
             "--no-first-run",
         ]);
     if env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
-        command.arg("--ozone-platform=wayland");
+        command.args([
+            "--ozone-platform=wayland",
+            // Windowless CEF has no native Wayland surface (GetNativeView() is
+            // null). When WaylandFractionalScaleV1 enables per-window scaling,
+            // Chromium's RenderWidgetHostViewBase::UpdateScreenInfo overwrites
+            // CefRenderHandler::GetScreenInfo().device_scale_factor with 1.0.
+            // GPUI owns the Wayland window and supplies output scale explicitly.
+            "--disable-features=WaylandFractionalScaleV1",
+        ]);
     } else {
         command.args(["--ozone-platform=headless", "--disable-gpu"]);
     }
@@ -192,12 +200,12 @@ fn read_message(input: &mut impl Read) -> io::Result<Message> {
 impl Session {
     pub fn start(
         route: Route,
-        viewport: Viewport,
+        layout: PageLayout,
     ) -> io::Result<(Self, async_channel::Receiver<Message>)> {
         let (mut command, home) = launch("--live")?;
         let (socket, peer) = UnixStream::pair()?;
         let mut reader = BufReader::new(socket.try_clone()?);
-        send(&socket, &(route, viewport))?;
+        send(&socket, &(route, layout))?;
         let child = command.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
         let session = Self {
             socket: Arc::new(Mutex::new(socket)),
@@ -254,6 +262,7 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omasium::ScaleMode;
 
     #[test]
     fn truncated_frame_never_reaches_the_window() {
@@ -261,11 +270,11 @@ mod tests {
         let event = Event {
             document: 1,
             kind: Update::Paint {
-                viewport: Viewport {
-                    width: 1,
-                    height: 1,
-                    scale: 1.,
-                },
+                layout_revision: 1,
+                logical_width: 1,
+                logical_height: 1,
+                scale: 1.,
+                scale_mode: ScaleMode::Exact,
                 width: 1,
                 height: 1,
             },

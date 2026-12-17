@@ -28,7 +28,10 @@ actions!(
         Forward,
         Reload,
         PageTab,
-        PageBackTab
+        PageBackTab,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset
     ]
 );
 
@@ -56,6 +59,7 @@ impl Page {
             Self::About,
             Self::Web(Route::Journal),
             Self::Web(Route::Draft),
+            Self::Web(Route::Geometry),
         ]
         .into_iter()
         .find(|page| {
@@ -124,6 +128,8 @@ impl Shell {
                 .update(cx, |p, cx| p.set_window_active(active, cx));
         })
         .detach();
+        cx.observe_window_bounds(window, |_, _, cx| cx.notify())
+            .detach();
         cx.on_app_quit(|this, _| {
             this.live.take();
             async {}
@@ -593,7 +599,7 @@ fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
 }
 
 fn main() {
-    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
+    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--check-frames")) {
@@ -635,6 +641,10 @@ fn main() {
             KeyBinding::new("shift-tab", PageBackTab, Some("Browser")),
             KeyBinding::new("ctrl-r", Reload, Some("Browser")),
             KeyBinding::new("f5", Reload, Some("Browser")),
+            KeyBinding::new("ctrl-=", ZoomIn, Some("Browser")),
+            KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
+            KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
+            KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
             KeyBinding::new("escape", Cancel, None),
             KeyBinding::new("ctrl-q", Close, None),
             KeyBinding::new("ctrl-w", Close, None),
@@ -684,6 +694,7 @@ mod tests {
             Page::About,
             Page::Web(Route::Journal),
             Page::Web(Route::Draft),
+            Page::Web(Route::Geometry),
         ] {
             assert_eq!(Page::resolve(page.address()), Some(page));
         }

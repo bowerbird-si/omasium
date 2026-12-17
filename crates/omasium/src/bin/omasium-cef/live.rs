@@ -9,16 +9,81 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cef::*;
-use omasium::{Control, Event, Route, Update, Viewport, pixel_bytes, receive, send};
+use omasium::{
+    Control, Event, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra, pixel_bytes,
+    receive, send,
+};
 
 use super::{input, pages};
 
+// Wait briefly after a scale change before accepting logical 1× frames as a
+// software fallback so in-flight frames from the retired 1× layout are dropped.
+const SCALE_FALLBACK_GRACE: Duration = Duration::from_millis(350);
+
+struct LayoutState {
+    layout: PageLayout,
+    zoom_level: f64,
+    awaiting_exact_since: Option<Instant>,
+    using_scale_fallback: bool,
+    painted_revision: u64,
+}
+
+impl LayoutState {
+    fn new(layout: PageLayout) -> Self {
+        Self {
+            awaiting_exact_since: layout.expects_scaled_pixels().then(Instant::now),
+            layout,
+            zoom_level: 0.0,
+            using_scale_fallback: false,
+            painted_revision: 0,
+        }
+    }
+
+    fn apply_resize(&mut self, next: PageLayout) -> Option<PageLayout> {
+        if next.revision <= self.layout.revision {
+            return None;
+        }
+        let prev = std::mem::replace(&mut self.layout, next);
+        self.awaiting_exact_since = next.expects_scaled_pixels().then(Instant::now);
+        self.using_scale_fallback = false;
+        Some(prev)
+    }
+
+    fn accept_paint(
+        &mut self,
+        width: u32,
+        height: u32,
+        now: Instant,
+    ) -> Option<(PageLayout, ScaleMode, bool)> {
+        let layout = self.layout;
+        match layout.classify_paint(width, height)? {
+            ScaleMode::Exact => {
+                self.awaiting_exact_since = None;
+                self.using_scale_fallback = false;
+                Some((layout, ScaleMode::Exact, false))
+            }
+            ScaleMode::FallbackLogical => {
+                let grace_elapsed = self.awaiting_exact_since.is_none_or(|since| {
+                    now.saturating_duration_since(since) >= SCALE_FALLBACK_GRACE
+                });
+                if !grace_elapsed {
+                    return None;
+                }
+                let first_fallback = !self.using_scale_fallback;
+                self.using_scale_fallback = true;
+                Some((layout, ScaleMode::FallbackLogical, first_fallback))
+            }
+        }
+    }
+}
+
 struct Bridge {
     socket: UnixStream,
-    viewport: Mutex<Viewport>,
+    state: Mutex<LayoutState>,
     document: AtomicU64,
     ime: Mutex<input::ImeTracker>,
 }
@@ -26,6 +91,10 @@ struct Bridge {
 impl Bridge {
     fn document(&self) -> u64 {
         self.document.load(Ordering::Relaxed)
+    }
+
+    fn layout(&self) -> PageLayout {
+        self.state.lock().unwrap().layout
     }
 
     // Only the CEF UI thread writes. A disconnected host also wakes the
@@ -43,13 +112,32 @@ impl Bridge {
         }
     }
 
-    fn rect(&self) -> Rect {
-        let view = *self.viewport.lock().unwrap();
+    fn view_rect(&self) -> Rect {
+        let layout = self.layout();
         Rect {
-            width: view.width,
-            height: view.height,
+            width: layout.logical_width.max(1),
+            height: layout.logical_height.max(1),
             ..Default::default()
         }
+    }
+
+    fn screen_rect(&self) -> Rect {
+        let layout = self.layout();
+        let (width, height) = layout.screen_bounds_dip();
+        Rect {
+            width: width.max(1),
+            height: height.max(1),
+            ..Default::default()
+        }
+    }
+
+    fn schedule_fallback_check(self: &Arc<Self>, id: i32, layout: PageLayout) {
+        if !layout.expects_scaled_pixels() {
+            return;
+        }
+        let mut check = ScaleFallbackCheck::new(id, self.clone(), layout.revision);
+        let delay = SCALE_FALLBACK_GRACE.as_millis() as i64 + 15;
+        let _ = post_delayed_task(ThreadId::UI, Some(&mut check), delay);
     }
 }
 
@@ -95,12 +183,18 @@ wrap_load_handler! {
             self.state.report(Update::Loading { busy: busy != 0, back: back != 0, forward: forward != 0 }, &[]);
         }
         // OnLoadStart fires after commit. Never publish a requested or provisional URL.
-        fn on_load_start(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             _transition: TransitionType) {
             let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
             let url = CefString::from(&frame.url()).to_string();
             self.state.document.fetch_add(1, Ordering::Relaxed);
             self.state.ime.lock().unwrap().reset_for_document();
+            let zoom_level = self.state.state.lock().unwrap().zoom_level;
+            if zoom_level != 0.0
+                && let Some(host) = browser.and_then(|b| b.host())
+            {
+                host.set_zoom_level(zoom_level);
+            }
             let update = Route::resolve(&url).map(Update::Committed)
                 .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
             self.state.report(update, &[]);
@@ -129,35 +223,94 @@ wrap_display_handler! {
 wrap_render_handler! {
     struct View { state: Arc<Bridge> }
     impl RenderHandler {
+        fn root_screen_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) -> i32 {
+            let Some(rect) = rect else { return 0 };
+            *rect = self.state.screen_rect();
+            1
+        }
         fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
-            if let Some(rect) = rect { *rect = self.state.rect(); }
+            if let Some(rect) = rect {
+                *rect = self.state.view_rect();
+            }
+        }
+        fn screen_point(
+            &self,
+            _browser: Option<&mut Browser>,
+            view_x: i32,
+            view_y: i32,
+            screen_x: Option<&mut i32>,
+            screen_y: Option<&mut i32>,
+        ) -> i32 {
+            let (sx, sy) = self.state.layout().view_to_screen_pixels(view_x, view_y);
+            if let Some(x) = screen_x {
+                *x = sx;
+            }
+            if let Some(y) = screen_y {
+                *y = sy;
+            }
+            1
         }
         fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> i32 {
             let Some(info) = info else { return 0 };
-            info.device_scale_factor = self.state.viewport.lock().unwrap().scale;
-            info.rect = self.state.rect();
-            info.available_rect = info.rect.clone();
+            let layout = self.state.layout();
+            let screen = self.state.screen_rect();
+            info.device_scale_factor = layout.scale;
+            info.depth = 24;
+            info.depth_per_component = 8;
+            info.is_monochrome = 0;
+            info.rect = screen.clone();
+            info.available_rect = screen;
             1
         }
         fn on_paint(&self, _browser: Option<&mut Browser>, kind: PaintElementType,
             _dirty: Option<&[Rect]>, buffer: *const u8, width: i32, height: i32) {
-            if kind != PaintElementType::VIEW || buffer.is_null() || self.state.document() == 0 { return; }
-            let viewport = *self.state.viewport.lock().unwrap();
-            let matches = |physical: i32, logical: i32| {
-                (physical as f32 - logical as f32 * viewport.scale).abs() < 1.
-            };
-            // Some Linux OSR surfaces initially return logical pixels even
-            // when the compositor reports a scale factor greater than one.
-            if (width, height) != (viewport.width, viewport.height)
-                && !(matches(width, viewport.width) && matches(height, viewport.height)) { return; }
+            if kind != PaintElementType::VIEW
+                || buffer.is_null()
+                || width <= 0
+                || height <= 0
+                || self.state.document() == 0
+            {
+                return;
+            }
             let (width, height) = (width as u32, height as u32);
+            let Some((layout, scale_mode, first_fallback)) =
+                self.state.state.lock().unwrap().accept_paint(width, height, Instant::now())
+            else {
+                return;
+            };
             let Ok(size) = pixel_bytes(width, height) else {
                 self.state.report(Update::Failed("Window exceeds software frame limit".into()), &[]);
                 return;
             };
             // SAFETY: CEF owns the width * height BGRA buffer until OnPaint returns.
             let bytes = unsafe { std::slice::from_raw_parts(buffer, size) };
-            self.state.report(Update::Paint { viewport, width, height }, bytes);
+            if is_incomplete_bgra(bytes, width, height) {
+                return;
+            }
+            if first_fallback {
+                eprintln!(
+                    "omasium-cef: scale fallback rev {} · requested {}× ({}×{}), painted {}×{}",
+                    layout.revision,
+                    layout.scale,
+                    layout.expected_width,
+                    layout.expected_height,
+                    width,
+                    height
+                );
+            }
+            self.state.state.lock().unwrap().painted_revision = layout.revision;
+            self.state.report(
+                Update::Paint {
+                    layout_revision: layout.revision,
+                    logical_width: layout.logical_width,
+                    logical_height: layout.logical_height,
+                    scale: layout.scale,
+                    scale_mode,
+                    width,
+                    height,
+                },
+                bytes,
+            );
         }
         fn on_ime_composition_range_changed(
             &self,
@@ -202,6 +355,27 @@ wrap_render_handler! {
 }
 
 wrap_task! {
+    struct ScaleFallbackCheck { id: i32, state: Arc<Bridge>, revision: u64 }
+    impl Task {
+        fn execute(&self) {
+            let needs_refresh = {
+                let st = self.state.state.lock().unwrap();
+                st.layout.revision == self.revision
+                    && st.painted_revision < self.revision
+                    && st.awaiting_exact_since.is_some()
+            };
+            if needs_refresh
+                && let Some(browser) = browser_host_get_browser_by_identifier(self.id)
+                && let Some(host) = browser.host()
+            {
+                host.invalidate(PaintElementType::VIEW);
+            }
+        }
+
+    }
+}
+
+wrap_task! {
     struct Dispatch { id: i32, state: Arc<Bridge>, command: Option<Control> }
     impl Task {
         fn execute(&self) {
@@ -209,16 +383,32 @@ wrap_task! {
             let Some(host) = browser.host() else { return };
             match &self.command {
                 None => host.close_browser(1),
-                Some(Control::Resize(view)) => {
-                    let old = std::mem::replace(&mut *self.state.viewport.lock().unwrap(), *view);
-                    if old.scale != view.scale { host.notify_screen_info_changed(); }
-                    host.was_resized();
-                    // A scale-only change can leave CEF's backing size unchanged.
-                    // GPUI has retired the old image and waits for a new paint
-                    // before enabling input, even on a static page.
-                    if old.scale != view.scale {
+                Some(Control::Resize(next)) => {
+                    let Some(prev) = self.state.state.lock().unwrap().apply_resize(*next) else {
+                        return;
+                    };
+                    let scale_changed = next.scale_changed_from(&prev);
+                    let view_changed = next.view_changed_from(&prev);
+                    let origin_changed = next.origin_changed_from(&prev);
+                    if scale_changed || origin_changed {
+                        host.notify_screen_info_changed();
+                    }
+                    if view_changed && !(scale_changed || origin_changed) {
+                        host.was_resized();
+                    }
+                    if !view_changed || scale_changed {
                         host.invalidate(PaintElementType::VIEW);
                     }
+                    self.state.schedule_fallback_check(self.id, *next);
+                }
+                Some(Control::SetZoom(level)) => {
+                    let level = if level.is_finite() {
+                        level.clamp(-8.0, 9.0)
+                    } else {
+                        0.0
+                    };
+                    self.state.state.lock().unwrap().zoom_level = level;
+                    host.set_zoom_level(level);
                 }
                 Some(Control::Navigate(route)) => {
                     if let Some(frame) = browser.main_frame() {
@@ -229,16 +419,21 @@ wrap_task! {
                 Some(Control::Back) => browser.go_back(),
                 Some(Control::Forward) => browser.go_forward(),
                 Some(Control::Focus(focused)) => host.set_focus(i32::from(*focused)),
-                Some(Control::Input(document, input_event)) => {
-                    if *document == self.state.document() {
-                        input::dispatch_input(
-                            &browser,
-                            &host,
-                            input_event,
-                            &self.state.ime,
-                            |update| self.state.report(update, &[]),
-                        );
+                Some(Control::Input {
+                    document,
+                    layout_revision,
+                    input,
+                }) => {
+                    if *document != self.state.document() {
+                        return;
                     }
+                    if matches!(input, Input::Pointer { .. } | Input::Drag(_))
+                        && *layout_revision != self.state.layout().revision
+                    {
+                        return;
+                    }
+                    input::dispatch_input(&browser, &host, input, &self.state.ime,
+                        |update| self.state.report(update, &[]));
                 }
             }
         }
@@ -248,10 +443,10 @@ wrap_task! {
 pub fn run() -> Result<()> {
     ensure!(pages::register(), "could not register local pages");
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
-    let (route, viewport): (Route, Viewport) = receive(&socket)?;
+    let (route, layout): (Route, PageLayout) = receive(&socket)?;
     let state = Arc::new(Bridge {
         socket,
-        viewport: Mutex::new(viewport),
+        state: Mutex::new(LayoutState::new(layout)),
         document: AtomicU64::new(0),
         ime: Mutex::new(input::ImeTracker::default()),
     });
@@ -272,6 +467,7 @@ pub fn run() -> Result<()> {
     let host = browser.host().context("missing browser host")?;
     host.notify_screen_info_changed();
     host.set_focus(1);
+    state.schedule_fallback_check(id, layout);
     let reader = state.clone();
     let input = thread::spawn(move || {
         loop {
@@ -287,4 +483,52 @@ pub fn run() -> Result<()> {
     let _ = state.socket.shutdown(Shutdown::Both);
     let _ = input.join();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scale_transition_drops_stale_logical_frames_then_allows_fallback() {
+        let r1 = PageLayout::from_view(1, 800, 600, 1.0);
+        let r2 = PageLayout::from_view(2, 800, 600, 2.0);
+        let mut st = LayoutState::new(r1);
+        let t0 = Instant::now();
+        assert_eq!(
+            st.accept_paint(800, 600, t0).map(|(_, m, _)| m),
+            Some(ScaleMode::Exact)
+        );
+        assert!(st.apply_resize(r2).is_some());
+        // Retired revision is ignored.
+        assert!(st.apply_resize(r1).is_none());
+        // Stale 1× frame right after moving to 2× is dropped during grace window.
+        assert!(
+            st.accept_paint(800, 600, t0 + Duration::from_millis(20))
+                .is_none()
+        );
+        // Exact 2× frame is accepted immediately.
+        assert_eq!(
+            st.accept_paint(1600, 1200, t0 + Duration::from_millis(40))
+                .map(|(_, m, fb)| (m, fb)),
+            Some((ScaleMode::Exact, false))
+        );
+
+        // If scale negotiation genuinely fails on a subsequent transition, the
+        // logical frame is accepted after the grace window with fallback flagged.
+        let r3 = PageLayout::from_view(3, 800, 600, 1.25);
+        assert!(st.apply_resize(r3).is_some());
+        let after_grace = st.awaiting_exact_since.unwrap() + SCALE_FALLBACK_GRACE;
+        assert_eq!(
+            st.accept_paint(800, 600, after_grace)
+                .map(|(_, m, fb)| (m, fb)),
+            Some((ScaleMode::FallbackLogical, true))
+        );
+        // Subsequent fallback frames do not repeat the first-fallback log flag.
+        assert_eq!(
+            st.accept_paint(800, 600, after_grace + Duration::from_millis(50))
+                .map(|(_, m, fb)| (m, fb)),
+            Some((ScaleMode::FallbackLogical, false))
+        );
+    }
 }

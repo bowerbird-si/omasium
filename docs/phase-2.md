@@ -18,7 +18,7 @@ A temporary build of the [Phase 1 fixture helper](../crates/omasium/src/bin/omas
 | 1.25× | 1000 × 750 | 800 × 600 | 800 × 600 | 1 |
 | 2× | 1600 × 1200 | 800 × 600 | 800 × 600 | 1 |
 
-All six runs reached the fixture’s DOM success marker and shut down. The CSS viewport stayed 800 × 600. The higher-density cases failed the resolution check **before GPUI had any pixels to draw**. A follow-up at 2× confirmed the Rust callback wrote 2 through the C interface. A direct C ABI callback and a separate run with `--force-device-scale-factor=2` still yielded 1. The underlying cause remains open.
+All six runs reached the fixture’s DOM success marker and shut down. The CSS viewport stayed 800 × 600. The higher-density cases failed the resolution check **before GPUI had any pixels to draw**. A follow-up at 2× confirmed the Rust callback wrote 2 through the C interface. A direct C ABI callback and a separate run with `--force-device-scale-factor=2` still yielded 1. The [scale fix](#22-fix-scale-and-geometry) below addresses this result.
 
 **Accelerated output exists on this machine.** Despite the Windows-only comment in the pinned [Linux window settings](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/internal/cef_types_linux.h), the three shared-texture runs delivered `OnAcceleratedPaint`. Each reported a single BGRA8888 plane, offset 0, stride 3200, reported size 1,920,000 bytes and modifier `0x0c00000000000002`. That is the [Apple compressed tiled layout](https://github.com/torvalds/linux/blob/master/include/uapi/drm/drm_fourcc.h). A familiar row stride is insufficient to treat this memory as a linear bitmap.
 
@@ -26,7 +26,7 @@ A separate Vulkan capability query on the Apple M1 Pro (G13S C0) reported one pl
 
 The [x86_64 Phase 1 host](implementation.md#first-machine-inventory) used llvmpipe. It remains useful for regression tests. Hardware results require an x86_64 Wayland session with an accessible GPU. No hardware conclusion transfers from the Apple modifier to another driver.
 
-### Where the current implementation stops
+### Phase 1 baseline
 
 | Code | Current behavior | Phase 2 change |
 | --- | --- | --- |
@@ -61,6 +61,14 @@ Use a single layout snapshot for the measured GPUI page bounds, output scale, lo
 3. Reject frames from retired layouts. During a resize, inhibit page clicks until the pixels and hit-test geometry agree. Retain the old image only within the same document, clipped to the page slot. Clear immediately on navigation, crash or profile switch.
 
 **Exit test.** The three expected sizes above pass at 100% zoom. Add an odd-sized view, move 1× → 1.25× → 2× → 1×, then repeat at non-default page zoom. Check one-pixel lines, the four corner targets, text selection and the caret. The page must remain usable during a failed scale negotiation, with the fallback identified in diagnostics.
+
+#### Scale verification · 2026-12-16
+
+Chromium’s Wayland fractional-scale path can replace the scale supplied by CEF with 1 for a windowless view. GPUI owns the actual Wayland surface. The helper disables `WaylandFractionalScaleV1` on Wayland and reports GPUI’s measured scale through CEF. A private Sway control reproduced the logical-size fallback with the flag removed. Recheck the workaround on Chromium upgrades.
+
+On the Asahi M1 Pro, both software and accelerated callbacks passed at 1×, 1.25× and 2×. The 800 × 600 view yielded 800 × 600, 1000 × 750 and 1600 × 1200 pixels. The 777 × 533 view yielded 777 × 533, 972 × 667 and 1554 × 1066. These measurements cover frame production. GPUI texture presentation has a separate test in 2.4.
+
+The live geometry test checks four corners, stale clicks, text editing, navigation and scale changes at normal and 125% zoom. Use `omasium://geometry/` for manual checks. Moving the window between physical outputs and repeating on x86_64 hardware remain open.
 
 ### 2.3 Prove buffer ownership outside the window
 

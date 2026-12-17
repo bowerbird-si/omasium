@@ -101,11 +101,13 @@ pub fn gpui_pointer_modifiers(modifiers: Modifiers, pressed: bool) -> u32 {
 pub fn register_input_handler(
     page_input: &Entity<PageInput>,
     page_bounds: Bounds<Pixels>,
+    layout_revision: u64,
     window: &mut Window,
     cx: &mut App,
 ) {
     let (focus, ready) = page_input.update(cx, |state, _| {
         state.set_page_bounds(page_bounds);
+        state.layout_revision = layout_revision;
         (state.focus_handle(), state.is_ready())
     });
     if ready {
@@ -124,6 +126,7 @@ pub struct PageInput {
     focus_controller: FocusController,
     ime: PageImeState,
     page_bounds: Bounds<Pixels>,
+    layout_revision: u64,
     ready: bool,
     sink: Option<CommandSink>,
 }
@@ -135,6 +138,7 @@ impl PageInput {
             focus_controller: FocusController::new(window_active),
             ime: PageImeState::default(),
             page_bounds: Bounds::default(),
+            layout_revision: 0,
             ready: false,
             sink: None,
         }
@@ -206,7 +210,11 @@ impl PageInput {
     fn emit_page_input(&self, input: Input) {
         let document = self.ime.document();
         if document > 0 && self.ready && self.focus_controller.page_input_enabled() {
-            self.emit(Control::Input(document, input));
+            self.emit(Control::Input {
+                document,
+                layout_revision: self.layout_revision,
+                input,
+            });
         }
     }
 
@@ -218,14 +226,22 @@ impl PageInput {
                 if let Some(cmd) = self.ime.unmark_text()
                     && document > 0
                 {
-                    self.emit(Control::Input(document, Input::Ime(cmd)));
+                    self.emit(Control::Input {
+                        document,
+                        layout_revision: self.layout_revision,
+                        input: Input::Ime(cmd),
+                    });
                 }
             }
             CompositionBoundary::Cancel => {
                 if let Some(cmd) = self.ime.cancel_composition()
                     && document > 0
                 {
-                    self.emit(Control::Input(document, Input::Ime(cmd)));
+                    self.emit(Control::Input {
+                        document,
+                        layout_revision: self.layout_revision,
+                        input: Input::Ime(cmd),
+                    });
                 }
             }
         }
@@ -886,33 +902,38 @@ mod tests {
         let commands = recorded.borrow();
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(1, Input::Ime(ImeCommand::SetComposition { text, .. })) if text == "にほん"
+            Control::Input {document:1, input: Input::Ime(ImeCommand::SetComposition { text, .. }), ..} if text == "にほん"
         )));
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(1, Input::Ime(ImeCommand::CancelComposition))
+            Control::Input {
+                document: 1,
+                input: Input::Ime(ImeCommand::CancelComposition),
+                ..
+            }
         )));
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(1, Input::Edit(EditCommand::Paste { text, .. })) if text == "pasted-text"
+            Control::Input {document:1, input: Input::Edit(EditCommand::Paste { text, .. }), ..} if text == "pasted-text"
         )));
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(1, Input::Key(k)) if k.key == "a" && !k.emit_char
+            Control::Input {document:1, input: Input::Key(k), ..} if k.key == "a" && !k.emit_char
         )));
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(1, Input::Key(k))
+            Control::Input {document:1, input: Input::Key(k), ..}
                 if k.key == "space" && !k.emit_char && (k.modifiers & event_flags::CONTROL_DOWN) != 0
         )));
         assert!(commands.iter().any(|c| matches!(
             c,
-            Control::Input(
-                1,
-                Input::Ime(ImeCommand::FinishComposition {
+            Control::Input {
+                document: 1,
+                input: Input::Ime(ImeCommand::FinishComposition {
                     keep_selection: false
-                })
-            )
+                }),
+                ..
+            }
         )));
     }
 }

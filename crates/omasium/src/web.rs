@@ -5,26 +5,135 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Context, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, Pixels, Point, RenderImage, Role,
-    Task, Window, canvas, div, prelude::*, px, rgb,
+    Bounds, Context, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, Pixels, Point, RenderImage,
+    Role, Task, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use gpui_base::input::Input as Address;
-use omasium::{Control, Input, Pointer, Route, Update, Viewport};
+use omasium::{
+    Control, Input, PageBounds, PageLayout, Pointer, Route, ScaleMode, Update, is_incomplete_bgra,
+};
 
 use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
-use super::{Back, Close, Forward, Page, Reload, Shell, Theme, engine};
+use super::{Back, Close, Forward, Page, Reload, Shell, Theme, ZoomIn, ZoomOut, ZoomReset, engine};
 
 const BAR: f32 = 42.;
 
-fn viewport(window: &Window) -> Viewport {
-    let size = window.viewport_size();
-    Viewport {
-        width: f32::from(size.width).round().max(1.) as i32,
-        height: (f32::from(size.height) - BAR).round().max(1.) as i32,
-        scale: window.scale_factor(),
+fn initial_layout(window: &Window) -> PageLayout {
+    let viewport = window.viewport_size();
+    let width = f32::from(viewport.width).max(1.);
+    let height = (f32::from(viewport.height) - BAR).max(1.);
+    PageLayout::new(
+        1,
+        PageBounds::new(0., BAR, width, height),
+        window.scale_factor(),
+    )
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FrameMeta {
+    document: u64,
+    layout_revision: u64,
+    scale: f32,
+    scale_mode: ScaleMode,
+    width: u32,
+    height: u32,
+}
+
+#[derive(Clone)]
+struct PresentedFrame {
+    image: Arc<RenderImage>,
+    meta: FrameMeta,
+}
+
+struct PaintSnapshot {
+    slot: PageBounds,
+    frame: PresentedFrame,
+}
+
+/// Geometry, document, and frame-presentation state machine kept free of GPUI
+/// handles so transitions can be unit tested directly.
+#[derive(Debug)]
+struct SurfaceState {
+    layout: PageLayout,
+    measured_once: bool,
+    document: u64,
+    presented: Option<FrameMeta>,
+    zoom_level: f64,
+    error: Option<String>,
+}
+
+impl SurfaceState {
+    fn new(layout: PageLayout) -> Self {
+        Self {
+            layout,
+            measured_once: false,
+            document: 0,
+            presented: None,
+            zoom_level: 0.0,
+            error: None,
+        }
+    }
+
+    /// Update measured page bounds and output scale. Retains any existing
+    /// frame for the same document so GPUI can clip it to the new slot while
+    /// awaiting pixels for the new revision.
+    fn measure(&mut self, measured: PageBounds, scale: f32) -> Option<PageLayout> {
+        if measured.is_empty() {
+            return None;
+        }
+        self.measured_once = true;
+        let next = self.layout.next(measured, scale)?;
+        self.layout = next;
+        Some(next)
+    }
+
+    fn commit(&mut self, document: u64) {
+        self.document = document;
+        self.error = None;
+        self.presented = None;
+    }
+
+    fn fail(&mut self, error: String) {
+        self.error = Some(error);
+        self.presented = None;
+    }
+
+    fn accept_paint(&mut self, document: u64, meta: FrameMeta, pixels: &[u8]) -> bool {
+        if document == 0
+            || document != self.document
+            || meta.layout_revision != self.layout.revision
+            || self.error.is_some()
+            || self
+                .layout
+                .classify_paint(meta.width, meta.height)
+                .is_none()
+            || is_incomplete_bgra(pixels, meta.width, meta.height)
+        {
+            return false;
+        }
+        self.presented = Some(meta);
+        true
+    }
+
+    /// True only when the displayed pixels match the active document and
+    /// current layout revision. Pointer clicks are inhibited while false.
+    fn is_geometry_synced(&self) -> bool {
+        self.error.is_none()
+            && self.document > 0
+            && self.presented.is_some_and(|frame| {
+                frame.document == self.document && frame.layout_revision == self.layout.revision
+            })
+    }
+
+    fn can_display_retained(&self) -> bool {
+        self.error.is_none()
+            && self.document > 0
+            && self
+                .presented
+                .is_some_and(|frame| frame.document == self.document)
     }
 }
 
@@ -33,14 +142,14 @@ pub(super) struct Live {
     // Dropping this task disconnects stale notifications before a replacement
     // helper can start numbering its own documents from one.
     listener: Option<Task<()>>,
-    viewport: Viewport,
-    document: u64,
+    surface: SurfaceState,
     image: Option<Arc<RenderImage>>,
+    logged_revision: u64,
+    logged_fallback_revision: u64,
     title: String,
     busy: bool,
     back: bool,
     forward: bool,
-    error: Option<String>,
     started: Instant,
 }
 
@@ -55,17 +164,35 @@ impl Live {
         }
     }
 
+    fn clear_surface(&mut self, window: &mut Window) {
+        self.surface.presented = None;
+        self.set_image(None, window);
+    }
+
     fn fail(&mut self, error: String, window: &mut Window) {
-        eprintln!("omasium: tab 1 document {} · {error}", self.document);
-        self.error = Some(error);
+        eprintln!(
+            "omasium: tab 1 document {} · {error}",
+            self.surface.document
+        );
+        self.surface.fail(error);
         self.busy = false;
         self.set_image(None, window);
+    }
+
+    fn presented_frame(&self) -> Option<PresentedFrame> {
+        if !self.surface.can_display_retained() {
+            return None;
+        }
+        Some(PresentedFrame {
+            image: self.image.clone()?,
+            meta: self.surface.presented?,
+        })
     }
 }
 
 impl Shell {
     pub(super) fn committed_address(&self) -> &'static str {
-        if self.live.as_ref().is_some_and(|l| l.document == 0) {
+        if self.live.as_ref().is_some_and(|l| l.surface.document == 0) {
             ""
         } else {
             self.page.address()
@@ -73,7 +200,11 @@ impl Shell {
     }
 
     pub(super) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.live.as_ref().is_some_and(|l| l.error.is_none()) {
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|l| l.surface.error.is_none())
+        {
             self.page_input.update(cx, |p, cx| p.focus_page(window, cx));
         } else {
             self.focus.focus(window, cx);
@@ -83,7 +214,7 @@ impl Shell {
     pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.page_input.update(cx, |p, _| p.detach_sink());
         if let Some(mut live) = self.live.take() {
-            live.set_image(None, window);
+            live.clear_surface(window);
         }
     }
 
@@ -94,20 +225,21 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_browser(window, cx);
+        let layout = initial_layout(window);
         let mut live = Live {
             session: None,
             listener: None,
-            viewport: viewport(window),
-            document: 0,
+            surface: SurfaceState::new(layout),
             image: None,
+            logged_revision: 0,
+            logged_fallback_revision: 0,
             title: String::new(),
             busy: true,
             back: false,
             forward: false,
-            error: None,
             started: Instant::now(),
         };
-        match engine::Session::start(route, live.viewport) {
+        match engine::Session::start(route, layout) {
             Ok((session, rx)) => {
                 let sender = session.sender();
                 self.page_input.update(cx, |p, _| {
@@ -145,6 +277,19 @@ impl Shell {
         self.live = Some(live);
     }
 
+    fn measure_page(&mut self, measured: PageBounds, scale: f32) -> Option<PaintSnapshot> {
+        let next = self.live.as_mut()?.surface.measure(measured, scale);
+        if let Some(layout) = next {
+            self.send(Control::Resize(layout));
+        }
+        let live = self.live.as_ref()?;
+        let frame = live.presented_frame()?;
+        Some(PaintSnapshot {
+            slot: live.surface.layout.snapped,
+            frame,
+        })
+    }
+
     fn update_page(
         &mut self,
         message: engine::Message,
@@ -153,15 +298,16 @@ impl Shell {
     ) {
         let Some(live) = &mut self.live else { return };
         let event = message.event;
-        if event.document < live.document {
+        if event.document < live.surface.document {
             return;
         }
         match event.kind {
             Update::Committed(route) => {
-                live.document = event.document;
+                live.surface.commit(event.document);
+                live.logged_revision = 0;
+                live.logged_fallback_revision = 0;
                 self.page = Page::Web(route);
                 live.title.clear();
-                live.error = None;
                 live.set_image(None, window);
                 eprintln!(
                     "omasium: tab 1 document {} · committed {}",
@@ -203,20 +349,31 @@ impl Shell {
                 live.forward = forward;
             }
             Update::Title(title) => {
-                if event.document != live.document || live.error.is_some() {
+                if event.document != live.surface.document || live.surface.error.is_some() {
                     return;
                 }
                 window.set_window_title(&format!("{title} — omasium"));
                 live.title = title;
             }
             Update::Paint {
-                viewport,
+                layout_revision,
+                scale,
+                scale_mode,
                 width,
                 height,
+                ..
             } => {
-                if event.document != live.document
-                    || viewport != live.viewport
-                    || live.error.is_some()
+                let meta = FrameMeta {
+                    document: event.document,
+                    layout_revision,
+                    scale,
+                    scale_mode,
+                    width,
+                    height,
+                };
+                if !live
+                    .surface
+                    .accept_paint(event.document, meta, &message.pixels)
                 {
                     return;
                 }
@@ -224,11 +381,23 @@ impl Shell {
                 let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
                     return;
                 };
-                if live.image.is_none() {
+                if live.logged_revision != layout_revision {
+                    live.logged_revision = layout_revision;
                     eprintln!(
-                        "omasium: tab 1 document {} · first frame {width}×{height} at {} ms",
-                        live.document,
+                        "omasium: tab 1 document {} · first frame {width}×{height} at {} ms (rev {layout_revision}, scale {scale}×)",
+                        live.surface.document,
                         live.started.elapsed().as_millis()
+                    );
+                }
+                if scale_mode == ScaleMode::FallbackLogical
+                    && live.logged_fallback_revision != layout_revision
+                {
+                    live.logged_fallback_revision = layout_revision;
+                    eprintln!(
+                        "omasium: tab 1 document {} · scale fallback rev {layout_revision} (requested {scale}× {}×{}, received {width}×{height})",
+                        live.surface.document,
+                        live.surface.layout.expected_width,
+                        live.surface.layout.expected_height
                     );
                 }
                 live.set_image(
@@ -280,13 +449,14 @@ impl Shell {
         cx.notify();
     }
 
-    fn input(&self, input: Input) {
-        if let Some(live) = &self.live
-            && live.image.is_some()
-            && live.error.is_none()
-        {
-            self.send(Control::Input(live.document, input));
-        }
+    fn zoom(&mut self, delta: Option<f64>) {
+        let Some(live) = &mut self.live else { return };
+        live.surface.zoom_level = match delta {
+            Some(step) => (live.surface.zoom_level + step).clamp(-8.0, 9.0),
+            None => 0.0,
+        };
+        let level = live.surface.zoom_level;
+        self.send(Control::SetZoom(level));
     }
 
     fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -298,28 +468,60 @@ impl Shell {
         }
     }
 
-    fn pointer(
-        &self,
-        pos: Point<Pixels>,
-        modifiers: Modifiers,
-        pressed: bool,
-        action: Pointer,
-        cx: &Context<Self>,
-    ) {
-        let (x, y) = self.page_input.read(cx).view_point(pos);
-        self.input(Input::Pointer {
-            x,
-            y,
-            modifiers: page_input::gpui_pointer_modifiers(modifiers, pressed),
-            action,
+    fn pointer(&self, pos: Point<Pixels>, modifiers: Modifiers, pressed: bool, action: Pointer) {
+        let Some(live) = &self.live else { return };
+        if matches!(action, Pointer::Leave) {
+            if live.surface.can_display_retained() {
+                self.send(Control::Input {
+                    document: live.surface.document,
+                    layout_revision: live.surface.layout.revision,
+                    input: Input::Pointer {
+                        x: 0,
+                        y: 0,
+                        modifiers: page_input::gpui_pointer_modifiers(modifiers, false),
+                        action,
+                    },
+                });
+            }
+            return;
+        }
+        // Inhibit page pointer events during a resize or scale change until
+        // the presented pixels and hit-test geometry share the same revision.
+        if !live.surface.is_geometry_synced() {
+            return;
+        }
+        let (x, y) = match action {
+            Pointer::Move => live
+                .surface
+                .layout
+                .pointer_to_view(f32::from(pos.x), f32::from(pos.y)),
+            _ => {
+                let Some(point) = live
+                    .surface
+                    .layout
+                    .hit_test(f32::from(pos.x), f32::from(pos.y))
+                else {
+                    return;
+                };
+                point
+            }
+        };
+        self.send(Control::Input {
+            document: live.surface.document,
+            layout_revision: live.surface.layout.revision,
+            input: Input::Pointer {
+                x,
+                y,
+                modifiers: page_input::gpui_pointer_modifiers(modifiers, pressed),
+                action,
+            },
         });
     }
 
     fn page_surface(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let live = self.live.as_ref().unwrap();
-        let image = live.image.clone();
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
+        let shell = cx.entity().clone();
         div()
             .id("web-view")
             .track_focus(&page_focus)
@@ -371,13 +573,12 @@ impl Shell {
                             up: false,
                             count: event.click_count as i32,
                         },
-                        cx,
                     );
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
                     this.pointer(
                         event.position,
                         event.modifiers,
@@ -386,31 +587,28 @@ impl Shell {
                             up: true,
                             count: event.click_count as i32,
                         },
-                        cx,
                     );
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
                 this.pointer(
                     event.position,
                     event.modifiers,
                     event.dragging(),
                     Pointer::Move,
-                    cx,
                 );
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
                 if !hovered {
                     this.pointer(
                         Point::default(),
                         Modifiers::default(),
                         false,
                         Pointer::Leave,
-                        cx,
                     );
                 }
             }))
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
                 let delta = event.delta.pixel_delta(px(40.));
                 this.pointer(
                     event.position,
@@ -420,24 +618,51 @@ impl Shell {
                         dx: f32::from(delta.x).round() as i32,
                         dy: f32::from(delta.y).round() as i32,
                     },
-                    cx,
                 );
             }))
             .child(
                 canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        page_input::register_input_handler(&page_input, bounds, window, cx);
-                        if let Some(image) = image {
-                            let _ = window.paint_image(
-                                bounds,
-                                bounds,
-                                Default::default(),
-                                image,
-                                0,
-                                false,
-                            );
-                        }
+                    move |bounds, window, cx| {
+                        let measured = PageBounds::new(
+                            f32::from(bounds.origin.x),
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.width),
+                            f32::from(bounds.size.height),
+                        );
+                        let scale = window.scale_factor();
+                        shell.update(cx, |shell, _| shell.measure_page(measured, scale))
+                    },
+                    move |_, snapshot, window, cx| {
+                        let Some(snapshot) = snapshot else { return };
+                        let slot = Bounds {
+                            origin: point(px(snapshot.slot.x), px(snapshot.slot.y)),
+                            size: size(px(snapshot.slot.width), px(snapshot.slot.height)),
+                        };
+                        page_input::register_input_handler(
+                            &page_input,
+                            slot,
+                            snapshot.frame.meta.layout_revision,
+                            window,
+                            cx,
+                        );
+                        let (img_w, img_h) = PageLayout::image_logical_size(
+                            snapshot.frame.meta.width,
+                            snapshot.frame.meta.height,
+                            snapshot.frame.meta.scale,
+                            snapshot.frame.meta.scale_mode,
+                        );
+                        let image_bounds = Bounds {
+                            origin: slot.origin,
+                            size: size(px(img_w), px(img_h)),
+                        };
+                        let _ = window.paint_image(
+                            slot,
+                            image_bounds,
+                            Default::default(),
+                            snapshot.frame.image,
+                            0,
+                            false,
+                        );
                     },
                 )
                 .size_full(),
@@ -450,15 +675,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
-        let size = viewport(window);
-        if let Some(live) = &mut self.live
-            && live.viewport != size
-        {
-            live.viewport = size;
-            live.set_image(None, window);
-            self.page_input.update(cx, |p, _| p.set_ready(false));
-            self.send(Control::Resize(size));
-        }
+        let viewport_width = f32::from(window.viewport_size().width).round().max(1.) as i32;
         let live = self.live.as_ref().unwrap();
         let editing = self.editing(window, cx);
         let button = |label: &'static str, glyph: &'static str, enabled: bool, action: Control| {
@@ -490,7 +707,7 @@ impl Shell {
             "Local pages only"
         } else if editing {
             "Esc to cancel"
-        } else if live.error.is_some() {
+        } else if live.surface.error.is_some() {
             "Reload · Ctrl R"
         } else if live.busy {
             "Loading…"
@@ -531,12 +748,12 @@ impl Shell {
                     .child(div().text_color(rgb(theme.accent)).child("›"))
                     .child(div().min_w_0().flex_1().child(Address::new(&self.address))),
             )
-            .when(size.width > 660, |bar| {
+            .when(viewport_width > 660, |bar| {
                 bar.child(
                     div()
                         .ml(px(16.))
                         .mr(px(6.))
-                        .max_w(px(size.width as f32 * 0.4))
+                        .max_w(px(viewport_width as f32 * 0.4))
                         .truncate()
                         .text_color(rgb(theme.secondary))
                         .child(status.to_string()),
@@ -569,9 +786,12 @@ impl Shell {
             .on_action(cx.listener(|this, _: &Reload, window, cx| {
                 this.navigate(Control::Reload, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, _| this.zoom(Some(0.5))))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, _| this.zoom(Some(-0.5))))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, _| this.zoom(None)))
             .on_action(|_: &Close, window, _| window.remove_window())
             .child(bar)
-            .when(self.invalid && size.width <= 660, |root| {
+            .when(self.invalid && viewport_width <= 660, |root| {
                 root.child(
                     div()
                         .absolute()
@@ -583,7 +803,7 @@ impl Shell {
                 )
             })
             .map(|root| {
-                if let Some(error) = &live.error {
+                if let Some(error) = &live.surface.error {
                     root.child(
                         div()
                             .flex_1()
@@ -610,5 +830,95 @@ impl Shell {
                     root.child(self.page_surface(cx))
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opaque_frame(width: u32, height: u32) -> Vec<u8> {
+        let count = (width * height) as usize;
+        let mut buf = Vec::with_capacity(count * 4);
+        for _ in 0..count {
+            buf.extend_from_slice(&[0xeb, 0xf3, 0xf6, 0xff]);
+        }
+        buf
+    }
+
+    #[test]
+    fn resize_retains_same_document_frame_but_inhibits_clicks_until_synced() {
+        let layout = PageLayout::new(1, PageBounds::new(0.0, 42.0, 10.0, 8.0), 1.0);
+        let mut state = SurfaceState::new(layout);
+        state.commit(1);
+        assert!(!state.is_geometry_synced());
+
+        // Blank and partially-painted gutter frames are rejected.
+        let blank = vec![0u8; 10 * 8 * 4];
+        let rev1 = FrameMeta {
+            document: 1,
+            layout_revision: 1,
+            scale: 1.0,
+            scale_mode: ScaleMode::Exact,
+            width: 10,
+            height: 8,
+        };
+        assert!(!state.accept_paint(1, rev1, &blank));
+        assert!(!state.is_geometry_synced());
+
+        let mut partial = opaque_frame(10, 8);
+        partial[(9) * 4 + 3] = 0; // transparent top-right corner gutter
+        assert!(!state.accept_paint(1, rev1, &partial));
+        assert!(!state.is_geometry_synced());
+
+        // Valid rev-1 frame syncs geometry and enables clicks.
+        let px1 = opaque_frame(10, 8);
+        assert!(state.accept_paint(1, rev1, &px1));
+        assert!(state.is_geometry_synced());
+        assert!(state.can_display_retained());
+
+        // Scale change to 2x bumps revision to 2, retains rev-1 frame for
+        // clipped display, and inhibits clicks until rev-2 pixels arrive.
+        let r2 = state
+            .measure(PageBounds::new(0.0, 42.0, 10.0, 8.0), 2.0)
+            .unwrap();
+        assert_eq!(r2.revision, 2);
+        assert!(state.can_display_retained());
+        assert!(!state.is_geometry_synced());
+
+        // Retired rev-1 paint is rejected.
+        assert!(!state.accept_paint(1, rev1, &px1));
+        assert!(!state.is_geometry_synced());
+
+        // Rev-2 exact paint restores synced state.
+        let rev2 = FrameMeta {
+            document: 1,
+            layout_revision: 2,
+            scale: 2.0,
+            scale_mode: ScaleMode::Exact,
+            width: 20,
+            height: 16,
+        };
+        let px2 = opaque_frame(20, 16);
+        assert!(state.accept_paint(1, rev2, &px2));
+        assert!(state.is_geometry_synced());
+
+        // Navigation commit clears the image immediately (never retains old document).
+        state.commit(2);
+        assert!(!state.can_display_retained());
+        assert!(!state.is_geometry_synced());
+        // Old document's frame is rejected under new document.
+        assert!(!state.accept_paint(1, rev2, &px2));
+
+        // Renderer error clears immediately as well.
+        let doc2 = FrameMeta {
+            document: 2,
+            ..rev2
+        };
+        assert!(state.accept_paint(2, doc2, &px2));
+        assert!(state.is_geometry_synced());
+        state.fail("Page renderer exited (9)".into());
+        assert!(!state.can_display_retained());
+        assert!(!state.is_geometry_synced());
     }
 }
