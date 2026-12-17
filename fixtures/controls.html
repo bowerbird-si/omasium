@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>controls:loading</title>
+<style>
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    background: #f6f3eb;
+    color: #213b35;
+    font: 14px/1.35 system-ui, sans-serif;
+  }
+  .box {
+    position: absolute;
+    border: 1px solid #8a9488;
+    border-radius: 4px;
+    background: #fffdf6;
+    color: #213b35;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px 10px;
+    margin: 0;
+    font: 600 13px/1.2 system-ui, sans-serif;
+  }
+  #target-a { left: 20px; top: 20px; width: 140px; height: 44px; cursor: pointer; }
+  #target-b { left: 180px; top: 20px; width: 140px; height: 44px; cursor: pointer; }
+  #hover-zone { left: 340px; top: 20px; width: 120px; height: 44px; cursor: pointer; }
+  #cursor-cross { left: 480px; top: 20px; width: 120px; height: 44px; cursor: crosshair; }
+  #cursor-resize { left: 620px; top: 20px; width: 140px; height: 44px; cursor: ew-resize; }
+  #drag-pad {
+    left: 20px; top: 82px; width: 280px; height: 110px;
+    cursor: grab; user-select: none; flex-direction: column;
+  }
+  #drag-pad.active { cursor: grabbing; background: #e8efe9; }
+  #select-text {
+    left: 320px; top: 82px; width: 280px; height: 110px;
+    cursor: text; user-select: text; display: block; padding: 10px;
+    font: 15px/1.5 Georgia, serif;
+  }
+  #cursor-denied { left: 620px; top: 82px; width: 140px; height: 44px; cursor: not-allowed; }
+  #wheel-pad {
+    left: 20px; top: 210px; width: 340px; height: 140px;
+    overflow: auto; display: block; padding: 8px;
+  }
+  #wheel-inner { height: 900px; width: 700px; background: linear-gradient(180deg, #fffdf6, #dde5dc); padding: 8px; }
+  #open-dialog { left: 380px; top: 210px; width: 160px; height: 40px; cursor: pointer; }
+  #fs-btn { left: 560px; top: 210px; width: 160px; height: 40px; cursor: pointer; }
+  #top-select { left: 380px; top: 268px; width: 180px; height: 34px; font: 14px system-ui, sans-serif; }
+  #nav-draft { left: 380px; top: 318px; width: 160px; height: 32px; text-decoration: none; color: #175b51; cursor: pointer; }
+  #new-window { left: 560px; top: 318px; width: 180px; height: 32px; text-decoration: none; color: #175b51; cursor: pointer; }
+  #state {
+    position: absolute; left: 20px; top: 368px; width: 740px; height: 140px;
+    margin: 0; padding: 8px 10px; border: 1px solid #b0b6aa; border-radius: 4px;
+    background: #f0ece2; font: 12px/1.4 monospace; overflow: hidden; white-space: pre-wrap;
+  }
+  #bottom-select {
+    position: fixed; left: 20px; bottom: 8px; width: 220px; height: 32px;
+    font: 14px system-ui, sans-serif;
+  }
+  dialog {
+    border: 1px solid #213b35; border-radius: 6px; padding: 16px;
+    background: #fffdf6; color: #213b35;
+  }
+  dialog::backdrop { background: rgba(0, 0, 0, 0.35); }
+</style>
+
+<button id="target-a" class="box" type="button">Target A</button>
+<button id="target-b" class="box" type="button">Target B</button>
+<div id="hover-zone" class="box">Hover zone</div>
+<div id="cursor-cross" class="box">Crosshair</div>
+<div id="cursor-resize" class="box">Resize EW</div>
+
+<div id="drag-pad" class="box">Drag capture pad</div>
+<div id="select-text" class="box">Alpha Bravo Charlie Delta Echo Foxtrot</div>
+<div id="cursor-denied" class="box">Not allowed</div>
+
+<div id="wheel-pad" class="box"><div id="wheel-inner">Scroll and pinch target</div></div>
+<button id="open-dialog" class="box" type="button">Open CSS dialog</button>
+<button id="fs-btn" class="box" type="button">Toggle fullscreen</button>
+
+<select id="top-select" class="box" aria-label="Top menu">
+  <option value="alpha">Alpha</option>
+  <option value="beta">Beta</option>
+  <option value="gamma">Gamma</option>
+  <option value="delta">Delta</option>
+  <option value="epsilon">Epsilon</option>
+</select>
+
+<a id="nav-draft" class="box" href="omasium://draft/">Navigate draft</a>
+<a id="new-window" class="box" href="omasium://draft/" target="_blank" rel="noopener">New window link</a>
+
+<pre id="state"></pre>
+
+<select id="bottom-select" aria-label="Bottom edge menu">
+  <option value="b0">Bottom 0</option>
+  <option value="b1">Bottom 1</option>
+  <option value="b2">Bottom 2</option>
+  <option value="b3">Bottom 3</option>
+  <option value="b4">Bottom 4</option>
+  <option value="b5">Bottom 5</option>
+  <option value="b6">Bottom 6</option>
+  <option value="b7">Bottom 7</option>
+</select>
+
+<dialog id="page-dialog">
+  <p>In-page CSS dialog (not a CEF popup)</p>
+  <button id="close-dialog" type="button">Close CSS dialog</button>
+</dialog>
+
+<script>
+const state = {
+  a: 0,
+  b: 0,
+  aDbl: 0,
+  aTriple: 0,
+  aMid: 0,
+  aRight: 0,
+  ctx: 0,
+  hoverIn: 0,
+  hoverOut: 0,
+  dragDown: 0,
+  dragMoves: 0,
+  dragMinX: 9999,
+  dragUp: 0,
+  dragCancel: 0,
+  selLen: 0,
+  wheel: 0,
+  wheelDx: 0,
+  wheelDy: 0,
+  ctrlWheel: 0,
+  scrollTop: 0,
+  topSel: 'alpha',
+  topSelN: 0,
+  botSel: 'b0',
+  botSelN: 0,
+  dlg: 0,
+  fs: 0,
+  blank: 0,
+};
+
+const out = document.getElementById('state');
+function publish() {
+  const json = JSON.stringify(state);
+  out.textContent = json;
+  document.title = 'controls:' + json;
+}
+
+const targetA = document.getElementById('target-a');
+targetA.addEventListener('click', (e) => {
+  state.a += 1;
+  if (e.detail >= 3) state.aTriple += 1;
+  publish();
+});
+targetA.addEventListener('dblclick', () => {
+  state.aDbl += 1;
+  publish();
+});
+targetA.addEventListener('auxclick', (e) => {
+  if (e.button === 1) {
+    state.aMid += 1;
+    publish();
+  }
+});
+targetA.addEventListener('mousedown', (e) => {
+  if (e.button === 2) {
+    state.aRight += 1;
+    publish();
+  }
+});
+targetA.addEventListener('contextmenu', (e) => {
+  e.preventDefault();
+  state.ctx += 1;
+  publish();
+});
+
+document.getElementById('target-b').addEventListener('click', () => {
+  state.b += 1;
+  publish();
+});
+
+const hoverZone = document.getElementById('hover-zone');
+hoverZone.addEventListener('mouseenter', () => {
+  state.hoverIn += 1;
+  publish();
+});
+hoverZone.addEventListener('mouseleave', () => {
+  state.hoverOut += 1;
+  publish();
+});
+
+const dragPad = document.getElementById('drag-pad');
+let dragging = false;
+dragPad.addEventListener('pointerdown', (e) => {
+  dragging = true;
+  dragPad.classList.add('active');
+  try { dragPad.setPointerCapture(e.pointerId); } catch (_) {}
+  state.dragDown += 1;
+  state.dragMinX = Math.min(state.dragMinX, Math.round(e.clientX));
+  publish();
+});
+window.addEventListener('pointermove', (e) => {
+  if (!dragging) return;
+  state.dragMoves += 1;
+  state.dragMinX = Math.min(state.dragMinX, Math.round(e.clientX));
+  publish();
+});
+window.addEventListener('pointerup', (e) => {
+  if (!dragging) return;
+  dragging = false;
+  dragPad.classList.remove('active');
+  state.dragUp += 1;
+  state.dragMinX = Math.min(state.dragMinX, Math.round(e.clientX));
+  publish();
+});
+function cancelDrag() {
+  if (!dragging) return;
+  dragging = false;
+  dragPad.classList.remove('active');
+  state.dragCancel += 1;
+  publish();
+}
+dragPad.addEventListener('pointercancel', cancelDrag);
+window.addEventListener('pointercancel', cancelDrag);
+window.addEventListener('blur', cancelDrag);
+
+document.addEventListener('selectionchange', () => {
+  const len = (window.getSelection()?.toString() || '').length;
+  if (len !== state.selLen) {
+    state.selLen = len;
+    publish();
+  }
+});
+
+const wheelPad = document.getElementById('wheel-pad');
+wheelPad.addEventListener('wheel', (e) => {
+  state.wheel += 1;
+  state.wheelDx = Math.round((state.wheelDx + e.deltaX) * 100) / 100;
+  state.wheelDy = Math.round((state.wheelDy + e.deltaY) * 100) / 100;
+  if (e.ctrlKey) {
+    state.ctrlWheel += 1;
+    e.preventDefault();
+  }
+  publish();
+}, { passive: false });
+wheelPad.addEventListener('scroll', () => {
+  state.scrollTop = Math.round(wheelPad.scrollTop);
+  publish();
+});
+
+const topSelect = document.getElementById('top-select');
+topSelect.addEventListener('change', () => {
+  state.topSel = topSelect.value;
+  state.topSelN += 1;
+  publish();
+});
+
+const bottomSelect = document.getElementById('bottom-select');
+bottomSelect.addEventListener('change', () => {
+  state.botSel = bottomSelect.value;
+  state.botSelN += 1;
+  publish();
+});
+
+const dialog = document.getElementById('page-dialog');
+document.getElementById('open-dialog').addEventListener('click', () => {
+  if (!dialog.open) dialog.showModal();
+  state.dlg = 1;
+  publish();
+});
+document.getElementById('close-dialog').addEventListener('click', () => {
+  if (dialog.open) dialog.close();
+  state.dlg = 0;
+  publish();
+});
+
+document.getElementById('fs-btn').addEventListener('click', () => {
+  if (document.fullscreenElement) {
+    document.exitFullscreen().catch(() => {});
+  } else {
+    document.documentElement.requestFullscreen().catch(() => {});
+  }
+});
+document.addEventListener('fullscreenchange', () => {
+  state.fs = document.fullscreenElement ? 1 : 0;
+  publish();
+});
+
+document.getElementById('new-window').addEventListener('click', () => {
+  state.blank += 1;
+  publish();
+});
+
+publish();
+</script>
+</html>

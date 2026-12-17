@@ -13,6 +13,8 @@ mod input;
 mod live;
 #[path = "omasium-cef/pages.rs"]
 mod pages;
+#[path = "omasium-cef/pointer.rs"]
+mod pointer;
 
 use std::ffi::CStr;
 use std::path::Path;

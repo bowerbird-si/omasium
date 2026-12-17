@@ -18,7 +18,7 @@ use omasium::{
     receive, send,
 };
 
-use super::{input, pages};
+use super::{input, pages, pointer};
 
 // Wait briefly after a scale change before accepting logical 1× frames as a
 // software fallback so in-flight frames from the retired 1× layout are dropped.
@@ -80,10 +80,21 @@ impl LayoutState {
         }
     }
 }
+use omasium::geometry::LogicalRect;
+use omasium::pointer::CursorKind;
+#[derive(Default)]
+struct PopupState {
+    id: u64,
+    visible: bool,
+    rect: Option<LogicalRect>,
+    pending_rect: Option<LogicalRect>,
+}
 
 struct Bridge {
     socket: UnixStream,
     state: Mutex<LayoutState>,
+    popup: Mutex<PopupState>,
+    cursor: Mutex<CursorKind>,
     document: AtomicU64,
     ime: Mutex<input::ImeTracker>,
 }
@@ -139,6 +150,15 @@ impl Bridge {
         let delay = SCALE_FALLBACK_GRACE.as_millis() as i64 + 15;
         let _ = post_delayed_task(ThreadId::UI, Some(&mut check), delay);
     }
+    fn reset_document_state(&self) {
+        let mut popup = self.popup.lock().unwrap();
+        popup.id = popup.id.saturating_add(1);
+        popup.visible = false;
+        popup.rect = None;
+        popup.pending_rect = None;
+        drop(popup);
+        *self.cursor.lock().unwrap() = CursorKind::Default;
+    }
 }
 
 wrap_client! {
@@ -149,14 +169,65 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(Loads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(Requests::new(self.state.clone())) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(Lifetime::new()) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenus::new()) }
     }
 }
 
 wrap_life_span_handler! {
     struct Lifetime;
     impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            _target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            // Keep target=_blank / window.open distinct from CEF popup widgets;
+            // new browser windows are a later browsing feature.
+            1
+        }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             quit_message_loop();
+        }
+    }
+}
+
+wrap_context_menu_handler! {
+    struct ContextMenus;
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            if let Some(model) = model {
+                model.clear();
+            }
+        }
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
         }
     }
 }
@@ -171,6 +242,7 @@ wrap_request_handler! {
         }
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>,
             _status: TerminationStatus, code: i32, _error: Option<&CefString>) {
+            self.state.reset_document_state();
             self.state.report(Update::RendererExited(code), &[]);
         }
     }
@@ -195,6 +267,7 @@ wrap_load_handler! {
             {
                 host.set_zoom_level(zoom_level);
             }
+            self.state.reset_document_state();
             let update = Route::resolve(&url).map(Update::Committed)
                 .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
             self.state.report(update, &[]);
@@ -216,6 +289,25 @@ wrap_display_handler! {
             if let Some(title) = title {
                 self.state.report(Update::Title(title.to_string()), &[]);
             }
+        }
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: i32) {
+            self.state.report(Update::Fullscreen(fullscreen != 0), &[]);
+        }
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: std::os::raw::c_ulong,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> i32 {
+            let next = pointer::cursor_kind(type_);
+            let mut current = self.state.cursor.lock().unwrap();
+            if *current != next {
+                *current = next;
+                drop(current);
+                self.state.report(Update::Cursor(next), &[]);
+            }
+            1
         }
     }
 }
@@ -262,16 +354,71 @@ wrap_render_handler! {
             info.available_rect = screen;
             1
         }
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
+            let mut popup = self.state.popup.lock().unwrap();
+            if show != 0 {
+                popup.id = popup.id.saturating_add(1);
+                popup.visible = true;
+                let id = popup.id;
+                let pending = popup.pending_rect.take();
+                popup.rect = pending;
+                drop(popup);
+                self.state.report(Update::PopupShow { popup_id: id, visible: true }, &[]);
+                if let Some(rect) = pending {
+                    self.state.report(Update::PopupRect { popup_id: id, rect }, &[]);
+                }
+            } else {
+                let id = popup.id;
+                popup.visible = false;
+                popup.rect = None;
+                popup.pending_rect = None;
+                drop(popup);
+                self.state.report(Update::PopupShow { popup_id: id, visible: false }, &[]);
+            }
+        }
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            let Some(rect) = rect else { return };
+            let logical = LogicalRect::new(rect.x, rect.y, rect.width, rect.height);
+            if logical.is_empty() {
+                return;
+            }
+            let mut popup = self.state.popup.lock().unwrap();
+            if popup.visible {
+                let id = popup.id;
+                popup.rect = Some(logical);
+                drop(popup);
+                self.state.report(Update::PopupRect { popup_id: id, rect: logical }, &[]);
+            } else {
+                popup.pending_rect = Some(logical);
+            }
+        }
         fn on_paint(&self, _browser: Option<&mut Browser>, kind: PaintElementType,
             _dirty: Option<&[Rect]>, buffer: *const u8, width: i32, height: i32) {
-            if kind != PaintElementType::VIEW
-                || buffer.is_null()
+            if buffer.is_null()
                 || width <= 0
                 || height <= 0
                 || self.state.document() == 0
             {
                 return;
             }
+            if kind == PaintElementType::POPUP {
+                let (popup_id, rect) = {
+                    let popup = self.state.popup.lock().unwrap();
+                    if !popup.visible { return; }
+                    let Some(rect) = popup.rect else { return };
+                    (popup.id, rect)
+                };
+                let (width, height) = (width as u32, height as u32);
+                let expected = omasium::expected_pixels(rect.width, rect.height, self.state.layout().scale);
+                if (width, height) != (rect.width as u32, rect.height as u32) &&
+                    (width.abs_diff(expected.0) > 1 || height.abs_diff(expected.1) > 1) { return; }
+                let Ok(size) = pixel_bytes(width, height) else { return; };
+                // SAFETY: CEF owns the callback's BGRA buffer until on_paint returns.
+                let bytes = unsafe { std::slice::from_raw_parts(buffer, size) };
+                self.state.report(Update::PopupPaint { popup_id, rect, width, height }, bytes);
+                return;
+            }
+            if kind != PaintElementType::VIEW { return; }
             let (width, height) = (width as u32, height as u32);
             let Some((layout, scale_mode, first_fallback)) =
                 self.state.state.lock().unwrap().accept_paint(width, height, Instant::now())
@@ -311,6 +458,18 @@ wrap_render_handler! {
                 },
                 bytes,
             );
+
+        }
+        fn start_dragging(
+            &self,
+            _browser: Option<&mut Browser>,
+            _drag_data: Option<&mut DragData>,
+            _allowed_ops: DragOperationsMask,
+            _x: i32,
+            _y: i32,
+        ) -> i32 {
+            // Abort native OS drag cleanly; cross-window drag-and-drop is Phase 2.6.
+            0
         }
         fn on_ime_composition_range_changed(
             &self,
@@ -419,6 +578,8 @@ wrap_task! {
                 Some(Control::Back) => browser.go_back(),
                 Some(Control::Forward) => browser.go_forward(),
                 Some(Control::Focus(focused)) => host.set_focus(i32::from(*focused)),
+                Some(Control::DismissPopup) => host.notify_move_or_resize_started(),
+                Some(Control::CancelCapture) => host.send_capture_lost_event(),
                 Some(Control::Input {
                     document,
                     layout_revision,
@@ -447,6 +608,8 @@ pub fn run() -> Result<()> {
     let state = Arc::new(Bridge {
         socket,
         state: Mutex::new(LayoutState::new(layout)),
+        popup: Mutex::new(PopupState::default()),
+        cursor: Mutex::new(CursorKind::Default),
         document: AtomicU64::new(0),
         ime: Mutex::new(input::ImeTracker::default()),
     });

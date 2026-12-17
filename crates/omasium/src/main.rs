@@ -1,5 +1,6 @@
 mod adapter;
 mod engine;
+mod overlay;
 mod page_input;
 mod theme;
 mod web;
@@ -8,6 +9,7 @@ use omasium::diagnostics::{
     cef_to_vk_format_name, evaluate_case, format_summary, parse_modifier, skipped_case,
 };
 use omasium::{Control, Route};
+use overlay::ChromeState;
 use page_input::PageInput;
 use web::Live;
 
@@ -31,7 +33,12 @@ actions!(
         PageBackTab,
         ZoomIn,
         ZoomOut,
-        ZoomReset
+        ZoomReset,
+        ToggleRail,
+        ToggleInspector,
+        TogglePalette,
+        ToggleDialog,
+        ToggleFullscreen
     ]
 );
 
@@ -60,6 +67,7 @@ impl Page {
             Self::Web(Route::Journal),
             Self::Web(Route::Draft),
             Self::Web(Route::Geometry),
+            Self::Web(Route::Controls),
         ]
         .into_iter()
         .find(|page| {
@@ -76,6 +84,7 @@ struct Shell {
     page_input: Entity<PageInput>,
     invalid: bool,
     engine: Option<String>,
+    chrome: ChromeState,
     live: Option<Live>,
 }
 
@@ -107,6 +116,7 @@ impl Shell {
                     }
                     InputEvent::Change => this.invalid = false,
                     InputEvent::Focus => {
+                        this.suspend_page_interaction(window, cx);
                         this.page_input
                             .update(cx, |p, cx| p.suspend_for_address(cx));
                     }
@@ -124,6 +134,9 @@ impl Shell {
 
         cx.observe_window_activation(window, |this, window, cx| {
             let active = window.is_window_active();
+            if !active {
+                this.suspend_page_interaction(window, cx);
+            }
             this.page_input
                 .update(cx, |p, cx| p.set_window_active(active, cx));
         })
@@ -143,6 +156,7 @@ impl Shell {
             page_input,
             invalid: false,
             engine: None,
+            chrome: ChromeState::default(),
             live: None,
         };
         shell.show(page, window, cx);
@@ -199,6 +213,13 @@ impl Shell {
     fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
         self.page_input
             .update(cx, |p, cx| p.suspend_for_address(cx));
+        self.chrome.overlay = None;
+        if self.chrome.fullscreen {
+            self.chrome.fullscreen = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
         self.address.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -206,6 +227,16 @@ impl Shell {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chrome.overlay.is_some() {
+            self.dismiss_overlay(None, window, cx);
+            return;
+        }
+        if self.chrome.fullscreen {
+            self.toggle_fullscreen(window, cx);
+            return;
+        }
+        self.cancel_page_capture();
+        self.send(Control::DismissPopup);
         if self.live.is_some() && !self.editing(window, cx) {
             cx.propagate();
             return;
@@ -599,7 +630,7 @@ fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
 }
 
 fn main() {
-    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
+    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
     if first.as_deref() == Some(std::ffi::OsStr::new("--check-frames")) {
@@ -645,6 +676,11 @@ fn main() {
             KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
             KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
             KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
+            KeyBinding::new("ctrl-b", ToggleRail, Some("Browser")),
+            KeyBinding::new("ctrl-shift-i", ToggleInspector, Some("Browser")),
+            KeyBinding::new("ctrl-k", TogglePalette, Some("Browser")),
+            KeyBinding::new("ctrl-shift-d", ToggleDialog, Some("Browser")),
+            KeyBinding::new("f11", ToggleFullscreen, Some("Browser")),
             KeyBinding::new("escape", Cancel, None),
             KeyBinding::new("ctrl-q", Close, None),
             KeyBinding::new("ctrl-w", Close, None),
@@ -695,6 +731,7 @@ mod tests {
             Page::Web(Route::Journal),
             Page::Web(Route::Draft),
             Page::Web(Route::Geometry),
+            Page::Web(Route::Controls),
         ] {
             assert_eq!(Page::resolve(page.address()), Some(page));
         }

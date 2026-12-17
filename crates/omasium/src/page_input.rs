@@ -1,10 +1,7 @@
 //! GPUI `EntityInputHandler`, explicit focus ownership, keyboard/text routing,
 //! clipboard and drag-and-drop bridge for the embedded web page.
 //!
-//! Designed with small integration hooks for the upcoming geometry (Phase 2.2)
-//! and overlay (Phase 2.5) PRs: measured page bounds are passed explicitly as
-//! an argument, and focus transfer between address bar, overlay, page and popup
-//! is explicit.
+//! The same measured page bounds drive text input, pointer routing and popup placement.
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -16,8 +13,8 @@ use gpui::{
 use omasium::text_input::{
     CompositionBoundary, CompositionRangeSnapshot, EditCommand, FocusController, FocusOwner,
     FocusTransition, KeyDownPlan, KeyModifiers, PageImeState, PageRect, SelectionSnapshot,
-    TextDrag, TextInputModeState, Utf16Range, event_flags, plan_key_down, plan_key_up,
-    text_fits_message, window_point_to_view,
+    TextDrag, TextInputModeState, Utf16Range, event_flags, is_reserved_browser_shortcut,
+    plan_key_down, plan_key_up, text_fits_message, window_point_to_view,
 };
 use omasium::{Control, Input};
 
@@ -258,8 +255,7 @@ impl PageInput {
         cx.notify();
     }
 
-    /// Explicitly move focus to a CEF popup widget (hook for Phase 2.5).
-    #[allow(dead_code)]
+    /// Explicitly move focus to a CEF popup widget.
     pub fn focus_popup(&mut self, popup_open: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
         let transition = self
@@ -290,17 +286,15 @@ impl PageInput {
         transition.restored_web_target
     }
 
-    /// Explicit hook for Phase 2.5 overlays/palettes/dialogs to suspend page input.
-    #[allow(dead_code)]
+    /// Suspend page input while a browser overlay is open.
     pub fn suspend_for_overlay(&mut self, cx: &mut Context<Self>) {
         let transition = self.focus_controller.open_overlay(self.ime.is_composing());
         self.apply_transition(transition);
         cx.notify();
     }
 
-    /// Explicit hook for Phase 2.5 overlays to restore focus only if the prior
+    /// Restore focus only if the prior
     /// document and target are still valid.
-    #[allow(dead_code)]
     pub fn resume_from_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let transition = self
             .focus_controller
@@ -313,8 +307,7 @@ impl PageInput {
         transition.restored_web_target
     }
 
-    /// Explicit hook for Phase 2.5 popup visibility updates.
-    #[allow(dead_code)]
+    /// Track the CEF popup as part of the current document.
     pub fn set_popup_open(&mut self, open: bool, cx: &mut Context<Self>) {
         let transition = self
             .focus_controller
@@ -443,7 +436,9 @@ impl PageInput {
             return;
         }
         let mods = gpui_modifiers(event.keystroke.modifiers, false);
-        self.emit_page_input(Input::Key(plan_key_up(&event.keystroke.key, mods)));
+        if !is_reserved_browser_shortcut(&event.keystroke.key, mods) {
+            self.emit_page_input(Input::Key(plan_key_up(&event.keystroke.key, mods)));
+        }
     }
 
     pub fn handle_tab(&mut self, reverse: bool, window: &Window) {

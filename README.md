@@ -2,7 +2,7 @@
 
 Omasium is a keyboard-first Wayland browser for Omarchy, built with Rust, GPUI and Chromium. The project lives at [bowerbird-si/omasium](https://github.com/bowerbird-si/omasium).
 
-**Phase 1** puts one interactive Chromium page in the native GPUI window. You can read a journal, follow a link, fill in a note and go back. All web documents are bundled with Omasium. Public web browsing is still disabled.
+The prototype displays one interactive Chromium page in a native GPUI window. You can read a journal, follow a link, fill in a note and go back. All web documents are bundled with Omasium. Public web browsing is still disabled.
 
 ## Run the window
 
@@ -21,9 +21,13 @@ Open **Write a note** with a click or **Tab** then **Enter**. Type a heading, pr
 | Alt+Left / Alt+Right | Go back or forward in Chromium history. |
 | Ctrl+R / F5 | Reload the page, including after a renderer exit. |
 | Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in, zoom out or reset page zoom. |
+| Ctrl+B / Ctrl+Shift+I | Toggle the local page rail or geometry inspector. |
+| Ctrl+K | Choose a local page with ↑ ↓ or Tab and press Enter. Esc dismisses. |
+| Ctrl+Shift+D | Open a test dialog that suspends page input. |
+| F11 | Toggle window fullscreen. |
 | Ctrl+W / Ctrl+Q | Close the window and shut down the helper. |
 
-The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://geometry/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
+The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://geometry/`, `omasium://controls/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
 
 For a shell-only build, `cargo run --locked` skips the engine download. The window detects an existing sibling `omasium-cef` executable at launch. Without one it opens Start. Rebuild both binaries together after changing the page transport.
 
@@ -71,11 +75,17 @@ After building both executables, run `scripts/live-smoke` on Linux with Python 3
 
 The [Phase 1 record](docs/implementation.md#phase-1-verification) explains the sandbox observations and timing method. Logs, screenshots and a JSON report are saved under `target/live-smoke/`. The runner needs procfs access to its child processes and a kernel supporting pidfds and unprivileged user namespaces.
 
+## Test overlays and pointer input
+
+Open `target/debug/omasium omasium://controls/`. Press Ctrl+K and click Target A through the darkened backdrop. The palette should close and the fixture’s `a` count should stay at zero. Click Target A again and the count should become one. Open the rail with Ctrl+B and click the same target at its new position. The count should become two.
+
+Use the bottom menu to check clipping and selection. Repeat with the inspector open and at a different output scale. The [automated helper tests](crates/omasium/tests/pointer_popup.rs) run with `cargo test --locked --features cef --test pointer_popup`.
+
 ## Test text input
 
-After a CEF build, run `scripts/input-smoke` with Python 3.11+, Sway, swaymsg, wtype, wl-clipboard, dbus-daemon, Fcitx5 and its Mozc add-on. The test starts its own Wayland display, session bus and input method in a temporary home. It uses only the local draft and the private clipboard.
+After a CEF build, run `scripts/input-smoke` with Python 3.11+, Sway, swaymsg, wtype, wl-clipboard, dbus-daemon, Fcitx5 and its Mozc add-on. The test starts its own Wayland display, session bus and input method in a temporary home. It uses bundled pages and the private clipboard.
 
-The test covers single insertion, address focus and return, Ctrl+Space, Japanese cancellation and conversion, scale changes, cut and paste, and emoji deletion. [The input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard) describes the manual checks and current limits.
+The test covers single insertion, address and overlay focus, keyboard palette navigation, Ctrl+Space, Japanese cancellation and conversion, scale changes, cut and paste, and emoji deletion. [The input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard) describes the manual checks and current limits.
 
 ## Check the build
 

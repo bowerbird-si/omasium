@@ -10,7 +10,7 @@ use omasium::text_input::{
     SelectionSnapshot, TextDrag, TextInputModeState, UnderlineStyle, Utf16Range, ViewRect,
     text_fits_message, utf16_len,
 };
-use omasium::{Input, Pointer, Update};
+use omasium::{Input, Update};
 
 const INVALID_CEF_RANGE: Range = Range {
     from: CEF_INVALID_RANGE.0,
@@ -176,26 +176,7 @@ pub fn dispatch_input(
             y,
             modifiers,
             action,
-        } => {
-            let event = MouseEvent {
-                x: *x,
-                y: *y,
-                modifiers: *modifiers,
-            };
-            match *action {
-                Pointer::Move | Pointer::Leave => host.send_mouse_move_event(
-                    Some(&event),
-                    i32::from(matches!(action, Pointer::Leave)),
-                ),
-                Pointer::Left { up, count } => host.send_mouse_click_event(
-                    Some(&event),
-                    MouseButtonType::LEFT,
-                    i32::from(up),
-                    count,
-                ),
-                Pointer::Scroll { dx, dy } => host.send_mouse_wheel_event(Some(&event), dx, dy),
-            }
-        }
+        } => super::pointer::dispatch_pointer(host, *x, *y, *modifiers, action),
         Input::Key(key) => dispatch_key(host, key, tracker),
         Input::Ime(ime) => dispatch_ime(host, ime, tracker),
         Input::Edit(edit) => dispatch_edit(browser, host, edit, tracker, emit),

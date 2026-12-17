@@ -5,6 +5,11 @@ pub mod diagnostics;
 pub mod gpu;
 pub mod text_input;
 
+pub mod geometry;
+pub mod pointer;
+
+use geometry::LogicalRect;
+use pointer::{CursorKind, PointerAction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::io::{self, Read, Write};
@@ -19,6 +24,7 @@ pub enum Route {
     Journal,
     Draft,
     Geometry,
+    Controls,
 }
 
 impl Route {
@@ -27,11 +33,12 @@ impl Route {
             Self::Journal => "omasium://journal/",
             Self::Draft => "omasium://draft/",
             Self::Geometry => "omasium://geometry/",
+            Self::Controls => "omasium://controls/",
         }
     }
 
     pub fn resolve(url: &str) -> Option<Self> {
-        [Self::Journal, Self::Draft, Self::Geometry]
+        [Self::Journal, Self::Draft, Self::Geometry, Self::Controls]
             .into_iter()
             .find(|r| r.url() == url)
     }
@@ -407,28 +414,22 @@ pub enum Control {
         layout_revision: u64,
         input: Input,
     },
+    DismissPopup,
+    CancelCapture,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Input {
     Key(KeyInput),
     Pointer {
-        x: i32,
-        y: i32,
+        x: f32,
+        y: f32,
         modifiers: u32,
-        action: Pointer,
+        action: PointerAction,
     },
     Ime(ImeCommand),
     Edit(EditCommand),
     Drag(TextDrag),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum Pointer {
-    Move,
-    Leave,
-    Left { up: bool, count: i32 },
-    Scroll { dx: i32, dy: i32 },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -446,6 +447,8 @@ pub enum Update {
         back: bool,
         forward: bool,
     },
+    Cursor(CursorKind),
+    Fullscreen(bool),
     Failed(String),
     RendererExited(i32),
     // Followed by width * height * 4 bytes, in Chromium's native BGRA order.
@@ -455,6 +458,21 @@ pub enum Update {
         logical_height: i32,
         scale: f32,
         scale_mode: ScaleMode,
+        width: u32,
+        height: u32,
+    },
+    PopupShow {
+        popup_id: u64,
+        visible: bool,
+    },
+    PopupRect {
+        popup_id: u64,
+        rect: LogicalRect,
+    },
+    // Followed by width * height * 4 bytes, in Chromium's native BGRA order.
+    PopupPaint {
+        popup_id: u64,
+        rect: LogicalRect,
         width: u32,
         height: u32,
     },
@@ -495,6 +513,30 @@ impl fmt::Debug for Update {
                 .field("scale_mode", scale_mode)
                 .field("width", width)
                 .field("height", height)
+                .finish(),
+            Self::Cursor(cursor) => f.debug_tuple("Cursor").field(cursor).finish(),
+            Self::Fullscreen(value) => f.debug_tuple("Fullscreen").field(value).finish(),
+            Self::PopupShow { popup_id, visible } => f
+                .debug_tuple("PopupShow")
+                .field(popup_id)
+                .field(visible)
+                .finish(),
+            Self::PopupRect { popup_id, rect } => f
+                .debug_tuple("PopupRect")
+                .field(popup_id)
+                .field(rect)
+                .finish(),
+            Self::PopupPaint {
+                popup_id,
+                rect,
+                width,
+                height,
+            } => f
+                .debug_tuple("PopupPaint")
+                .field(popup_id)
+                .field(rect)
+                .field(width)
+                .field(height)
                 .finish(),
             Self::Selection(s) => f.debug_tuple("Selection").field(s).finish(),
             Self::CompositionRange(c) => f.debug_tuple("CompositionRange").field(c).finish(),
@@ -552,7 +594,12 @@ mod tests {
 
     #[test]
     fn only_compiled_documents_resolve() {
-        for route in [Route::Journal, Route::Draft, Route::Geometry] {
+        for route in [
+            Route::Journal,
+            Route::Draft,
+            Route::Geometry,
+            Route::Controls,
+        ] {
             assert_eq!(Route::resolve(route.url()), Some(route));
         }
         for uri in [
@@ -573,9 +620,16 @@ mod tests {
         assert!(receive::<Event>(&u32::MAX.to_le_bytes()[..]).is_err());
         let mut bytes = vec![];
         send(&mut bytes, &Control::Back).unwrap();
+        send(&mut bytes, &Control::DismissPopup).unwrap();
+        send(&mut bytes, &Control::CancelCapture).unwrap();
         send(&mut bytes, &Control::Forward).unwrap();
         let mut read = bytes.as_slice();
         assert!(matches!(receive(&mut read).unwrap(), Control::Back));
+        assert!(matches!(receive(&mut read).unwrap(), Control::DismissPopup));
+        assert!(matches!(
+            receive(&mut read).unwrap(),
+            Control::CancelCapture
+        ));
         assert!(matches!(receive(&mut read).unwrap(), Control::Forward));
         assert!(receive::<Control>(&bytes[..5]).is_err());
     }
