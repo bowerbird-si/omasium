@@ -6,6 +6,8 @@ members = [
     "crates/omasium-protocol",
     "crates/omasium-broker",
     "crates/omasium-store",
+    "crates/omasium-config",
+    "crates/omasium-extract",
 ]
 resolver = "3"
 

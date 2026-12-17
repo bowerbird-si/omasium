@@ -1,0 +1,16 @@
+{
+  "options": {
+    "mode": "article",
+    "base_url": "https://docs.rs/omasium-core/0.1.0/omasium_core/struct.BrowserState.html",
+    "header": "source_header",
+    "strip_tracking_params": true,
+    "extra_strip_selectors": [],
+    "saved_at": null,
+    "selection_ancestors": []
+  },
+  "expected_adapter": "documentation",
+  "expected_confidence": "high",
+  "min_stripped_hidden": 0,
+  "expected_sanitized_urls": 0,
+  "expected_omitted_frames": 0
+}

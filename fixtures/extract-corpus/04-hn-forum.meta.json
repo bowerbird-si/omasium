@@ -1,0 +1,16 @@
+{
+  "options": {
+    "mode": "article",
+    "base_url": "https://news.ycombinator.com/item?id=42001",
+    "header": "none",
+    "strip_tracking_params": true,
+    "extra_strip_selectors": [],
+    "saved_at": null,
+    "selection_ancestors": []
+  },
+  "expected_adapter": "forum",
+  "expected_confidence": "high",
+  "min_stripped_hidden": 0,
+  "expected_sanitized_urls": 0,
+  "expected_omitted_frames": 0
+}

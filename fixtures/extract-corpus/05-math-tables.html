@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Spectral Norm Bounds and Table Layouts</title>
+  <meta name="author" content="Dr. Ada Novak">
+  <meta name="date" content="2026-11-20">
+</head>
+<body>
+  <main>
+    <article>
+      <h1>Spectral Norm Bounds</h1>
+      <p>For a real matrix, the operator norm satisfies
+        <span class="katex">
+          <span class="katex-mathml"><math><semantics><mrow><mi>A</mi></mrow><annotation encoding="application/x-tex">\|A\|_2 = \sigma_{\max}(A)</annotation></semantics></math></span>
+          <span class="katex-html" aria-hidden="true">DUPLICATE_KATEX_HTML_GIBBERISH</span>
+        </span>
+        under the Euclidean inner product, with discrete integral energy given below.</p>
+
+      <div class="katex-display">
+        <span class="katex">
+          <span class="katex-mathml"><math display="block"><semantics><mrow><mi>E</mi></mrow><annotation encoding="application/x-tex">E(f) = \int_0^1 |f'(x)|^2 \, dx</annotation></semantics></math></span>
+          <span class="katex-html" aria-hidden="true">DUPLICATE_DISPLAY_GIBBERISH</span>
+        </span>
+      </div>
+
+      <p>MathJax inline also extracts cleanly:
+        <span class="mjx-assistive-mml">DUPLICATE_MATHJAX_MML</span>
+        <script type="math/tex">O(n \log n)</script>
+        per transform pass.</p>
+
+      <table role="presentation" cellpadding="0" cellspacing="0">
+        <tr>
+          <td><p>This callout sat inside an email-style layout table and must unwrap into plain prose rather than pipe soup.</p></td>
+        </tr>
+      </table>
+
+      <h2>Benchmark Results</h2>
+      <table>
+        <thead>
+          <tr>
+            <th style="text-align: left">Method</th>
+            <th style="text-align: right">Latency</th>
+            <th style="text-align: left">Notes</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td>Fast Arena</td>
+            <td>2.4 ms</td>
+            <td>Handles <code>a | b</code><br>zero-copy</td>
+          </tr>
+          <tr>
+            <td>Naive DOM</td>
+            <td>28.1 ms</td>
+            <td>Heavy allocations</td>
+          </tr>
+        </tbody>
+      </table>
+    </article>
+  </main>
+</body>
+</html>

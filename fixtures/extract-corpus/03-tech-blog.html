@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Zero-Copy DMA-BUF Composition on Wayland | Wayland Notes</title>
+  <link rel="canonical" href="https://wayland.freedesktop.org/notes/dmabuf-zero-copy?utm_source=rss&amp;fbclid=123">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Zero-Copy DMA-BUF Composition on Wayland",
+    "author": { "@type": "Person", "name": "Elena Lindqvist" },
+    "datePublished": "2026-12-12T08:30:00Z",
+    "publisher": { "@type": "Organization", "name": "Wayland Notes" }
+  }
+  </script>
+</head>
+<body>
+  <header class="site-header">
+    <nav><a href="/">Home</a> <a href="/archive">Archive</a> <a href="/about">About</a></nav>
+  </header>
+
+  <div role="dialog" aria-modal="true" class="cookie-consent">
+    <p>We use cookies to track everything. Accept all cookies now!</p>
+    <button>Accept</button>
+  </div>
+
+  <main>
+    <article class="post-content">
+      <h1 id="top">Zero-Copy DMA-BUF Composition on Wayland</h1>
+      <p>Modern Linux compositors pass GPU frame buffers across process boundaries using Linux <strong>DMA-BUF</strong> file descriptors<sup><a href="#fn1">1</a></sup>. Avoiding CPU readback keeps frame pacing steady on high-refresh Wayland displays, even under heavy memory pressure.</p>
+
+      <figure>
+        <img src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" data-src="/assets/dmabuf-pipeline.png" srcset="/assets/dmabuf-pipeline-1x.png 600w, /assets/dmabuf-pipeline-2x.png 1200w" alt="DMA-BUF zero-copy pipeline diagram">
+        <figcaption>Figure 1: Single-plane DMA-BUF import directly into the wgpu swapchain.</figcaption>
+      </figure>
+
+      <h2 id="synchronization">Explicit Synchronization</h2>
+      <p>Explicit sync fences let the producer signal GPU completion without blocking the compositor thread. Consult the <a href="https://wayland.freedesktop.org/docs/sync?utm_medium=blog&amp;ref=main">Wayland sync protocol</a> for details<sup><a href="#fn2">2</a></sup>.</p>
+
+      <div class="newsletter-signup">
+        <h3>Subscribe to our newsletter</h3>
+        <form><input type="email"><button>Subscribe</button></form>
+      </div>
+
+      <section class="footnotes" role="doc-endnotes">
+        <ol>
+          <li id="fn1"><p>Linux kernel <code>dma-buf</code> buffer sharing framework. <a href="#fnref1" class="footnote-backref">↩</a></p></li>
+          <li id="fn2"><p>See <code>linux-drm-syncobj-v1</code> specification. <a href="#fnref2" class="footnote-backref">↩︎</a></p></li>
+        </ol>
+      </section>
+    </article>
+
+    <aside class="related-posts">
+      <h2>Related posts</h2>
+      <ul>
+        <li><a href="/post-1">Clickbait 1</a></li>
+        <li><a href="/post-2">Clickbait 2</a></li>
+      </ul>
+    </aside>
+  </main>
+
+  <footer class="site-footer">Copyright 2026 Wayland Notes</footer>
+</body>
+</html>
