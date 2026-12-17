@@ -25,7 +25,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -57,7 +57,8 @@ use omasium::{
 };
 
 use host_protocol::{
-    EXTENDED_EVENTS_ENV, HelperExtensionEvent, HelperMessage, HostCommand, MULTI_TAB_ENV,
+    ContextMenuEditAction, ContextMenuRequest, EXTENDED_EVENTS_ENV, HelperExtensionEvent,
+    HelperMessage, HostCommand, INITIAL_BG_RGB_ENV, INITIAL_DARK_MODE_ENV, MULTI_TAB_ENV,
 };
 
 #[cfg(target_os = "linux")]
@@ -777,6 +778,7 @@ wrap_task! {
                     }
                 }
                 Some(Control::Reload) => browser.reload(),
+                Some(Control::StopLoad) => browser.stop_load(),
                 Some(Control::Back) => browser.go_back(),
                 Some(Control::Forward) => browser.go_forward(),
                 Some(Control::Focus(focused)) => host.set_focus(i32::from(*focused)),
@@ -958,6 +960,72 @@ fn write_extension_event_force(socket: &Mutex<UnixStream>, event: &HelperExtensi
     }
 }
 
+/// Cooldown applied when repeated Vulkan OOM errors persist after purging idle
+/// views and stepping down to 2 slots so a memory spike never permanently bricks a tab.
+const GPU_OOM_COOLDOWN: Duration = Duration::from_millis(500);
+const GPU_OOM_QUICK_RETRY_MS: i64 = 80;
+const GPU_OOM_IMMEDIATE_RETRY_LIMIT: u32 = 3;
+
+/// Pure, unit-testable per-view Vulkan OOM recovery state machine.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct OomRecoveryState {
+    consecutive_oom_paints: u32,
+    slot_count_override: Option<usize>,
+    paused_until: Option<Instant>,
+    total_oom_recoveries: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OomRecoveryDecision {
+    /// Background views purged & active pool stepped down to `slot_count`; retry soon.
+    RetrySoon { delay_ms: i64, slot_count: usize },
+    /// Sustained OOM pressure: pause paints for cooldown instead of failing closed permanently.
+    CooldownPause { delay_ms: i64, slot_count: usize },
+}
+
+impl OomRecoveryState {
+    fn effective_slot_count(&self, default_slots: usize) -> usize {
+        self.slot_count_override
+            .unwrap_or(default_slots)
+            .clamp(1, default_slots.max(1))
+    }
+
+    fn can_attempt_paint(&self, now: Instant) -> bool {
+        self.paused_until.is_none_or(|until| now >= until)
+    }
+
+    fn on_oom(&mut self, now: Instant, default_slots: usize) -> OomRecoveryDecision {
+        self.consecutive_oom_paints = self.consecutive_oom_paints.saturating_add(1);
+        self.total_oom_recoveries = self.total_oom_recoveries.saturating_add(1);
+        let stepped = default_slots.clamp(1, 2);
+        self.slot_count_override = Some(stepped);
+        if self.consecutive_oom_paints <= GPU_OOM_IMMEDIATE_RETRY_LIMIT {
+            self.paused_until = None;
+            OomRecoveryDecision::RetrySoon {
+                delay_ms: GPU_OOM_QUICK_RETRY_MS,
+                slot_count: stepped,
+            }
+        } else {
+            self.paused_until = Some(now + GPU_OOM_COOLDOWN);
+            OomRecoveryDecision::CooldownPause {
+                delay_ms: GPU_OOM_COOLDOWN.as_millis() as i64,
+                slot_count: stepped,
+            }
+        }
+    }
+
+    /// Clear any active OOM pause on resize, tab reveal, or navigation reload.
+    fn on_recovery_trigger(&mut self) {
+        self.consecutive_oom_paints = 0;
+        self.paused_until = None;
+    }
+
+    fn on_paint_success(&mut self) {
+        self.consecutive_oom_paints = 0;
+        self.paused_until = None;
+    }
+}
+
 #[cfg(target_os = "linux")]
 struct ViewAccelState {
     session: SessionId,
@@ -981,7 +1049,7 @@ struct ViewAccelState {
     hidden: bool,
     accelerated_paints: u64,
     skipped_sequence: u64,
-    consecutive_oom_paints: u32,
+    oom: OomRecoveryState,
 }
 
 #[cfg(target_os = "linux")]
@@ -1007,7 +1075,7 @@ impl ViewAccelState {
             hidden: initially_hidden,
             accelerated_paints: 0,
             skipped_sequence: 0,
-            consecutive_oom_paints: 0,
+            oom: OomRecoveryState::default(),
         }
     }
 
@@ -1225,6 +1293,7 @@ impl MultiTabAccel {
         } else {
             v.hidden = false;
             v.force_pool_rebuild = true;
+            v.oom.on_recovery_trigger();
         }
     }
 
@@ -1235,6 +1304,7 @@ impl MultiTabAccel {
             v.document_loaded = !is_local;
             v.invalidated_on_load = false;
             v.commit_min_capture_counter = v.last_capture_counter;
+            v.oom.on_recovery_trigger();
             v.clear_popup_pool(&self.channel, channel_closed);
         }
     }
@@ -1267,6 +1337,7 @@ impl MultiTabAccel {
         if let Some(v) = self.views.get_mut(&view_id) {
             v.active_geometry = revision;
             v.force_pool_rebuild = true;
+            v.oom.on_recovery_trigger();
             if let Some(wire_gen) = v.exported_pool_generation.take() {
                 v.pool_gen_base = v.pool_gen_base.max(wire_gen);
                 if !channel_closed {
@@ -1334,16 +1405,74 @@ impl MultiTabAccel {
         }
     }
 
-    fn ensure_view_producer(&mut self, view_id: u64) -> Result<(), String> {
-        let slot_count = self.slot_count;
+    /// Drop and retire Vulkan slot pools on every view other than `active_view_id`
+    /// so idle/background views immediately return device memory during OOM spikes.
+    fn purge_other_view_producers(&mut self, active_view_id: u64) -> usize {
+        let channel_closed = self.channel_closed;
+        let mut purged = 0usize;
+        for (&vid, v) in &mut self.views {
+            if vid != active_view_id
+                && (v.producer.is_some() || v.exported_pool_generation.is_some())
+            {
+                v.retire_pool_immediately(&self.channel, channel_closed);
+                purged += 1;
+            }
+        }
+        purged
+    }
+
+    /// Recover from transient Vulkan `VK_ERROR_OUT_OF_DEVICE_MEMORY (-2)` /
+    /// `VK_ERROR_OUT_OF_HOST_MEMORY (-1)` without permanently bricking the tab:
+    /// purge non-active views, retire/recreate the active producer at 2 slots with
+    /// strictly monotonic `pool_gen_base`, emit `ProducerCongested`, and schedule retry/cooldown.
+    fn handle_view_oom(&mut self, view_id: u64, document: u64, code: i32) -> Option<i64> {
+        let purged = self.purge_other_view_producers(view_id);
+        let channel_closed = self.channel_closed;
+        let default_slots = self.slot_count;
+        let v = self.views.get_mut(&view_id)?;
+        v.retire_pool_immediately(&self.channel, channel_closed);
+        v.skipped_sequence = v.skipped_sequence.saturating_add(1);
+        let decision = v.oom.on_oom(Instant::now(), default_slots);
+        let (delay_ms, next_slots, paused) = match decision {
+            OomRecoveryDecision::RetrySoon {
+                delay_ms,
+                slot_count,
+            } => (delay_ms, slot_count, false),
+            OomRecoveryDecision::CooldownPause {
+                delay_ms,
+                slot_count,
+            } => (delay_ms, slot_count, true),
+        };
+        eprintln!(
+            "omasium-cef: view {view_id} Vulkan OOM VkResult({code}) · purged {purged} idle view(s), stepped down to {next_slots} slots, {} ({delay_ms} ms)",
+            if paused { "cooling down" } else { "retrying" }
+        );
+        if !channel_closed {
+            let wire_gen = v.pool_gen_base;
+            let _ = self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::ProducerCongested {
+                    session: v.session,
+                    document: DocumentId(document),
+                    geometry: v.active_geometry,
+                    surface: SurfaceKind::MainPage,
+                    pool: PoolGeneration(wire_gen),
+                    skipped_sequence: FrameSequence(v.skipped_sequence),
+                });
+        }
+        Some(delay_ms)
+    }
+
+    fn ensure_view_producer(&mut self, view_id: u64) -> std::result::Result<(), GpuError> {
+        let default_slots = self.slot_count;
         let expected_uuid = self.expected_uuid;
         let common_mods = self.common_mods.clone();
         let Some(v) = self.views.get_mut(&view_id) else {
-            return Err("unknown view".into());
+            return Err(GpuError::InvalidLayout("unknown view".into()));
         };
+        let target_slots = v.oom.effective_slot_count(default_slots);
         if v.producer.is_none() {
-            let mut prod = GpuFrameProducer::new_for_device(slot_count, expected_uuid)
-                .map_err(|e| format!("Failed creating GPU producer on reveal: {e}"))?;
+            let mut prod = GpuFrameProducer::new_for_device(target_slots, expected_uuid)?;
             prod.set_allowed_modifiers(common_mods);
             v.producer = Some(prod);
             v.force_pool_rebuild = true;
@@ -1359,22 +1488,21 @@ impl MultiTabAccel {
         layout: PageLayout,
         document: u64,
         popup: Option<(u64, LogicalRect)>,
-    ) -> bool {
+    ) -> Option<i64> {
         if !self.shared_texture_enabled || self.failed_closed.is_some() || self.channel_closed {
-            return false;
+            return None;
         }
         if kind == PaintElementType::POPUP {
             self.on_accelerated_popup_paint(view_id, info, layout, document, popup);
-            return false;
+            return None;
         }
         if kind != PaintElementType::VIEW {
-            return false;
+            return None;
         }
-        let Some(v) = self.views.get_mut(&view_id) else {
-            return false;
-        };
-        if v.hidden {
-            return false;
+        let now = Instant::now();
+        let v = self.views.get_mut(&view_id)?;
+        if v.hidden || !v.oom.can_attempt_paint(now) {
+            return None;
         }
         if let Some(info) = info
             && info.extra.has_capture_counter != 0
@@ -1382,7 +1510,7 @@ impl MultiTabAccel {
             v.last_capture_counter = Some(info.extra.capture_counter);
         }
         if document == 0 || document != v.committed_document || !v.document_loaded {
-            return false;
+            return None;
         }
         let Some(info) = info else {
             self.fail_view_closed(
@@ -1390,13 +1518,13 @@ impl MultiTabAccel {
                 "OnAcceleratedPaint delivered null AcceleratedPaintInfo".into(),
                 vec!["Null AcceleratedPaintInfo from CEF".into()],
             );
-            return false;
+            return None;
         };
         if info.extra.has_capture_counter != 0 {
             let counter = info.extra.capture_counter;
             if let Some(min_counter) = v.commit_min_capture_counter {
                 if counter == min_counter {
-                    return false;
+                    return None;
                 }
                 v.commit_min_capture_counter = None;
             }
@@ -1411,7 +1539,7 @@ impl MultiTabAccel {
                 ),
                 vec!["Only single-plane BGRA_8888 accelerated frames are supported".into()],
             );
-            return false;
+            return None;
         }
         let coded_width = info.extra.coded_size.width.max(0) as u32;
         let coded_height = info.extra.coded_size.height.max(0) as u32;
@@ -1427,7 +1555,7 @@ impl MultiTabAccel {
                 CropRect::full(coded_width, coded_height)
             };
         if !extent_matches_layout_multi(visible_rect.width, visible_rect.height, layout) {
-            return false;
+            return None;
         }
         let borrowed = BorrowedDmaBufFrame {
             format: GpuPixelFormat::Bgra8888,
@@ -1445,68 +1573,66 @@ impl MultiTabAccel {
         };
 
         if let Err(err) = self.ensure_view_producer(view_id) {
-            self.fail_view_closed(view_id, err.clone(), vec![err]);
-            return false;
+            if let GpuError::Vulkan { code, .. } = err
+                && (code == -2 || code == -1)
+            {
+                return self.handle_view_oom(view_id, document, code);
+            }
+            let msg = format!("Failed creating GPU producer on reveal: {err}");
+            self.fail_view_closed(view_id, msg.clone(), vec![msg]);
+            return None;
         }
 
-        let Some(v) = self.views.get_mut(&view_id) else {
-            return false;
+        let copy_result = {
+            let v = self.views.get_mut(&view_id)?;
+            let producer = v.producer.as_mut()?;
+            if v.force_pool_rebuild || v.exported_pool_geometry != Some(v.active_geometry) {
+                producer.force_reallocate_pool();
+                v.force_pool_rebuild = false;
+            }
+            producer.copy_from_borrowed(&borrowed)
         };
-        let Some(producer) = v.producer.as_mut() else {
-            return false;
-        };
-        if v.force_pool_rebuild || v.exported_pool_geometry != Some(v.active_geometry) {
-            producer.force_reallocate_pool();
-            v.force_pool_rebuild = false;
-        }
 
-        let published = match producer.copy_from_borrowed(&borrowed) {
+        let published = match copy_result {
             Ok(frame) => {
-                v.consecutive_oom_paints = 0;
+                if let Some(v) = self.views.get_mut(&view_id) {
+                    v.oom.on_paint_success();
+                }
                 frame
             }
             Err(GpuError::PoolExhausted) => {
-                let wire_gen = v.pool_gen_base.saturating_add(producer.pool_generation());
-                v.skipped_sequence = v.skipped_sequence.saturating_add(1);
-                if wire_gen > 0 {
-                    let _ = self.channel.send_producer_nonblocking(
-                        ProducerMessage::ProducerCongested {
-                            session: v.session,
-                            document: DocumentId(document),
-                            geometry: v.active_geometry,
-                            surface: SurfaceKind::MainPage,
-                            pool: PoolGeneration(wire_gen),
-                            skipped_sequence: FrameSequence(v.skipped_sequence),
-                        },
-                    );
+                if let Some(v) = self.views.get_mut(&view_id)
+                    && let Some(producer) = v.producer.as_ref()
+                {
+                    let wire_gen = v.pool_gen_base.saturating_add(producer.pool_generation());
+                    v.skipped_sequence = v.skipped_sequence.saturating_add(1);
+                    if wire_gen > 0 {
+                        let _ = self.channel.send_producer_nonblocking(
+                            ProducerMessage::ProducerCongested {
+                                session: v.session,
+                                document: DocumentId(document),
+                                geometry: v.active_geometry,
+                                surface: SurfaceKind::MainPage,
+                                pool: PoolGeneration(wire_gen),
+                                skipped_sequence: FrameSequence(v.skipped_sequence),
+                            },
+                        );
+                    }
                 }
-                return false;
+                return None;
             }
-            Err(GpuError::Vulkan { code, .. })
-                if (code == -2 || code == -1) && v.consecutive_oom_paints < 8 =>
-            {
-                v.consecutive_oom_paints += 1;
-                v.force_pool_rebuild = true;
-                v.skipped_sequence = v.skipped_sequence.saturating_add(1);
-                let wire_gen = v.pool_gen_base.saturating_add(producer.pool_generation());
-                let _ =
-                    self.channel
-                        .send_producer_nonblocking(ProducerMessage::ProducerCongested {
-                            session: v.session,
-                            document: DocumentId(document),
-                            geometry: v.active_geometry,
-                            surface: SurfaceKind::MainPage,
-                            pool: PoolGeneration(wire_gen),
-                            skipped_sequence: FrameSequence(v.skipped_sequence),
-                        });
-                return true;
+            Err(GpuError::Vulkan { code, .. }) if code == -2 || code == -1 => {
+                return self.handle_view_oom(view_id, document, code);
             }
             Err(err) => {
                 let msg = format!("GPU producer failed closed inside OnAcceleratedPaint: {err}");
                 self.fail_view_closed(view_id, msg, vec![err.to_string()]);
-                return false;
+                return None;
             }
         };
+
+        let v = self.views.get_mut(&view_id)?;
+        let producer = v.producer.as_mut()?;
 
         let wire_pool_gen = v.pool_gen_base.saturating_add(published.pool_generation);
         if v.exported_pool_generation != Some(wire_pool_gen)
@@ -1526,7 +1652,7 @@ impl MultiTabAccel {
                         format!("Failed to export owned GPU slot pool: {err}"),
                         vec![err.to_string()],
                     );
-                    return false;
+                    return None;
                 }
             };
             match self
@@ -1537,10 +1663,10 @@ impl MultiTabAccel {
                     v.exported_pool_generation = Some(wire_pool_gen);
                     v.exported_pool_geometry = Some(v.active_geometry);
                 }
-                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return None,
                 Err(_) => {
                     self.channel_closed = true;
-                    return false;
+                    return None;
                 }
             }
         }
@@ -1554,7 +1680,7 @@ impl MultiTabAccel {
                         format!("Failed transitioning owned GPU slot to InUse: {err}"),
                         vec![err.to_string()],
                     );
-                    return false;
+                    return None;
                 }
             };
 
@@ -1576,7 +1702,7 @@ impl MultiTabAccel {
                 self.channel_closed = true;
             }
         }
-        false
+        None
     }
 
     fn on_accelerated_popup_paint(
@@ -1757,6 +1883,7 @@ impl MultiTabAccel {
                     v.active_geometry = geometry;
                     v.force_pool_rebuild = true;
                 }
+                v.oom.on_recovery_trigger();
                 if self.shared_texture_enabled
                     && !v.hidden
                     && let Some(host) = browser.as_ref().and_then(|b| b.host())
@@ -2038,9 +2165,141 @@ struct MultiTabContext {
     webauthn: Arc<webauthn_bridge::WebAuthnRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    color_scheme: Mutex<(bool, u32)>,
+    next_cdp_id: AtomicI32,
     #[cfg(target_os = "linux")]
     accel: Option<Arc<Mutex<MultiTabAccel>>>,
     shared_texture_enabled: bool,
+}
+
+fn apply_color_scheme_cdp(host: &BrowserHost, cdp_id: &AtomicI32, dark: bool, background_rgb: u32) {
+    let media_id = cdp_id.fetch_add(1, Ordering::Relaxed);
+    let media_payload = serde_json::json!({
+        "id": media_id,
+        "method": "Emulation.setEmulatedMedia",
+        "params": {
+            "features": [
+                {
+                    "name": "prefers-color-scheme",
+                    "value": if dark { "dark" } else { "light" },
+                }
+            ]
+        }
+    });
+    if let Ok(bytes) = serde_json::to_vec(&media_payload) {
+        let _ = host.send_dev_tools_message(Some(&bytes));
+    }
+
+    let bg_id = cdp_id.fetch_add(1, Ordering::Relaxed);
+    let r = (background_rgb >> 16) & 0xff;
+    let g = (background_rgb >> 8) & 0xff;
+    let b = background_rgb & 0xff;
+    let bg_payload = serde_json::json!({
+        "id": bg_id,
+        "method": "Emulation.setDefaultBackgroundColorOverride",
+        "params": {
+            "color": { "r": r, "g": g, "b": b, "a": 1 }
+        }
+    });
+    if let Ok(bytes) = serde_json::to_vec(&bg_payload) {
+        let _ = host.send_dev_tools_message(Some(&bytes));
+    }
+}
+
+fn non_empty_trimmed(raw: String, max_chars: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.chars().count() <= max_chars {
+        Some(trimmed.to_owned())
+    } else {
+        Some(trimmed.chars().take(max_chars).collect())
+    }
+}
+
+fn extract_context_menu_request(
+    view_id: u64,
+    params: &ContextMenuParams,
+    fallback_page_url: Option<String>,
+) -> ContextMenuRequest {
+    let link_url = non_empty_trimmed(CefString::from(&params.link_url()).to_string(), 4096)
+        .or_else(|| {
+            non_empty_trimmed(
+                CefString::from(&params.unfiltered_link_url()).to_string(),
+                4096,
+            )
+        });
+    let src_url = non_empty_trimmed(CefString::from(&params.source_url()).to_string(), 4096);
+    let page_url = non_empty_trimmed(CefString::from(&params.page_url()).to_string(), 4096)
+        .or_else(|| non_empty_trimmed(CefString::from(&params.frame_url()).to_string(), 4096))
+        .or(fallback_page_url)
+        .unwrap_or_default();
+    let selection_text =
+        non_empty_trimmed(CefString::from(&params.selection_text()).to_string(), 4096);
+    let edit_flags = sys::cef_context_menu_edit_state_flags_t::from(params.edit_state_flags()).0;
+    let has_flag = |flag: sys::cef_context_menu_edit_state_flags_t| (edit_flags & flag.0) != 0;
+
+    ContextMenuRequest {
+        view_id,
+        x: params.xcoord(),
+        y: params.ycoord(),
+        link_url,
+        src_url,
+        page_url,
+        selection_text,
+        is_editable: params.is_editable() != 0,
+        can_undo: has_flag(sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_UNDO),
+        can_redo: has_flag(sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_REDO),
+        can_cut: has_flag(sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_CUT),
+        can_copy: has_flag(sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_COPY),
+        can_paste: has_flag(sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_PASTE),
+        can_select_all: has_flag(
+            sys::cef_context_menu_edit_state_flags_t::CM_EDITFLAG_CAN_SELECT_ALL,
+        ),
+        is_image: params.media_type() == ContextMenuMediaType::IMAGE
+            || params.has_image_contents() != 0,
+    }
+}
+
+wrap_context_menu_handler! {
+    struct MultiContextMenus { state: Arc<MultiViewBridge> }
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            if let Some(model) = model {
+                model.clear();
+            }
+            let Some(params) = params else { return };
+            let fallback_url = browser
+                .and_then(|b| b.main_frame())
+                .and_then(|f| non_empty_trimmed(CefString::from(&f.url()).to_string(), 4096));
+            let request = extract_context_menu_request(self.state.view_id, params, fallback_url);
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::ContextMenuRequested(request),
+            );
+        }
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            if let Some(callback) = callback {
+                callback.cancel();
+            }
+            1
+        }
+    }
 }
 
 struct MultiViewBridge {
@@ -2125,7 +2384,9 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> { Some(MultiLoads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(MultiRequests::new(self.state.clone())) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(MultiLifetime::new(self.state.clone())) }
-        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenus::new()) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(MultiContextMenus::new(self.state.clone()))
+        }
     }
 }
 
@@ -2358,10 +2619,12 @@ wrap_load_handler! {
                 .unwrap_or_else(|| Update::Failed("Unsupported origin".into()));
             self.state.report(update, &[]);
             self.state.a11y.on_document_committed(document);
-            if self.state.a11y.is_enabled()
-                && let Some(host) = browser.and_then(|b| b.host())
-            {
-                host.set_accessibility_state(State::ENABLED);
+            if let Some(host) = browser.and_then(|b| b.host()) {
+                let (dark, bg_rgb) = *self.state.ctx.color_scheme.lock().unwrap();
+                apply_color_scheme_cdp(&host, &self.state.ctx.next_cdp_id, dark, bg_rgb);
+                if self.state.a11y.is_enabled() {
+                    host.set_accessibility_state(State::ENABLED);
+                }
             }
         }
         fn on_load_end(
@@ -2832,7 +3095,7 @@ wrap_render_handler! {
                 } else {
                     None
                 };
-                let retry_oom = accel.lock().unwrap().on_accelerated_paint(
+                let retry_delay_ms = accel.lock().unwrap().on_accelerated_paint(
                     self.state.view_id,
                     kind,
                     info,
@@ -2840,9 +3103,11 @@ wrap_render_handler! {
                     doc,
                     popup_snapshot,
                 );
-                if retry_oom && let Some(browser) = browser {
+                if let Some(delay_ms) = retry_delay_ms
+                    && let Some(browser) = browser
+                {
                     let mut task = OomRetryInvalidate::new(browser.identifier());
-                    let _ = post_delayed_task(ThreadId::UI, Some(&mut task), 60);
+                    let _ = post_delayed_task(ThreadId::UI, Some(&mut task), delay_ms);
                 }
             }
         }
@@ -2953,12 +3218,15 @@ wrap_task! {
                     let mut window_info = WindowInfo::default().set_as_windowless(0);
                     window_info.shared_texture_enabled = i32::from(self.ctx.shared_texture_enabled);
                     let fps = (*target_fps).clamp(1, MAX_FRAME_RATE) as i32;
+                    let (scheme_dark, scheme_bg_rgb) = *self.ctx.color_scheme.lock().unwrap();
+                    let initial_bg_argb = 0xFF00_0000 | (scheme_bg_rgb & 0x00FF_FFFF);
                     match browser_host_create_browser_sync(
                         Some(&window_info),
                         Some(&mut client),
                         Some(&route.url().into()),
                         Some(&BrowserSettings {
                             windowless_frame_rate: fps,
+                            background_color: initial_bg_argb,
                             ..Default::default()
                         }),
                         None,
@@ -2973,6 +3241,12 @@ wrap_task! {
                                 webauthn_cdp_observer,
                             ) = match browser.host() {
                                 Some(host) => {
+                                    apply_color_scheme_cdp(
+                                        &host,
+                                        &self.ctx.next_cdp_id,
+                                        scheme_dark,
+                                        scheme_bg_rgb,
+                                    );
                                     let obs = bridge.a11y.attach_observer(&host);
                                     let shield_obs =
                                         self.ctx.shield.attach_cdp_observer(view_id, &host);
@@ -3146,6 +3420,7 @@ wrap_task! {
                             }
                         }
                         Control::Reload => browser.reload(),
+                        Control::StopLoad => browser.stop_load(),
                         Control::Back => browser.go_back(),
                         Control::Forward => browser.go_forward(),
                         Control::Focus(focused) => host.set_focus(i32::from(*focused)),
@@ -3388,6 +3663,71 @@ wrap_task! {
                             .deliver_fallback_to_chromium(*view_id, request_id, &host);
                     }
                 }
+                HostCommand::ContextMenuAction { view_id, action } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                    {
+                        match action {
+                            ContextMenuEditAction::SaveImage { url } => {
+                                if let Some(host) = browser.host() {
+                                    host.start_download(Some(&url.as_str().into()));
+                                }
+                            }
+                            ContextMenuEditAction::ViewSource => {
+                                if let Some(frame) = browser.main_frame() {
+                                    frame.view_source();
+                                }
+                            }
+                            other => {
+                                if let Some(frame) =
+                                    browser.focused_frame().or_else(|| browser.main_frame())
+                                {
+                                    match other {
+                                        ContextMenuEditAction::Undo => frame.undo(),
+                                        ContextMenuEditAction::Redo => frame.redo(),
+                                        ContextMenuEditAction::Cut => frame.cut(),
+                                        ContextMenuEditAction::Copy => frame.copy(),
+                                        ContextMenuEditAction::Paste => frame.paste(),
+                                        ContextMenuEditAction::SelectAll => frame.select_all(),
+                                        ContextMenuEditAction::SaveImage { .. }
+                                        | ContextMenuEditAction::ViewSource => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                HostCommand::SetColorScheme {
+                    dark,
+                    background_rgb,
+                } => {
+                    let bg = *background_rgb & 0x00FF_FFFF;
+                    *self.ctx.color_scheme.lock().unwrap() = (*dark, bg);
+                    let bids: Vec<i32> = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .values()
+                        .map(|e| e.browser_id)
+                        .collect();
+                    for bid in bids {
+                        if let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                            && let Some(host) = browser.host()
+                        {
+                            apply_color_scheme_cdp(&host, &self.ctx.next_cdp_id, *dark, bg);
+                        }
+                    }
+                }
             }
         }
     }
@@ -3438,6 +3778,16 @@ fn run_multi_tab() -> Result<()> {
     let downloads_media = downloads_media::DownloadMediaRuntime::from_env(Arc::clone(&emitter));
     let webauthn = webauthn_bridge::WebAuthnRuntime::new(emitter);
 
+    let initial_dark = std::env::var(INITIAL_DARK_MODE_ENV)
+        .ok()
+        .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+        .unwrap_or(true);
+    let initial_bg_rgb = std::env::var(INITIAL_BG_RGB_ENV)
+        .ok()
+        .and_then(|v| u32::from_str_radix(v.trim().trim_start_matches('#'), 16).ok())
+        .map(|rgb| rgb & 0x00FF_FFFF)
+        .unwrap_or(if initial_dark { 0x282828 } else { 0xFFFCF0 });
+
     let ctx = Arc::new(MultiTabContext {
         socket,
         extended_events,
@@ -3449,6 +3799,8 @@ fn run_multi_tab() -> Result<()> {
             shutting_down: false,
         })),
         favicon_cache: Arc::new(Mutex::new(HashMap::new())),
+        color_scheme: Mutex::new((initial_dark, initial_bg_rgb)),
+        next_cdp_id: AtomicI32::new(600_000),
         #[cfg(target_os = "linux")]
         accel,
         shared_texture_enabled,
@@ -3543,5 +3895,49 @@ mod tests {
                 .map(|(_, m, fb)| (m, fb)),
             Some((ScaleMode::FallbackLogical, false))
         );
+    }
+
+    #[test]
+    fn oom_recovery_steps_down_to_two_slots_and_auto_recovers_without_bricking() {
+        let mut oom = OomRecoveryState::default();
+        let t0 = Instant::now();
+
+        assert_eq!(oom.effective_slot_count(3), 3);
+        assert!(oom.can_attempt_paint(t0));
+
+        // First 3 OOM hits step down from 3 -> 2 slots and schedule quick retries.
+        for i in 0..3 {
+            let decision = oom.on_oom(t0 + Duration::from_millis(i * 10), 3);
+            assert_eq!(
+                decision,
+                OomRecoveryDecision::RetrySoon {
+                    delay_ms: GPU_OOM_QUICK_RETRY_MS,
+                    slot_count: 2,
+                }
+            );
+            assert_eq!(oom.effective_slot_count(3), 2);
+            assert!(oom.can_attempt_paint(t0 + Duration::from_millis(i * 10)));
+        }
+
+        // 4th+ OOM enters a 500 ms cooldown pause rather than failing closed permanently.
+        let t_pause = t0 + Duration::from_millis(100);
+        let pause = oom.on_oom(t_pause, 3);
+        assert_eq!(
+            pause,
+            OomRecoveryDecision::CooldownPause {
+                delay_ms: 500,
+                slot_count: 2,
+            }
+        );
+        assert!(!oom.can_attempt_paint(t_pause + Duration::from_millis(250)));
+        assert!(oom.can_attempt_paint(t_pause + Duration::from_millis(500)));
+
+        // Resize / tab activation / reload clears the cooldown immediately while retaining 2-slot cap.
+        let t_pause2 = t_pause + Duration::from_millis(600);
+        let _ = oom.on_oom(t_pause2, 3);
+        assert!(!oom.can_attempt_paint(t_pause2 + Duration::from_millis(10)));
+        oom.on_recovery_trigger();
+        assert!(oom.can_attempt_paint(t_pause2 + Duration::from_millis(10)));
+        assert_eq!(oom.effective_slot_count(3), 2);
     }
 }

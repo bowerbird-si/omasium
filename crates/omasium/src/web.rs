@@ -41,11 +41,13 @@ use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
+use super::shell::archive::{ArchiveScope, query_archive_entries};
 use super::shell::cef_engine::{
     EngineEffect, store_to_wire_shield_mode, wire_to_store_shield_mode,
 };
 use super::shell::host_protocol::{
-    HelperExtensionEvent, HelperMessage, HelperPacket, HostCommand, ShieldMode as WireShieldMode,
+    ContextMenuEditAction, HelperExtensionEvent, HelperMessage, HelperPacket, HostCommand,
+    ShieldMode as WireShieldMode,
 };
 use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layout};
 use super::shell::origin::host_from_url;
@@ -393,6 +395,20 @@ impl LiveHost {
             view_id: view_id.raw(),
         });
     }
+
+    pub(super) fn context_menu_action(&self, view_id: ViewId, action: ContextMenuEditAction) {
+        self.session.send(&HostCommand::ContextMenuAction {
+            view_id: view_id.raw(),
+            action,
+        });
+    }
+
+    pub(super) fn set_color_scheme(&self, dark: bool, background_rgb: u32) {
+        self.session.send(&HostCommand::SetColorScheme {
+            dark,
+            background_rgb: background_rgb & 0x00FF_FFFF,
+        });
+    }
 }
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
@@ -521,6 +537,18 @@ impl TabSurface {
 
     pub(super) fn geometry(&self) -> PageGeometry {
         self.surface.layout
+    }
+
+    pub(super) fn back_state(&self) -> bool {
+        self.back
+    }
+
+    pub(super) fn forward_state(&self) -> bool {
+        self.forward
+    }
+
+    pub(super) fn busy_state(&self) -> bool {
+        self.busy
     }
 
     pub(crate) fn current_frame_image(&self) -> Option<Arc<RenderImage>> {
@@ -802,6 +830,28 @@ impl Shell {
             ),
             None => "Native GPUI".into(),
         };
+        let history_query = self.history_filter.read(cx).value().to_string();
+        let fallback_visits = self.controller.recent_visits(60);
+        let persisted_downloads = self.controller.downloads();
+        let live_downloads: Vec<_> = self
+            .controller
+            .live_downloads()
+            .into_iter()
+            .cloned()
+            .collect();
+        let visited_entries = if tab.is_some_and(|t| t.is_private) {
+            Vec::new()
+        } else {
+            query_archive_entries(
+                ArchiveScope::Visited,
+                &history_query,
+                self.controller.store(),
+                &self.notes_store,
+                &fallback_visits,
+                &persisted_downloads,
+                &live_downloads,
+            )
+        };
         RightPanelInfo {
             title: view
                 .filter(|v| !v.title.is_empty())
@@ -833,6 +883,10 @@ impl Shell {
             bookmarks: self.list_bookmarks_live(),
             note_text: self.note_textarea.read(cx).value().to_string(),
             saved_query: self.saved_filter.read(cx).value().to_string(),
+            history_query,
+            visited_entries,
+            live_downloads,
+            persisted_downloads,
         }
     }
 
@@ -1032,8 +1086,17 @@ impl Shell {
             }
         }
 
-        let (session, channels) = engine::HostSession::start(mode, target_fps, capabilities)
-            .map_err(|err| err.to_string())?;
+        let theme = cx.global::<Theme>();
+        let initial_dark = theme.is_dark();
+        let initial_bg_rgb = theme.background & 0x00FF_FFFF;
+        let (session, channels) = engine::HostSession::start(
+            mode,
+            target_fps,
+            initial_dark,
+            initial_bg_rgb,
+            capabilities,
+        )
+        .map_err(|err| err.to_string())?;
 
         let rx = channels.control;
         let listener = cx.spawn_in(window, async move |this, cx| {
@@ -1095,7 +1158,7 @@ impl Shell {
             accelerated_unavailable,
             synced_shield_hosts: BTreeSet::new(),
         });
-        self.replay_host_startup_state();
+        self.replay_host_startup_state(initial_dark, initial_bg_rgb);
         Ok(())
     }
 
@@ -1140,9 +1203,9 @@ impl Shell {
         }
     }
 
-    /// Replay download directory config and persisted Shield overrides into a freshly
-    /// spawned `omasium-cef` helper BEFORE any views exist (avoiding extra reloads).
-    fn replay_host_startup_state(&mut self) {
+    /// Replay color scheme, download directory config, and persisted Shield overrides into a
+    /// freshly spawned `omasium-cef` helper BEFORE any views exist (avoiding extra reloads).
+    fn replay_host_startup_state(&mut self, initial_dark: bool, initial_bg_rgb: u32) {
         let cfg = self.config_manager.config().clone();
         let download_dir = omasium_library::expand_tilde(&cfg.downloads.dir)
             .display()
@@ -1150,9 +1213,11 @@ impl Shell {
         let write_origin_xattr = cfg.downloads.write_origin_xattr;
         let persisted = self.controller.all_persisted_shield_overrides();
 
+        self.last_synced_color_scheme = Some((initial_dark, initial_bg_rgb));
         let Some(host) = &mut self.host else {
             return;
         };
+        host.set_color_scheme(initial_dark, initial_bg_rgb);
         host.configure_downloads(download_dir, write_origin_xattr);
 
         // 1. Apply declarative `config.lua` per-site Shield rules first.
@@ -1320,6 +1385,14 @@ impl Shell {
                 EngineEffect::ReloadCefView { view_id } => {
                     if self.host.is_some() {
                         self.send_to_view(view_id, Control::Reload);
+                    }
+                }
+                EngineEffect::StopCefView { view_id } => {
+                    if let Some(view) = self.views.get_mut(&view_id) {
+                        view.busy = false;
+                    }
+                    if self.host.is_some() {
+                        self.send_to_view(view_id, Control::StopLoad);
                     }
                 }
                 EngineEffect::BackCefView { view_id } => {
@@ -1501,6 +1574,65 @@ impl Shell {
         }
     }
 
+    fn apply_measured_layout(
+        &mut self,
+        vid: ViewId,
+        measured: PageBounds,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(next) = self
+            .views
+            .get_mut(&vid)
+            .and_then(|view| view.surface.measure(measured, scale))
+        else {
+            return;
+        };
+        self.suspend_page_interaction(window, cx);
+        {
+            let host_ref = self.host.as_ref();
+            if let Some(view) = self.views.get_mut(&vid)
+                && view.mode == RenderMode::Accelerated
+            {
+                view.release_pending_future_frame(host_ref);
+                if view.surface.can_display_retained() {
+                    if let Some(current) = view.gpu_token.take() {
+                        view.set_retained_gpu_token(Some(current), window);
+                    }
+                } else {
+                    view.clear_surface(host_ref, window);
+                }
+                self.page_input.update(cx, |p, _| p.set_ready(false));
+                let retained_id = view
+                    .retained_gpu_token
+                    .as_ref()
+                    .map(GpuSurfaceToken::image_id);
+                if let Some(consumer) = &mut view.gpu_consumer {
+                    if let Some(old) = consumer.set_geometry(GeometryRevision(next.revision))
+                        && Some(old.image_id()) != retained_id
+                    {
+                        let _ = window.drop_image(old.image());
+                    }
+                    view.flush_frame_control(host_ref);
+                }
+            }
+        }
+        self.send_to_view(vid, Control::Resize(next));
+    }
+
+    pub(super) fn flush_pending_drag_resize(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((exact_bounds, scale)) = self.right_panel.resize_coalescer.finish_drag()
+            && let Some(vid) = self.controller.active_view_id()
+        {
+            self.apply_measured_layout(vid, exact_bounds, scale, window, cx);
+        }
+    }
+
     fn measure_page(
         &mut self,
         measured: PageBounds,
@@ -1509,38 +1641,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) -> Option<PaintSnapshot> {
         let vid = self.controller.active_view_id()?;
-        let next = self.views.get_mut(&vid)?.surface.measure(measured, scale);
-        if let Some(layout) = next {
-            self.suspend_page_interaction(window, cx);
+        if self.right_panel.resize_drag.is_some() {
+            if let Some(quantized) =
+                self.right_panel
+                    .resize_coalescer
+                    .on_drag_measure(measured, scale, Instant::now())
             {
-                let host_ref = self.host.as_ref();
-                if let Some(view) = self.views.get_mut(&vid)
-                    && view.mode == RenderMode::Accelerated
-                {
-                    view.release_pending_future_frame(host_ref);
-                    if view.surface.can_display_retained() {
-                        if let Some(current) = view.gpu_token.take() {
-                            view.set_retained_gpu_token(Some(current), window);
-                        }
-                    } else {
-                        view.clear_surface(host_ref, window);
-                    }
-                    self.page_input.update(cx, |p, _| p.set_ready(false));
-                    let retained_id = view
-                        .retained_gpu_token
-                        .as_ref()
-                        .map(GpuSurfaceToken::image_id);
-                    if let Some(consumer) = &mut view.gpu_consumer {
-                        if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision))
-                            && Some(old.image_id()) != retained_id
-                        {
-                            let _ = window.drop_image(old.image());
-                        }
-                        view.flush_frame_control(host_ref);
-                    }
-                }
+                self.apply_measured_layout(vid, quantized, scale, window, cx);
             }
-            self.send_to_view(vid, Control::Resize(layout));
+        } else {
+            self.apply_measured_layout(vid, measured, scale, window, cx);
         }
         let view = self.views.get(&vid)?;
         let frame = view.presented_frame()?;
@@ -2023,7 +2133,8 @@ impl Shell {
                     view.back = back;
                     view.forward = forward;
                 }
-                self.controller.on_cef_loading(view_id, busy);
+                self.controller
+                    .on_cef_loading_state(view_id, busy, back, forward);
             }
             Update::Title(title) => {
                 {
@@ -2307,6 +2418,22 @@ impl Shell {
                 self.handle_webauthn_aborted(ViewId::new(view_id), &request_id, window, cx);
                 true
             }
+            HelperExtensionEvent::ContextMenuRequested(request) => {
+                let vid = ViewId::new(request.view_id);
+                if self.controller.active_view_id() == Some(vid) {
+                    let snapped = self
+                        .views
+                        .get(&vid)
+                        .map(|v| v.geometry().snapped)
+                        .unwrap_or_else(|| self.chrome_layout(window).page_bounds);
+                    let anchor_x = snapped.x + request.x as f32;
+                    let anchor_y = snapped.y + request.y as f32;
+                    self.open_web_context_menu(request, anchor_x, anchor_y, window, cx);
+                    true
+                } else {
+                    false
+                }
+            }
             other => {
                 let event = other;
                 let mut toast_msg: Option<String> = None;
@@ -2546,9 +2673,13 @@ impl Shell {
         }
     }
 
-    fn handle_window_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
-        if self.right_panel.resize_drag.take().is_some() {
-            cx.notify();
+    fn handle_window_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.finish_right_panel_resize(window, cx) {
             return true;
         }
         let Some(routing) = self.routing_context() else {
@@ -2992,12 +3123,14 @@ impl Shell {
                                 this.handle_window_mouse_move(event, hovered, cx);
                             });
                         });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                             if phase != DispatchPhase::Capture {
                                 return;
                             }
                             let consumed = up_shell
-                                .update(cx, |this, cx| this.handle_window_mouse_up(event, cx))
+                                .update(cx, |this, cx| {
+                                    this.handle_window_mouse_up(event, window, cx)
+                                })
                                 .unwrap_or(false);
                             if consumed {
                                 cx.stop_propagation();

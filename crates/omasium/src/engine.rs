@@ -1,6 +1,7 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
 use crate::shell::host_protocol::{
-    EXTENDED_EVENTS_ENV, HelperMessage, HelperPacket, HostCommand, MULTI_TAB_ENV,
+    EXTENDED_EVENTS_ENV, HelperMessage, HelperPacket, HostCommand, INITIAL_BG_RGB_ENV,
+    INITIAL_DARK_MODE_ENV, MULTI_TAB_ENV,
 };
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::frame_channel::FrameChannel;
@@ -275,12 +276,19 @@ impl HostSession {
     pub fn start(
         mode: RenderMode,
         target_fps: u32,
+        initial_dark: bool,
+        initial_bg_rgb: u32,
         capabilities: Option<ConsumerCapabilities>,
     ) -> io::Result<(Self, HostChannels)> {
         let (mut command, home) = launch("--live")?;
         command
             .env(MULTI_TAB_ENV, "1")
             .env(EXTENDED_EVENTS_ENV, "1")
+            .env(INITIAL_DARK_MODE_ENV, if initial_dark { "1" } else { "0" })
+            .env(
+                INITIAL_BG_RGB_ENV,
+                format!("{:06x}", initial_bg_rgb & 0x00FF_FFFF),
+            )
             .env(
                 FRAME_RATE_ENV,
                 target_fps.clamp(1, MAX_FRAME_RATE).to_string(),

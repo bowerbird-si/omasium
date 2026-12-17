@@ -31,6 +31,8 @@ pub struct Theme {
     pub success: u32,
     pub info: u32,
     pub ansi: [u32; 16],
+    /// Optional explicit Omarchy light/dark mode override (`light.mode` marker or `colors.toml` `mode`).
+    pub light_mode_override: Option<bool>,
 }
 
 impl Global for Theme {}
@@ -84,6 +86,7 @@ impl Default for Theme {
             success,
             info,
             ansi,
+            light_mode_override: None,
         }
     }
 }
@@ -102,10 +105,18 @@ impl Theme {
         (blend(16) << 16) | (blend(8) << 8) | blend(0)
     }
 
-    /// True when the active palette background has light luminance (e.g. Flexoki Light, Catppuccin Latte).
+    /// True when the active palette background has light luminance (e.g. Flexoki Light, Catppuccin Latte)
+    /// or Omarchy's active theme explicitly marks light mode (`light.mode` / `mode = "light"`).
     #[must_use]
     pub fn is_light(&self) -> bool {
-        rgb_luminance(self.background) > 0.5
+        self.light_mode_override
+            .unwrap_or_else(|| rgb_luminance(self.background) > 0.5)
+    }
+
+    /// True when the active palette is dark (luminance-based, respecting Omarchy's `light.mode` marker).
+    #[must_use]
+    pub fn is_dark(&self) -> bool {
+        !self.is_light()
     }
 
     /// Warm backdrop scrim tuned for dark and light themes (`#100e0c99` dark / `#1c1b1a2e` light).
@@ -177,11 +188,16 @@ impl Theme {
             .or_else(|| color("color3"))
             .unwrap_or(accent);
 
-        let is_light = palette
-            .get("mode")
-            .and_then(|v| v.as_str())
-            .map(|m| m.eq_ignore_ascii_case("light"))
-            .unwrap_or_else(|| rgb_luminance(background) > 0.5);
+        let explicit_light = palette.get("mode").and_then(|v| v.as_str()).and_then(|m| {
+            if m.eq_ignore_ascii_case("light") {
+                Some(true)
+            } else if m.eq_ignore_ascii_case("dark") {
+                Some(false)
+            } else {
+                None
+            }
+        });
+        let is_light = explicit_light.unwrap_or_else(|| rgb_luminance(background) > 0.5);
 
         let (fb_danger, fb_warning, fb_success, fb_magenta, fb_cyan) = if is_light {
             (0xac3029, 0x855200, 0x526715, 0x953865, 0x11675f)
@@ -258,6 +274,7 @@ impl Theme {
             success,
             info,
             ansi,
+            light_mode_override: explicit_light,
             ..Self::default()
         })
     }
@@ -334,6 +351,9 @@ impl Paths {
         let active = self.current.join("theme");
         let text = fs::read_to_string(active.join("colors.toml")).ok()?;
         let mut theme = Theme::from_palette(&text.parse().ok()?)?;
+        if active.join("light.mode").exists() {
+            theme.light_mode_override = Some(true);
+        }
         for path in [
             active.join("shell.toml"),
             self.config.join("omarchy/shell.toml"),
@@ -375,7 +395,14 @@ impl Paths {
 fn is_theme_file(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
-        Some("theme" | "theme.generation" | "colors.toml" | "shell.toml" | "fonts.conf")
+        Some(
+            "theme"
+                | "theme.generation"
+                | "colors.toml"
+                | "light.mode"
+                | "shell.toml"
+                | "fonts.conf"
+        )
     )
 }
 
@@ -507,5 +534,35 @@ mod tests {
         assert_eq!(Theme::mix_rgb(0x000000, 0xffffff, 0.5), 0x808080);
         assert_eq!(Theme::mix_rgb(0x102030, 0xf0e0d0, -0.5), 0x102030);
         assert_eq!(Theme::mix_rgb(0x102030, 0xf0e0d0, 2.0), 0xf0e0d0);
+    }
+
+    #[test]
+    fn is_dark_detects_luminance_and_respects_explicit_mode_marker() {
+        let dark = Theme::default();
+        assert!(dark.is_dark());
+        assert!(!dark.is_light());
+
+        let light_palette = "background='#FFFCF0'\nforeground='#100f0f'\naccent='#205ea6'";
+        let light = Theme::from_palette(&light_palette.parse().unwrap()).unwrap();
+        assert!(!light.is_dark());
+        assert!(light.is_light());
+
+        // Explicit `mode = "light"` / `light.mode` marker overrides mid-tone luminance cleanly.
+        let mut mid = Theme {
+            background: 0x555555,
+            light_mode_override: None,
+            ..Theme::default()
+        };
+        assert!(mid.is_dark());
+        mid.light_mode_override = Some(true);
+        assert!(!mid.is_dark());
+        assert!(mid.is_light());
+        mid.light_mode_override = Some(false);
+        assert!(mid.is_dark());
+
+        // `light.mode` is recognized as a watched Omarchy theme file.
+        assert!(is_theme_file(Path::new(
+            "/tmp/omarchy/current/theme/light.mode"
+        )));
     }
 }

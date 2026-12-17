@@ -41,6 +41,56 @@ pub const DOWNLOADS_DIR_ENV: &str = "OMASIUM_DOWNLOADS_DIR";
 #[allow(dead_code)]
 pub const DOWNLOADS_ORIGIN_XATTR_ENV: &str = "OMASIUM_DOWNLOADS_ORIGIN_XATTR";
 
+/// Set to `"1"` when launching `omasium-cef` under a dark Omarchy theme so Chromium
+/// starts with dark native UI & WebUI defaults prior to per-view CDP sync.
+#[allow(dead_code)]
+pub const INITIAL_DARK_MODE_ENV: &str = "OMASIUM_INITIAL_DARK_MODE";
+
+/// Optional initial `0xRRGGBB` hex background color passed on helper launch to avoid
+/// pre-paint flashes before the first `HostCommand::SetColorScheme` arrives.
+#[allow(dead_code)]
+pub const INITIAL_BG_RGB_ENV: &str = "OMASIUM_INITIAL_BG_RGB";
+
+/// Context-menu parameters extracted from CEF's `CefContextMenuParams` on right-click
+/// in view-relative logical coordinates.
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextMenuRequest {
+    pub view_id: u64,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub src_url: Option<String>,
+    pub page_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection_text: Option<String>,
+    pub is_editable: bool,
+    pub can_undo: bool,
+    pub can_redo: bool,
+    pub can_cut: bool,
+    pub can_copy: bool,
+    pub can_paste: bool,
+    pub can_select_all: bool,
+    pub is_image: bool,
+}
+
+/// Frame-level editing or page actions triggered from Omasium's native GPUI context menu.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextMenuEditAction {
+    Undo,
+    Redo,
+    Cut,
+    Copy,
+    Paste,
+    SelectAll,
+    SaveImage { url: String },
+    ViewSource,
+}
+
 /// Per-host or global Shield posture mirrored across IPC, SQLite, and `omasium-shield`.
 #[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -179,6 +229,16 @@ pub enum HostCommand {
     /// Explicit human-triggered `"Use Chromium dialog…"` escape hatch: replay the
     /// untouched original `navigator.credentials.create/get` call into Chromium's dialog.
     WebAuthnFallbackToChromium { request_id: String, view_id: u64 },
+
+    // --- Additive Live-UX Context Menu & System Color-Scheme Passthrough ---
+    /// Execute a context-menu editing/media/source action on `view_id`'s focused frame.
+    ContextMenuAction {
+        view_id: u64,
+        action: ContextMenuEditAction,
+    },
+    /// Synchronize the live Omarchy system color scheme (`prefers-color-scheme`) and
+    /// default background color across all current and future CEF views without reload.
+    SetColorScheme { dark: bool, background_rgb: u32 },
 }
 
 /// Core view lifecycle and paint events emitted by `omasium-cef` back to the GPUI shell host.
@@ -308,6 +368,9 @@ pub enum HelperExtensionEvent {
     /// Emitted when the page aborts an in-flight WebAuthn ceremony via `AbortSignal`,
     /// navigates away, or closes the view.
     WebAuthnAborted { request_id: String, view_id: u64 },
+    /// Emitted when the user right-clicks inside a CEF web view, suppressing Chromium's
+    /// unstyled popup so GPUI renders an Omarchy-themed context menu instead.
+    ContextMenuRequested(ContextMenuRequest),
 }
 
 /// Unified wire packet deserializing both core [`HelperMessage`] frames and
@@ -403,6 +466,27 @@ mod tests {
             },
         )
         .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ContextMenuRequested(ContextMenuRequest {
+                view_id: 9,
+                x: 240,
+                y: 180,
+                link_url: Some("https://example.com/article".into()),
+                src_url: Some("https://example.com/hero.png".into()),
+                page_url: "https://example.com/".into(),
+                selection_text: Some("selected text".into()),
+                is_editable: true,
+                can_undo: true,
+                can_redo: false,
+                can_cut: true,
+                can_copy: true,
+                can_paste: true,
+                can_select_all: true,
+                is_image: true,
+            }),
+        )
+        .unwrap();
 
         let mut slice = buf.as_slice();
         assert!(matches!(
@@ -456,6 +540,18 @@ mod tests {
                 view_id: 9,
             }) if request_id == "omw-req-1"
         ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::ContextMenuRequested(ref req))
+                if req.view_id == 9
+                    && req.x == 240
+                    && req.y == 180
+                    && req.link_url.as_deref() == Some("https://example.com/article")
+                    && req.src_url.as_deref() == Some("https://example.com/hero.png")
+                    && req.selection_text.as_deref() == Some("selected text")
+                    && req.is_editable
+                    && req.is_image
+        ));
     }
 
     #[test]
@@ -501,6 +597,20 @@ mod tests {
             HostCommand::WebAuthnFallbackToChromium {
                 request_id: "omw-3".into(),
                 view_id: 1,
+            },
+            HostCommand::ContextMenuAction {
+                view_id: 1,
+                action: ContextMenuEditAction::SaveImage {
+                    url: "https://example.com/pic.png".into(),
+                },
+            },
+            HostCommand::ContextMenuAction {
+                view_id: 1,
+                action: ContextMenuEditAction::ViewSource,
+            },
+            HostCommand::SetColorScheme {
+                dark: true,
+                background_rgb: 0x282828,
             },
         ];
         let mut buf = Vec::new();

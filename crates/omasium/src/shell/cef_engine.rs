@@ -17,8 +17,8 @@ use omasium::Route;
 use omasium_config::{ReadingListConfig, WorkspaceConfig};
 use omasium_core::{
     BrowserConfig, BrowserState, CoreError, DesktopMapping, Folder, FolderId, MruCycleState,
-    OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink, RailEntry, SplitPane,
-    SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId, WorkspaceId,
+    OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink, RailEntry, SplitOptions,
+    SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId, WorkspaceId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
@@ -134,6 +134,9 @@ pub enum EngineEffect {
         route: Route,
     },
     ReloadCefView {
+        view_id: ViewId,
+    },
+    StopCefView {
         view_id: ViewId,
     },
     BackCefView {
@@ -424,8 +427,12 @@ impl Engine for ShellEngine {
     }
 
     fn stop_load(&mut self, view_id: ViewId) -> Result<(), EngineError> {
-        if !self.views.contains_key(&view_id) {
-            return Err(EngineError::UnknownView(view_id));
+        let entry = self
+            .views
+            .get(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        if entry.cef_backed {
+            self.effects.push(EngineEffect::StopCefView { view_id });
         }
         Ok(())
     }
@@ -667,6 +674,14 @@ pub struct LiveDownloadItem {
     pub started_at_ms: i64,
 }
 
+/// Live per-view navigation capability & loading state mirrored from CEF `Update::Loading`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewNavState {
+    pub is_loading: bool,
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+}
+
 /// Live per-view audio & media capture status driving the rail speaker glyph and
 /// folded-rail Audio Pill (`docs/downloads-media.md` §2).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -716,6 +731,7 @@ pub struct ShellController {
     last_download_completed_at: Option<Instant>,
     download_pill_dismissed: bool,
     view_audio: BTreeMap<ViewId, ViewAudioState>,
+    view_nav: BTreeMap<ViewId, ViewNavState>,
     last_recorded_visit: BTreeMap<ViewId, RecordedVisit>,
 }
 
@@ -755,6 +771,7 @@ impl ShellController {
             last_download_completed_at: None,
             download_pill_dismissed: false,
             view_audio: BTreeMap::new(),
+            view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
         };
         let default_pid = ctrl.state.default_profile_id();
@@ -797,6 +814,7 @@ impl ShellController {
             last_download_completed_at: None,
             download_pill_dismissed: false,
             view_audio: BTreeMap::new(),
+            view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
         };
         (ctrl, effects)
@@ -852,6 +870,7 @@ impl ShellController {
                     last_download_completed_at: None,
                     download_pill_dismissed: false,
                     view_audio: BTreeMap::new(),
+                    view_nav: BTreeMap::new(),
                     last_recorded_visit: BTreeMap::new(),
                 };
                 let default_pid = ctrl.state.default_profile_id();
@@ -1152,6 +1171,53 @@ impl ShellController {
         self.engine.drain_effects()
     }
 
+    /// Create a new named workspace, persist it to `omasium-store`, and switch to it immediately
+    /// with a clean initial tab.
+    pub fn create_and_activate_workspace(
+        &mut self,
+        raw_name: &str,
+    ) -> Result<(WorkspaceId, String, Vec<EngineEffect>), CoreError> {
+        let trimmed = raw_name.trim();
+        let ws_id = self
+            .state
+            .create_workspace(trimmed.to_owned(), None, None, None)?;
+        let created_name = self
+            .state
+            .workspace(ws_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| trimmed.to_owned());
+        let target_idx = self
+            .workspace_items()
+            .iter()
+            .position(|it| it.workspace_id == Some(ws_id))
+            .unwrap_or(0);
+        let effects = self.switch_to_workspace_index(target_idx);
+        self.save_session_snapshot();
+        Ok((ws_id, created_name, effects))
+    }
+
+    #[must_use]
+    pub fn view_nav_state(&self, view_id: ViewId) -> ViewNavState {
+        self.view_nav.get(&view_id).copied().unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn active_nav_state(&self) -> ViewNavState {
+        let Some(tab) = self.active_tab() else {
+            return ViewNavState::default();
+        };
+        if let Some(vid) = tab.view_id
+            && let Some(nav) = self.view_nav.get(&vid)
+        {
+            return *nav;
+        }
+        ViewNavState {
+            is_loading: tab.is_loading,
+            can_go_back: tab.can_go_back,
+            can_go_forward: tab.can_go_forward,
+        }
+    }
+
     #[must_use]
     pub fn mru_cycle(&self) -> Option<&MruCycleState> {
         self.state
@@ -1426,11 +1492,28 @@ impl ShellController {
         Ok(self.engine.drain_effects())
     }
 
+    pub fn stop_load_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(vid) = self.active_view_id() else {
+            return Ok(Vec::new());
+        };
+        let _ = self.engine.stop_load(vid);
+        if let Some(nav) = self.view_nav.get_mut(&vid) {
+            nav.is_loading = false;
+        }
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
     /// Pin or unpin the active tab in this window's vertical left rail.
     pub fn toggle_pin_active(&mut self) -> Result<bool, CoreError> {
         let Some(tab_id) = self.active_tab_id() else {
             return Ok(false);
         };
+        self.toggle_pin_tab(tab_id)
+    }
+
+    /// Pin or unpin an explicit tab in this window's vertical left rail.
+    pub fn toggle_pin_tab(&mut self, tab_id: TabId) -> Result<bool, CoreError> {
         if let Some(pin_id) = self.state.tab(tab_id).and_then(|t| t.pin_id) {
             let _ = self.state.unpin(pin_id)?;
             Ok(false)
@@ -1438,6 +1521,129 @@ impl ShellController {
             let _ = self.state.pin_tab(tab_id, None)?;
             Ok(true)
         }
+    }
+
+    /// Unpin a pinned tab by [`PinId`].
+    pub fn unpin_by_id(&mut self, pin_id: PinId) -> Result<Option<TabId>, CoreError> {
+        self.state.unpin(pin_id)
+    }
+
+    /// Duplicate an existing tab (opening an activated sibling with the same URL and title).
+    pub fn duplicate_tab(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let (url, title, profile_id) = {
+            let tab = self
+                .state
+                .tab(tab_id)
+                .ok_or(CoreError::UnknownTab(tab_id))?;
+            (tab.current_url.clone(), tab.title.clone(), tab.profile_id)
+        };
+        let new_id = self.state.open_tab(
+            self.window_id,
+            url,
+            OpenTabOptions {
+                opener_tab_id: Some(tab_id),
+                profile_override: Some(profile_id),
+                activate: true,
+                title: (!title.is_empty()).then_some(title),
+                cold: false,
+            },
+            &mut self.engine,
+        )?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok((new_id, self.engine.drain_effects()))
+    }
+
+    /// Close every unpinned open tab in the active window other than `keep_tab_id`.
+    pub fn close_other_tabs(&mut self, keep_tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        let to_close: Vec<TabId> = self
+            .state
+            .window(self.window_id)
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .copied()
+                    .filter(|&tid| {
+                        tid != keep_tab_id && self.state.tab(tid).is_some_and(|t| !t.is_pinned())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut effects = Vec::new();
+        for tid in to_close {
+            if let Ok((_, fx)) = self.close_tab(tid) {
+                effects.extend(fx);
+            }
+        }
+        if self.active_tab_id() != Some(keep_tab_id)
+            && self.state.tab(keep_tab_id).is_some()
+            && let Ok(fx) = self.activate_tab(keep_tab_id)
+        {
+            effects.extend(fx);
+        }
+        Ok(effects)
+    }
+
+    /// Open `url` in a new tab paired with the currently active tab in a bounded 2-pane split
+    /// (falling back cleanly to opening an activated new tab if the active tab cannot be split).
+    pub fn open_url_in_split_view(
+        &mut self,
+        url: &str,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let primary = self.active_tab_id();
+        let page = Page::from_stored_url(url);
+        let (secondary, mut effects) = self.open_new_tab(page, primary, true)?;
+        if let Some(primary_id) = primary
+            && primary_id != secondary
+            && self
+                .state
+                .split_tabs(
+                    self.window_id,
+                    primary_id,
+                    secondary,
+                    SplitOptions::default(),
+                    &mut self.engine,
+                )
+                .is_ok()
+        {
+            let _ = self.state.process_engine_events(&mut self.engine);
+            effects.extend(self.engine.drain_effects());
+        }
+        Ok((secondary, effects))
+    }
+
+    /// Pair `target_tab_id` with the active tab in a 2-pane split (or activate `target_tab_id`
+    /// if no distinct partner tab exists or either tab is already split).
+    pub fn open_tab_in_split_view(
+        &mut self,
+        target_tab_id: TabId,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        let partner = self
+            .active_tab_id()
+            .filter(|&id| id != target_tab_id)
+            .or_else(|| {
+                self.state
+                    .window(self.window_id)
+                    .and_then(|w| w.tabs.iter().copied().find(|&id| id != target_tab_id))
+            });
+        if let Some(primary) = partner
+            && self
+                .state
+                .split_tabs(
+                    self.window_id,
+                    primary,
+                    target_tab_id,
+                    SplitOptions::default(),
+                    &mut self.engine,
+                )
+                .is_ok()
+        {
+            let _ = self.state.process_engine_events(&mut self.engine);
+            return Ok(self.engine.drain_effects());
+        }
+        self.activate_tab(target_tab_id)
     }
 
     /// Begin or step the frozen `Ctrl+Tab` MRU switcher without mutating MRU order yet.
@@ -1488,6 +1694,7 @@ impl ShellController {
             .set_view_route_from_cef(view_id, route.clone(), doc);
         let url = route.url().to_owned();
         let title = tab_display_label("", &url);
+        let nav = self.view_nav_state(view_id);
         let (back, forward, core_doc) = self
             .state
             .tab_by_view(view_id)
@@ -1495,9 +1702,13 @@ impl ShellController {
                 let next_doc = t
                     .current_document_id
                     .map_or(doc.max(1), |cur| cur.raw().saturating_add(1).max(doc));
-                (t.can_go_back, t.can_go_forward, next_doc)
+                (
+                    nav.can_go_back || t.can_go_back,
+                    nav.can_go_forward || t.can_go_forward,
+                    next_doc,
+                )
             })
-            .unwrap_or((false, false, doc.max(1)));
+            .unwrap_or((nav.can_go_back, nav.can_go_forward, doc.max(1)));
         self.engine
             .push_event(EngineEvent::NavigationCommitted(NavigationCommit {
                 view_id,
@@ -1519,6 +1730,7 @@ impl ShellController {
         self.engine
             .set_view_route_from_cef(view_id, route.clone(), doc);
         let url = route.url().to_owned();
+        let nav = self.view_nav_state(view_id);
         let (title, back, forward, next_doc) = self
             .state
             .tab_by_view(view_id)
@@ -1526,9 +1738,21 @@ impl ShellController {
                 let d = t
                     .current_document_id
                     .map_or(doc.max(1), |cur| cur.raw().max(doc).saturating_add(1));
-                (t.title.clone(), t.can_go_back, t.can_go_forward, d)
+                (
+                    t.title.clone(),
+                    nav.can_go_back || t.can_go_back,
+                    nav.can_go_forward || t.can_go_forward,
+                    d,
+                )
             })
-            .unwrap_or_else(|| (tab_display_label("", &url), false, false, doc.max(1)));
+            .unwrap_or_else(|| {
+                (
+                    tab_display_label("", &url),
+                    nav.can_go_back,
+                    nav.can_go_forward,
+                    doc.max(1),
+                )
+            });
         self.engine
             .push_event(EngineEvent::NavigationCommitted(NavigationCommit {
                 view_id,
@@ -1567,7 +1791,27 @@ impl ShellController {
         }
     }
 
+    #[allow(dead_code)]
     pub fn on_cef_loading(&mut self, view_id: ViewId, busy: bool) {
+        let prev = self.view_nav.get(&view_id).copied().unwrap_or_default();
+        self.on_cef_loading_state(view_id, busy, prev.can_go_back, prev.can_go_forward);
+    }
+
+    pub fn on_cef_loading_state(
+        &mut self,
+        view_id: ViewId,
+        busy: bool,
+        can_go_back: bool,
+        can_go_forward: bool,
+    ) {
+        self.view_nav.insert(
+            view_id,
+            ViewNavState {
+                is_loading: busy,
+                can_go_back,
+                can_go_forward,
+            },
+        );
         let doc_id = self
             .state
             .tab_by_view(view_id)
@@ -1596,6 +1840,7 @@ impl ShellController {
     pub fn on_cef_host_disconnected(&mut self, affected_views: Vec<ViewId>) {
         for &vid in &affected_views {
             self.engine.views.remove(&vid);
+            self.view_nav.remove(&vid);
         }
         self.engine.push_event(EngineEvent::HostCrashed {
             incarnation: 1,
@@ -2554,7 +2799,8 @@ impl ShellController {
             }
             HelperExtensionEvent::FaviconUpdated { .. }
             | HelperExtensionEvent::WebAuthnRequest { .. }
-            | HelperExtensionEvent::WebAuthnAborted { .. } => {}
+            | HelperExtensionEvent::WebAuthnAborted { .. }
+            | HelperExtensionEvent::ContextMenuRequested(_) => {}
         }
     }
 
@@ -3207,5 +3453,55 @@ mod tests {
             view_id: main_vid,
             hidden: false,
         }));
+    }
+
+    #[test]
+    fn inline_new_workspace_creates_persists_activates_and_rejects_duplicates() {
+        let store = Store::open_in_memory("inline-new-ws").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let main_vid = ctrl.active_view_id().unwrap();
+
+        // Empty name is rejected cleanly.
+        assert!(ctrl.create_and_activate_workspace("   ").is_err());
+
+        // Valid name creates, switches immediately, hides prior view, and opens a clean initial tab.
+        let (ws_id, created_name, effects) = ctrl
+            .create_and_activate_workspace("  Research  ")
+            .expect("create workspace succeeds");
+        assert_eq!(created_name, "Research");
+        assert!(effects.contains(&EngineEffect::SetHidden {
+            view_id: main_vid,
+            hidden: true,
+        }));
+        assert_eq!(ctrl.workspace_chip_label(), "Research");
+        assert_eq!(ctrl.tab_count(), 1);
+        let items = ctrl.workspace_items();
+        assert!(
+            items
+                .iter()
+                .any(|w| w.workspace_id == Some(ws_id) && w.name == "Research" && w.is_active)
+        );
+
+        // Duplicate name is rejected cleanly.
+        assert!(ctrl.create_and_activate_workspace("Research").is_err());
+    }
+
+    #[test]
+    fn context_menu_tab_actions_duplicate_split_and_close_others() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let first_tid = ctrl.active_tab_id().unwrap();
+
+        let (dup_tid, _) = ctrl.duplicate_tab(first_tid).unwrap();
+        assert_ne!(dup_tid, first_tid);
+        assert_eq!(ctrl.tab_count(), 2);
+
+        let (split_tid, _) = ctrl.open_url_in_split_view("omasium://draft/").unwrap();
+        assert_eq!(ctrl.tab_count(), 3);
+        assert!(ctrl.tab(split_tid).unwrap().split_pair_id.is_some());
+
+        let _ = ctrl.close_other_tabs(first_tid).unwrap();
+        assert_eq!(ctrl.tab_count(), 1);
+        assert_eq!(ctrl.active_tab_id(), Some(first_tid));
     }
 }

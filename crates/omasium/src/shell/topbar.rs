@@ -21,7 +21,9 @@
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action as A11yActionKind;
-use gpui::{Context, Entity, FontWeight, Hsla, MouseButton, Role, div, prelude::*, px, rgb};
+use gpui::{
+    Context, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent, Role, div, prelude::*, px, rgb,
+};
 use gpui_base::input::{Input as AddressInput, InputState};
 use omasium_config::PanelTab;
 use omasium_store::DownloadState;
@@ -35,7 +37,38 @@ use super::layout::{
     WorkspaceSwitcherPlacement,
 };
 use super::origin::{OriginSecurity, classify_origin};
+use super::panel::HistorySubTab;
 use super::views::OverlayKind;
+
+/// Pure testable snapshot of the Top Bar Back / Forward / Reload-Stop button state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TopbarNavState {
+    pub can_go_back: bool,
+    pub can_go_forward: bool,
+    pub is_loading: bool,
+}
+
+impl TopbarNavState {
+    #[must_use]
+    pub fn from_controller(controller: &ShellController) -> Self {
+        let nav = controller.active_nav_state();
+        Self {
+            can_go_back: nav.can_go_back,
+            can_go_forward: nav.can_go_forward,
+            is_loading: nav.is_loading,
+        }
+    }
+
+    #[must_use]
+    pub const fn reload_button_label(self) -> &'static str {
+        if self.is_loading { "Stop" } else { "Reload" }
+    }
+
+    #[must_use]
+    pub const fn reload_button_shortcut(self) -> &'static str {
+        if self.is_loading { "Esc" } else { "Ctrl+R" }
+    }
+}
 
 /// Pure testable snapshot for the transient Top Bar Download Pill (`docs/downloads-media.md` §1).
 ///
@@ -190,12 +223,12 @@ pub fn render_top_bar(
     show_lowered_shield: bool,
     download_pill: Option<DownloadPillSnapshot>,
     audio_pill: Option<AudioPillSnapshot>,
-    downloads_popover_open: bool,
+    downloads_panel_open: bool,
     media_popover_open: bool,
     reader_active: bool,
     editing: bool,
     invalid: bool,
-    busy: bool,
+    nav_state: TopbarNavState,
     active_overlay: Option<OverlayKind>,
     ctrl_hints_visible: bool,
     theme: &Theme,
@@ -238,6 +271,111 @@ pub fn render_top_bar(
             icon_svg(Icon::RailLeft, 15., rail_icon_color).into_any_element()
         });
 
+    let back_button = div()
+        .id("topbar-nav-back")
+        .role(Role::Button)
+        .aria_label("Back")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(keybind_tooltip("Back", Some("Alt+Left"), theme))
+        .when(nav_state.can_go_back, |btn| {
+            btn.cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .on_click(cx.listener(|this, _, window, cx| this.navigate_back(window, cx)))
+        })
+        .when(!nav_state.can_go_back, |btn| btn.opacity(0.42))
+        .child(icon_svg(
+            Icon::ArrowLeft,
+            14.,
+            if nav_state.can_go_back {
+                theme.foreground
+            } else {
+                theme.muted
+            },
+        ));
+
+    let forward_button = div()
+        .id("topbar-nav-forward")
+        .role(Role::Button)
+        .aria_label("Forward")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .tooltip(keybind_tooltip("Forward", Some("Alt+Right"), theme))
+        .when(nav_state.can_go_forward, |btn| {
+            btn.cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .on_click(cx.listener(|this, _, window, cx| this.navigate_forward(window, cx)))
+        })
+        .when(!nav_state.can_go_forward, |btn| btn.opacity(0.42))
+        .child(icon_svg(
+            Icon::ArrowRight,
+            14.,
+            if nav_state.can_go_forward {
+                theme.foreground
+            } else {
+                theme.muted
+            },
+        ));
+
+    let is_loading = nav_state.is_loading;
+    let reload_stop_button = div()
+        .id("topbar-nav-reload")
+        .role(Role::Button)
+        .aria_label(nav_state.reload_button_label())
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip(
+            nav_state.reload_button_label(),
+            Some(nav_state.reload_button_shortcut()),
+            theme,
+        ))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if is_loading {
+                this.stop_active_tab(window, cx);
+            } else {
+                this.reload_active_tab(window, cx);
+            }
+        }))
+        .child(icon_svg(
+            if is_loading {
+                Icon::Close
+            } else {
+                Icon::Reload
+            },
+            14.,
+            if is_loading {
+                theme.accent
+            } else {
+                theme.foreground
+            },
+        ));
+
+    let nav_cluster = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(2.))
+        .child(back_button)
+        .child(forward_button)
+        .child(reload_stop_button);
+
     let left_cluster = div()
         .flex_1()
         .flex_basis(px(0.))
@@ -246,6 +384,7 @@ pub fn render_top_bar(
         .items_center()
         .gap(px(TOP_BAR_GAP))
         .child(rail_toggle)
+        .child(nav_cluster)
         .when(show_topbar_workspace_chip, |cluster| {
             cluster.child(
                 div()
@@ -269,6 +408,18 @@ pub fn render_top_bar(
                     }))
                     .hover(move |s| s.bg(rgb(hover_bg)))
                     .tooltip(keybind_tooltip("Switch workspace", Some("Ctrl ⇧ J"), theme))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_workspace_context_menu(
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_overlay(OverlayKind::WorkspaceDropdown, window, cx)
                     }))
@@ -371,6 +522,20 @@ pub fn render_top_bar(
         .border_1()
         .border_color(pill_border)
         .text_size(px(theme.text_meta()))
+        .when(!editing, |pill| {
+            pill.on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_origin_context_menu(
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+        })
         .child(identity_badge)
         .map(|pill| {
             if editing {
@@ -474,7 +639,7 @@ pub fn render_top_bar(
                             .child(icon_svg(Icon::ShieldOff, 13., theme.warning)),
                     )
                 })
-                .when(busy, |pill| {
+                .when(nav_state.is_loading, |pill| {
                     pill.child(icon_svg(Icon::Reload, 12., theme.accent))
                 })
                 .child(
@@ -708,9 +873,9 @@ pub fn render_top_bar(
                     .cursor_pointer()
                     .text_size(px(theme.text_meta()))
                     .font_weight(FontWeight::MEDIUM)
-                    .when(downloads_popover_open, |b| b.bg(rgb(hover_bg)))
+                    .when(downloads_panel_open, |b| b.bg(rgb(hover_bg)))
                     .border_1()
-                    .border_color(rgb(if downloads_popover_open || is_active_dl {
+                    .border_color(rgb(if downloads_panel_open || is_active_dl {
                         theme.accent
                     } else {
                         theme.hairline
@@ -719,7 +884,7 @@ pub fn render_top_bar(
                     .hover(move |s| s.bg(rgb(hover_bg)))
                     .tooltip(keybind_tooltip("Downloads", Some("Ctrl J"), theme))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_overlay(OverlayKind::DownloadPopover, window, cx);
+                        this.open_right_panel_history(HistorySubTab::Downloads, window, cx);
                     }))
                     .child(icon_svg(
                         if is_active_dl {
@@ -899,5 +1064,47 @@ mod tests {
             has_audio_access: false,
         });
         assert_eq!(compute_folded_audio_pill(&ctrl), None);
+    }
+
+    #[test]
+    fn topbar_nav_state_tracks_live_cef_navigation_and_preserves_30px_symmetry() {
+        assert_eq!(TOP_BAR_HEIGHT, 30.0);
+
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let vid = ctrl.active_view_id().unwrap();
+
+        let initial = TopbarNavState::from_controller(&ctrl);
+        assert!(!initial.can_go_back);
+        assert!(!initial.can_go_forward);
+        assert!(!initial.is_loading);
+        assert_eq!(initial.reload_button_label(), "Reload");
+        assert_eq!(initial.reload_button_shortcut(), "Ctrl+R");
+
+        // Live CEF loading state updates back, forward, and Reload -> Stop toggle.
+        ctrl.on_cef_loading_state(vid, true, true, false);
+        let loading = TopbarNavState::from_controller(&ctrl);
+        assert!(loading.can_go_back);
+        assert!(!loading.can_go_forward);
+        assert!(loading.is_loading);
+        assert_eq!(loading.reload_button_label(), "Stop");
+        assert_eq!(loading.reload_button_shortcut(), "Esc");
+
+        // Stopping load emits StopCefView and clears loading flag cleanly.
+        let stop_fx = ctrl.stop_load_active().unwrap();
+        assert_eq!(
+            stop_fx,
+            vec![crate::shell::cef_engine::EngineEffect::StopCefView { view_id: vid }]
+        );
+        let stopped = TopbarNavState::from_controller(&ctrl);
+        assert!(!stopped.is_loading);
+        assert!(stopped.can_go_back);
+
+        // Finished navigation with both back and forward enabled.
+        ctrl.on_cef_loading_state(vid, false, true, true);
+        let ready = TopbarNavState::from_controller(&ctrl);
+        assert!(ready.can_go_back);
+        assert!(ready.can_go_forward);
+        assert!(!ready.is_loading);
+        assert_eq!(ready.reload_button_label(), "Reload");
     }
 }
