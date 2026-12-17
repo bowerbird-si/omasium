@@ -481,7 +481,7 @@ pub fn decode_favicon_image(mime_type: &str, bytes: &[u8]) -> Option<Arc<Image>>
     Some(Arc::new(Image::from_bytes(format, bytes.to_vec())))
 }
 
-fn detect_image_format(mime_type: &str, bytes: &[u8]) -> Option<ImageFormat> {
+pub(crate) fn detect_image_format(mime_type: &str, bytes: &[u8]) -> Option<ImageFormat> {
     let mime = mime_type
         .split(';')
         .next()

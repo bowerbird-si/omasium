@@ -912,6 +912,11 @@ impl ShellController {
                 .is_some_and(|t| t.is_private)
     }
 
+    #[must_use]
+    pub fn any_private_tabs_open(&self) -> bool {
+        self.state.tabs().into_iter().any(|t| t.is_private)
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn closed_tabs(&self) -> &ClosedTabStack {
@@ -2800,7 +2805,9 @@ impl ShellController {
             HelperExtensionEvent::FaviconUpdated { .. }
             | HelperExtensionEvent::WebAuthnRequest { .. }
             | HelperExtensionEvent::WebAuthnAborted { .. }
-            | HelperExtensionEvent::ContextMenuRequested(_) => {}
+            | HelperExtensionEvent::ContextMenuRequested(_)
+            | HelperExtensionEvent::DomSnapshotReady { .. }
+            | HelperExtensionEvent::ReaderImageReady { .. } => {}
         }
     }
 

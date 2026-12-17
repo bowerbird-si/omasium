@@ -7,37 +7,753 @@
 //! and Live Page (`Ctrl+Alt+R`). Also powers live split Markdown preview inside the
 //! Maximized `Note` tab (`Ctrl+Alt+E`).
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontStyle, FontWeight, HighlightStyle, InteractiveText,
-    RenderOnce, Role, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
-    Window, div, point, prelude::*, px, relative, rgb,
+    AnyElement, App, Context, Entity, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat,
+    ImageSource, InteractiveText, ObjectFit, RenderOnce, Role, ScrollHandle, SharedString,
+    StrikethroughStyle, StyledText, UnderlineStyle, Window, div, img, point, prelude::*, px,
+    relative, rgb,
 };
 use omasium::Route;
 use omasium::accessibility::{A11yDocumentState, A11yRole};
 use omasium_config::{
     PanelTab, ReaderConfig, ReaderCopyFormat, ReaderDefaultMode, ReaderFontFamily,
 };
+use omasium_core::TabId;
+use omasium_engine::ViewId;
 use omasium_extract::{
     AdapterKind, AlertKind, Block, Confidence, DocumentAst, DocumentMetadata, ExtractMode,
-    ExtractOptions, ExtractResult, ExtractionReport, HeaderFormat, HeadingOutlineEntry, Inline,
-    ListItem, TableAlign, emit_markdown, extract_html,
+    ExtractOptions, ExtractResult, ExtractionReport, FootnoteDefinition, HeaderFormat,
+    HeadingOutlineEntry, Inline, ListItem, TableAlign, emit_markdown, extract_html,
 };
 
 use crate::{Shell, Theme};
 
 use super::cef_engine::Page;
-use super::icons::keybind_tooltip;
+use super::host_protocol::{MAX_READER_IMAGE_BYTES, base64_decode};
+use super::icons::{Icon, detect_image_format, icon_svg, keybind_tooltip};
 use super::origin::{canonical_url, host_from_url};
 
 /// Minimum and maximum adjustable Reader typography size (`[` / `]`).
 pub const READER_MIN_FONT_SIZE: f32 = 12.0;
 pub const READER_MAX_FONT_SIZE: f32 = 28.0;
+
+/// Maximum cached live DOM snapshots kept in GPUI memory across open tabs.
+pub const MAX_CACHED_DOM_SNAPSHOTS: usize = 12;
+
+/// Maximum decoded Reader Mode figure images kept in the LRU cache (`BWB-1578`).
+pub const MAX_READER_IMAGE_CACHE_ENTRIES: usize = 32;
+
+/// Total encoded-byte memory budget for cached Reader Mode figure images (32 MiB).
+pub const MAX_READER_IMAGE_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum unique remote figure images requested per article in Reader Mode.
+pub const MAX_READER_FIGURES_PER_ARTICLE: usize = 24;
+
+/// Internal URI for the compiled `omasium://journal/` embedded SVG illustration.
+pub const JOURNAL_INLINE_FIGURE_URI: &str = "omasium-inline://journal/figure-0.svg";
+
+/// Maximum displayed figure height in Reader Mode before clamping (logical px).
+const READER_FIGURE_MAX_HEIGHT_PX: f32 = 520.0;
+
+// ---------------------------------------------------------------------------
+// Live DOM Snapshot Cache & Generation-Safe Request Tracking (`BWB-1578`)
+// ---------------------------------------------------------------------------
+
+/// Cached post-JS DOM + `getComputedStyle` snapshot captured from `omasium-cef`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedDomSnapshot {
+    pub url: String,
+    pub title: String,
+    pub html: String,
+    pub selection_html: Option<String>,
+    pub truncated: bool,
+}
+
+/// Action to complete once an in-flight `HostCommand::ExtractDomSnapshot` resolves.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingSnapshotIntent {
+    /// Populate or refresh Reader Mode for `tab_id`.
+    EnterReader {
+        tab_id: TabId,
+        target_view_mode: ReaderViewMode,
+    },
+    /// Copy canonical GFM Markdown (`Ctrl+Shift+M`) directly from a live page.
+    CopyMarkdown {
+        tab_id: TabId,
+        copy_format: ReaderCopyFormat,
+    },
+    /// Save a live page to the Reading List (`Ctrl+Alt+D`).
+    SaveToReadingList {
+        tab_id: TabId,
+        explicit_private_consent: bool,
+    },
+}
+
+/// Tracked in-flight `ExtractDomSnapshot` request guarded by `(request_id, view_id, generation, url)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingDomSnapshotRequest {
+    pub request_id: u64,
+    pub view_id: ViewId,
+    pub expected_url: String,
+    pub generation: u64,
+    pub intent: PendingSnapshotIntent,
+}
+
+/// Resolution outcome for an incoming `HelperExtensionEvent::DomSnapshotReady`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SnapshotResolution {
+    /// Response belonged to a navigated-away, superseded, or closed view — discard.
+    Stale,
+    /// Fresh, valid DOM snapshot ready for `omasium_extract::extract_html`.
+    Ready {
+        request: PendingDomSnapshotRequest,
+        snapshot: CachedDomSnapshot,
+    },
+    /// CEF evaluation failed or timed out — fall back cleanly (e.g. AX tree).
+    Fallback {
+        request: PendingDomSnapshotRequest,
+        error: String,
+    },
+}
+
+/// Strip `#fragment` from a URL so intra-document anchor scrolls do not invalidate snapshots.
+#[must_use]
+pub fn strip_url_fragment(url: &str) -> &str {
+    let trimmed = url.trim();
+    trimmed.split('#').next().unwrap_or(trimmed)
+}
+
+/// Pure-Rust manager for per-view live DOM snapshot caching and stale-response rejection.
+#[derive(Debug, Default)]
+pub struct ReaderSnapshotManager {
+    next_request_id: u64,
+    view_generations: BTreeMap<ViewId, u64>,
+    cache: BTreeMap<ViewId, CachedDomSnapshot>,
+    cache_order: VecDeque<ViewId>,
+    pending: BTreeMap<u64, PendingDomSnapshotRequest>,
+}
+
+impl ReaderSnapshotManager {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Look up a cached live DOM snapshot matching `(view_id, current_url)` (ignoring `#fragment`).
+    pub fn lookup_cached(
+        &mut self,
+        view_id: ViewId,
+        current_url: &str,
+    ) -> Option<CachedDomSnapshot> {
+        let needle = strip_url_fragment(current_url);
+        let matches = self
+            .cache
+            .get(&view_id)
+            .is_some_and(|snap| strip_url_fragment(&snap.url) == needle);
+        if !matches {
+            return None;
+        }
+        if let Some(pos) = self.cache_order.iter().position(|&v| v == view_id) {
+            self.cache_order.remove(pos);
+        }
+        self.cache_order.push_back(view_id);
+        self.cache.get(&view_id).cloned()
+    }
+
+    /// Store a validated live DOM snapshot in the bounded LRU cache.
+    pub fn store_cached(&mut self, view_id: ViewId, snapshot: CachedDomSnapshot) {
+        if let Some(pos) = self.cache_order.iter().position(|&v| v == view_id) {
+            self.cache_order.remove(pos);
+        }
+        while self.cache.len() >= MAX_CACHED_DOM_SNAPSHOTS {
+            if let Some(oldest) = self.cache_order.pop_front() {
+                self.cache.remove(&oldest);
+            } else {
+                self.cache.clear();
+                break;
+            }
+        }
+        self.cache_order.push_back(view_id);
+        self.cache.insert(view_id, snapshot);
+    }
+
+    /// Register a new in-flight `ExtractDomSnapshot` request, superseding older
+    /// requests with the same `(view_id, intent_kind)` so rapid toggles never race.
+    pub fn begin_request(
+        &mut self,
+        view_id: ViewId,
+        expected_url: String,
+        intent: PendingSnapshotIntent,
+    ) -> u64 {
+        let intent_discriminant = std::mem::discriminant(&intent);
+        self.pending.retain(|_, existing| {
+            !(existing.view_id == view_id
+                && std::mem::discriminant(&existing.intent) == intent_discriminant)
+        });
+        self.next_request_id = self.next_request_id.saturating_add(1).max(1);
+        let request_id = self.next_request_id;
+        let generation = *self.view_generations.get(&view_id).unwrap_or(&0);
+        self.pending.insert(
+            request_id,
+            PendingDomSnapshotRequest {
+                request_id,
+                view_id,
+                expected_url,
+                generation,
+                intent,
+            },
+        );
+        request_id
+    }
+
+    /// Cancel any pending `EnterReader` request for `tab_id` (e.g. if user exits Reader early).
+    pub fn cancel_reader_for_tab(&mut self, tab_id: TabId) {
+        self.pending.retain(|_, req| {
+            !matches!(
+                req.intent,
+                PendingSnapshotIntent::EnterReader { tab_id: t, .. } if t == tab_id
+            )
+        });
+    }
+
+    /// Invalidate cached snapshots and bump generation for `view_id` on navigation/reload.
+    pub fn invalidate_view(&mut self, view_id: ViewId) {
+        self.cache.remove(&view_id);
+        if let Some(pos) = self.cache_order.iter().position(|&v| v == view_id) {
+            self.cache_order.remove(pos);
+        }
+        let generation = self.view_generations.entry(view_id).or_insert(0);
+        *generation = generation.saturating_add(1);
+        self.pending.retain(|_, req| req.view_id != view_id);
+    }
+
+    /// Remove all cached and pending state when a view is destroyed.
+    pub fn remove_view(&mut self, view_id: ViewId) {
+        self.invalidate_view(view_id);
+        self.view_generations.remove(&view_id);
+    }
+
+    /// Expire a specific `request_id` if it is still pending (safety timeout fallback).
+    pub fn expire_request(&mut self, request_id: u64) -> Option<PendingDomSnapshotRequest> {
+        self.pending.remove(&request_id)
+    }
+
+    /// Match an incoming `DomSnapshotReady` event against pending requests and
+    /// active view generation/URL, caching valid snapshots automatically.
+    #[allow(clippy::too_many_arguments)]
+    pub fn accept_response(
+        &mut self,
+        view_id: ViewId,
+        request_id: u64,
+        current_tab_url: Option<&str>,
+        snapshot_url: String,
+        title: String,
+        html: String,
+        selection_html: Option<String>,
+        truncated: bool,
+        error: Option<String>,
+    ) -> SnapshotResolution {
+        let Some(request) = self.pending.remove(&request_id) else {
+            return SnapshotResolution::Stale;
+        };
+        if request.view_id != view_id {
+            return SnapshotResolution::Stale;
+        }
+        let current_gen = *self.view_generations.get(&view_id).unwrap_or(&0);
+        if current_gen != request.generation {
+            return SnapshotResolution::Stale;
+        }
+        if let Some(cur_url) = current_tab_url
+            && !cur_url.trim().is_empty()
+            && !request.expected_url.trim().is_empty()
+            && strip_url_fragment(cur_url) != strip_url_fragment(&request.expected_url)
+        {
+            return SnapshotResolution::Stale;
+        }
+        if let Some(err) = error {
+            return SnapshotResolution::Fallback {
+                request,
+                error: err,
+            };
+        }
+        if html.trim().is_empty() {
+            return SnapshotResolution::Fallback {
+                request,
+                error: "empty live DOM snapshot".to_owned(),
+            };
+        }
+
+        let resolved_url = if snapshot_url.trim().is_empty() {
+            request.expected_url.clone()
+        } else {
+            snapshot_url
+        };
+        let snapshot = CachedDomSnapshot {
+            url: resolved_url,
+            title,
+            html,
+            selection_html: selection_html.filter(|s| !s.trim().is_empty()),
+            truncated,
+        };
+        self.store_cached(view_id, snapshot.clone());
+        SnapshotResolution::Ready { request, snapshot }
+    }
+
+    #[cfg(test)]
+    pub fn cached_count(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Reader Mode Figure Image Cache & Local Decoders (`BWB-1578`)
+// ---------------------------------------------------------------------------
+
+/// Decoded Reader Mode figure image paired with intrinsic pixel dimensions.
+#[derive(Clone, Debug)]
+pub struct ReaderDecodedImage {
+    pub image: Arc<Image>,
+    pub width: u32,
+    pub height: u32,
+    pub approx_bytes: usize,
+}
+
+/// Lifecycle state for a Reader Mode figure image URL.
+#[derive(Clone, Debug)]
+pub enum ReaderImageEntry {
+    Loading,
+    Ready(ReaderDecodedImage),
+    Failed(#[allow(dead_code)] String),
+}
+
+/// Bounded LRU cache of Reader Mode figure images, isolated by Private-window flag.
+#[derive(Debug, Default)]
+pub struct ReaderImageCache {
+    entries: BTreeMap<(bool, String), ReaderImageEntry>,
+    order: VecDeque<(bool, String)>,
+    total_bytes: usize,
+}
+
+impl ReaderImageCache {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn get(&self, is_private: bool, url: &str) -> Option<&ReaderImageEntry> {
+        self.entries.get(&(is_private, url.to_owned()))
+    }
+
+    pub fn mark_loading(&mut self, is_private: bool, url: String) {
+        let key = (is_private, url);
+        if matches!(
+            self.entries.get(&key),
+            Some(ReaderImageEntry::Ready(_) | ReaderImageEntry::Loading)
+        ) {
+            return;
+        }
+        self.touch_and_insert(key, ReaderImageEntry::Loading);
+    }
+
+    pub fn insert_ready(&mut self, is_private: bool, url: String, decoded: ReaderDecodedImage) {
+        let key = (is_private, url);
+        self.touch_and_insert(key, ReaderImageEntry::Ready(decoded));
+    }
+
+    pub fn mark_failed(&mut self, is_private: bool, url: String, reason: String) {
+        let key = (is_private, url);
+        self.touch_and_insert(key, ReaderImageEntry::Failed(reason));
+    }
+
+    /// Purge all cached Private-window figure images (called on Private tab close).
+    pub fn clear_private(&mut self) {
+        let mut removed_bytes = 0usize;
+        self.entries.retain(|(priv_flag, _), entry| {
+            if *priv_flag {
+                if let ReaderImageEntry::Ready(img) = entry {
+                    removed_bytes = removed_bytes.saturating_add(img.approx_bytes);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.order.retain(|(priv_flag, _)| !*priv_flag);
+        self.total_bytes = self.total_bytes.saturating_sub(removed_bytes);
+    }
+
+    fn touch_and_insert(&mut self, key: (bool, String), entry: ReaderImageEntry) {
+        if let Some(old) = self.entries.remove(&key)
+            && let ReaderImageEntry::Ready(img) = old
+        {
+            self.total_bytes = self.total_bytes.saturating_sub(img.approx_bytes);
+        }
+        if let Some(pos) = self.order.iter().position(|k| k == &key) {
+            self.order.remove(pos);
+        }
+        let added_bytes = match &entry {
+            ReaderImageEntry::Ready(img) => img.approx_bytes,
+            _ => 0,
+        };
+        while self.entries.len() >= MAX_READER_IMAGE_CACHE_ENTRIES
+            || (self.total_bytes.saturating_add(added_bytes) > MAX_READER_IMAGE_CACHE_TOTAL_BYTES
+                && !self.entries.is_empty())
+        {
+            if let Some(oldest) = self.order.pop_front() {
+                if let Some(ReaderImageEntry::Ready(evicted)) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(evicted.approx_bytes);
+                }
+            } else {
+                self.entries.clear();
+                self.total_bytes = 0;
+                break;
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(added_bytes);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, entry);
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+/// Decode raw image bytes (PNG, JPEG, WebP, GIF, BMP, ICO, or SVG) into a bounded
+/// GPUI [`Image`] paired with intrinsic pixel dimensions.
+#[must_use]
+pub fn decode_reader_image_bytes(
+    mime_type: &str,
+    bytes: &[u8],
+    hinted_dims: Option<(u32, u32)>,
+) -> Option<ReaderDecodedImage> {
+    if bytes.is_empty() || bytes.len() > MAX_READER_IMAGE_BYTES {
+        return None;
+    }
+    let format = detect_image_format(mime_type, bytes)?;
+    let (width, height) = hinted_dims
+        .filter(|&(w, h)| w > 0 && h > 0)
+        .or_else(|| probe_image_dimensions(format, bytes))
+        .unwrap_or((640, 360));
+    Some(ReaderDecodedImage {
+        image: Arc::new(Image::from_bytes(format, bytes.to_vec())),
+        width,
+        height,
+        approx_bytes: bytes.len(),
+    })
+}
+
+/// Decode a safe `data:image/...` URI (`base64` or UTF-8 SVG) into a bounded GPUI image.
+#[must_use]
+pub fn decode_data_image_uri(uri: &str) -> Option<ReaderDecodedImage> {
+    let rest = uri.trim().strip_prefix("data:")?;
+    let (header, payload) = rest.split_once(',')?;
+    let header_lower = header.to_ascii_lowercase();
+    let mime = header_lower.split(';').next().unwrap_or("").trim();
+    if !matches!(
+        mime,
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "image/bmp"
+            | "image/svg+xml"
+    ) {
+        return None;
+    }
+    let is_base64 = header_lower
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim() == "base64");
+    let bytes = if is_base64 {
+        base64_decode(payload, MAX_READER_IMAGE_BYTES)?
+    } else if mime == "image/svg+xml" {
+        let decoded = percent_decode_bytes(payload, MAX_READER_IMAGE_BYTES)?;
+        if decoded.len() > MAX_READER_IMAGE_BYTES {
+            return None;
+        }
+        decoded
+    } else {
+        return None;
+    };
+    decode_reader_image_bytes(mime, &bytes, None)
+}
+
+/// Resolve an embedded local fixture illustration (`omasium-inline://journal/figure-0.svg`).
+#[must_use]
+pub fn resolve_local_fixture_figure_image(src: &str) -> Option<ReaderDecodedImage> {
+    if src == JOURNAL_INLINE_FIGURE_URI {
+        let html = embedded_fixture_html(&Route::Journal)?;
+        let (svg_bytes, width, height) = extract_journal_inline_svg(html)?;
+        return decode_reader_image_bytes("image/svg+xml", &svg_bytes, Some((width, height)));
+    }
+    None
+}
+
+fn extract_journal_inline_svg(html: &str) -> Option<(Vec<u8>, u32, u32)> {
+    let start = html.find("<svg")?;
+    let end_rel = html[start..].find("</svg>")?;
+    let raw_svg = &html[start..start + end_rel + "</svg>".len()];
+    let (w, h) = parse_svg_viewbox_dims(raw_svg).unwrap_or((800, 254));
+    let standalone = if raw_svg.contains("xmlns=") {
+        raw_svg.to_owned()
+    } else {
+        raw_svg.replacen(
+            "<svg",
+            &format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}""#),
+            1,
+        )
+    };
+    Some((standalone.into_bytes(), w, h))
+}
+
+fn extract_journal_figure_metadata(html: &str) -> Option<(String, Option<String>)> {
+    let fig_start = html.find("<figure>")?;
+    let fig_end = html[fig_start..].find("</figure>")?;
+    let fig = &html[fig_start..fig_start + fig_end];
+    let alt = extract_html_attr(fig, "aria-label")
+        .unwrap_or_else(|| "Scheldt river landscape illustration".to_owned());
+    let caption = fig.find("<figcaption>").and_then(|c_start| {
+        let body = &fig[c_start + "<figcaption>".len()..];
+        let c_end = body.find("</figcaption>")?;
+        let text = body[..c_end]
+            .replace("&nbsp;", " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (!text.is_empty()).then_some(text)
+    });
+    Some((alt, caption))
+}
+
+fn extract_html_attr(fragment: &str, attr_name: &str) -> Option<String> {
+    let needle = format!("{attr_name}=\"");
+    let start = fragment.find(&needle)? + needle.len();
+    let end = fragment[start..].find('"')?;
+    Some(fragment[start..start + end].trim().to_owned())
+}
+
+fn percent_decode_bytes(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len().min(max_bytes));
+    let mut i = 0;
+    while i < bytes.len() {
+        if out.len() >= max_bytes {
+            return None;
+        }
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = hex_nibble(bytes[i + 1])?;
+            let lo = hex_nibble(bytes[i + 2])?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn probe_image_dimensions(format: ImageFormat, bytes: &[u8]) -> Option<(u32, u32)> {
+    match format {
+        ImageFormat::Png if bytes.len() >= 24 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" => {
+            let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        ImageFormat::Gif if bytes.len() >= 10 && bytes.starts_with(b"GIF8") => {
+            let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
+            let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        ImageFormat::Jpeg => probe_jpeg_dimensions(bytes),
+        ImageFormat::Webp => probe_webp_dimensions(bytes),
+        ImageFormat::Svg => std::str::from_utf8(bytes)
+            .ok()
+            .and_then(parse_svg_viewbox_dims),
+        _ => None,
+    }
+}
+
+fn probe_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 4 < bytes.len() {
+        if bytes[i] != 0xff {
+            i += 1;
+            continue;
+        }
+        while i < bytes.len() && bytes[i] == 0xff {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let marker = bytes[i];
+        i += 1;
+        if matches!(marker, 0xd8 | 0xd9 | 0x01) {
+            continue;
+        }
+        if i + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[i], bytes[i + 1]]));
+        if seg_len < 2 || i + seg_len > bytes.len() {
+            break;
+        }
+        if matches!(marker, 0xc0..=0xc2) && seg_len >= 7 {
+            let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
+            let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
+            return (w > 0 && h > 0).then_some((w, h));
+        }
+        i += seg_len;
+    }
+    None
+}
+
+fn probe_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if bytes.len() < 30 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    match &bytes[12..16] {
+        b"VP8X" if bytes.len() >= 30 => {
+            let w = 1
+                + (u32::from(bytes[24])
+                    | (u32::from(bytes[25]) << 8)
+                    | (u32::from(bytes[26]) << 16));
+            let h = 1
+                + (u32::from(bytes[27])
+                    | (u32::from(bytes[28]) << 8)
+                    | (u32::from(bytes[29]) << 16));
+            Some((w, h))
+        }
+        b"VP8 " if bytes.len() >= 30 => {
+            let w = u32::from(u16::from_le_bytes([bytes[26], bytes[27]]) & 0x3fff);
+            let h = u32::from(u16::from_le_bytes([bytes[28], bytes[29]]) & 0x3fff);
+            (w > 0 && h > 0).then_some((w, h))
+        }
+        b"VP8L" if bytes.len() >= 25 => {
+            let bits = u32::from_le_bytes([bytes[21], bytes[22], bytes[23], bytes[24]]);
+            let w = (bits & 0x3fff) + 1;
+            let h = ((bits >> 14) & 0x3fff) + 1;
+            Some((w, h))
+        }
+        _ => None,
+    }
+}
+
+fn parse_svg_viewbox_dims(svg_text: &str) -> Option<(u32, u32)> {
+    let vb = extract_html_attr(svg_text, "viewBox")
+        .or_else(|| extract_html_attr(svg_text, "viewbox"))?;
+    let nums: Vec<f32> = vb
+        .split(|c: char| c.is_ascii_whitespace() || c == ',')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse::<f32>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        return Some((nums[2].round() as u32, nums[3].round() as u32));
+    }
+    None
+}
+
+/// Compute clamped Reader Mode figure display dimensions preserving exact aspect ratio.
+#[must_use]
+pub fn compute_figure_display_size(
+    intrinsic_w: u32,
+    intrinsic_h: u32,
+    column_max_w: f32,
+    is_svg: bool,
+) -> (f32, f32) {
+    let iw = (intrinsic_w.max(1)) as f32;
+    let ih = (intrinsic_h.max(1)) as f32;
+    let max_w = column_max_w.max(160.0);
+    let max_h = READER_FIGURE_MAX_HEIGHT_PX;
+    let scale = if is_svg {
+        (max_w / iw).min(max_h / ih)
+    } else {
+        (max_w / iw).min(max_h / ih).min(1.0)
+    };
+    let w = (iw * scale).round().max(24.0);
+    let h = (ih * scale).round().max(24.0);
+    (w, h)
+}
+
+/// Walk a [`DocumentAst`] and return deduplicated `Block::Figure` image URLs
+/// (capped at [`MAX_READER_FIGURES_PER_ARTICLE`]).
+#[must_use]
+pub fn collect_figure_urls(doc: &DocumentAst) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    fn visit(
+        blocks: &[Block],
+        seen: &mut std::collections::BTreeSet<String>,
+        out: &mut Vec<String>,
+    ) {
+        for block in blocks {
+            if out.len() >= MAX_READER_FIGURES_PER_ARTICLE {
+                return;
+            }
+            match block {
+                Block::Figure { src, .. } => {
+                    let trimmed = src.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                        out.push(trimmed.to_owned());
+                    }
+                }
+                Block::BlockQuote(inner) | Block::Alert { blocks: inner, .. } => {
+                    visit(inner, seen, out);
+                }
+                Block::List { items, .. } => {
+                    for item in items {
+                        visit(&item.blocks, seen, out);
+                    }
+                }
+                Block::DefinitionList(items) => {
+                    for item in items {
+                        for def in &item.definitions {
+                            visit(def, seen, out);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    visit(&doc.blocks, &mut seen, &mut urls);
+    for fn_def in &doc.footnotes {
+        visit(&fn_def.blocks, &mut seen, &mut urls);
+    }
+    urls
+}
 
 /// Active view mode inside Native GPUI Reader Mode (`docs/reader.md` §3 & §6).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -52,11 +768,12 @@ pub enum ReaderViewMode {
 pub enum ReaderSource {
     /// Compiled local `omasium://` fixture HTML (`journal`, `draft`, `geometry`, `controls`).
     LocalFixture(Route),
-    /// HTML snapshot synthesized from a live tab (e.g., AX tree or native page).
+    /// HTML snapshot captured from a live CEF tab (post-JS DOM + `getComputedStyle`, or AX fallback).
     LiveHtml {
         url: String,
         title: String,
         html: String,
+        selection_html: Option<String>,
     },
     /// Plain-text local `.md` file from the Reading List (opens with 0 Chromium renderers!).
     OfflineReadingFile {
@@ -78,10 +795,21 @@ pub struct ReaderTabState {
     pub font_family: ReaderFontFamily,
     /// Currently selected/focused heading index synced with `About` Reader Outline TOC.
     pub selected_heading: Option<usize>,
+    /// Currently selected/highlighted footnote ID jumped to from inline `[1]` / `#cite_note-*`.
+    pub selected_footnote: Option<String>,
+    /// True while awaiting an in-flight `HostCommand::ExtractDomSnapshot` from CEF (< 30 ms).
+    pub loading: bool,
+    /// Pending `ExtractDomSnapshot` request ID while `loading` is true.
+    pub pending_request_id: Option<u64>,
+    /// True if the live DOM snapshot hit the 4 MiB truncation guard.
+    pub snapshot_truncated: bool,
+    /// True when this Reader tab belongs to a Private window.
+    pub is_private: bool,
     /// True when the tab's backing Chromium CEF view is hidden (`WasHidden(true)`).
     pub cef_hidden: bool,
     pub(crate) scroll_handle: ScrollHandle,
     last_scrolled_heading: Cell<Option<usize>>,
+    last_scrolled_footnote: RefCell<Option<String>>,
 }
 
 impl ReaderTabState {
@@ -102,21 +830,115 @@ impl ReaderTabState {
             measure_ch: parse_measure_ch(&config.measure),
             font_family: config.font_family,
             selected_heading: None,
+            selected_footnote: None,
+            loading: false,
+            pending_request_id: None,
+            snapshot_truncated: false,
+            is_private: false,
             cef_hidden,
             scroll_handle: ScrollHandle::new(),
             last_scrolled_heading: Cell::new(None),
+            last_scrolled_footnote: RefCell::new(None),
         }
     }
 
-    /// Re-extract the current source when switching between `Article` and `Full` modes.
+    /// Build a crisp non-jarring loading state while awaiting `DomSnapshotReady` from CEF.
+    #[must_use]
+    pub fn loading_live(
+        url: String,
+        title: String,
+        target_view_mode: ReaderViewMode,
+        config: &ReaderConfig,
+        is_private: bool,
+        request_id: u64,
+    ) -> Self {
+        let extract_mode = match config.default_mode {
+            ReaderDefaultMode::Article => ExtractMode::Article,
+            ReaderDefaultMode::Full => ExtractMode::Full,
+        };
+        let placeholder = fallback_extract_result(&title, &url, extract_mode, "");
+        Self {
+            view_mode: target_view_mode,
+            extract_mode,
+            source: ReaderSource::LiveHtml {
+                url,
+                title,
+                html: String::new(),
+                selection_html: None,
+            },
+            result: placeholder,
+            font_size: (config.font_size as f32).clamp(READER_MIN_FONT_SIZE, READER_MAX_FONT_SIZE),
+            measure_ch: parse_measure_ch(&config.measure),
+            font_family: config.font_family,
+            selected_heading: None,
+            selected_footnote: None,
+            loading: true,
+            pending_request_id: Some(request_id),
+            snapshot_truncated: false,
+            is_private,
+            cef_hidden: false,
+            scroll_handle: ScrollHandle::new(),
+            last_scrolled_heading: Cell::new(None),
+            last_scrolled_footnote: RefCell::new(None),
+        }
+    }
+
+    /// Populate this tab from a completed live DOM snapshot (or fallback HTML).
+    pub fn apply_live_snapshot(
+        &mut self,
+        snapshot: CachedDomSnapshot,
+        config: &ReaderConfig,
+        cef_hidden: bool,
+    ) {
+        self.source = ReaderSource::LiveHtml {
+            url: snapshot.url,
+            title: snapshot.title,
+            html: snapshot.html,
+            selection_html: snapshot.selection_html,
+        };
+        if self.extract_mode == ExtractMode::Selection && !self.has_selection() {
+            self.extract_mode = ExtractMode::Article;
+        }
+        self.result = extract_from_source(&self.source, self.extract_mode, config);
+        self.loading = false;
+        self.pending_request_id = None;
+        self.snapshot_truncated = snapshot.truncated;
+        self.cef_hidden = cef_hidden;
+        self.selected_heading = None;
+        self.selected_footnote = None;
+        self.last_scrolled_heading.set(None);
+        *self.last_scrolled_footnote.borrow_mut() = None;
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
+    }
+
+    /// True when the backing live DOM snapshot captured a non-empty user selection.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        matches!(
+            &self.source,
+            ReaderSource::LiveHtml {
+                selection_html: Some(sel),
+                ..
+            } if !sel.trim().is_empty()
+        )
+    }
+
+    /// Re-extract the current source when switching between `Article`, `Full`, and `Selection` modes.
     pub fn set_extract_mode(&mut self, mode: ExtractMode, config: &ReaderConfig) {
         if self.extract_mode == mode {
             return;
         }
+        if mode == ExtractMode::Selection && !self.has_selection() {
+            return;
+        }
         self.extract_mode = mode;
-        self.result = extract_from_source(&self.source, mode, config);
+        if !self.loading {
+            self.result = extract_from_source(&self.source, mode, config);
+        }
         self.selected_heading = None;
+        self.selected_footnote = None;
         self.last_scrolled_heading.set(None);
+        *self.last_scrolled_footnote.borrow_mut() = None;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
     }
 
@@ -127,6 +949,7 @@ impl ReaderTabState {
             ReaderViewMode::RawMarkdown => ReaderViewMode::Rendered,
         };
         self.last_scrolled_heading.set(None);
+        *self.last_scrolled_footnote.borrow_mut() = None;
         self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.view_mode
     }
@@ -148,8 +971,16 @@ impl ReaderTabState {
     /// Select a heading from the Outline TOC and force scrolling to it on next render.
     pub fn select_heading(&mut self, heading_idx: usize) {
         self.selected_heading = Some(heading_idx);
+        self.selected_footnote = None;
         self.view_mode = ReaderViewMode::Rendered;
         self.last_scrolled_heading.set(None);
+    }
+
+    /// Select a footnote definition from an inline `[1]` citation / `#cite_note-*` jump.
+    pub fn select_footnote(&mut self, footnote_id: String) {
+        self.selected_footnote = Some(footnote_id);
+        self.view_mode = ReaderViewMode::Rendered;
+        *self.last_scrolled_footnote.borrow_mut() = None;
     }
 
     /// Formatted Markdown payload honoring `reader.copy_format` for `Ctrl+Shift+M`.
@@ -325,32 +1156,86 @@ pub fn extract_from_source(
     match source {
         ReaderSource::LocalFixture(route) => {
             let html = embedded_fixture_html(route).unwrap_or("");
+            let effective_mode = if mode == ExtractMode::Selection {
+                ExtractMode::Article
+            } else {
+                mode
+            };
             let opts = ExtractOptions {
-                mode,
+                mode: effective_mode,
                 base_url: Some(route.url().to_owned()),
                 header: HeaderFormat::None,
                 strip_tracking_params: config.strip_tracking_params,
                 ..Default::default()
             };
-            extract_html(html, &opts).unwrap_or_else(|_| {
-                fallback_extract_result(route.url(), route.url(), mode, "Failed to extract fixture")
-            })
+            let mut res = extract_html(html, &opts).unwrap_or_else(|_| {
+                fallback_extract_result(
+                    route.url(),
+                    route.url(),
+                    effective_mode,
+                    "Failed to extract fixture",
+                )
+            });
+            if matches!(route, Route::Journal)
+                && let Some((alt, caption_text)) = extract_journal_figure_metadata(html)
+            {
+                let caption_inlines = caption_text.as_ref().map(|c| vec![Inline::Text(c.clone())]);
+                let figure_block = Block::Figure {
+                    src: JOURNAL_INLINE_FIGURE_URI.to_owned(),
+                    alt,
+                    title: None,
+                    caption: caption_inlines,
+                };
+                if let Some(cap_str) = caption_text.as_deref()
+                    && let Some(pos) = res.document.blocks.iter().position(|b| {
+                        matches!(b, Block::Paragraph(inlines) if inlines_to_plain_text(inlines).trim() == cap_str)
+                    })
+                {
+                    res.document.blocks[pos] = figure_block;
+                } else {
+                    let insert_at = res
+                        .document
+                        .blocks
+                        .iter()
+                        .position(|b| matches!(b, Block::Heading { level: 1, .. }))
+                        .map(|h1| (h1 + 2).min(res.document.blocks.len()))
+                        .unwrap_or(0);
+                    res.document.blocks.insert(insert_at, figure_block);
+                }
+                res.markdown = emit_markdown(&res.document, HeaderFormat::None);
+            }
+            res
         }
-        ReaderSource::LiveHtml { url, title, html } => {
+        ReaderSource::LiveHtml {
+            url,
+            title,
+            html,
+            selection_html,
+        } => {
             let base = if url.starts_with("http://") || url.starts_with("https://") {
                 Some(url.clone())
             } else {
                 None
             };
+            let (effective_mode, effective_html) = if mode == ExtractMode::Selection {
+                if let Some(sel) = selection_html.as_deref().filter(|s| !s.trim().is_empty()) {
+                    (ExtractMode::Selection, sel)
+                } else {
+                    (ExtractMode::Article, html.as_str())
+                }
+            } else {
+                (mode, html.as_str())
+            };
             let opts = ExtractOptions {
-                mode,
+                mode: effective_mode,
                 base_url: base,
                 header: HeaderFormat::None,
                 strip_tracking_params: config.strip_tracking_params,
                 ..Default::default()
             };
-            let mut res = extract_html(html, &opts)
-                .unwrap_or_else(|_| fallback_extract_result(title, url, mode, html));
+            let mut res = extract_html(effective_html, &opts).unwrap_or_else(|_| {
+                fallback_extract_result(title, url, effective_mode, effective_html)
+            });
             if res.document.metadata.title.is_none() && !title.trim().is_empty() {
                 res.document.metadata.title = Some(title.clone());
             }
@@ -1082,6 +1967,146 @@ fn escape_html(text: &str) -> String {
 // ---------------------------------------------------------------------------
 
 type LinkClickHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type CopyCodeHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+type FigureImageResolver<'a> = &'a dyn Fn(&str) -> Option<ReaderImageEntry>;
+
+/// Internal link target resolved within the active Reader document.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReaderAnchorTarget {
+    Heading(usize),
+    Footnote(String),
+}
+
+/// Format an inline footnote reference (`Inline::FootnoteRef`) as a crisp superscript citation badge.
+#[must_use]
+pub fn format_footnote_superscript(id: &str) -> String {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return "[?]".to_owned();
+    }
+    let mut sup = String::with_capacity(trimmed.len() + 2);
+    let mut all_sup = true;
+    for ch in trimmed.chars() {
+        match ch {
+            '0' => sup.push('\u{2070}'),
+            '1' => sup.push('\u{00B9}'),
+            '2' => sup.push('\u{00B2}'),
+            '3' => sup.push('\u{00B3}'),
+            '4' => sup.push('\u{2074}'),
+            '5' => sup.push('\u{2075}'),
+            '6' => sup.push('\u{2076}'),
+            '7' => sup.push('\u{2077}'),
+            '8' => sup.push('\u{2078}'),
+            '9' => sup.push('\u{2079}'),
+            '-' => sup.push('\u{207B}'),
+            _ => {
+                all_sup = false;
+                break;
+            }
+        }
+    }
+    if all_sup {
+        format!("[{sup}]")
+    } else {
+        format!("[{trimmed}]")
+    }
+}
+
+fn normalize_footnote_fragment_id(frag: &str) -> String {
+    let lower = frag.trim().to_ascii_lowercase();
+    for prefix in [
+        "omasium-footnote-",
+        "cite_note-",
+        "cite-note-",
+        "footnote-",
+        "endnote-",
+        "fnref-",
+        "fnref:",
+        "fn-",
+        "fn:",
+        "note-",
+    ] {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            return rest.trim().to_owned();
+        }
+    }
+    if let Some(rest) = lower.strip_prefix("fn")
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return rest.to_owned();
+    }
+    lower
+}
+
+/// Resolve a bare `#fragment` or same-document `https://.../page#fragment` click
+/// into an in-document heading or footnote jump target.
+#[must_use]
+pub fn resolve_in_document_anchor(
+    href: &str,
+    page_url: Option<&str>,
+    headings: &[HeadingOutlineEntry],
+    footnotes: &[FootnoteDefinition],
+) -> Option<ReaderAnchorTarget> {
+    let trimmed = href.trim();
+    let frag = if let Some(bare) = trimmed.strip_prefix('#') {
+        bare
+    } else if let Some((base_part, f)) = trimmed.split_once('#') {
+        let cur = page_url.map(strip_url_fragment).unwrap_or("");
+        if cur.is_empty()
+            || strip_url_fragment(base_part).trim_end_matches('/') != cur.trim_end_matches('/')
+        {
+            return None;
+        }
+        f
+    } else {
+        return None;
+    };
+
+    let decoded_frag = percent_decode_bytes(frag, 512)
+        .and_then(|b| String::from_utf8(b).ok())
+        .unwrap_or_else(|| frag.to_owned());
+    let frag_trimmed = decoded_frag.trim();
+    if frag_trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Check footnote definitions (`#omasium-footnote-1`, `#cite_note-1`, `#fn-1`, etc.).
+    let norm_fn = normalize_footnote_fragment_id(frag_trimmed);
+    let looks_like_fn = frag_trimmed
+        .to_ascii_lowercase()
+        .starts_with("omasium-footnote-")
+        || frag_trimmed.to_ascii_lowercase().starts_with("cite_note-")
+        || frag_trimmed.to_ascii_lowercase().starts_with("footnote-")
+        || frag_trimmed.to_ascii_lowercase().starts_with("fn");
+    if let Some(fn_def) = footnotes.iter().find(|f| {
+        let fid = f.id.trim().to_ascii_lowercase();
+        fid == norm_fn
+            || fid == frag_trimmed.to_ascii_lowercase()
+            || norm_fn.ends_with(&format!("-{fid}"))
+    }) {
+        return Some(ReaderAnchorTarget::Footnote(fn_def.id.clone()));
+    }
+    if looks_like_fn && !footnotes.is_empty() {
+        return Some(ReaderAnchorTarget::Footnote(norm_fn));
+    }
+
+    // 2. Check heading IDs (exact, case-insensitive, underscore-normalized, or slugified title).
+    let needle_slug = slugify_title(&frag_trimmed.replace('_', " "));
+    let frag_lower = frag_trimmed.to_ascii_lowercase();
+    if let Some(h_idx) = headings.iter().position(|h| {
+        h.id.as_deref().is_some_and(|id| {
+            id == frag_trimmed
+                || id.eq_ignore_ascii_case(frag_trimmed)
+                || slugify_title(&id.replace('_', " ")) == needle_slug
+        }) || slugify_title(&h.text) == needle_slug
+            || h.text.trim().to_ascii_lowercase() == frag_lower
+    }) {
+        return Some(ReaderAnchorTarget::Heading(h_idx));
+    }
+
+    None
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct HeaderPresentation {
@@ -1358,13 +2383,21 @@ fn flatten_inlines_into(
                     .push((start..end, theme.font_mono.clone()));
             }
             Inline::FootnoteRef(id) => {
-                let label = format!("[{id}]");
+                let label = format_footnote_superscript(id);
                 let start = out.text.len();
                 out.text.push_str(&label);
                 let end = out.text.len();
                 let mut style = build_highlight_style(flags, theme).unwrap_or_default();
                 style.color = Some(rgb(theme.accent).into());
+                style.background_color = Some(rgb(theme.wash).into());
+                style.font_weight = Some(FontWeight::MEDIUM);
                 out.highlights.push((start..end, style));
+                out.font_overrides
+                    .push((start..end, theme.font_mono.clone()));
+                if end > start {
+                    out.links
+                        .push((start..end, format!("#omasium-footnote-{}", id.trim())));
+                }
             }
             Inline::SoftBreak => out.text.push(' '),
             Inline::HardBreak => out.text.push('\n'),
@@ -1388,8 +2421,15 @@ pub fn render_document_ast_blocks(
     let mut ctx = BlockRenderContext {
         heading_cursor: 0,
         inline_id: 0,
+        table_id: 0,
+        code_id: 0,
+        figure_id: 0,
+        column_max_w: 680.0,
         selected_heading,
+        selected_footnote: None,
         on_link_click: None,
+        on_copy_code: None,
+        image_resolver: None,
         theme,
     };
     let mut elements = Vec::with_capacity(doc.blocks.len() + 1);
@@ -1405,8 +2445,15 @@ pub fn render_document_ast_blocks(
 struct BlockRenderContext<'a> {
     heading_cursor: usize,
     inline_id: usize,
+    table_id: usize,
+    code_id: usize,
+    figure_id: usize,
+    column_max_w: f32,
     selected_heading: Option<usize>,
+    selected_footnote: Option<&'a str>,
     on_link_click: Option<LinkClickHandler>,
+    on_copy_code: Option<CopyCodeHandler>,
+    image_resolver: Option<FigureImageResolver<'a>>,
     theme: &'a Theme,
 }
 
@@ -1419,6 +2466,7 @@ fn render_footnotes(
         return None;
     }
     let fn_size = (base_font_size - 2.0).max(11.);
+    let selected_fn = ctx.selected_footnote;
     Some(
         div()
             .mt(px(24.))
@@ -1436,6 +2484,8 @@ fn render_footnotes(
                     .child("Footnotes"),
             )
             .children(doc.footnotes.iter().map(|fn_def| {
+                let is_selected =
+                    selected_fn.is_some_and(|sel| sel.eq_ignore_ascii_case(&fn_def.id));
                 let saved_cursor = ctx.heading_cursor;
                 ctx.heading_cursor = usize::MAX;
                 let children: Vec<AnyElement> = fn_def
@@ -1445,14 +2495,39 @@ fn render_footnotes(
                     .collect();
                 ctx.heading_cursor = saved_cursor;
                 div()
+                    .relative()
+                    .px(px(6.))
+                    .py(px(4.))
+                    .rounded(px(4.))
+                    .when(is_selected, |el| {
+                        el.bg(rgb(ctx.theme.wash)).child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(3.))
+                                .bottom(px(3.))
+                                .w(px(2.))
+                                .rounded(px(1.))
+                                .bg(rgb(ctx.theme.accent)),
+                        )
+                    })
                     .flex()
                     .gap(px(8.))
                     .text_size(px(fn_size))
-                    .text_color(rgb(ctx.theme.muted))
+                    .text_color(rgb(if is_selected {
+                        ctx.theme.foreground
+                    } else {
+                        ctx.theme.muted
+                    }))
                     .child(
                         div()
                             .flex_none()
                             .font_family(ctx.theme.font_mono.clone())
+                            .text_color(rgb(if is_selected {
+                                ctx.theme.accent
+                            } else {
+                                ctx.theme.muted
+                            }))
                             .child(format!("[{}]", fn_def.id)),
                     )
                     .child(
@@ -1582,8 +2657,39 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
             ))
             .into_any_element(),
         Block::CodeBlock { language, code } => {
+            let code_idx = ctx.code_id;
+            ctx.code_id = ctx.code_id.saturating_add(1);
             let code_size = (font_size - 2.0).max(11.);
             let code_lh = (code_size * 1.5).round();
+            let lang_label = language
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("code")
+                .to_owned();
+            let copy_btn = ctx.on_copy_code.clone().map(|handler| {
+                let payload = code.clone();
+                div()
+                    .id(("reader-code-copy", code_idx))
+                    .role(Role::Button)
+                    .aria_label("Copy code block")
+                    .cursor_pointer()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(theme.font_sans.clone())
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
+                    .hover(|st| st.bg(rgb(theme.wash)).text_color(rgb(theme.foreground)))
+                    .on_click(move |_, window, cx| {
+                        handler(payload.clone(), window, cx);
+                    })
+                    .child(icon_svg(Icon::Copy, 12., theme.muted))
+                    .child("Copy")
+            });
             div()
                 .my(px(font_size))
                 .rounded(px(6.))
@@ -1593,21 +2699,34 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .when_some(language.clone(), |el, lang| {
-                    el.child(
-                        div()
-                            .px(px(12.))
-                            .py(px(5.))
-                            .border_b_1()
-                            .border_color(rgb(theme.hairline))
-                            .text_size(px(theme.text_meta()))
-                            .font_family(theme.font_mono.clone())
-                            .text_color(rgb(theme.muted))
-                            .child(lang),
-                    )
-                })
                 .child(
                     div()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .border_b_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(theme.wash))
+                                .text_size(px(theme.text_meta()))
+                                .font_family(theme.font_mono.clone())
+                                .text_color(rgb(theme.muted))
+                                .child(lang_label),
+                        )
+                        .when_some(copy_btn, |bar, btn| bar.child(btn)),
+                )
+                .child(
+                    div()
+                        .id(("reader-code-scroll", code_idx))
+                        .w_full()
+                        .overflow_x_scroll()
                         .p(px(12.))
                         .font_family(theme.font_mono.clone())
                         .text_size(px(code_size))
@@ -1742,10 +2861,38 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
             alignments,
             rows,
         } => {
+            let table_idx = ctx.table_id;
+            ctx.table_id = ctx.table_id.saturating_add(1);
             let cell_size = (font_size - 1.5).max(11.);
             let cell_lh = (cell_size * 1.45).round();
+            let col_count = headers
+                .len()
+                .max(rows.iter().map(Vec::len).max().unwrap_or(0))
+                .max(1);
+            let is_wide = col_count > 3;
+            let is_infobox_kv = col_count == 2
+                && (headers.is_empty()
+                    || headers.iter().all(|h| {
+                        let t = inlines_to_plain_text(h);
+                        let lower = t.trim().to_ascii_lowercase();
+                        lower.is_empty()
+                            || matches!(
+                                lower.as_str(),
+                                "property" | "value" | "field" | "details" | "fact" | "key"
+                            )
+                    }));
             let align_cell = |col_idx: usize| -> gpui::Div {
-                let mut cell = div().flex_1().min_w_0().px(px(10.)).py(px(6.));
+                let mut cell = div().px(px(10.)).py(px(7.));
+                if is_wide {
+                    cell = cell.flex_1().min_w(px(132.));
+                } else if is_infobox_kv && col_idx == 0 {
+                    cell = cell.w(px(164.)).flex_none();
+                } else {
+                    cell = cell.flex_1().min_w_0();
+                }
+                if col_idx > 0 {
+                    cell = cell.border_l_1().border_color(rgb(theme.hairline));
+                }
                 if let Some(TableAlign::Right) = alignments.get(col_idx) {
                     cell = cell.flex().justify_end();
                 } else if let Some(TableAlign::Center) = alignments.get(col_idx) {
@@ -1764,6 +2911,7 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
                     })
                     .collect();
                 div()
+                    .w_full()
                     .flex()
                     .bg(rgb(theme.field))
                     .border_b_1()
@@ -1779,19 +2927,22 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
                         .iter()
                         .enumerate()
                         .map(|(c_idx, cell)| {
+                            let is_key_col = is_infobox_kv && c_idx == 0;
+                            let color = if is_key_col {
+                                theme.secondary
+                            } else {
+                                theme.foreground
+                            };
                             align_cell(c_idx)
-                                .child(render_inlines(
-                                    cell,
-                                    cell_size,
-                                    cell_lh,
-                                    theme.foreground,
-                                    ctx,
-                                ))
+                                .when(is_key_col, |el| el.font_weight(FontWeight::MEDIUM))
+                                .child(render_inlines(cell, cell_size, cell_lh, color, ctx))
                                 .into_any_element()
                         })
                         .collect();
                     div()
+                        .w_full()
                         .flex()
+                        .when(r_idx % 2 == 1, |el| el.bg(rgb(theme.wash)))
                         .when(r_idx > 0, |el| {
                             el.border_t_1().border_color(rgb(theme.hairline))
                         })
@@ -1799,32 +2950,99 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
                         .into_any_element()
                 })
                 .collect();
+            let table_inner = div()
+                .w_full()
+                .when(is_wide, |el| el.min_w(px((col_count as f32) * 136.0)))
+                .flex()
+                .flex_col()
+                .when_some(header_row, |tbl, hdr| tbl.child(hdr))
+                .children(body_rows);
             div()
                 .my(px(font_size))
                 .rounded(px(6.))
                 .border_1()
                 .border_color(rgb(theme.hairline))
                 .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when_some(header_row, |tbl, hdr| tbl.child(hdr))
-                .children(body_rows)
+                .child(
+                    div()
+                        .id(("reader-table-scroll", table_idx))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .child(table_inner),
+                )
                 .into_any_element()
         }
         Block::MathBlock { tex } => {
+            let code_idx = ctx.code_id;
+            ctx.code_id = ctx.code_id.saturating_add(1);
             let math_size = (font_size - 1.0).max(12.);
+            let copy_btn = ctx.on_copy_code.clone().map(|handler| {
+                let payload = tex.clone();
+                div()
+                    .id(("reader-math-copy", code_idx))
+                    .role(Role::Button)
+                    .aria_label("Copy TeX equation")
+                    .cursor_pointer()
+                    .px(px(6.))
+                    .py(px(2.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(theme.font_sans.clone())
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
+                    .hover(|st| st.bg(rgb(theme.wash)).text_color(rgb(theme.foreground)))
+                    .on_click(move |_, window, cx| {
+                        handler(payload.clone(), window, cx);
+                    })
+                    .child(icon_svg(Icon::Copy, 12., theme.muted))
+                    .child("Copy")
+            });
             div()
                 .my(px(font_size))
-                .p(px(12.))
                 .rounded(px(6.))
                 .bg(rgb(theme.field))
                 .border_1()
                 .border_color(rgb(theme.hairline))
-                .font_family(theme.font_mono.clone())
-                .text_size(px(math_size))
-                .line_height(px((math_size * 1.45).round()))
-                .text_color(rgb(theme.warning))
-                .child(tex.clone())
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(4.))
+                        .border_b_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(theme.wash))
+                                .font_family(theme.font_mono.clone())
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child("TeX"),
+                        )
+                        .when_some(copy_btn, |bar, btn| bar.child(btn)),
+                )
+                .child(
+                    div()
+                        .id(("reader-math-scroll", code_idx))
+                        .w_full()
+                        .overflow_x_scroll()
+                        .p(px(12.))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(math_size))
+                        .line_height(px((math_size * 1.45).round()))
+                        .text_color(rgb(theme.warning))
+                        .child(tex.clone()),
+                )
                 .into_any_element()
         }
         Block::Figure {
@@ -1833,6 +3051,8 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
             title,
             caption,
         } => {
+            let fig_idx = ctx.figure_id;
+            ctx.figure_id = ctx.figure_id.saturating_add(1);
             let cap_size = (font_size - 2.0).max(12.);
             let cap_lh = (cap_size * 1.45).round();
             let image_label = if !alt.trim().is_empty() {
@@ -1864,39 +3084,90 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
             } else {
                 None
             };
+
+            let resolved_entry = ctx.image_resolver.and_then(|resolver| resolver(src));
+            let media_el: AnyElement = match resolved_entry {
+                Some(ReaderImageEntry::Ready(decoded)) => {
+                    let is_svg = decoded.image.format() == ImageFormat::Svg;
+                    let (disp_w, disp_h) = compute_figure_display_size(
+                        decoded.width,
+                        decoded.height,
+                        ctx.column_max_w - 2.0,
+                        is_svg,
+                    );
+                    div()
+                        .id(("reader-figure-img", fig_idx))
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(
+                            div()
+                                .rounded(px(8.))
+                                .overflow_hidden()
+                                .border_1()
+                                .border_color(rgb(theme.hairline))
+                                .bg(rgb(theme.field))
+                                .child(
+                                    img(ImageSource::Image(Arc::clone(&decoded.image)))
+                                        .w(px(disp_w))
+                                        .h(px(disp_h))
+                                        .object_fit(ObjectFit::Contain),
+                                ),
+                        )
+                        .into_any_element()
+                }
+                Some(ReaderImageEntry::Loading) => div()
+                    .px(px(14.))
+                    .py(px(14.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.field))
+                    .border_1()
+                    .border_color(rgb(theme.hairline))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon_svg(Icon::Image, 15., theme.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme.font_sans.clone())
+                            .text_size(px(theme.text_meta()))
+                            .line_height(px((theme.text_meta() * 1.45).round()))
+                            .text_color(rgb(theme.muted))
+                            .child(format!("Loading figure · {image_label}")),
+                    )
+                    .into_any_element(),
+                Some(ReaderImageEntry::Failed(_)) | None => div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .rounded(px(8.))
+                    .bg(rgb(theme.field))
+                    .border_1()
+                    .border_color(rgb(theme.hairline))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(icon_svg(Icon::Image, 15., theme.muted))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(theme.font_sans.clone())
+                            .text_size(px(theme.text_meta()))
+                            .line_height(px((theme.text_meta() * 1.45).round()))
+                            .text_color(rgb(theme.muted))
+                            .child(image_label),
+                    )
+                    .into_any_element(),
+            };
+
             div()
                 .my(px((font_size * 1.25).round()))
                 .flex()
                 .flex_col()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .px(px(14.))
-                        .py(px(12.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme.field))
-                        .border_1()
-                        .border_color(rgb(theme.hairline))
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .flex_none()
-                                .text_size(px(13.))
-                                .text_color(rgb(theme.muted))
-                                .child("▭"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(theme.text_meta()))
-                                .line_height(px((theme.text_meta() * 1.45).round()))
-                                .text_color(rgb(theme.muted))
-                                .child(image_label),
-                        ),
-                )
+                .child(media_el)
                 .when_some(caption_el, |fig, cap| fig.child(cap))
                 .into_any_element()
         }
@@ -2018,6 +3289,7 @@ impl RenderOnce for ReaderOutlineButton {
 /// Render the full Native GPUI Reader Mode viewport (Reader strip + Rendered AST or Raw Markdown).
 pub fn render_reader_viewport(
     state: &ReaderTabState,
+    images: &ReaderImageCache,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
@@ -2151,7 +3423,7 @@ pub fn render_reader_viewport(
                         )),
                 )
                 .child(div().w(px(1.)).h(px(14.)).bg(rgb(theme.hairline)))
-                // Text-only extraction mode tabs: Article · Full
+                // Text-only extraction mode tabs: Article · Full [· Selection]
                 .child(
                     div()
                         .flex()
@@ -2178,7 +3450,34 @@ pub fn render_reader_viewport(
                             None,
                             state.extract_mode == ExtractMode::Full,
                             |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
-                        )),
+                        ))
+                        .when(state.has_selection(), |row| {
+                            row.child(
+                                div()
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child("·"),
+                            )
+                            .child(text_tab(
+                                "reader-mode-selection",
+                                "Selection",
+                                "Selected range extraction",
+                                None,
+                                state.extract_mode == ExtractMode::Selection,
+                                |this, _, cx| {
+                                    this.set_reader_extract_mode(ExtractMode::Selection, cx)
+                                },
+                            ))
+                        })
+                        .when(state.loading, |row| {
+                            row.child(
+                                div()
+                                    .ml(px(6.))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Extracting…"),
+                            )
+                        }),
                 ),
         )
         .child(
@@ -2272,193 +3571,359 @@ pub fn render_reader_viewport(
 
     let mut scroll_children: Vec<AnyElement> = Vec::new();
     let mut target_scroll_child: Option<usize> = None;
+    let mut footnotes_scroll_child: Option<usize> = None;
 
-    match state.view_mode {
-        ReaderViewMode::Rendered => {
-            let header_pres = extract_header_presentation(&state.result.document);
-            let headings_snapshot = report.headings.clone();
-            let shell_weak = cx.entity().downgrade();
-            let link_handler: LinkClickHandler = Rc::new(move |href, window, cx| {
-                let trimmed = href.trim();
-                if let Some(frag) = trimmed.strip_prefix('#') {
-                    let needle = slugify_title(frag);
-                    if let Some(h_idx) = headings_snapshot.iter().position(|h| {
-                        h.id.as_deref() == Some(frag)
-                            || h.id.as_deref() == Some(needle.as_str())
-                            || slugify_title(&h.text) == needle
-                    }) {
+    if state.loading {
+        let title_size = (s * 2.0).round();
+        let title_lh = (title_size * 1.15).round();
+        let loading_title = meta
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .unwrap_or("Preparing Reader view…")
+            .to_owned();
+        let loading_host = meta
+            .url
+            .as_deref()
+            .map(host_from_url)
+            .filter(|h| !h.is_empty())
+            .unwrap_or_else(|| "Live page".to_owned());
+        scroll_children.push(
+            div()
+                .flex_none()
+                .w_full()
+                .max_w(px(column_max_w))
+                .font_family(prose_font)
+                .pb(px(18.))
+                .mb(px(28.))
+                .border_b_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .font_family(theme.font_sans.clone())
+                        .text_size(px(theme.text_meta().max(12.)))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{loading_host} · Capturing rendered DOM…")),
+                )
+                .child(
+                    div()
+                        .text_size(px(title_size))
+                        .line_height(px(title_lh))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.foreground))
+                        .child(loading_title),
+                )
+                .into_any_element(),
+        );
+        scroll_children.push(
+            div()
+                .flex_none()
+                .w_full()
+                .max_w(px(column_max_w))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .w(relative(0.92))
+                        .h(px(14.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.field)),
+                )
+                .child(
+                    div()
+                        .w(relative(0.84))
+                        .h(px(14.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.field)),
+                )
+                .child(
+                    div()
+                        .w(relative(0.68))
+                        .h(px(14.))
+                        .rounded(px(4.))
+                        .bg(rgb(theme.field)),
+                )
+                .into_any_element(),
+        );
+    } else {
+        match state.view_mode {
+            ReaderViewMode::Rendered => {
+                let header_pres = extract_header_presentation(&state.result.document);
+                let headings_snapshot = report.headings.clone();
+                let footnotes_snapshot = state.result.document.footnotes.clone();
+                let page_url_snapshot = meta.url.clone();
+                let shell_weak = cx.entity().downgrade();
+                let link_handler: LinkClickHandler = Rc::new(move |href, window, cx| {
+                    if let Some(target) = resolve_in_document_anchor(
+                        &href,
+                        page_url_snapshot.as_deref(),
+                        &headings_snapshot,
+                        &footnotes_snapshot,
+                    ) {
+                        let _ = shell_weak.update(cx, |shell, cx| match target {
+                            ReaderAnchorTarget::Heading(h_idx) => {
+                                shell.select_reader_heading(h_idx, cx);
+                            }
+                            ReaderAnchorTarget::Footnote(fn_id) => {
+                                shell.select_reader_footnote(fn_id, cx);
+                            }
+                        });
+                        return;
+                    }
+                    let trimmed = href.trim();
+                    if let Some(page) = Page::resolve(trimmed) {
                         let _ = shell_weak.update(cx, |shell, cx| {
-                            shell.select_reader_heading(h_idx, cx);
+                            shell.navigate_to(page, window, cx);
                         });
                     }
-                    return;
-                }
-                if let Some(page) = Page::resolve(trimmed) {
-                    let _ = shell_weak.update(cx, |shell, cx| {
-                        shell.navigate_to(page, window, cx);
+                });
+                let copy_weak = cx.entity().downgrade();
+                let copy_code_handler: CopyCodeHandler = Rc::new(move |code, _, cx| {
+                    let _ = copy_weak.update(cx, |shell, cx| {
+                        shell.copy_reader_code_block(code, cx);
                     });
-                }
-            });
+                });
 
-            if report.confidence == Confidence::Low {
-                scroll_children.push(
-                    div()
-                        .flex_none()
-                        .w_full()
-                        .max_w(px(column_max_w))
-                        .mb(px(20.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme.field))
-                        .border_1()
-                        .border_color(rgb(theme.hairline))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .text_size(px(theme.text_ui()))
-                                .text_color(rgb(theme.warning))
-                                .child("Low extraction confidence for this page."),
-                        )
-                        .child(text_tab(
-                            "reader-low-conf-full",
-                            "Try Full mode",
-                            "Switch to Full document extraction",
-                            None,
-                            true,
-                            |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
-                        ))
-                        .into_any_element(),
-                );
-            }
-
-            let title_size = (s * 2.0).round();
-            let title_lh = (title_size * 1.15).round();
-            let header_child_idx = scroll_children.len();
-            scroll_children.push(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .max_w(px(column_max_w))
-                    .font_family(prose_font.clone())
-                    .pb(px(18.))
-                    .mb(px(28.))
-                    .border_b_1()
-                    .border_color(rgb(theme.hairline))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(
+                if report.confidence == Confidence::Low {
+                    scroll_children.push(
                         div()
-                            .font_family(theme.font_sans.clone())
-                            .text_size(px(theme.text_meta().max(12.)))
-                            .text_color(rgb(theme.muted))
-                            .child(eyebrow_meta),
-                    )
-                    .children(header_pres.kickers.into_iter().map(|kicker| {
-                        div()
-                            .font_family(theme.font_sans.clone())
-                            .text_size(px((s * 0.85).round().max(12.)))
-                            .text_color(rgb(theme.muted))
-                            .child(kicker)
-                    }))
-                    .when_some(header_pres.title, |hdr, title| {
-                        hdr.child(
-                            div()
-                                .text_size(px(title_size))
-                                .line_height(px(title_lh))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(theme.foreground))
-                                .child(title),
-                        )
-                    })
-                    .into_any_element(),
-            );
+                            .id("reader-interactive-notice")
+                            .flex_none()
+                            .w_full()
+                            .max_w(px(column_max_w))
+                            .mb(px(20.))
+                            .px(px(12.))
+                            .py(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.field))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(icon_svg(Icon::Info, 14., theme.warning))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(theme.text_meta().max(12.)))
+                                            .line_height(px(18.))
+                                            .text_color(rgb(theme.secondary))
+                                            .child(
+                                                "This page looks interactive — showing extracted content. Switch to Full or Live page for interactive controls.",
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .id("reader-low-conf-full")
+                                            .role(Role::Button)
+                                            .aria_label("Switch to Full")
+                                            .cursor_pointer()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme.wash))
+                                            .border_1()
+                                            .border_color(rgb(theme.hairline))
+                                            .text_size(px(theme.text_meta()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .hover(|st| st.bg(rgb(theme.selection)))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_reader_extract_mode(ExtractMode::Full, cx);
+                                            }))
+                                            .child("Full"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("reader-low-conf-live")
+                                            .role(Role::Button)
+                                            .aria_label("Switch to Live page")
+                                            .cursor_pointer()
+                                            .px(px(8.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme.background))
+                                            .border_1()
+                                            .border_color(rgb(theme.hairline))
+                                            .text_size(px(theme.text_meta()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .hover(|st| st.bg(rgb(theme.wash)))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.exit_reader_mode(window, cx);
+                                            }))
+                                            .child("Live page"),
+                                    ),
+                            )
+                            .into_any_element(),
+                    );
+                }
 
-            let mut render_ctx = BlockRenderContext {
-                heading_cursor: 0,
-                inline_id: 0,
-                selected_heading: state.selected_heading,
-                on_link_click: Some(link_handler),
-                theme,
-            };
-
-            for (block_idx, block) in state.result.document.blocks.iter().enumerate() {
-                if header_pres.skipped_kicker_blocks.contains(&block_idx) {
-                    continue;
-                }
-                if header_pres.skipped_h1_block == Some(block_idx) {
-                    if state.selected_heading == Some(render_ctx.heading_cursor) {
-                        target_scroll_child = Some(header_child_idx);
-                    }
-                    render_ctx.heading_cursor = render_ctx.heading_cursor.saturating_add(1);
-                    continue;
-                }
-                let heading_before = render_ctx.heading_cursor;
-                let rendered = render_block(block, s, &mut render_ctx);
-                let child_idx = scroll_children.len();
-                if let Some(sel) = state.selected_heading
-                    && sel >= heading_before
-                    && sel < render_ctx.heading_cursor
-                {
-                    target_scroll_child = Some(child_idx);
-                }
+                let title_size = (s * 2.0).round();
+                let title_lh = (title_size * 1.15).round();
+                let header_child_idx = scroll_children.len();
                 scroll_children.push(
                     div()
                         .flex_none()
                         .w_full()
                         .max_w(px(column_max_w))
                         .font_family(prose_font.clone())
-                        .child(rendered)
+                        .pb(px(18.))
+                        .mb(px(28.))
+                        .border_b_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .font_family(theme.font_sans.clone())
+                                .text_size(px(theme.text_meta().max(12.)))
+                                .text_color(rgb(theme.muted))
+                                .child(eyebrow_meta),
+                        )
+                        .children(header_pres.kickers.into_iter().map(|kicker| {
+                            div()
+                                .font_family(theme.font_sans.clone())
+                                .text_size(px((s * 0.85).round().max(12.)))
+                                .text_color(rgb(theme.muted))
+                                .child(kicker)
+                        }))
+                        .when_some(header_pres.title, |hdr, title| {
+                            hdr.child(
+                                div()
+                                    .text_size(px(title_size))
+                                    .line_height(px(title_lh))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.foreground))
+                                    .child(title),
+                            )
+                        })
                         .into_any_element(),
                 );
-            }
 
-            if let Some(footnotes) = render_footnotes(&state.result.document, s, &mut render_ctx) {
+                let is_private = state.is_private;
+                let image_resolver = |src: &str| -> Option<ReaderImageEntry> {
+                    images.get(is_private, src).cloned().or_else(|| {
+                        resolve_local_fixture_figure_image(src)
+                            .or_else(|| decode_data_image_uri(src))
+                            .map(ReaderImageEntry::Ready)
+                    })
+                };
+
+                let mut render_ctx = BlockRenderContext {
+                    heading_cursor: 0,
+                    inline_id: 0,
+                    table_id: 0,
+                    code_id: 0,
+                    figure_id: 0,
+                    column_max_w,
+                    selected_heading: state.selected_heading,
+                    selected_footnote: state.selected_footnote.as_deref(),
+                    on_link_click: Some(link_handler),
+                    on_copy_code: Some(copy_code_handler),
+                    image_resolver: Some(&image_resolver),
+                    theme,
+                };
+
+                for (block_idx, block) in state.result.document.blocks.iter().enumerate() {
+                    if header_pres.skipped_kicker_blocks.contains(&block_idx) {
+                        continue;
+                    }
+                    if header_pres.skipped_h1_block == Some(block_idx) {
+                        if state.selected_heading == Some(render_ctx.heading_cursor) {
+                            target_scroll_child = Some(header_child_idx);
+                        }
+                        render_ctx.heading_cursor = render_ctx.heading_cursor.saturating_add(1);
+                        continue;
+                    }
+                    let heading_before = render_ctx.heading_cursor;
+                    let rendered = render_block(block, s, &mut render_ctx);
+                    let child_idx = scroll_children.len();
+                    if let Some(sel) = state.selected_heading
+                        && sel >= heading_before
+                        && sel < render_ctx.heading_cursor
+                    {
+                        target_scroll_child = Some(child_idx);
+                    }
+                    scroll_children.push(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .max_w(px(column_max_w))
+                            .font_family(prose_font.clone())
+                            .child(rendered)
+                            .into_any_element(),
+                    );
+                }
+
+                if let Some(footnotes) =
+                    render_footnotes(&state.result.document, s, &mut render_ctx)
+                {
+                    footnotes_scroll_child = Some(scroll_children.len());
+                    scroll_children.push(
+                        div()
+                            .flex_none()
+                            .w_full()
+                            .max_w(px(column_max_w))
+                            .font_family(prose_font)
+                            .child(footnotes)
+                            .into_any_element(),
+                    );
+                }
+            }
+            ReaderViewMode::RawMarkdown => {
+                let raw_text = state.result.markdown.clone();
+                let mono_size = (s - 1.5).max(12.);
+                let mono_lh = (mono_size * 1.55).round();
                 scroll_children.push(
                     div()
                         .flex_none()
                         .w_full()
                         .max_w(px(column_max_w))
-                        .font_family(prose_font)
-                        .child(footnotes)
+                        .pb(px(14.))
+                        .mb(px(22.))
+                        .border_b_1()
+                        .border_color(rgb(theme.hairline))
+                        .text_size(px(theme.text_meta().max(12.)))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("Markdown · {eyebrow_meta}"))
+                        .into_any_element(),
+                );
+                scroll_children.push(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(column_max_w))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(mono_size))
+                        .line_height(px(mono_lh))
+                        .text_color(rgb(theme.foreground))
+                        .child(raw_text)
                         .into_any_element(),
                 );
             }
-        }
-        ReaderViewMode::RawMarkdown => {
-            let raw_text = state.result.markdown.clone();
-            let mono_size = (s - 1.5).max(12.);
-            let mono_lh = (mono_size * 1.55).round();
-            scroll_children.push(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .max_w(px(column_max_w))
-                    .pb(px(14.))
-                    .mb(px(22.))
-                    .border_b_1()
-                    .border_color(rgb(theme.hairline))
-                    .text_size(px(theme.text_meta().max(12.)))
-                    .text_color(rgb(theme.muted))
-                    .child(format!("Markdown · {eyebrow_meta}"))
-                    .into_any_element(),
-            );
-            scroll_children.push(
-                div()
-                    .flex_none()
-                    .w_full()
-                    .max_w(px(column_max_w))
-                    .font_family(theme.font_mono.clone())
-                    .text_size(px(mono_size))
-                    .line_height(px(mono_lh))
-                    .text_color(rgb(theme.foreground))
-                    .child(raw_text)
-                    .into_any_element(),
-            );
         }
     }
 
@@ -2469,6 +3934,15 @@ pub fn render_reader_viewport(
         state.last_scrolled_heading.set(state.selected_heading);
         if let Some(child_ix) = target_scroll_child {
             state.scroll_handle.scroll_to_top_of_item(child_ix);
+        }
+    }
+
+    if *state.last_scrolled_footnote.borrow() != state.selected_footnote {
+        *state.last_scrolled_footnote.borrow_mut() = state.selected_footnote.clone();
+        if state.selected_footnote.is_some()
+            && let Some(fn_ix) = footnotes_scroll_child
+        {
+            state.scroll_handle.scroll_to_top_of_item(fn_ix);
         }
     }
 
@@ -2649,5 +4123,348 @@ fn import_plane() -> bool { true }
             .expect("italic highlight");
         assert_eq!(italic_hl.1.font_style, Some(FontStyle::Italic));
         assert_eq!(italic_hl.1.color, None);
+    }
+
+    #[test]
+    fn snapshot_manager_caches_hits_rejects_stale_navigations_and_bounds_lru() {
+        let mut mgr = ReaderSnapshotManager::new();
+        let v1 = ViewId::new(1);
+        let tab1 = TabId::from_ulid(omasium_core::Ulid::from_u128(10));
+
+        // Request 1 succeeds and populates the cache.
+        let req1 = mgr.begin_request(
+            v1,
+            "https://en.wikipedia.org/wiki/Rust".into(),
+            PendingSnapshotIntent::EnterReader {
+                tab_id: tab1,
+                target_view_mode: ReaderViewMode::Rendered,
+            },
+        );
+        let res = mgr.accept_response(
+            v1,
+            req1,
+            Some("https://en.wikipedia.org/wiki/Rust#History"),
+            "https://en.wikipedia.org/wiki/Rust".into(),
+            "Rust - Wikipedia".into(),
+            "<html><body><article><h1>Rust</h1><p>Memory safe.</p></article></body></html>".into(),
+            Some("<p>Memory safe.</p>".into()),
+            false,
+            None,
+        );
+        assert!(matches!(res, SnapshotResolution::Ready { .. }));
+
+        // Cache hits on same URL even with a different `#fragment` (0 ms re-extract!).
+        let cached = mgr
+            .lookup_cached(v1, "https://en.wikipedia.org/wiki/Rust#Syntax")
+            .expect("cached snapshot should hit ignoring fragment");
+        assert_eq!(cached.title, "Rust - Wikipedia");
+        assert_eq!(
+            cached.selection_html.as_deref(),
+            Some("<p>Memory safe.</p>")
+        );
+
+        // Different path misses cache.
+        assert!(
+            mgr.lookup_cached(v1, "https://en.wikipedia.org/wiki/Wayland")
+                .is_none()
+        );
+
+        // Navigating away invalidates cache and rejects in-flight snapshot for old URL/generation.
+        let req2 = mgr.begin_request(
+            v1,
+            "https://en.wikipedia.org/wiki/Rust".into(),
+            PendingSnapshotIntent::EnterReader {
+                tab_id: tab1,
+                target_view_mode: ReaderViewMode::Rendered,
+            },
+        );
+        mgr.invalidate_view(v1);
+        assert!(
+            mgr.lookup_cached(v1, "https://en.wikipedia.org/wiki/Rust")
+                .is_none()
+        );
+        let stale = mgr.accept_response(
+            v1,
+            req2,
+            Some("https://en.wikipedia.org/wiki/Wayland"),
+            "https://en.wikipedia.org/wiki/Rust".into(),
+            "Rust".into(),
+            "<html><body>stale</body></html>".into(),
+            None,
+            false,
+            None,
+        );
+        assert_eq!(stale, SnapshotResolution::Stale);
+
+        // Error response triggers clean Fallback resolution rather than Stale.
+        let req3 = mgr.begin_request(
+            v1,
+            "https://example.com/app".into(),
+            PendingSnapshotIntent::CopyMarkdown {
+                tab_id: tab1,
+                copy_format: ReaderCopyFormat::SourceHeader,
+            },
+        );
+        let fb = mgr.accept_response(
+            v1,
+            req3,
+            Some("https://example.com/app"),
+            "https://example.com/app".into(),
+            String::new(),
+            String::new(),
+            None,
+            false,
+            Some("timed out".into()),
+        );
+        assert!(
+            matches!(fb, SnapshotResolution::Fallback { ref error, .. } if error == "timed out")
+        );
+
+        // LRU cache caps at MAX_CACHED_DOM_SNAPSHOTS.
+        for i in 1..=(MAX_CACHED_DOM_SNAPSHOTS as u64 + 4) {
+            mgr.store_cached(
+                ViewId::new(100 + i),
+                CachedDomSnapshot {
+                    url: format!("https://site-{i}.example/"),
+                    title: format!("Site {i}"),
+                    html: "<p>ok</p>".into(),
+                    selection_html: None,
+                    truncated: false,
+                },
+            );
+        }
+        assert_eq!(mgr.cached_count(), MAX_CACHED_DOM_SNAPSHOTS);
+    }
+
+    #[test]
+    fn reader_loading_state_selection_scope_and_low_confidence_interactive_notice() {
+        let cfg = ReaderConfig::default();
+        let mut reader = ReaderTabState::loading_live(
+            "https://nomad.watch/".into(),
+            "Nomad Watch".into(),
+            ReaderViewMode::Rendered,
+            &cfg,
+            false,
+            7,
+        );
+        assert!(reader.loading);
+        assert_eq!(reader.pending_request_id, Some(7));
+
+        // Applying an interactive SPA dashboard snapshot yields Confidence::Low (driving the inline notice banner).
+        let spa_html = r#"<!doctype html><html><head><title>Nomad Watch</title></head><body>
+            <header><nav><a href="/map">Map</a><a href="/saved">Saved</a></nav></header>
+            <main><div class="toolbar"><button>Filter</button><button>Sort</button></div>
+            <p>Live dashboard.</p></main></body></html>"#;
+        reader.apply_live_snapshot(
+            CachedDomSnapshot {
+                url: "https://nomad.watch/".into(),
+                title: "Nomad Watch".into(),
+                html: spa_html.into(),
+                selection_html: Some("<p>Selected dashboard note.</p>".into()),
+                truncated: false,
+            },
+            &cfg,
+            true,
+        );
+        assert!(!reader.loading);
+        assert!(reader.cef_hidden);
+        assert_eq!(reader.result.report.confidence, Confidence::Low);
+        assert!(reader.has_selection());
+
+        // Switching to Selection mode extracts the captured selection_html cleanly in 0 ms.
+        reader.set_extract_mode(ExtractMode::Selection, &cfg);
+        assert_eq!(reader.extract_mode, ExtractMode::Selection);
+        assert!(reader.result.markdown.contains("Selected dashboard note."));
+
+        // Switching to Full mode recovers the full document without re-querying CEF.
+        reader.set_extract_mode(ExtractMode::Full, &cfg);
+        assert_eq!(reader.extract_mode, ExtractMode::Full);
+        assert!(reader.result.markdown.contains("Live dashboard."));
+    }
+
+    #[test]
+    fn reader_figure_images_decode_journal_svg_data_uris_and_enforce_lru_and_privacy() {
+        // 1. `omasium://journal/` exposes a real `Block::Figure` referencing its inline SVG illustration.
+        let cfg = ReaderConfig::default();
+        let journal =
+            ReaderTabState::from_source(ReaderSource::LocalFixture(Route::Journal), &cfg, true);
+        let fig_urls = collect_figure_urls(&journal.result.document);
+        assert!(
+            fig_urls.iter().any(|u| u == JOURNAL_INLINE_FIGURE_URI),
+            "expected journal fixture to emit inline SVG figure: {fig_urls:?}"
+        );
+        let svg_decoded = resolve_local_fixture_figure_image(JOURNAL_INLINE_FIGURE_URI)
+            .expect("journal SVG figure must decode cleanly");
+        assert_eq!(svg_decoded.image.format(), ImageFormat::Svg);
+        assert_eq!((svg_decoded.width, svg_decoded.height), (800, 254));
+        let (disp_w, disp_h) = compute_figure_display_size(800, 254, 680.0, true);
+        assert_eq!(disp_w, 680.0);
+        assert!((disp_h - 216.0).abs() <= 1.0);
+
+        // 2. `data:image/png;base64,...` decodes with intrinsic IHDR dimensions and clamps without upscaling.
+        // Minimal valid 1x1 PNG header + IHDR chunk (24+ bytes).
+        let png_bytes: Vec<u8> = vec![
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, // PNG signature
+            0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D', b'R', // IHDR length + type
+            0x00, 0x00, 0x01, 0x40, // width = 320
+            0x00, 0x00, 0x00, 0xf0, // height = 240
+            0x08, 0x06, 0x00, 0x00, 0x00,
+        ];
+        let data_uri = format!(
+            "data:image/png;base64,{}",
+            super::super::host_protocol::base64_encode(&png_bytes)
+        );
+        let decoded_png = decode_data_image_uri(&data_uri).expect("data URI PNG must decode");
+        assert_eq!(decoded_png.image.format(), ImageFormat::Png);
+        assert_eq!((decoded_png.width, decoded_png.height), (320, 240));
+        assert_eq!(
+            compute_figure_display_size(320, 240, 680.0, false),
+            (320.0, 240.0)
+        );
+        assert_eq!(
+            compute_figure_display_size(1600, 800, 680.0, false),
+            (680.0, 340.0)
+        );
+        assert!(decode_data_image_uri("data:text/html,<script>alert(1)</script>").is_none());
+
+        // 3. ReaderImageCache enforces 32-entry LRU cap and Private window isolation.
+        let mut cache = ReaderImageCache::new();
+        for i in 0..(MAX_READER_IMAGE_CACHE_ENTRIES + 6) {
+            cache.insert_ready(
+                false,
+                format!("https://img.example.com/{i}.png"),
+                decoded_png.clone(),
+            );
+        }
+        assert_eq!(cache.len(), MAX_READER_IMAGE_CACHE_ENTRIES);
+        assert!(cache.total_bytes() > 0);
+        assert!(cache.get(false, "https://img.example.com/0.png").is_none());
+
+        cache.insert_ready(
+            true,
+            "https://private.example.com/secret.png".into(),
+            decoded_png,
+        );
+        assert!(
+            cache
+                .get(false, "https://private.example.com/secret.png")
+                .is_none(),
+            "private image must never leak to non-private namespace"
+        );
+        assert!(
+            cache
+                .get(true, "https://private.example.com/secret.png")
+                .is_some()
+        );
+        cache.clear_private();
+        assert!(
+            cache
+                .get(true, "https://private.example.com/secret.png")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wikipedia_tables_superscript_footnotes_and_same_doc_anchors_resolve_cleanly() {
+        let wiki_html = r##"<!doctype html>
+        <html lang="en"><head><title>Rust (programming language) - Wikipedia</title></head>
+        <body class="mediawiki">
+          <div id="mw-content-text"><div class="mw-parser-output">
+            <h1>Rust (programming language)</h1>
+            <table class="infobox vevent">
+              <tr><th>Paradigm</th><td>Multi-paradigm</td></tr>
+              <tr><th>Designed by</th><td>Graydon Hoare</td></tr>
+            </table>
+            <p>Rust guarantees memory safety<sup id="cite_ref-1" class="reference"><a href="#cite_note-1">[1]</a></sup> and see <a href="#Memory_safety">Memory safety</a>.</p>
+            <h2><span class="mw-headline" id="Memory_safety">Memory safety</span></h2>
+            <table class="wikitable">
+              <thead><tr><th>Feature</th><th>Rust</th><th>C</th><th>Go</th></tr></thead>
+              <tbody>
+                <tr><td>Borrow checker</td><td>Yes</td><td>No</td><td>No</td></tr>
+                <tr><td>Garbage collector</td><td>No</td><td>No</td><td>Yes</td></tr>
+              </tbody>
+            </table>
+            <div class="reflist"><ol class="references">
+              <li id="cite_note-1">The Rust Programming Language book.</li>
+            </ol></div>
+          </div></div>
+        </body></html>"##;
+
+        let cfg = ReaderConfig::default();
+        let reader = ReaderTabState::from_source(
+            ReaderSource::LiveHtml {
+                url: "https://en.wikipedia.org/wiki/Rust_(programming_language)".into(),
+                title: "Rust (programming language) - Wikipedia".into(),
+                html: wiki_html.into(),
+                selection_html: None,
+            },
+            &cfg,
+            true,
+        );
+
+        assert_eq!(reader.result.report.adapter, AdapterKind::Wikipedia);
+        assert!(
+            reader
+                .result
+                .document
+                .blocks
+                .iter()
+                .any(|b| matches!(b, Block::Table { rows, .. } if rows.len() >= 2)),
+            "expected wikitable/infobox tables to extract"
+        );
+        assert_eq!(reader.result.document.footnotes.len(), 1);
+        assert_eq!(reader.result.document.footnotes[0].id, "1");
+
+        // Inline FootnoteRef formats as superscript and attaches a clickable internal footnote link.
+        let theme = Theme::default();
+        let flat = flatten_inlines(
+            &[
+                Inline::Text("Memory safety".into()),
+                Inline::FootnoteRef("1".into()),
+            ],
+            &theme,
+        );
+        assert_eq!(flat.text, "Memory safety[\u{00B9}]");
+        assert_eq!(flat.links.len(), 1);
+        assert_eq!(flat.links[0].1, "#omasium-footnote-1");
+
+        // Both bare `#fragment` and same-document resolved URLs jump to footnotes or headings.
+        let page_url = Some("https://en.wikipedia.org/wiki/Rust_(programming_language)");
+        assert_eq!(
+            resolve_in_document_anchor(
+                "#cite_note-1",
+                page_url,
+                &reader.result.report.headings,
+                &reader.result.document.footnotes,
+            ),
+            Some(ReaderAnchorTarget::Footnote("1".into()))
+        );
+        assert_eq!(
+            resolve_in_document_anchor(
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)#Memory_safety",
+                page_url,
+                &reader.result.report.headings,
+                &reader.result.document.footnotes,
+            ),
+            Some(ReaderAnchorTarget::Heading(
+                reader
+                    .result
+                    .report
+                    .headings
+                    .iter()
+                    .position(|h| h.text == "Memory safety")
+                    .expect("Memory safety heading")
+            ))
+        );
+        // External links do NOT match in-document anchor jumps.
+        assert_eq!(
+            resolve_in_document_anchor(
+                "https://en.wikipedia.org/wiki/C_(programming_language)#Memory_safety",
+                page_url,
+                &reader.result.report.headings,
+                &reader.result.document.footnotes,
+            ),
+            None
+        );
     }
 }

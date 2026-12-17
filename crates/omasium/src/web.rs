@@ -409,6 +409,21 @@ impl LiveHost {
             background_rgb: background_rgb & 0x00FF_FFFF,
         });
     }
+
+    pub(super) fn extract_dom_snapshot(&self, view_id: ViewId, request_id: u64) {
+        self.session.send(&HostCommand::ExtractDomSnapshot {
+            view_id: view_id.raw(),
+            request_id,
+        });
+    }
+
+    pub(super) fn fetch_reader_image(&self, view_id: ViewId, request_id: u64, url: String) {
+        self.session.send(&HostCommand::FetchReaderImage {
+            view_id: view_id.raw(),
+            request_id,
+            url,
+        });
+    }
 }
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
@@ -549,6 +564,10 @@ impl TabSurface {
 
     pub(super) fn busy_state(&self) -> bool {
         self.busy
+    }
+
+    pub(super) fn a11y_state(&self) -> &A11yDocumentState {
+        self.a11y.document_state()
     }
 
     pub(crate) fn current_frame_image(&self) -> Option<Arc<RenderImage>> {
@@ -1967,6 +1986,7 @@ impl Shell {
             HelperMessage::ViewClosed { view_id } => {
                 let vid = ViewId::new(view_id);
                 self.abort_passkey_for_view(vid, window, cx);
+                self.remove_reader_state_for_view(vid);
                 self.remove_mpris_for_view(vid);
                 self.favicons_by_view.remove(&vid);
                 if let Some(mut view) = self.views.remove(&vid) {
@@ -2052,6 +2072,7 @@ impl Shell {
                 if prev_host != next_host {
                     self.favicons_by_view.remove(&view_id);
                 }
+                self.invalidate_reader_snapshot_for_view(view_id);
                 self.controller
                     .on_cef_committed(view_id, event.document, &route);
                 self.controller.save_session_snapshot();
@@ -2085,6 +2106,16 @@ impl Shell {
                         return false;
                     }
                 }
+                let prev_url = self
+                    .controller
+                    .tab_by_view(view_id)
+                    .map(|t| t.current_url.clone())
+                    .unwrap_or_default();
+                if super::shell::reader_view::strip_url_fragment(&prev_url)
+                    != super::shell::reader_view::strip_url_fragment(route.url())
+                {
+                    self.invalidate_reader_snapshot_for_view(view_id);
+                }
                 self.controller
                     .on_cef_address(view_id, event.document, &route);
                 if is_active && !self.editing(window, cx) {
@@ -2092,6 +2123,7 @@ impl Shell {
                 }
             }
             Update::Failed(reason) => {
+                self.invalidate_reader_snapshot_for_view(view_id);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(tab_num, reason, host_ref, window);
@@ -2105,6 +2137,7 @@ impl Shell {
                 }
             }
             Update::RendererExited(code) => {
+                self.invalidate_reader_snapshot_for_view(view_id);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(
@@ -2434,6 +2467,49 @@ impl Shell {
                     false
                 }
             }
+            HelperExtensionEvent::DomSnapshotReady {
+                view_id,
+                request_id,
+                url,
+                title,
+                html,
+                selection_html,
+                truncated,
+                error,
+            } => {
+                self.handle_dom_snapshot_ready(
+                    ViewId::new(view_id),
+                    request_id,
+                    url,
+                    title,
+                    html,
+                    selection_html,
+                    truncated,
+                    error,
+                    window,
+                    cx,
+                );
+                true
+            }
+            HelperExtensionEvent::ReaderImageReady {
+                view_id,
+                request_id,
+                url,
+                mime_type,
+                data_b64,
+                width,
+                height,
+                error,
+            } => self.handle_reader_image_ready(
+                ViewId::new(view_id),
+                request_id,
+                url,
+                mime_type,
+                data_b64,
+                width,
+                height,
+                error,
+            ),
             other => {
                 let event = other;
                 let mut toast_msg: Option<String> = None;

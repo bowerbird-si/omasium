@@ -836,9 +836,10 @@ pub fn pixel_bytes(width: u32, height: u32) -> io::Result<usize> {
     }
 }
 
-// Cap framed JSON control/event messages (including full-page AX tree deltas)
+// Cap framed JSON control/event messages (including full-page AX tree deltas,
+// <= 4 MiB live DOM snapshots, and <= 8 MiB Reader figure image payloads)
 // without allowing unbounded allocations from a corrupt length prefix.
-const HEADER_LIMIT: usize = 2 * 1024 * 1024;
+const HEADER_LIMIT: usize = 16 * 1024 * 1024;
 
 pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
     let mut frame = Vec::with_capacity(128);
