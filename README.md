@@ -1,128 +1,376 @@
-# omasium
+<div align="center">
 
-Omasium is a keyboard-first Wayland browser for Omarchy, built with Rust, GPUI and Chromium. The project lives at [bowerbird-si/omasium](https://github.com/bowerbird-si/omasium).
+<img src="packaging/omasium.svg" width="84" alt="Omasium" />
 
-The prototype displays one interactive Chromium page in a native GPUI window. You can read a journal, follow a link, fill in a note and go back. All web documents are bundled with Omasium. Public web browsing is still disabled.
+<h1>Omasium</h1>
 
-## Run the window
+<p><strong>A keyboard-first Wayland browser for Omarchy: a native Rust and GPUI shell around an isolated Chromium 158 engine.</strong></p>
 
-Use a Linux Wayland session with graphics drivers, Fontconfig and libxkbcommon. The workspace pins Rust 1.100.1 and GPUI 0.3.0. Build both executables before launching. The first ARM64 build downloads a 416 MiB CEF archive and needs several GiB for the unpacked runtime and build output.
+<p>
+  <a href="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
+  <a href="https://github.com/bowerbird-si/omasium/actions/workflows/security.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/security.yml/badge.svg?branch=main" alt="Security status" /></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/bowerbird-si/omasium"><img src="https://api.scorecard.dev/projects/github.com/bowerbird-si/omasium/badge" alt="OpenSSF Scorecard" /></a>
+  <br />
+  <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.100.1%20%C2%B7%20Edition%202024-88c0d0?style=flat-square&logo=rust&logoColor=e5e9f0&labelColor=111317" alt="Rust 1.100.1, Edition 2024" /></a>
+  <a href="docs/phase-2-4-results.md"><img src="https://img.shields.io/badge/Engine-CEF%20158%20%C2%B7%20Wayland%20DMA--BUF-88c0d0?style=flat-square&labelColor=111317" alt="Engine: CEF 158, Wayland DMA-BUF" /></a>
+  <a href="#install--build"><img src="https://img.shields.io/badge/Targets-Linux%20x86__64%20%C2%B7%20Asahi%20ARM64-88c0d0?style=flat-square&logo=linux&logoColor=e5e9f0&labelColor=111317" alt="Targets: Linux x86_64, Asahi ARM64" /></a>
+  <a href="https://github.com/bowerbird-si/omasium/stargazers"><img src="https://img.shields.io/github/stars/bowerbird-si/omasium?style=flat-square&color=88c0d0&labelColor=111317" alt="GitHub stars" /></a>
+</p>
 
-```sh
-cargo build --locked --features cef -j 1
-target/debug/omasium
-```
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#screenshots">Screenshots</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#install--build">Install &amp; Build</a> ·
+  <a href="#automation">Automation</a> ·
+  <a href="#security">Security</a>
+</p>
 
-Open **Write a note** with a click or **Tab** then **Enter**. Type a heading, press **Tab** to write the note and use **Tab** then **Enter** to keep it on this page. The form has no server or persistent storage. The engine uses a disposable profile.
+<img src="https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/01-main-shell.png" width="100%" alt="Omasium main shell on Wayland: collapsible tab rail with the workspace switcher on the left, centered address pill, page content rendered by Chromium" />
 
-| Key | Action |
+<sub>The main shell, captured live on Wayland (Asahi ARM64, Omarchy theme). The chrome is GPUI; the page is Chromium.</sub>
+
+</div>
+
+<br />
+
+Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust on [GPUI](https://www.gpui.rs/). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
+
+> [!NOTE]
+> **Pre-1.0 and moving fast.** The workspace is at `0.1.0` and no release has been tagged, so today you [build from source](#install--build). This page describes code that is in the repository now. Four crates are implemented and tested but not yet linked into the shell; the [crate map](#crate-map) marks them.
+
+## Features
+
+<table>
+<tr>
+<td width="50%" valign="top">
+
+**Native shell, zero-copy pages**
+
+`omasium` is a GPUI 0.3 window. Pages render in `omasium-cef` (CEF 158.1.1 with the Chromium sandbox enabled) and cross the process boundary as DMA-BUFs over a private `SOCK_SEQPACKET` channel. A [small patch](patches/gpui_renderer_wgpu-0.3.0.patch) to GPUI's wgpu renderer imports them on the existing device, so no full frame is copied through the CPU (`cpu_upload_bytes=0`, [measured on an Apple M1 Pro](docs/phase-2-4-results.md)). Without DMA-BUF import it falls back to software paint.
+
+</td>
+<td width="50%" valign="top">
+
+**At home on Omarchy**
+
+Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig, and reapply live when you switch themes. Workspaces sit at the top of a collapsible tab rail. Tab Overview and the Archive (visits, reading list, bookmarks, notes, downloads) take the whole viewport instead of a cramped popup, and one palette handles switching, navigation and commands. MPRIS media controls and external-link routing come from the same desktop bridge.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**A reader that is not a web page**
+
+Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with a dedicated Wikipedia adapter and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The right panel holds `About · Note · Read · Saved · Agent` and can be maximized into a full workspace.
+
+</td>
+<td width="50%" valign="top">
+
+**Shield and passkeys, built in**
+
+`omasium-shield` runs Brave's `adblock-rust` behind an `ArcSwap` inside the engine process: EasyList, EasyPrivacy and uBlock Origin lists, cosmetic and scriptlet filtering, and YouTube player-response pruning. Passkey prompts are a native, themed GPUI modal (hybrid caBLE v2 QR drawn as vectors, USB CTAP2, PIN entry, account chooser) with origin and `rpId` checked in the browser process, never trusted from page script.
+
+</td>
+</tr>
+<tr>
+<td width="50%" valign="top">
+
+**Programmable, with hard limits**
+
+The shell exposes a local broker socket (`0600`, `SO_PEERCRED` same-UID check). `omasium-ctl` and the optional `omasium-mcp` stdio adapter speak to it through one action catalog. Notes, vault access, passkey prompts and Private sessions are human-owner-only: external callers cannot reach them, and an open passkey modal pauses external actions until you finish.
+
+</td>
+<td width="50%" valign="top">
+
+**Crates ahead of the shell**
+
+Implemented and tested, not yet linked into the shell: `omasium-sync` (HLC CRDT merge over a folder or Git, Tailscale P2P, or a zero-knowledge AEAD relay), `omasium-automation` (Playwright-style locators and sandboxed Lua 5.4 workflows), `omasium-extensions` (MV3 lifecycle with CRX3 signature verification) and `omasium-ram` (PSI, zram and cgroup v2 pressure engine). Two-pane splits and Hyprland tab detach exist in the window model, not yet in the UI.
+
+</td>
+</tr>
+</table>
+
+`omasium-vault` deserves its own line: Omasium has no password database. The crate passes through to 1Password, Bitwarden, KeePassXC or `pass`, with strict origin matching. Its setup diagnostics ship in `omasium-ctl` today; in-page autofill is not wired yet.
+
+## Screenshots
+
+All captures are real Wayland sessions at 1440×900, not mockups.
+
+| Command palette · `Ctrl+K` / `Ctrl+T` | Reader mode · `Ctrl+Alt+R` |
+| :---: | :---: |
+| ![Command palette opened in new-tab mode](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/06-command-palette.png) | ![Native GPUI reader mode with Reader, Markdown and Live page modes and an Outline toggle](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/05-reader-mode-with-outline.png) |
+| One palette for tabs, history, bookmarks and commands. `Ctrl+T` opens it in new-tab mode, and `Esc` leaves no stray empty tab. | The article as native text, with Reader, Markdown and Live page modes and an Outline toggle for the table of contents. |
+
+| Passkey modal | Tab Overview · `Ctrl+Shift+A` |
+| :---: | :---: |
+| ![Native passkey modal with a hybrid QR code and a USB security key option](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-34/01-passkey-qr.png) | ![Full-viewport tab overview grid with search and filters](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/08-tab-overview.png) |
+| Scan the vector QR with a phone or touch a USB FIDO2 key. No Chromium popup. | Every tab and pin as a searchable, filterable grid you can drive with the arrow keys. |
+
+| Archive · `Ctrl+H` / `Ctrl+J` | Maximized note · `Ctrl+Alt+E` |
+| :---: | :---: |
+| ![Full-page archive listing visits by day](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/07-unified-archive.png) | ![Right panel maximized over the page, showing the Note tab](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/04-right-panel-maximized-note.png) |
+| Visits, reading list, bookmarks, notes and downloads in one searchable full-page view, grouped by day. | The right panel maximized over the page, here on the Note tab with Page and Workspace scopes. Notes are plain Markdown files you own. |
+
+## Keyboard
+
+Every surface is reachable without a pointer. `Ctrl+?` shows this list in the app.
+
+<table>
+<tr>
+<td width="56%" valign="top">
+
+| Keys | Action |
 | --- | --- |
-| Ctrl+L | Select the address. Enter opens it and Esc cancels the edit. |
-| Alt+Left / Alt+Right | Go back or forward in Chromium history. |
-| Ctrl+R / F5 | Reload the page, including after a renderer exit. |
-| Ctrl+= / Ctrl+- / Ctrl+0 | Zoom in, zoom out or reset page zoom. |
-| Ctrl+B / Ctrl+Shift+I | Toggle the local page rail or geometry inspector. |
-| Ctrl+K | Choose a local page with ↑ ↓ or Tab and press Enter. Esc dismisses. |
-| Ctrl+Shift+D | Open a test dialog that suspends page input. |
-| F11 | Toggle window fullscreen. |
-| Ctrl+W / Ctrl+Q | Close the window and shut down the helper. |
+| <kbd>Ctrl</kbd> <kbd>K</kbd> | Command palette |
+| <kbd>Ctrl</kbd> <kbd>T</kbd> | New tab (palette in new-tab mode) |
+| <kbd>Ctrl</kbd> <kbd>L</kbd> | Edit the address |
+| <kbd>Ctrl</kbd> <kbd>Tab</kbd> | Most recent tab; hold to cycle |
+| <kbd>Ctrl</kbd> <kbd>1–9</kbd> / <kbd>Alt</kbd> <kbd>1–9</kbd> | Select tab / workspace |
+| <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>J</kbd> | Workspace switcher |
+| <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>A</kbd> | Tab Overview |
+| <kbd>Ctrl</kbd> <kbd>H</kbd> / <kbd>Ctrl</kbd> <kbd>J</kbd> | Archive / Downloads |
+| <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>B</kbd> | Toggle the tab rail |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>B</kbd> | Toggle the right panel |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>E</kbd> | Maximize the right panel |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>N</kbd> / <kbd>A</kbd> | Note tab / Agent tab |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>R</kbd> | Reader mode |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>M</kbd> / <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>M</kbd> | Raw Markdown / copy Markdown |
+| <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>D</kbd> / <kbd>Ctrl</kbd> <kbd>D</kbd> | Save to Reading List / bookmark |
+| <kbd>Ctrl</kbd> <kbd>W</kbd> / <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>T</kbd> | Close tab / reopen it |
+| <kbd>F6</kbd> / <kbd>⇧</kbd> <kbd>F6</kbd> | Cycle focus: rail, page, panel |
 
-The browser follows Omarchy’s palette and font settings with Gruvbox as the fallback. The address field accepts `omasium://journal/`, `omasium://draft/`, `omasium://geometry/`, `omasium://controls/`, `omasium://start` and `omasium://about`. You can also pass an address at launch. About reports the Chromium and CEF versions, GPUI renderer, window size, scale and font. Opening either native page ends the temporary Chromium session.
+</td>
+<td width="44%" valign="top">
 
-For a shell-only build, `cargo run --locked` skips the engine download. The window detects an existing sibling `omasium-cef` executable at launch. Without one it opens Start. Rebuild both binaries together after changing the page transport.
+<img src="https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/09-shortcut-guide.png" alt="In-app keyboard shortcut guide opened with Ctrl+?" />
 
-## Check Chromium
+<sub>The in-app guide (`Ctrl+?`), including the per-site switch that passes `Ctrl+K` through to the page.</sub>
 
-After the build above you can check the Chromium Embedded Framework (CEF) package separately.
+Holding `Ctrl` for 180 ms reveals tab numbers in the rail. `Ctrl+Space` is deliberately left unbound for input methods. Configuration lives in `~/.config/omasium/config.lua`; see [Lua configuration](docs/configuration.md).
 
-```sh
-target/debug/omasium --check-engine
+</td>
+</tr>
+</table>
+
+## Architecture
+
+Two processes, one direction of trust. The shell owns every pixel of chrome and every decision; the engine helper owns Chromium and nothing else.
+
+```mermaid
+flowchart LR
+  subgraph clients["Local clients"]
+    ctl["omasium-ctl"]
+    mcp["omasium-mcp<br/>MCP over stdio"]
+    agent["Agent tab<br/>PTY"]
+  end
+  subgraph shell["omasium · GPUI shell"]
+    broker["Broker socket<br/>0600 · SO_PEERCRED"]
+    ui["Rail · palette · panel · reader"]
+    comp["wgpu compositor<br/>DMA-BUF import"]
+  end
+  subgraph helper["omasium-cef · Chromium 158"]
+    cef["CEF browser<br/>sandboxed renderers"]
+    shield["omasium-shield"]
+  end
+  ctl --> broker
+  mcp --> broker
+  agent --> broker
+  broker --> ui
+  ui -- "typed host protocol" --> cef
+  cef -- "DMA-BUF frames via SCM_RIGHTS" --> comp
+  shield --- cef
 ```
 
-The check starts CEF with a disposable profile, verifies the Chromium subprocess and its loaded resources, then shuts down. It uses Wayland when available and a headless software configuration otherwise. It needs Linux procfs access to its own children. No page opens.
+CEF-specific code stays inside `crates/omasium/src/bin/omasium-cef/` behind a typed IPC boundary. No raw Chromium handle reaches the core model or an external client.
 
-The [verification record](docs/implementation.md#phase-02-verification) lists package revisions, checksums and test limits. The helper loads its sibling `libcef.so` directly. No system install or loader configuration is required.
+### Crate map
 
-## Check frame production
+A workspace of 21 crates, Rust 1.100.1, Edition 2024. **Linked into** shows which shipped binary uses the crate today.
 
-Build with `--features cef` and run the opt-in offscreen diagnostic.
+| Crate | What it does | Linked into |
+| --- | --- | --- |
+| `omasium` | GPUI shell, compositor, input, accessibility; also builds the `omasium-cef` helper (feature `cef`) | `omasium`, `omasium-cef` |
+| `omasium-cli` | The `omasium-ctl` client: catalog discovery, live calls, config, extract, notes, diagnostics | `omasium-ctl` |
+| `omasium-mcp` | Optional MCP stdio adapter over the action catalog and broker | `omasium-mcp` |
+| `omasium-engine` | Engine-neutral contract and a fake engine for tests | all |
+| `omasium-core` | Browser state: tabs, windows, workspaces, profiles, splits, lifecycle | all |
+| `omasium-protocol` | Action catalog, discovery and wire types | all |
+| `omasium-broker` | Unix-socket IPC, pairing tokens, scoped grants, dispatch | all |
+| `omasium-config` | Sandboxed Lua 5.4 `config.lua`, schema and defaults | shell, ctl |
+| `omasium-store` | SQLite persistence: WAL, FTS5, HLC timestamps, session snapshots | shell |
+| `omasium-extract` | HTML to Markdown: article, full and selection modes | shell, ctl |
+| `omasium-library` | Bookmarks, Reading List, Netscape HTML import and export | shell |
+| `omasium-notes` | Owner-only Markdown page and workspace notes | shell, ctl |
+| `omasium-shield` | `adblock-rust` engine, cosmetics, scriptlets, URL hygiene | `omasium-cef` |
+| `omasium-webauthn` | Passkey ceremonies: caBLE v2, CTAP2 over `hidraw`, QR matrix | shell |
+| `omasium-routing` | External-link pipeline: URL hygiene, OAuth callback guard, rules | shell |
+| `omasium-omarchy` | Hyprland IPC, appearance, MPRIS, launcher and status hooks | shell |
+| `omasium-vault` | Passthrough to external password managers, host diagnostics | ctl; shell (origin helper) |
+| `omasium-automation` | Locators, actionability, waiters, sandboxed Lua 5.4 workflows | not yet |
+| `omasium-extensions` | MV3 lifecycle, CRX3 verification, native messaging projection | not yet |
+| `omasium-ram` | PSI, zram and cgroup v2 pressure engine, tab memory accounting | not yet |
+| `omasium-sync` | HLC CRDT op-log with folder/Git, Tailscale and E2EE transports | not yet |
 
-```sh
-target/debug/omasium --check-frames --output target/frame-diagnostics.json
-```
+## Install & Build
 
-This runs the embedded [frame fixture](fixtures/frames.html) in disposable software and shared-texture sessions at 1×, 1.25× and 2×. It opens no GPUI window. Use `--check-frames --help` to select modes, scales, logical size, deadline and JSON output.
+There is no binary release yet, so build from a checkout. The [Arch `PKGBUILD`](packaging/arch/PKGBUILD) (`omasium-bin`) is ready for the first tagged release and installs `omasium`, `omasium-ctl` and `omasium-mcp`.
 
-Read [the verification record](docs/phase-2.md#21-make-frame-production-observable) to interpret the results. Exit 0 allows untested or unsupported stages. A failed assertion writes the report and exits 1. Setup and output errors also exit 1. Invalid arguments exit 2.
-
-## Reproduce the smoke test
-
-After building with `--features cef`, run `target/debug/omasium --check-fixture`. Chromium opens the embedded [review page](fixtures/review.html) offscreen in a disposable profile. A pass requires the page's DOM checks, an 800 × 600 frame with the expected green border, and a clean browser close. The command accepts no URL.
-
-For the full check, use Linux with Python 3.11+, Git, tar, GNU timeout and the pinned Rust tools.
-
-```sh
-CARGO_BUILD_JOBS=1 scripts/smoke --clean
-```
-
-`--clean` exports committed HEAD to a temporary directory, builds with an empty target and CEF cache, then removes the export. Cargo can reuse downloaded crate sources. Omit `--clean` to test the current working tree and reuse local builds.
-
-The runner saves a JSON report and logs under `target/smoke/`. It checks formatting, Clippy, the Rust tests and a headless render. In a Wayland session it also runs the fixture with the native display backend. An unavailable display is recorded as **untested**. See the [two-machine record](docs/implementation.md#phase-03-verification) for the hardware and coverage limits.
-
-## Test the interactive window
-
-After building both executables, run `scripts/live-smoke` on Linux with Python 3.11+, Sway, swaymsg, wtype and grim. It creates a private headless Wayland display, a temporary home and a separate process session for each window. It sends input only there. The second run deliberately terminates one of its own test renderers and checks recovery.
-
-The [Phase 1 record](docs/implementation.md#phase-1-verification) explains the sandbox observations and timing method. Logs, screenshots and a JSON report are saved under `target/live-smoke/`. The runner needs procfs access to its child processes and a kernel supporting pidfds and unprivileged user namespaces.
-
-## Test overlays and pointer input
-
-Open `target/debug/omasium omasium://controls/`. Press Ctrl+K and click Target A through the darkened backdrop. The palette should close and the fixture’s `a` count should stay at zero. Click Target A again and the count should become one. Open the rail with Ctrl+B and click the same target at its new position. The count should become two.
-
-Use the bottom menu to check clipping and selection. Repeat with the inspector open and at a different output scale. The [automated helper tests](crates/omasium/tests/pointer_popup.rs) run with `cargo test --locked --features cef --test pointer_popup`.
-
-## Test text input
-
-After a CEF build, run `scripts/input-smoke` with Python 3.11+, Sway, swaymsg, wtype, wl-clipboard, dbus-daemon, Fcitx5 and its Mozc add-on. The test starts its own Wayland display, session bus and input method in a temporary home. It uses bundled pages and the private clipboard.
-
-The test covers single insertion, address and overlay focus, keyboard palette navigation, Ctrl+Space, Japanese cancellation and conversion, scale changes, cut and paste, and emoji deletion. [The input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard) describes the manual checks and current limits.
-
-## Record a demo video
-
-Run `scripts/record-demo` (requires `wf-recorder`, `ffmpeg`, `sway`, and `wtype`) to capture an X-ready 1080p 60 fps H.264 (`yuv420p`, `+faststart`) MP4 under `target/demos/`:
+**Arch / Omarchy**
 
 ```sh
-# Automated 120 Hz Wikipedia inertia scroll + GPU Inspector + omnibox showcase
-scripts/record-demo
-
-# Automated inertia scroll showcase on any URL
-scripts/record-demo https://en.wikipedia.org/wiki/Linux
-
-# Interactive capture of the live Omasium window on Hyprland (Ctrl+C or close window to finish)
-scripts/record-demo --live https://en.wikipedia.org/wiki/Rust_(programming_language)
+sudo pacman -S --needed pkgconf libxkbcommon wayland fontconfig freetype2 \
+  vulkan-icd-loader alsa-lib dbus cmake clang
 ```
 
-## Check the build
+**Ubuntu 24.04**
+
+```sh
+sudo apt-get install -y --no-install-recommends pkg-config libxkbcommon-dev \
+  libwayland-dev libfontconfig1-dev libfreetype-dev libvulkan-dev \
+  libasound2-dev libdbus-1-dev cmake clang
+```
+
+Install Rust with `rustup`; [rust-toolchain.toml](rust-toolchain.toml) pins 1.100.1 with `rustfmt` and `clippy`.
+
+### Run the window
+
+```sh
+git clone https://github.com/bowerbird-si/omasium && cd omasium
+
+# Builds omasium, omasium-cef, omasium-ctl and omasium-mcp.
+cargo build --locked --features cef
+
+target/debug/omasium                      # first run opens the bundled journal page
+target/debug/omasium https://example.com  # or any http(s) address
+```
+
+The first `cef` build downloads the CEF runtime (a 416 MiB archive on ARM64) and needs several GiB of disk. `.cargo/config.toml` caches it under `target/cef`; point `CEF_PATH` at a shared directory to reuse one download across checkouts:
+
+```sh
+export CEF_PATH="$HOME/.cache/omasium/cef"
+```
+
+Rendering picks the DMA-BUF path automatically when the compositor and GPU support it. Force a mode with `--accelerated` or `--software` (or `OMASIUM_RENDER_MODE`). On a memory-constrained machine add `-j 1` to the build. A shell-only build (`cargo run --locked -p omasium`) skips the engine download and opens the native start page.
+
+### Check the build
 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --workspace
-# Include the optional engine tests.
-cargo test --locked --workspace --features cef
+cargo test --locked --workspace --features cef   # include the engine tests
 ```
 
-The Rust tests run without a display. The [Phase 2 plan](docs/phase-2.md) covers the Asahi GPU experiment, HiDPI rendering, input and accessibility.
+The Rust tests run without a display.
 
-## Try the design
+### Check Chromium
 
-Open [the screen guide](mockups/index.html) locally in any browser. No build or server is required. Try the [main window](mockups/main.html), [project dropdown](mockups/workspaces.html) or [supervised tab](mockups/agent.html). Pages and interactions use sample data.
+```sh
+target/debug/omasium --check-engine
+```
 
-## Project documents
+Starts CEF with a disposable profile, verifies the Chromium subprocess and its loaded resources, then shuts down without opening a page. The helper loads its sibling `libcef.so` directly, so no system install is needed. The [verification record](docs/implementation.md#phase-02-verification) lists package revisions and checksums.
 
-- [Product and architecture](docs/plan.md)
-- [Feature tree](docs/features.md)
-- [Implementation phases and release tests](docs/implementation.md)
-- [Phase 2 · Wayland rendering and input](docs/phase-2.md)
-- [CLI design](docs/cli.md) and [Lua configuration](docs/configuration.md)
-- [Decisions](docs/decisions.md) and [Arc research](docs/arc-research.md)
+### Check frame production
+
+```sh
+target/debug/omasium --check-frames --output target/frame-diagnostics.json
+target/debug/omasium --check-surface
+```
+
+`--check-frames` runs the embedded [frame fixture](fixtures/frames.html) offscreen in software and shared-texture sessions at 1×, 1.25× and 2×. `--check-surface` verifies GPU import, overlay order and zero CPU upload with a synthetic checkerboard. [Phase 2](docs/phase-2.md#21-make-frame-production-observable) explains how to read the results.
+
+### Reproduce the smoke test
+
+```sh
+CARGO_BUILD_JOBS=1 scripts/smoke --clean
+```
+
+Exports committed `HEAD` to a temporary directory, builds from an empty target and CEF cache, then checks formatting, Clippy, the Rust tests and a headless render. Reports land under `target/smoke/`. For interactive coverage, `scripts/live-smoke` drives real windows inside a private headless Sway session, and `scripts/a11y-smoke` checks the AT-SPI tree.
+
+### Test text input
+
+`scripts/input-smoke` starts its own Wayland display, session bus and Fcitx5 with Mozc in a temporary home, then exercises insertion, focus, palette navigation, Japanese conversion, clipboard and emoji deletion. See the [input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard).
+
+### Verify signed releases
+
+Release archives will ship with `SHA256SUMS.txt`, SPDX SBOMs and Sigstore/SLSA build provenance. Once a release is published, verify a download before you run it:
+
+```sh
+sha256sum -c SHA256SUMS.txt
+gh attestation verify omasium-*.tar.zst --repo bowerbird-si/omasium
+```
+
+## Automation
+
+External control goes through one action catalog, and the catalog is the only way in. Only `call` needs a running browser; the rest work offline.
+
+```sh
+omasium-ctl commands --domain tab        # list actions
+omasium-ctl describe tab.open            # parameters, authority, examples
+omasium-ctl call tab.list --json         # act on the live browser
+omasium-ctl extract page.html --mode article --base-url https://example.com
+omasium-ctl config check                 # validate config.lua without applying it
+omasium-ctl setup vault                  # read-only password-manager diagnostics
+omasium-ctl auth passkey-check           # hidraw, BlueZ and extension conflicts
+```
+
+- **Transport.** A Unix socket at `$XDG_RUNTIME_DIR/omasium/broker.sock` (override with `OMASIUM_SOCKET`), created `0600` and checked with `SO_PEERCRED`.
+- **Authority.** The shell mints an owner token on each launch and hands it to the Agent tab through `OMASIUM_SESSION_TOKEN`. Clients without it connect as external callers with scoped access. The live shell answers a subset of the catalog today; unsupported actions say so.
+- **MCP.** `omasium-mcp` derives its tools from the same catalog and adds no authority of its own. `omasium-mcp --print-tools` prints the schema without a running browser.
+- **Boundaries.** Owner notes, vault, passkey prompts and Private sessions are never exposed to external callers.
+
+```json
+{ "mcpServers": { "omasium": { "command": "omasium-mcp" } } }
+```
+
+The [CLI design](docs/cli.md) covers the full command surface, including the Lua workflow runtime in `omasium-automation` that the CLI does not expose yet.
+
+## Security
+
+These are treated as invariants. A bypass of any of them is a vulnerability, not a bug.
+
+| Boundary | Guarantee |
+| --- | --- |
+| Renderer sandbox | `omasium-cef` keeps the Chromium sandbox on and separates human profiles from Private sessions and automation workers. |
+| Private sessions | Tabs, downloads, form input and history never reach SQLite, sync logs, launcher indexes or desktop recents. |
+| Owner-only surfaces | Notes, vault, passkey prompts and Private Steps are isolated from CLI and MCP callers and from web content. |
+| Local broker | `0600` socket, `SO_PEERCRED` same-UID check, explicitly scoped grants for external clients. |
+| Lua sandboxes | No `os`, `io`, `package`, `debug`, `load` or bytecode; memory and instruction budgets; `require` limited to the config directory. |
+| Extensions and passkeys | CRX3 signatures verified before unpacking; `rpId` and secure-context checks enforced in the browser process. |
+
+Dependencies are policed by [`deny.toml`](deny.toml) (advisories, licenses, sources) and Dependabot, and builds run with `--locked` against the committed `Cargo.lock`.
+
+Found something? Please do not open a public issue. Use [private vulnerability reporting](https://github.com/bowerbird-si/omasium/security/advisories/new) and read [SECURITY.md](SECURITY.md) for scope and response targets.
+
+## Documentation
+
+| Topic | Read |
+| --- | --- |
+| Product and architecture | [Plan](docs/plan.md) · [Decisions](docs/decisions.md) · [Feature tree](docs/features.md) |
+| Roadmap and verification | [Implementation phases](docs/implementation.md) · [Phase 2: Wayland rendering and input](docs/phase-2.md) · [Compatibility matrix](docs/phase-3-compat-matrix.md) |
+| Shell surfaces | [Windows and splits](docs/windows.md) · [Tab organization](docs/organization.md) · [Right panel and notes](docs/right-panel.md) · [Reader](docs/reader.md) · [Lenses](docs/lenses.md) |
+| Protection and sign-in | [Shield](docs/shield.md) · [Auth and extensions](docs/auth-extensions.md) |
+| Platform | [Memory](docs/memory.md) · [Sync](docs/sync.md) · [Downloads and media](docs/downloads-media.md) · [Routing and Peek](docs/routing-peek.md) |
+| Control | [CLI](docs/cli.md) · [Lua configuration](docs/configuration.md) |
+| Design | [Offline mockups](mockups/index.html) (open locally; no build or server) |
+
+## Contributing
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start: it covers the toolchain, the CEF cache, and the rule that any change to the chrome ships with live Wayland screenshots. The [Code of Conduct](CODE_OF_CONDUCT.md) applies everywhere in the project.
+
+<br />
+
+<div align="center">
+
+<a href="https://www.star-history.com/#bowerbird-si/omasium&Date">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=bowerbird-si/omasium&type=Date&theme=dark" />
+    <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=bowerbird-si/omasium&type=Date" />
+    <img alt="Star History Chart" src="https://api.star-history.com/svg?repos=bowerbird-si/omasium&type=Date" />
+  </picture>
+</a>
+
+</div>
