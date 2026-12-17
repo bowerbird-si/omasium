@@ -36,6 +36,7 @@ pub fn render_top_bar(
     rail_open: bool,
     right_panel_open: bool,
     has_note: bool,
+    reader_active: bool,
     editing: bool,
     invalid: bool,
     busy: bool,
@@ -91,7 +92,7 @@ pub fn render_top_bar(
         .text_color(rgb(theme.foreground))
         .hover(|s| s.bg(rgb(theme.selection)))
         .on_click(cx.listener(|this, _, window, cx| {
-            this.open_overlay(OverlayKind::TabOverview, window, cx)
+            this.open_overlay(OverlayKind::WorkspaceDropdown, window, cx)
         }))
         .child(
             div()
@@ -266,6 +267,39 @@ pub fn render_top_bar(
                             .child("◌"),
                     )
                 })
+                .child(
+                    div()
+                        .id("origin-reader-toggle")
+                        .role(Role::Button)
+                        .aria_label("Toggle Reader Mode")
+                        .flex_none()
+                        .h(px(18.))
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(10.))
+                        .bg(rgb(if reader_active {
+                            theme.selection
+                        } else {
+                            theme.background
+                        }))
+                        .text_color(rgb(if reader_active {
+                            theme.accent
+                        } else {
+                            theme.secondary
+                        }))
+                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_reader_mode(window, cx);
+                        }))
+                        .child("Aa"),
+                )
             }
         });
 

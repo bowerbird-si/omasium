@@ -1,10 +1,13 @@
-//! Pixel-stable 30 px top chrome bar and dock-vs-overlay layout geometry model
-//! (`BWB-1497`, `docs/right-panel.md` §1 & §5).
+//! Pixel-stable 30 px top chrome bar, resizable T3-style Right Panel (`280–520 px`),
+//! `Ctrl+Alt+E` Maximize/Restore geometry, and dock-vs-overlay rules with 32 px
+//! hysteresis (`BWB-1497`, `BWB-1512`, `BWB-1513`, `docs/right-panel.md` §1, §2 & §5).
 //!
-//! Pure geometry logic decoupled from GPUI handles so zero-jump spatial
-//! invariants can be exhaustively verified in unit tests.
+//! Pure geometry logic decoupled from GPUI handles so zero-jump spatial invariants,
+//! resize clamping, hysteresis bands, split-pane thresholds, and maximize/restore
+//! behavior are exhaustively verified in unit tests.
 
 use omasium::geometry::PageBounds;
+use omasium_config::PanelDockMode;
 
 /// Exact fixed height of the unified top chrome bar spanning the full window width.
 pub const TOP_BAR_HEIGHT: f32 = 30.0;
@@ -15,9 +18,26 @@ pub const RAIL_WIDTH: f32 = 232.0;
 /// Default width of the collapsible T3-style right panel (`docs/right-panel.md` §2).
 pub const RIGHT_PANEL_WIDTH: f32 = 300.0;
 
-/// Minimum remaining page width required to dock the right panel beside the page
-/// rather than overlaying it (`docs/right-panel.md` §5).
+/// Minimum resizable width of the right panel drawer (`docs/right-panel.md` §2).
+pub const RIGHT_PANEL_MIN_WIDTH: f32 = 280.0;
+
+/// Maximum resizable width of the right panel drawer (`docs/right-panel.md` §2).
+pub const RIGHT_PANEL_MAX_WIDTH: f32 = 520.0;
+
+/// Comfortable default width suggested when switching to the `Agent` terminal tab.
+pub const RIGHT_PANEL_AGENT_WIDTH: f32 = 400.0;
+
+/// Minimum remaining page width required to dock the right panel beside a
+/// single-pane page rather than overlaying it (`docs/right-panel.md` §5).
 pub const MIN_DOCKED_PAGE_WIDTH: f32 = 720.0;
+
+/// Minimum width each pane must keep to dock the right panel beside a 2-pane
+/// split tab (`docs/right-panel.md` §5).
+pub const MIN_SPLIT_PANE_WIDTH: f32 = 560.0;
+
+/// Hysteresis band (px) preventing Hyprland resize flapping across the dock/overlay
+/// threshold (`docs/right-panel.md` §5).
+pub const DOCK_HYSTERESIS_PX: f32 = 32.0;
 
 /// Window width threshold at or below which the left rail also becomes an overlay
 /// so ultra-narrow tiles preserve readable page space (`docs/right-panel.md` §5).
@@ -31,6 +51,18 @@ pub const TOP_BAR_BUTTON_WIDTH: f32 = 24.0;
 pub const TOP_BAR_BUTTON_HEIGHT: f32 = 22.0;
 pub const TOP_BAR_GAP: f32 = 6.0;
 
+/// Clamp a requested right-panel drawer width into `280..=520 px`, falling back
+/// to the 300 px default on non-finite input.
+#[must_use]
+pub fn clamp_right_panel_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return RIGHT_PANEL_WIDTH;
+    }
+    width
+        .round()
+        .clamp(RIGHT_PANEL_MIN_WIDTH, RIGHT_PANEL_MAX_WIDTH)
+}
+
 /// Logical rectangle used to assert pixel-exact chrome positions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ChromeRect {
@@ -41,11 +73,30 @@ pub struct ChromeRect {
 }
 
 /// How a side surface (left rail or right panel) is currently presented.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanelPresentation {
+    #[default]
     Closed,
     Docked,
     Overlay,
+    /// Right panel expanded across the full content width beside the left rail (`Ctrl+Alt+E`).
+    Maximized,
+}
+
+impl PanelPresentation {
+    #[must_use]
+    pub const fn is_open(self) -> bool {
+        !matches!(self, Self::Closed)
+    }
+}
+
+/// Which overlay wins when an ultra-narrow tile (`<= 600 px`) has both rail and
+/// right panel toggled open (`docs/right-panel.md` §5: at most one overlay open).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UltraNarrowSide {
+    #[default]
+    RightPanel,
+    LeftRail,
 }
 
 /// Inputs to [`compute_chrome_layout`].
@@ -55,9 +106,37 @@ pub struct ChromeLayoutInput {
     pub window_height: f32,
     pub rail_open: bool,
     pub right_panel_open: bool,
+    pub right_panel_width: f32,
+    pub right_panel_maximized: bool,
+    pub panel_dock_mode: PanelDockMode,
+    /// Previous settled right-panel presentation used to apply 32 px hysteresis.
+    pub previous_right_presentation: PanelPresentation,
+    /// True when a 2-pane split tab is active (docking requires `>= 560 px` per pane).
+    pub split_pane_active: bool,
     pub fullscreen: bool,
     /// When in fullscreen (`F11`), `Ctrl+L` temporarily reveals the 30 px top bar.
     pub fullscreen_bar_revealed: bool,
+    /// When `window_width <= 600 px` and both panels are requested open, only this overlay displays.
+    pub ultra_narrow_active_side: UltraNarrowSide,
+}
+
+impl Default for ChromeLayoutInput {
+    fn default() -> Self {
+        Self {
+            window_width: 1160.0,
+            window_height: 720.0,
+            rail_open: true,
+            right_panel_open: false,
+            right_panel_width: RIGHT_PANEL_WIDTH,
+            right_panel_maximized: false,
+            panel_dock_mode: PanelDockMode::Auto,
+            previous_right_presentation: PanelPresentation::Closed,
+            split_pane_active: false,
+            fullscreen: false,
+            fullscreen_bar_revealed: false,
+            ultra_narrow_active_side: UltraNarrowSide::RightPanel,
+        }
+    }
 }
 
 /// Authoritative spatial layout for the top chrome bar, left rail, right panel,
@@ -76,21 +155,72 @@ pub struct ChromeLayout {
     pub right_panel_presentation: PanelPresentation,
     /// Horizontal width consumed by docked left chrome (0 when closed or overlay).
     pub docked_left_width: f32,
-    /// Horizontal width consumed by docked right chrome (strictly 0 when closed or overlay).
+    /// Horizontal width consumed by docked right chrome (strictly 0 when closed, overlay, or maximized).
     pub docked_right_width: f32,
+    /// Effective rendered width of the right panel (`0` when closed, clamped `280..=520`
+    /// when docked/overlay, full content width beside left rail when maximized).
+    pub effective_right_panel_width: f32,
+    /// Exact rendered rectangle of the right panel when open (`None` when closed).
+    pub right_panel_rect: Option<ChromeRect>,
     /// Resulting web page slot bounds in logical window coordinates.
     pub page_bounds: PageBounds,
 }
 
+/// Resolve Docked vs. Overlay for an open, non-maximized right panel with 32 px
+/// hysteresis and `panel.dock = "overlay"` override (`docs/right-panel.md` §5).
+#[must_use]
+pub fn resolve_right_panel_dock_or_overlay(
+    remaining_if_docked: f32,
+    panel_dock_mode: PanelDockMode,
+    previous: PanelPresentation,
+    split_pane_active: bool,
+) -> PanelPresentation {
+    if panel_dock_mode == PanelDockMode::Overlay {
+        return PanelPresentation::Overlay;
+    }
+
+    let threshold = if split_pane_active {
+        MIN_SPLIT_PANE_WIDTH * 2.0
+    } else {
+        MIN_DOCKED_PAGE_WIDTH
+    };
+
+    match previous {
+        PanelPresentation::Docked => {
+            if remaining_if_docked < threshold - DOCK_HYSTERESIS_PX {
+                PanelPresentation::Overlay
+            } else {
+                PanelPresentation::Docked
+            }
+        }
+        PanelPresentation::Overlay => {
+            if remaining_if_docked >= threshold + DOCK_HYSTERESIS_PX {
+                PanelPresentation::Docked
+            } else {
+                PanelPresentation::Overlay
+            }
+        }
+        PanelPresentation::Closed | PanelPresentation::Maximized => {
+            if remaining_if_docked >= threshold {
+                PanelPresentation::Docked
+            } else {
+                PanelPresentation::Overlay
+            }
+        }
+    }
+}
+
 /// Compute the pixel-stable layout of the 30 px top bar, collapsible left rail,
-/// collapsible right panel, and page viewport.
+/// collapsible/resizable/maximizable right panel, and page viewport.
 #[must_use]
 pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
     let win_w = input.window_width.max(1.0);
     let win_h = input.window_height.max(1.0);
+    let panel_width = clamp_right_panel_width(input.right_panel_width);
 
     let top_bar_visible = !input.fullscreen || input.fullscreen_bar_revealed;
     let top_bar_height = if top_bar_visible { TOP_BAR_HEIGHT } else { 0.0 };
+    let content_height = (win_h - top_bar_height).max(1.0);
 
     let button_y = ((TOP_BAR_HEIGHT - TOP_BAR_BUTTON_HEIGHT) * 0.5).floor();
     let rail_toggle_rect = ChromeRect {
@@ -109,7 +239,7 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
 
     let ultra_narrow = win_w <= ULTRA_NARROW_WINDOW_WIDTH;
 
-    let rail_presentation = if input.fullscreen || !input.rail_open {
+    let mut rail_presentation = if input.fullscreen || !input.rail_open {
         PanelPresentation::Closed
     } else if ultra_narrow {
         PanelPresentation::Overlay
@@ -123,28 +253,79 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
         0.0
     };
 
-    let right_panel_presentation = if input.fullscreen || !input.right_panel_open {
+    let mut right_panel_presentation = if input.fullscreen || !input.right_panel_open {
         PanelPresentation::Closed
+    } else if input.right_panel_maximized {
+        PanelPresentation::Maximized
     } else {
-        let remaining_if_docked = win_w - docked_left_width - RIGHT_PANEL_WIDTH;
-        if remaining_if_docked >= MIN_DOCKED_PAGE_WIDTH {
-            PanelPresentation::Docked
-        } else {
-            PanelPresentation::Overlay
-        }
+        let remaining_if_docked = win_w - docked_left_width - panel_width;
+        resolve_right_panel_dock_or_overlay(
+            remaining_if_docked,
+            input.panel_dock_mode,
+            input.previous_right_presentation,
+            input.split_pane_active,
+        )
     };
 
+    // Ultra-narrow invariant (`docs/right-panel.md` §5): at most one overlay stays open at a time.
+    if ultra_narrow
+        && rail_presentation == PanelPresentation::Overlay
+        && right_panel_presentation == PanelPresentation::Overlay
+    {
+        match input.ultra_narrow_active_side {
+            UltraNarrowSide::RightPanel => rail_presentation = PanelPresentation::Closed,
+            UltraNarrowSide::LeftRail => right_panel_presentation = PanelPresentation::Closed,
+        }
+    }
+
     let docked_right_width = if right_panel_presentation == PanelPresentation::Docked {
-        RIGHT_PANEL_WIDTH
+        panel_width
     } else {
         0.0
+    };
+
+    let (effective_right_panel_width, right_panel_rect) = match right_panel_presentation {
+        PanelPresentation::Closed => (0.0, None),
+        PanelPresentation::Docked => (
+            panel_width,
+            Some(ChromeRect {
+                x: (win_w - panel_width).max(docked_left_width),
+                y: top_bar_height,
+                width: panel_width,
+                height: content_height,
+            }),
+        ),
+        PanelPresentation::Overlay => {
+            let clamped = panel_width.min(win_w);
+            (
+                clamped,
+                Some(ChromeRect {
+                    x: (win_w - clamped).max(0.0),
+                    y: top_bar_height,
+                    width: clamped,
+                    height: content_height,
+                }),
+            )
+        }
+        PanelPresentation::Maximized => {
+            let max_w = (win_w - docked_left_width).max(1.0);
+            (
+                max_w,
+                Some(ChromeRect {
+                    x: docked_left_width,
+                    y: top_bar_height,
+                    width: max_w,
+                    height: content_height,
+                }),
+            )
+        }
     };
 
     let page_bounds = PageBounds::new(
         docked_left_width,
         top_bar_height,
         (win_w - docked_left_width - docked_right_width).max(1.0),
-        (win_h - top_bar_height).max(1.0),
+        content_height,
     );
 
     ChromeLayout {
@@ -157,6 +338,8 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
         right_panel_presentation,
         docked_left_width,
         docked_right_width,
+        effective_right_panel_width,
+        right_panel_rect,
         page_bounds,
     }
 }
@@ -172,37 +355,30 @@ mod tests {
             window_height: 982.0,
             rail_open: true,
             right_panel_open: false,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            ..Default::default()
         });
         let folded = compute_chrome_layout(ChromeLayoutInput {
             window_width: 1512.0,
             window_height: 982.0,
             rail_open: false,
             right_panel_open: false,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            ..Default::default()
         });
 
-        // Fixed 30 px top chrome bar in both states.
         assert_eq!(open.top_bar_height, 30.0);
         assert_eq!(folded.top_bar_height, 30.0);
-
-        // 0 px button travel for ◧, workspace chip, and ◨•.
         assert_eq!(open.rail_toggle_rect, folded.rail_toggle_rect);
         assert_eq!(open.workspace_chip_x, folded.workspace_chip_x);
         assert_eq!(open.right_panel_toggle_rect, folded.right_panel_toggle_rect);
-
-        // 0 px vertical page shift.
         assert_eq!(open.page_bounds.y, 30.0);
         assert_eq!(folded.page_bounds.y, 30.0);
         assert_eq!(open.page_bounds.height, folded.page_bounds.height);
-
-        // Rail collapses cleanly from 232 px to 0 px; right chrome stays 0 px.
         assert_eq!(open.docked_left_width, RAIL_WIDTH);
         assert_eq!(folded.docked_left_width, 0.0);
         assert_eq!(open.docked_right_width, 0.0);
         assert_eq!(folded.docked_right_width, 0.0);
+        assert_eq!(open.effective_right_panel_width, 0.0);
+        assert!(open.right_panel_rect.is_none());
         assert_eq!(open.page_bounds.x, 232.0);
         assert_eq!(folded.page_bounds.x, 0.0);
         assert_eq!(folded.page_bounds.width, 1512.0);
@@ -216,8 +392,7 @@ mod tests {
             window_height: 982.0,
             rail_open: true,
             right_panel_open: true,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            ..Default::default()
         });
         assert_eq!(wide.right_panel_presentation, PanelPresentation::Docked);
         assert_eq!(wide.docked_right_width, RIGHT_PANEL_WIDTH);
@@ -229,16 +404,14 @@ mod tests {
             window_height: 900.0,
             rail_open: false,
             right_panel_open: false,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            ..Default::default()
         });
         let narrow_open = compute_chrome_layout(ChromeLayoutInput {
             window_width: 750.0,
             window_height: 900.0,
             rail_open: false,
             right_panel_open: true,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            ..Default::default()
         });
         assert_eq!(
             narrow_open.right_panel_presentation,
@@ -249,18 +422,192 @@ mod tests {
     }
 
     #[test]
-    fn ultra_narrow_tiles_overlay_left_rail_and_fullscreen_hides_and_reveals_top_bar() {
+    fn dock_vs_overlay_applies_32px_hysteresis_and_overlay_override() {
+        // Fresh open right at 720 px remaining (1020 - 300 = 720) -> Docked.
+        let at_edge = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1020.0,
+            rail_open: false,
+            right_panel_open: true,
+            previous_right_presentation: PanelPresentation::Closed,
+            ..Default::default()
+        });
+        assert_eq!(at_edge.right_panel_presentation, PanelPresentation::Docked);
+
+        // Resizing down into the hysteresis band (remaining = 700, >= 720 - 32 = 688)
+        // keeps Docked without flapping.
+        let inside_band_down = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1000.0,
+            rail_open: false,
+            right_panel_open: true,
+            previous_right_presentation: PanelPresentation::Docked,
+            ..Default::default()
+        });
+        assert_eq!(
+            inside_band_down.right_panel_presentation,
+            PanelPresentation::Docked
+        );
+
+        // Dropping below 688 (remaining = 687) switches cleanly to Overlay.
+        let below_band = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 987.0,
+            rail_open: false,
+            right_panel_open: true,
+            previous_right_presentation: PanelPresentation::Docked,
+            ..Default::default()
+        });
+        assert_eq!(
+            below_band.right_panel_presentation,
+            PanelPresentation::Overlay
+        );
+
+        // Growing back into the hysteresis band (remaining = 740, < 720 + 32 = 752)
+        // stays Overlay without flapping.
+        let inside_band_up = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1040.0,
+            rail_open: false,
+            right_panel_open: true,
+            previous_right_presentation: PanelPresentation::Overlay,
+            ..Default::default()
+        });
+        assert_eq!(
+            inside_band_up.right_panel_presentation,
+            PanelPresentation::Overlay
+        );
+
+        // Growing to >= 752 (remaining = 752) docks again cleanly.
+        let above_band = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1052.0,
+            rail_open: false,
+            right_panel_open: true,
+            previous_right_presentation: PanelPresentation::Overlay,
+            ..Default::default()
+        });
+        assert_eq!(
+            above_band.right_panel_presentation,
+            PanelPresentation::Docked
+        );
+
+        // `panel.dock = "overlay"` forces Overlay even on a wide 1600 px window.
+        let forced_overlay = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1600.0,
+            rail_open: true,
+            right_panel_open: true,
+            panel_dock_mode: PanelDockMode::Overlay,
+            ..Default::default()
+        });
+        assert_eq!(
+            forced_overlay.right_panel_presentation,
+            PanelPresentation::Overlay
+        );
+        assert_eq!(forced_overlay.docked_right_width, 0.0);
+    }
+
+    #[test]
+    fn split_pane_docking_requires_560px_per_pane() {
+        // 1512 - 232 - 300 = 980 = 490 px/pane < 560 -> Overlay with rail open.
+        let rail_open = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1512.0,
+            rail_open: true,
+            right_panel_open: true,
+            split_pane_active: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            rail_open.right_panel_presentation,
+            PanelPresentation::Overlay
+        );
+
+        // Folding rail: 1512 - 300 = 1212 = 606 px/pane >= 560 -> Docks!
+        let rail_folded = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1512.0,
+            rail_open: false,
+            right_panel_open: true,
+            split_pane_active: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            rail_folded.right_panel_presentation,
+            PanelPresentation::Docked
+        );
+    }
+
+    #[test]
+    fn maximize_and_restore_and_resize_clamping_preserve_top_chrome_stability() {
+        assert_eq!(clamp_right_panel_width(120.0), RIGHT_PANEL_MIN_WIDTH);
+        assert_eq!(clamp_right_panel_width(420.0), 420.0);
+        assert_eq!(clamp_right_panel_width(800.0), RIGHT_PANEL_MAX_WIDTH);
+        assert_eq!(clamp_right_panel_width(f32::NAN), RIGHT_PANEL_WIDTH);
+
+        let drawer = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1512.0,
+            window_height: 982.0,
+            rail_open: true,
+            right_panel_open: true,
+            right_panel_width: 380.0,
+            right_panel_maximized: false,
+            ..Default::default()
+        });
+        assert_eq!(drawer.right_panel_presentation, PanelPresentation::Docked);
+        assert_eq!(drawer.effective_right_panel_width, 380.0);
+        assert_eq!(drawer.docked_right_width, 380.0);
+
+        let maximized = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1512.0,
+            window_height: 982.0,
+            rail_open: true,
+            right_panel_open: true,
+            right_panel_width: 380.0,
+            right_panel_maximized: true,
+            ..Default::default()
+        });
+        assert_eq!(
+            maximized.right_panel_presentation,
+            PanelPresentation::Maximized
+        );
+        assert_eq!(
+            maximized.right_panel_rect,
+            Some(ChromeRect {
+                x: RAIL_WIDTH,
+                y: TOP_BAR_HEIGHT,
+                width: 1512.0 - RAIL_WIDTH,
+                height: 982.0 - TOP_BAR_HEIGHT,
+            })
+        );
+        assert_eq!(maximized.rail_toggle_rect, drawer.rail_toggle_rect);
+        assert_eq!(
+            maximized.right_panel_toggle_rect,
+            drawer.right_panel_toggle_rect
+        );
+    }
+
+    #[test]
+    fn ultra_narrow_tiles_show_at_most_one_overlay_and_fullscreen_reveals_top_bar() {
         let ultra = compute_chrome_layout(ChromeLayoutInput {
             window_width: 580.0,
             window_height: 700.0,
             rail_open: true,
-            right_panel_open: false,
-            fullscreen: false,
-            fullscreen_bar_revealed: false,
+            right_panel_open: true,
+            ultra_narrow_active_side: UltraNarrowSide::RightPanel,
+            ..Default::default()
         });
-        assert_eq!(ultra.rail_presentation, PanelPresentation::Overlay);
+        assert_eq!(ultra.rail_presentation, PanelPresentation::Closed);
+        assert_eq!(ultra.right_panel_presentation, PanelPresentation::Overlay);
         assert_eq!(ultra.docked_left_width, 0.0);
-        assert_eq!(ultra.page_bounds.x, 0.0);
+        assert_eq!(ultra.docked_right_width, 0.0);
+
+        let ultra_rail = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 580.0,
+            window_height: 700.0,
+            rail_open: true,
+            right_panel_open: true,
+            ultra_narrow_active_side: UltraNarrowSide::LeftRail,
+            ..Default::default()
+        });
+        assert_eq!(ultra_rail.rail_presentation, PanelPresentation::Overlay);
+        assert_eq!(
+            ultra_rail.right_panel_presentation,
+            PanelPresentation::Closed
+        );
 
         let fs_hidden = compute_chrome_layout(ChromeLayoutInput {
             window_width: 1280.0,
@@ -269,6 +616,7 @@ mod tests {
             right_panel_open: true,
             fullscreen: true,
             fullscreen_bar_revealed: false,
+            ..Default::default()
         });
         assert!(!fs_hidden.top_bar_visible);
         assert_eq!(fs_hidden.top_bar_height, 0.0);
@@ -277,17 +625,14 @@ mod tests {
             PageBounds::new(0.0, 0.0, 1280.0, 800.0)
         );
 
-        // Ctrl+L in fullscreen cleanly reveals the 30 px top bar.
         let fs_revealed = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1280.0,
+            window_height: 800.0,
+            rail_open: true,
+            right_panel_open: true,
+            fullscreen: true,
             fullscreen_bar_revealed: true,
-            ..ChromeLayoutInput {
-                window_width: 1280.0,
-                window_height: 800.0,
-                rail_open: true,
-                right_panel_open: true,
-                fullscreen: true,
-                fullscreen_bar_revealed: false,
-            }
+            ..Default::default()
         });
         assert!(fs_revealed.top_bar_visible);
         assert_eq!(fs_revealed.top_bar_height, 30.0);
