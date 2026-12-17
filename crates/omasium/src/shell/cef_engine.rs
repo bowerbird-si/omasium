@@ -1,0 +1,1644 @@
+//! Live `omasium-core::BrowserState` + `omasium-engine::Engine` +
+//! `omasium-store::Store` controller for the GPUI multi-tab browser shell
+//! (`BWB-1495`).
+//!
+//! Pure Rust with zero GPUI or `libcef` handles so every multi-tab transition,
+//! `opener_tab_id` focus return, MRU cycle, reopen stack, E4 hide/retire effect
+//! sequence, and SQLite persistence round-trip is deterministically unit tested.
+
+use std::collections::BTreeMap;
+use std::env;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use omasium::Route;
+use omasium_core::{
+    BrowserConfig, BrowserState, CoreError, MruCycleState, OpenTabOptions, Pin, PinId, ProfileId,
+    RailEntry, SplitPane, SystemClock, Tab, TabId, UlidGenerator, WindowId,
+};
+use omasium_engine::{
+    BeforeUnloadDecision, CloseMode, ContextId, ContextSpec, CreateViewSpec, DocumentId, Engine,
+    EngineCapabilities, EngineError, EngineEvent, InputEvent, NavigationCommit, NavigationKind,
+    RendererExitReason, TabLifecycleOp, ViewId, WebLifecycleState,
+};
+use omasium_store::{
+    BookmarkRecord, DownloadRecord, NoteMetaRecord, ReadingItemRecord, Store, VisitedHistoryRecord,
+};
+
+use super::origin::{canonical_url, host_from_url, tab_display_label};
+
+/// Maximum entries retained in the per-window `Ctrl+Shift+T` recently-closed tab stack.
+pub const MAX_CLOSED_TAB_STACK: usize = 32;
+
+/// Built-in GPUI pages plus navigable local (`omasium://`) and web (`http(s)://`) documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Page {
+    #[default]
+    Start,
+    About,
+    SurfaceTest,
+    Web(Route),
+}
+
+impl Page {
+    #[must_use]
+    pub fn address(&self) -> &str {
+        match self {
+            Self::Start => "omasium://start",
+            Self::About => "omasium://about",
+            Self::SurfaceTest => "omasium://surface-test",
+            Self::Web(route) => route.url(),
+        }
+    }
+
+    #[must_use]
+    pub fn default_title(&self) -> &str {
+        match self {
+            Self::Start => "Start",
+            Self::About => "About Omasium",
+            Self::SurfaceTest => "GPU Surface Test",
+            Self::Web(Route::Journal) => "Journal",
+            Self::Web(Route::Draft) => "Draft",
+            Self::Web(Route::Geometry) => "Geometry",
+            Self::Web(Route::Controls) => "Controls",
+            Self::Web(Route::Web(url)) => url.as_str(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_web(&self) -> bool {
+        matches!(self, Self::Web(_))
+    }
+
+    /// Resolve user input from the address bar or CLI into a navigable [`Page`].
+    #[must_use]
+    pub fn resolve(text: &str) -> Option<Self> {
+        let trimmed = text.trim();
+        for builtin in [Self::Start, Self::About, Self::SurfaceTest] {
+            let address = builtin.address();
+            if trimmed == address || address.strip_suffix('/') == Some(trimmed) {
+                return Some(builtin);
+            }
+        }
+        Route::from_address_input(trimmed).map(Self::Web)
+    }
+
+    /// Parse an already-validated URL (from `BrowserState` or persisted session) into a [`Page`].
+    #[must_use]
+    pub fn from_stored_url(url: &str) -> Self {
+        let trimmed = url.trim();
+        for builtin in [Self::Start, Self::About, Self::SurfaceTest] {
+            let address = builtin.address();
+            if trimmed == address || address.strip_suffix('/') == Some(trimmed) {
+                return builtin;
+            }
+        }
+        Route::resolve_navigable(trimmed)
+            .or_else(|| Route::from_address_input(trimmed))
+            .map(Self::Web)
+            .unwrap_or(Self::Start)
+    }
+}
+
+/// Concrete side effects produced by [`ShellEngine`] for the GPUI shell to
+/// forward to the single shared `omasium-cef` helper process.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EngineEffect {
+    CreateCefView {
+        view_id: ViewId,
+        route: Route,
+        initially_hidden: bool,
+    },
+    NavigateCefView {
+        view_id: ViewId,
+        route: Route,
+    },
+    ReloadCefView {
+        view_id: ViewId,
+    },
+    BackCefView {
+        view_id: ViewId,
+    },
+    ForwardCefView {
+        view_id: ViewId,
+    },
+    /// Hide or show a CEF view (`WasHidden`). Setting `hidden = true` MUST
+    /// immediately retire the view's owned Vulkan GPU slot pool (Phase 3 E4).
+    SetHidden {
+        view_id: ViewId,
+        hidden: bool,
+    },
+    SetFocus {
+        view_id: ViewId,
+        focused: bool,
+    },
+    CloseCefView {
+        view_id: ViewId,
+        forced: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct ViewEntry {
+    context_id: ContextId,
+    page: Page,
+    cef_backed: bool,
+    hidden: bool,
+    focused: bool,
+    activity_revision: u64,
+    last_document_id: Option<DocumentId>,
+}
+
+/// Live [`omasium_engine::Engine`] implementation translating `BrowserState`
+/// operations into typed [`EngineEffect`]s for the shared `omasium-cef` helper.
+#[derive(Debug)]
+pub struct ShellEngine {
+    next_context_id: u64,
+    next_view_id: u64,
+    next_document_id: u64,
+    contexts: BTreeMap<ContextId, ContextSpec>,
+    views: BTreeMap<ViewId, ViewEntry>,
+    effects: Vec<EngineEffect>,
+    events: Vec<EngineEvent>,
+}
+
+impl Default for ShellEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShellEngine {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            next_context_id: 1,
+            next_view_id: 1,
+            next_document_id: 1,
+            contexts: BTreeMap::new(),
+            views: BTreeMap::new(),
+            effects: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    pub fn drain_effects(&mut self) -> Vec<EngineEffect> {
+        std::mem::take(&mut self.effects)
+    }
+
+    pub fn push_event(&mut self, event: EngineEvent) {
+        self.events.push(event);
+    }
+
+    #[must_use]
+    pub fn page_for_view(&self, view_id: ViewId) -> Option<&Page> {
+        self.views.get(&view_id).map(|v| &v.page)
+    }
+
+    pub fn set_view_route_from_cef(&mut self, view_id: ViewId, route: Route, doc: u64) {
+        if let Some(entry) = self.views.get_mut(&view_id) {
+            entry.page = Page::Web(route);
+            entry.cef_backed = true;
+            let doc_id = DocumentId::new(doc.max(1));
+            entry.last_document_id = Some(doc_id);
+            if doc >= self.next_document_id {
+                self.next_document_id = doc.saturating_add(1);
+            }
+        }
+    }
+
+    fn alloc_document_id(&mut self) -> DocumentId {
+        let id = DocumentId::new(self.next_document_id);
+        self.next_document_id = self.next_document_id.saturating_add(1);
+        id
+    }
+
+    fn emit_native_commit(&mut self, view_id: ViewId, page: &Page, kind: NavigationKind) {
+        let doc = self.alloc_document_id();
+        if let Some(entry) = self.views.get_mut(&view_id) {
+            entry.last_document_id = Some(doc);
+        }
+        self.events
+            .push(EngineEvent::NavigationCommitted(NavigationCommit {
+                view_id,
+                document_id: doc,
+                url: page.address().to_owned(),
+                title: page.default_title().to_owned(),
+                kind,
+                is_main_frame: true,
+                has_post_data: false,
+                can_go_back: false,
+                can_go_forward: false,
+                http_status: None,
+            }));
+    }
+}
+
+impl Engine for ShellEngine {
+    fn capabilities(&self) -> EngineCapabilities {
+        EngineCapabilities {
+            supports_web_lifecycle_freeze: true,
+            supports_cooperative_close: true,
+            supports_accessibility_tree: true,
+            supports_accelerated_surfaces: true,
+            supports_isolated_workers: false,
+        }
+    }
+
+    fn create_context(&mut self, spec: ContextSpec) -> Result<ContextId, EngineError> {
+        let id = ContextId::new(self.next_context_id);
+        self.next_context_id = self.next_context_id.saturating_add(1);
+        self.contexts.insert(id, spec);
+        Ok(id)
+    }
+
+    fn destroy_context(&mut self, context_id: ContextId) -> Result<(), EngineError> {
+        if !self.contexts.contains_key(&context_id) {
+            return Err(EngineError::UnknownContext(context_id));
+        }
+        let active_views = self
+            .views
+            .values()
+            .filter(|v| v.context_id == context_id)
+            .count();
+        if active_views > 0 {
+            return Err(EngineError::ContextHasActiveViews {
+                context_id,
+                active_views,
+            });
+        }
+        self.contexts.remove(&context_id);
+        Ok(())
+    }
+
+    fn create_view(&mut self, spec: CreateViewSpec) -> Result<ViewId, EngineError> {
+        if !self.contexts.contains_key(&spec.context_id) {
+            return Err(EngineError::UnknownContext(spec.context_id));
+        }
+        let view_id = ViewId::new(self.next_view_id);
+        self.next_view_id = self.next_view_id.saturating_add(1);
+
+        let page = spec
+            .initial_url
+            .as_deref()
+            .map(Page::from_stored_url)
+            .unwrap_or(Page::Start);
+        let cef_backed = page.is_web();
+
+        self.views.insert(
+            view_id,
+            ViewEntry {
+                context_id: spec.context_id,
+                page: page.clone(),
+                cef_backed,
+                hidden: spec.initially_hidden,
+                focused: false,
+                activity_revision: 1,
+                last_document_id: None,
+            },
+        );
+        self.events.push(EngineEvent::ViewCreated {
+            view_id,
+            context_id: spec.context_id,
+        });
+
+        match page {
+            Page::Web(route) => {
+                self.effects.push(EngineEffect::CreateCefView {
+                    view_id,
+                    route,
+                    initially_hidden: spec.initially_hidden,
+                });
+            }
+            ref native => {
+                self.emit_native_commit(view_id, native, NavigationKind::Initial);
+            }
+        }
+        Ok(view_id)
+    }
+
+    fn navigate(&mut self, view_id: ViewId, url: &str) -> Result<(), EngineError> {
+        let page = Page::resolve(url)
+            .or_else(|| Route::resolve_navigable(url).map(Page::Web))
+            .ok_or_else(|| EngineError::InvalidUrl(url.to_owned()))?;
+        let (was_cef, hidden) = {
+            let entry = self
+                .views
+                .get_mut(&view_id)
+                .ok_or(EngineError::UnknownView(view_id))?;
+            let was_cef = entry.cef_backed;
+            entry.page = page.clone();
+            entry.cef_backed = page.is_web();
+            (was_cef, entry.hidden)
+        };
+        match page {
+            Page::Web(route) => {
+                if was_cef {
+                    self.effects
+                        .push(EngineEffect::NavigateCefView { view_id, route });
+                } else {
+                    self.effects.push(EngineEffect::CreateCefView {
+                        view_id,
+                        route,
+                        initially_hidden: hidden,
+                    });
+                }
+            }
+            ref native => {
+                if was_cef {
+                    self.effects.push(EngineEffect::CloseCefView {
+                        view_id,
+                        forced: true,
+                    });
+                }
+                self.emit_native_commit(view_id, native, NavigationKind::Standard);
+            }
+        }
+        Ok(())
+    }
+
+    fn reload(&mut self, view_id: ViewId) -> Result<(), EngineError> {
+        let (cef_backed, page) = {
+            let entry = self
+                .views
+                .get(&view_id)
+                .ok_or(EngineError::UnknownView(view_id))?;
+            (entry.cef_backed, entry.page.clone())
+        };
+        if cef_backed {
+            self.effects.push(EngineEffect::ReloadCefView { view_id });
+        } else {
+            self.emit_native_commit(view_id, &page, NavigationKind::Reload);
+        }
+        Ok(())
+    }
+
+    fn go_back(&mut self, view_id: ViewId) -> Result<(), EngineError> {
+        let entry = self
+            .views
+            .get(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        if entry.cef_backed {
+            self.effects.push(EngineEffect::BackCefView { view_id });
+        }
+        Ok(())
+    }
+
+    fn go_forward(&mut self, view_id: ViewId) -> Result<(), EngineError> {
+        let entry = self
+            .views
+            .get(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        if entry.cef_backed {
+            self.effects.push(EngineEffect::ForwardCefView { view_id });
+        }
+        Ok(())
+    }
+
+    fn stop_load(&mut self, view_id: ViewId) -> Result<(), EngineError> {
+        if !self.views.contains_key(&view_id) {
+            return Err(EngineError::UnknownView(view_id));
+        }
+        Ok(())
+    }
+
+    fn apply_lifecycle_op(
+        &mut self,
+        view_id: ViewId,
+        op: TabLifecycleOp,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .views
+            .get_mut(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        match op {
+            TabLifecycleOp::Show => {
+                let was_hidden = entry.hidden;
+                entry.hidden = false;
+                if entry.cef_backed && was_hidden {
+                    self.effects.push(EngineEffect::SetHidden {
+                        view_id,
+                        hidden: false,
+                    });
+                }
+                self.events.push(EngineEvent::VisibilityChanged {
+                    view_id,
+                    hidden: false,
+                });
+            }
+            TabLifecycleOp::Hide => {
+                let was_hidden = entry.hidden;
+                entry.hidden = true;
+                if entry.cef_backed && !was_hidden {
+                    self.effects.push(EngineEffect::SetHidden {
+                        view_id,
+                        hidden: true,
+                    });
+                }
+                self.events.push(EngineEvent::VisibilityChanged {
+                    view_id,
+                    hidden: true,
+                });
+            }
+            TabLifecycleOp::SetFocus(focused) => {
+                let changed = entry.focused != focused;
+                entry.focused = focused;
+                if entry.cef_backed && changed {
+                    self.effects
+                        .push(EngineEffect::SetFocus { view_id, focused });
+                }
+            }
+            TabLifecycleOp::SetWebLifecycleState {
+                state,
+                expected_revision,
+            } => {
+                if expected_revision != entry.activity_revision {
+                    return Err(EngineError::StaleActivityRevision {
+                        view_id,
+                        command_revision: expected_revision,
+                        current_revision: entry.activity_revision,
+                    });
+                }
+                self.events.push(EngineEvent::WebLifecycleStateChanged {
+                    view_id,
+                    document_id: entry.last_document_id,
+                    state: match state {
+                        WebLifecycleState::Active => WebLifecycleState::Active,
+                        WebLifecycleState::Frozen => WebLifecycleState::Frozen,
+                    },
+                    revision: entry.activity_revision,
+                });
+            }
+            TabLifecycleOp::Close {
+                mode,
+                expected_revision,
+            } => {
+                if mode == CloseMode::Cooperative && expected_revision != entry.activity_revision {
+                    return Err(EngineError::StaleActivityRevision {
+                        view_id,
+                        command_revision: expected_revision,
+                        current_revision: entry.activity_revision,
+                    });
+                }
+                let removed = self.views.remove(&view_id).expect("checked present");
+                if removed.cef_backed {
+                    self.effects.push(EngineEffect::CloseCefView {
+                        view_id,
+                        forced: mode == CloseMode::Forced,
+                    });
+                }
+                self.events.push(EngineEvent::ViewClosed { view_id });
+            }
+            TabLifecycleOp::SetFrameRate(_) | TabLifecycleOp::Resize(_) => {}
+        }
+        Ok(())
+    }
+
+    fn bump_activity_revision(&mut self, view_id: ViewId) -> Result<u64, EngineError> {
+        let entry = self
+            .views
+            .get_mut(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        entry.activity_revision = entry.activity_revision.saturating_add(1);
+        Ok(entry.activity_revision)
+    }
+
+    fn respond_before_unload(
+        &mut self,
+        view_id: ViewId,
+        _decision: BeforeUnloadDecision,
+    ) -> Result<(), EngineError> {
+        if !self.views.contains_key(&view_id) {
+            return Err(EngineError::UnknownView(view_id));
+        }
+        Ok(())
+    }
+
+    fn send_input(
+        &mut self,
+        view_id: ViewId,
+        document_id: DocumentId,
+        _input: InputEvent,
+    ) -> Result<(), EngineError> {
+        let entry = self
+            .views
+            .get(&view_id)
+            .ok_or(EngineError::UnknownView(view_id))?;
+        if entry.last_document_id != Some(document_id) {
+            return Err(EngineError::StaleDocument {
+                view_id,
+                expected: document_id,
+                actual: entry.last_document_id,
+            });
+        }
+        Ok(())
+    }
+
+    fn drain_events(&mut self) -> Vec<EngineEvent> {
+        std::mem::take(&mut self.events)
+    }
+}
+
+/// Entry pushed onto the per-window `Ctrl+Shift+T` recently-closed reopen stack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClosedTabEntry {
+    pub url: String,
+    pub title: String,
+    pub profile_id: ProfileId,
+    pub opener_tab_id: Option<TabId>,
+    pub former_index: usize,
+}
+
+/// Bounded LIFO stack of recently closed tabs for `Ctrl+Shift+T`.
+#[derive(Clone, Debug, Default)]
+pub struct ClosedTabStack {
+    entries: Vec<ClosedTabEntry>,
+}
+
+impl ClosedTabStack {
+    pub fn push(&mut self, entry: ClosedTabEntry) {
+        if self.entries.len() >= MAX_CLOSED_TAB_STACK {
+            self.entries.remove(0);
+        }
+        self.entries.push(entry);
+    }
+
+    pub fn pop(&mut self) -> Option<ClosedTabEntry> {
+        self.entries.pop()
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+}
+
+/// Discover the default XDG SQLite database path for `omasium-store`.
+#[must_use]
+pub fn default_store_path() -> Option<PathBuf> {
+    if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Some(path.join("omasium/omasium.sqlite"));
+        }
+    }
+    env::home_dir().map(|h| h.join(".local/share/omasium/omasium.sqlite"))
+}
+
+/// Open the durable SQLite store at the default XDG path, falling back to an
+/// isolated in-memory store if disk storage is unavailable.
+#[must_use]
+pub fn open_default_store() -> Option<Store> {
+    if let Some(path) = default_store_path() {
+        match Store::open(&path, "local") {
+            Ok(store) => return Some(store),
+            Err(err) => {
+                eprintln!(
+                    "omasium: unable to open store at {}: {err}; using in-memory store",
+                    path.display()
+                );
+            }
+        }
+    }
+    Store::open_in_memory("local").ok()
+}
+
+/// Single-source-of-truth multi-tab window controller backed by `omasium-core`,
+/// `omasium-engine`, and `omasium-store`.
+pub struct ShellController {
+    state: BrowserState,
+    engine: ShellEngine,
+    window_id: WindowId,
+    closed_tabs: ClosedTabStack,
+    store: Option<Store>,
+    persist_session: bool,
+    ulids: UlidGenerator,
+}
+
+impl ShellController {
+    /// Create a controller with a single initial page (used when a CLI URL/page
+    /// is explicitly supplied or when no prior session exists).
+    pub fn new_with_initial_page(page: Page, store: Option<Store>) -> (Self, Vec<EngineEffect>) {
+        let mut state = BrowserState::new();
+        let mut engine = ShellEngine::new();
+        let window_id = state
+            .create_window(None)
+            .expect("creating primary window cannot fail");
+        let _ = state.open_tab(
+            window_id,
+            page.address(),
+            OpenTabOptions {
+                activate: true,
+                title: Some(page.default_title().to_owned()),
+                ..Default::default()
+            },
+            &mut engine,
+        );
+        let _ = state.process_engine_events(&mut engine);
+        let effects = engine.drain_effects();
+        let mut ctrl = Self {
+            state,
+            engine,
+            window_id,
+            closed_tabs: ClosedTabStack::default(),
+            store,
+            persist_session: true,
+            ulids: UlidGenerator::default(),
+        };
+        let default_pid = ctrl.state.default_profile_id();
+        ctrl.ensure_profile_persisted(default_pid);
+        (ctrl, effects)
+    }
+
+    /// Create a controller that restores an ordinary saved session from `store`
+    /// when `allow_restore` is true and a saved window with tabs exists, keeping
+    /// background tabs zero-RAM `T5: Cold` until clicked!
+    pub fn new_restoring_or_default(
+        default_page: Page,
+        store: Option<Store>,
+        allow_restore: bool,
+    ) -> (Self, Vec<EngineEffect>) {
+        if allow_restore
+            && let Some(ref store_ref) = store
+            && let Ok(snap) = store_ref.load_session_snapshot()
+            && !snap.windows.is_empty()
+            && !snap.tabs.is_empty()
+        {
+            let mut engine = ShellEngine::new();
+            if let Ok(restored) = store_ref.restore_browser_state(
+                Arc::new(SystemClock::new()),
+                BrowserConfig::default(),
+                Some(&mut engine),
+            ) && let Some(win_id) = restored
+                .state
+                .focused_window_id()
+                .or_else(|| restored.state.windows().first().map(|w| w.id))
+            {
+                let mut state = restored.state;
+                let _ = state.process_engine_events(&mut engine);
+                // Ensure the restored window has an active visible tab.
+                if state.window(win_id).and_then(|w| w.focused_tab()).is_none()
+                    && let Some(first_tab) =
+                        state.window(win_id).and_then(|w| w.tabs.first().copied())
+                {
+                    let _ = state.activate_tab(first_tab, &mut engine);
+                    let _ = state.process_engine_events(&mut engine);
+                }
+                let effects = engine.drain_effects();
+                let mut ctrl = Self {
+                    state,
+                    engine,
+                    window_id: win_id,
+                    closed_tabs: ClosedTabStack::default(),
+                    store,
+                    persist_session: true,
+                    ulids: UlidGenerator::default(),
+                };
+                let default_pid = ctrl.state.default_profile_id();
+                ctrl.ensure_profile_persisted(default_pid);
+                return (ctrl, effects);
+            }
+        }
+        let (mut ctrl, effects) = Self::new_with_initial_page(default_page, store);
+        ctrl.persist_session = allow_restore;
+        (ctrl, effects)
+    }
+
+    #[must_use]
+    pub fn state(&self) -> &BrowserState {
+        &self.state
+    }
+
+    #[must_use]
+    pub const fn window_id(&self) -> WindowId {
+        self.window_id
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn closed_tabs(&self) -> &ClosedTabStack {
+        &self.closed_tabs
+    }
+
+    #[must_use]
+    pub fn rail_folded(&self) -> bool {
+        self.state
+            .window(self.window_id)
+            .is_some_and(|w| w.rail_folded)
+    }
+
+    pub fn set_rail_folded(&mut self, folded: bool) {
+        let _ = self.state.set_window_rail_folded(self.window_id, folded);
+    }
+
+    pub fn toggle_rail_folded(&mut self) -> bool {
+        let next = !self.rail_folded();
+        self.set_rail_folded(next);
+        next
+    }
+
+    #[must_use]
+    pub fn active_tab_id(&self) -> Option<TabId> {
+        self.state
+            .window(self.window_id)
+            .and_then(|w| w.focused_tab())
+    }
+
+    #[must_use]
+    pub fn active_tab(&self) -> Option<&Tab> {
+        let id = self.active_tab_id()?;
+        self.state.tab(id)
+    }
+
+    #[must_use]
+    pub fn active_view_id(&self) -> Option<ViewId> {
+        self.active_tab().and_then(|t| t.view_id)
+    }
+
+    #[must_use]
+    pub fn active_page(&self) -> Page {
+        if let Some(vid) = self.active_view_id()
+            && let Some(page) = self.engine.page_for_view(vid)
+        {
+            return page.clone();
+        }
+        self.active_tab()
+            .map(|t| Page::from_stored_url(&t.current_url))
+            .unwrap_or(Page::Start)
+    }
+
+    #[must_use]
+    pub fn tab_count(&self) -> usize {
+        self.state
+            .window(self.window_id)
+            .map_or(0, |w| w.tabs.len())
+    }
+
+    #[must_use]
+    pub fn rail_entries(&self) -> Vec<RailEntry> {
+        self.state
+            .visible_rail_entries(self.window_id)
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn pin(&self, pin_id: PinId) -> Option<&Pin> {
+        self.state.pin(pin_id)
+    }
+
+    #[must_use]
+    pub fn tab(&self, tab_id: TabId) -> Option<&Tab> {
+        self.state.tab(tab_id)
+    }
+
+    #[must_use]
+    pub fn mru_cycle(&self) -> Option<&MruCycleState> {
+        self.state
+            .window(self.window_id)
+            .and_then(|w| w.mru_cycle.as_ref())
+    }
+
+    /// Quiet label for the top-left workspace/profile chip (`Main` or workspace name).
+    #[must_use]
+    pub fn workspace_chip_label(&self) -> String {
+        if let Some(ws_id) = self
+            .state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id)
+            && let Some(ws) = self.state.workspace(ws_id)
+        {
+            return ws.name.clone();
+        }
+        self.active_profile_name()
+    }
+
+    /// Name of the active tab's actual profile (defaults to `"Main"`).
+    #[must_use]
+    pub fn active_profile_name(&self) -> String {
+        let pid = self
+            .active_tab()
+            .map(|t| t.profile_id)
+            .unwrap_or_else(|| self.state.default_profile_id());
+        self.state
+            .profile(pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Main".into())
+    }
+
+    /// 1-based ordinal for a `ViewId` (used for Phase 1/2 log compatibility: `"tab 1"`).
+    #[must_use]
+    pub fn tab_number_for_view(&self, view_id: ViewId) -> usize {
+        let Some(tab_id) = self.state.tab_by_view(view_id).map(|t| t.id) else {
+            return 1;
+        };
+        self.state
+            .window(self.window_id)
+            .and_then(|w| w.tab_index(tab_id))
+            .map_or(1, |idx| idx + 1)
+    }
+
+    /// Open a new tab (`Ctrl+T` or centered `+`), recording `opener_tab_id`.
+    pub fn open_new_tab(
+        &mut self,
+        page: Page,
+        opener_tab_id: Option<TabId>,
+        activate: bool,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let tab_id = self.state.open_tab(
+            self.window_id,
+            page.address(),
+            OpenTabOptions {
+                opener_tab_id,
+                activate,
+                title: Some(page.default_title().to_owned()),
+                ..Default::default()
+            },
+            &mut self.engine,
+        )?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok((tab_id, self.engine.drain_effects()))
+    }
+
+    /// Switch focus to `tab_id`, retiring hidden GPU pools via `SetHidden(true)`.
+    pub fn activate_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        if self.active_tab_id() == Some(tab_id) {
+            return Ok(Vec::new());
+        }
+        self.state.activate_tab(tab_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    /// Activate a rail entry by 1-based position (`Ctrl+1`..`Ctrl+9`).
+    /// `Ctrl+9` selects the 9th entry or the last entry if fewer than 9 exist.
+    pub fn activate_rail_slot(
+        &mut self,
+        one_based_slot: usize,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        if one_based_slot == 0 {
+            return Ok(Vec::new());
+        }
+        let entries = self.rail_entries();
+        if entries.is_empty() {
+            return Ok(Vec::new());
+        }
+        let entry = if one_based_slot == 9 {
+            entries.get(8).or_else(|| entries.last()).copied()
+        } else {
+            entries.get(one_based_slot - 1).copied()
+        };
+        let Some(entry) = entry else {
+            return Ok(Vec::new());
+        };
+        self.activate_rail_entry(entry)
+    }
+
+    /// Activate an explicit [`RailEntry`] (Pin, Tab, SplitPair, or Folder).
+    pub fn activate_rail_entry(
+        &mut self,
+        entry: RailEntry,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        match entry {
+            RailEntry::Tab(tab_id) => self.activate_tab(tab_id),
+            RailEntry::Pin(pin_id) => {
+                let _ = self
+                    .state
+                    .activate_pin(pin_id, self.window_id, &mut self.engine)?;
+                let _ = self.state.process_engine_events(&mut self.engine);
+                Ok(self.engine.drain_effects())
+            }
+            RailEntry::SplitPair(pair_id) => {
+                if let Some(pair) = self.state.split_pair(pair_id) {
+                    let target = match pair.last_focused {
+                        SplitPane::Primary => pair.primary,
+                        SplitPane::Secondary => pair.secondary,
+                    };
+                    self.activate_tab(target)
+                } else {
+                    Ok(Vec::new())
+                }
+            }
+            RailEntry::Folder { folder_id, .. } => {
+                let _ = self.state.toggle_folder(folder_id);
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Step previous (`forward = false`, `Ctrl+PageUp`) or next (`forward = true`,
+    /// `Ctrl+PageDown`) in visible rail order.
+    pub fn step_rail_tab(&mut self, forward: bool) -> Result<Vec<EngineEffect>, CoreError> {
+        let ordered_tabs: Vec<TabId> = self
+            .rail_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                RailEntry::Tab(tid) => Some(tid),
+                RailEntry::Pin(pid) => self.state.pin(pid).and_then(|p| p.tab_id),
+                RailEntry::SplitPair(pair_id) => {
+                    self.state
+                        .split_pair(pair_id)
+                        .map(|p| match p.last_focused {
+                            SplitPane::Primary => p.primary,
+                            SplitPane::Secondary => p.secondary,
+                        })
+                }
+                RailEntry::Folder { .. } => None,
+            })
+            .collect();
+        if ordered_tabs.len() <= 1 {
+            return Ok(Vec::new());
+        }
+        let current_idx = self
+            .active_tab_id()
+            .and_then(|active| ordered_tabs.iter().position(|&id| id == active))
+            .unwrap_or(0);
+        let len = ordered_tabs.len();
+        let next_idx = if forward {
+            (current_idx + 1) % len
+        } else {
+            (current_idx + len - 1) % len
+        };
+        self.activate_tab(ordered_tabs[next_idx])
+    }
+
+    /// Close `tab_id`, push onto the `Ctrl+Shift+T` reopen stack (for non-private tabs),
+    /// and return focus via `BrowserState` (`opener_tab_id` -> MRU fallback).
+    ///
+    /// Returns `(next_active_tab, effects)`. When `next_active_tab` is `None` and
+    /// `tab_count() == 0`, the caller should close the window.
+    pub fn close_tab(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<(Option<TabId>, Vec<EngineEffect>), CoreError> {
+        if let Some(tab) = self.state.tab(tab_id)
+            && !tab.is_private
+        {
+            let former_index = self
+                .state
+                .window(self.window_id)
+                .and_then(|w| w.tab_index(tab_id))
+                .unwrap_or(0);
+            self.closed_tabs.push(ClosedTabEntry {
+                url: tab.current_url.clone(),
+                title: tab_display_label(&tab.title, &tab.current_url),
+                profile_id: tab.profile_id,
+                opener_tab_id: tab.opener_tab_id,
+                former_index,
+            });
+        }
+        let next = self.state.close_tab(tab_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok((next, self.engine.drain_effects()))
+    }
+
+    /// Reopen the most recently closed tab (`Ctrl+Shift+T`), restoring its prior
+    /// URL, title, profile, and approximate rail position.
+    pub fn reopen_closed_tab(&mut self) -> Result<Option<(TabId, Vec<EngineEffect>)>, CoreError> {
+        let Some(entry) = self.closed_tabs.pop() else {
+            return Ok(None);
+        };
+        let opener = entry
+            .opener_tab_id
+            .filter(|id| self.state.tab(*id).is_some());
+        let tab_id = self.state.open_tab(
+            self.window_id,
+            entry.url,
+            OpenTabOptions {
+                opener_tab_id: opener,
+                profile_override: Some(entry.profile_id),
+                activate: true,
+                title: Some(entry.title),
+                cold: false,
+            },
+            &mut self.engine,
+        )?;
+        let _ = self
+            .state
+            .reorder_tab(self.window_id, tab_id, entry.former_index);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(Some((tab_id, self.engine.drain_effects())))
+    }
+
+    /// Navigate the active tab to `page`.
+    pub fn navigate_active(&mut self, page: Page) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(tab_id) = self.active_tab_id() else {
+            let (_, effects) = self.open_new_tab(page, None, true)?;
+            return Ok(effects);
+        };
+        self.state
+            .navigate_tab(tab_id, page.address(), &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    /// Reload the active tab (waking/recreating its view if the CEF host crashed).
+    pub fn reload_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(tab_id) = self.active_tab_id() else {
+            return Ok(Vec::new());
+        };
+        let has_view = self.state.tab(tab_id).and_then(|t| t.view_id).is_some();
+        if has_view {
+            self.state.reload_tab(tab_id, &mut self.engine)?;
+        } else {
+            let _ = self.state.wake_tab(tab_id, &mut self.engine)?;
+            self.state.activate_tab(tab_id, &mut self.engine)?;
+        }
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    pub fn go_back_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(tab_id) = self.active_tab_id() else {
+            return Ok(Vec::new());
+        };
+        let _ = self.state.go_back(tab_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    pub fn go_forward_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(tab_id) = self.active_tab_id() else {
+            return Ok(Vec::new());
+        };
+        let _ = self.state.go_forward(tab_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    /// Pin or unpin the active tab in this window's vertical left rail.
+    pub fn toggle_pin_active(&mut self) -> Result<bool, CoreError> {
+        let Some(tab_id) = self.active_tab_id() else {
+            return Ok(false);
+        };
+        if let Some(pin_id) = self.state.tab(tab_id).and_then(|t| t.pin_id) {
+            let _ = self.state.unpin(pin_id)?;
+            Ok(false)
+        } else {
+            let _ = self.state.pin_tab(tab_id, None)?;
+            Ok(true)
+        }
+    }
+
+    /// Begin or step the frozen `Ctrl+Tab` MRU switcher without mutating MRU order yet.
+    pub fn begin_or_step_mru(&mut self, forward: bool) -> Option<TabId> {
+        if self.mru_cycle().is_some() {
+            self.state
+                .step_mru_cycle(self.window_id, forward)
+                .ok()
+                .flatten()
+        } else {
+            let first = self.state.begin_mru_cycle(self.window_id).ok().flatten();
+            if !forward {
+                // `begin_mru_cycle` selects index 1 (previous tab); stepping backward
+                // wraps cleanly to the oldest tab in the cycle.
+                let _ = self.state.step_mru_cycle(self.window_id, false);
+                self.state
+                    .step_mru_cycle(self.window_id, false)
+                    .ok()
+                    .flatten()
+            } else {
+                first
+            }
+        }
+    }
+
+    /// Commit the active `Ctrl+Tab` cycle when `Ctrl` is released.
+    pub fn commit_mru(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        if self.mru_cycle().is_none() {
+            return Ok(Vec::new());
+        }
+        let _ = self
+            .state
+            .commit_mru_cycle(self.window_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    pub fn cancel_mru(&mut self) {
+        let _ = self.state.cancel_mru_cycle(self.window_id);
+    }
+
+    // -------------------------------------------------------------------------
+    // Live CEF Event Ingestion into `BrowserState` + `omasium-store`
+    // -------------------------------------------------------------------------
+
+    pub fn on_cef_committed(&mut self, view_id: ViewId, doc: u64, route: &Route) {
+        self.engine
+            .set_view_route_from_cef(view_id, route.clone(), doc);
+        let url = route.url().to_owned();
+        let title = tab_display_label("", &url);
+        let (back, forward, core_doc) = self
+            .state
+            .tab_by_view(view_id)
+            .map(|t| {
+                let next_doc = t
+                    .current_document_id
+                    .map_or(doc.max(1), |cur| cur.raw().saturating_add(1).max(doc));
+                (t.can_go_back, t.can_go_forward, next_doc)
+            })
+            .unwrap_or((false, false, doc.max(1)));
+        self.engine
+            .push_event(EngineEvent::NavigationCommitted(NavigationCommit {
+                view_id,
+                document_id: DocumentId::new(core_doc),
+                url: url.clone(),
+                title: title.clone(),
+                kind: NavigationKind::Standard,
+                is_main_frame: true,
+                has_post_data: false,
+                can_go_back: back,
+                can_go_forward: forward,
+                http_status: None,
+            }));
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.record_visit_for_view(view_id, &url, &title);
+    }
+
+    pub fn on_cef_address(&mut self, view_id: ViewId, doc: u64, route: &Route) {
+        self.engine
+            .set_view_route_from_cef(view_id, route.clone(), doc);
+        let url = route.url().to_owned();
+        let (title, back, forward, next_doc) = self
+            .state
+            .tab_by_view(view_id)
+            .map(|t| {
+                let d = t
+                    .current_document_id
+                    .map_or(doc.max(1), |cur| cur.raw().max(doc).saturating_add(1));
+                (t.title.clone(), t.can_go_back, t.can_go_forward, d)
+            })
+            .unwrap_or_else(|| (tab_display_label("", &url), false, false, doc.max(1)));
+        self.engine
+            .push_event(EngineEvent::NavigationCommitted(NavigationCommit {
+                view_id,
+                document_id: DocumentId::new(next_doc),
+                url: url.clone(),
+                title: title.clone(),
+                kind: NavigationKind::SameUrl,
+                is_main_frame: true,
+                has_post_data: false,
+                can_go_back: back,
+                can_go_forward: forward,
+                http_status: None,
+            }));
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.record_visit_for_view(view_id, &url, &title);
+    }
+
+    pub fn on_cef_title(&mut self, view_id: ViewId, doc: u64, title: &str) {
+        let doc_id = self
+            .state
+            .tab_by_view(view_id)
+            .and_then(|t| t.current_document_id)
+            .unwrap_or_else(|| DocumentId::new(doc.max(1)));
+        self.engine.push_event(EngineEvent::TitleChanged {
+            view_id,
+            document_id: doc_id,
+            title: title.to_owned(),
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+        if let Some(url) = self
+            .state
+            .tab_by_view(view_id)
+            .map(|t| t.current_url.clone())
+        {
+            self.record_visit_for_view(view_id, &url, title);
+        }
+    }
+
+    pub fn on_cef_loading(&mut self, view_id: ViewId, busy: bool) {
+        let doc_id = self
+            .state
+            .tab_by_view(view_id)
+            .and_then(|t| t.current_document_id);
+        self.engine.push_event(EngineEvent::LoadingStateChanged {
+            view_id,
+            document_id: doc_id,
+            is_loading: busy,
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+    }
+
+    pub fn on_cef_renderer_exited(&mut self, view_id: ViewId) {
+        let doc_id = self
+            .state
+            .tab_by_view(view_id)
+            .and_then(|t| t.current_document_id);
+        self.engine.push_event(EngineEvent::RendererExited {
+            view_id,
+            document_id: doc_id,
+            reason: RendererExitReason::Crashed,
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+    }
+
+    pub fn on_cef_host_disconnected(&mut self, affected_views: Vec<ViewId>) {
+        for &vid in &affected_views {
+            self.engine.views.remove(&vid);
+        }
+        self.engine.push_event(EngineEvent::HostCrashed {
+            incarnation: 1,
+            affected_views,
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+    }
+
+    // -------------------------------------------------------------------------
+    // `omasium-store` Persistence, Archive & Right Panel Metadata
+    // -------------------------------------------------------------------------
+
+    pub fn save_session_snapshot(&mut self) {
+        if !self.persist_session {
+            return;
+        }
+        if let Some(store) = &mut self.store {
+            let _ = store.save_session_snapshot(&self.state);
+        }
+    }
+
+    fn ensure_profile_persisted(&mut self, profile_id: ProfileId) {
+        let Some(prof) = self.state.profile(profile_id).cloned() else {
+            return;
+        };
+        if prof.kind != omasium_core::ProfileKind::Human {
+            return;
+        }
+        let now_ms = self.state.now_wall_ms();
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        let hlc = store.next_hlc(now_ms).to_canonical_string();
+        let _ = store.connection().execute(
+            "INSERT OR IGNORE INTO profiles (id, name, kind, storage_key, is_default, sort_key, hlc_ts, deleted_at)
+             VALUES (?1, ?2, 'human', ?3, ?4, '0000000000000000', ?5, NULL)",
+            (
+                prof.id.as_ulid().to_string(),
+                prof.name,
+                prof.storage_key,
+                i64::from(prof.is_default),
+                hlc,
+            ),
+        );
+    }
+
+    fn record_visit_for_view(&mut self, view_id: ViewId, raw_url: &str, title: &str) {
+        let Some(tab) = self.state.tab_by_view(view_id) else {
+            return;
+        };
+        if tab.is_private {
+            return;
+        }
+        let cleaned = canonical_url(raw_url);
+        if cleaned.is_empty()
+            || cleaned == "omasium://start"
+            || cleaned == "omasium://about"
+            || cleaned == "omasium://surface-test"
+        {
+            return;
+        }
+        let profile_id = tab.profile_id;
+        let workspace_id = self
+            .state
+            .window(tab.window_id)
+            .and_then(|w| w.workspace_id);
+        let now_ms = self.state.now_wall_ms();
+        self.ensure_profile_persisted(profile_id);
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        let rec = VisitedHistoryRecord {
+            id: self.ulids.generate(now_ms),
+            profile_id,
+            workspace_id,
+            host: host_from_url(&cleaned),
+            url: cleaned,
+            title: title.to_owned(),
+            excerpt: String::new(),
+            visited_at_ms: now_ms as i64,
+            hlc_ts: store.next_hlc(now_ms),
+            deleted_at: None,
+        };
+        let _ = store.upsert_visited_history(&rec);
+    }
+
+    /// Save or unsave the active tab's canonical URL in `omasium-store` bookmarks (`Ctrl+D`).
+    pub fn toggle_bookmark_active(&mut self) -> bool {
+        let Some(tab) = self.active_tab().cloned() else {
+            return false;
+        };
+        if tab.is_private {
+            return false;
+        }
+        let canon = canonical_url(&tab.current_url);
+        if canon.is_empty() {
+            return false;
+        }
+        let now_ms = self.state.now_wall_ms();
+        self.ensure_profile_persisted(tab.profile_id);
+        let Some(store) = &mut self.store else {
+            return false;
+        };
+        if let Ok(existing) = store.list_bookmarks()
+            && let Some(found) = existing.into_iter().find(|b| b.canonical_url == canon)
+        {
+            let _ = store.soft_delete_bookmark(found.id, now_ms);
+            return false;
+        }
+        let id = self.ulids.generate(now_ms);
+        let rec = BookmarkRecord {
+            id,
+            profile_id: tab.profile_id,
+            url: tab.current_url.clone(),
+            canonical_url: canon,
+            title: tab_display_label(&tab.title, &tab.current_url),
+            path_tags: String::new(),
+            sort_key: format!("{now_ms:016}"),
+            created_at_ms: now_ms as i64,
+            hlc_ts: store.next_hlc(now_ms),
+            deleted_at: None,
+        };
+        store.upsert_bookmark(&rec).is_ok()
+    }
+
+    #[must_use]
+    pub fn is_active_bookmarked(&self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let canon = canonical_url(&tab.current_url);
+        let Some(store) = &self.store else {
+            return false;
+        };
+        store
+            .list_bookmarks()
+            .map(|list| list.iter().any(|b| b.canonical_url == canon))
+            .unwrap_or(false)
+    }
+
+    /// True if the active page (or its bound pin) has a saved owner-only note in
+    /// `omasium-store`, driving the quiet reserved `•` dot on top-right `◨`.
+    #[must_use]
+    pub fn active_has_note(&self) -> bool {
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let canon = canonical_url(&tab.current_url);
+        let pin_id = tab.pin_id.or(tab.global_pin_id);
+        let Some(store) = &self.store else {
+            return false;
+        };
+        store
+            .list_notes_meta()
+            .map(|notes| {
+                notes.iter().any(|n| {
+                    (pin_id.is_some() && n.pin_id == pin_id)
+                        || n.canonical_url.as_deref() == Some(canon.as_str())
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    #[must_use]
+    pub fn recent_visits(&self, limit: usize) -> Vec<(String, String, String)> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let mut stmt = match store.connection().prepare(
+            "SELECT url, title, host FROM visited_history
+             WHERE deleted_at IS NULL
+             ORDER BY visited_at_ms DESC, id DESC
+             LIMIT ?1",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for row in rows.flatten() {
+            if seen.insert(row.0.clone()) {
+                out.push(row);
+            }
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn saved_bookmarks(&self) -> Vec<BookmarkRecord> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.list_bookmarks().ok())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn reading_items(&self) -> Vec<ReadingItemRecord> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.list_reading_items().ok())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn notes_meta(&self) -> Vec<NoteMetaRecord> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.list_notes_meta().ok())
+            .unwrap_or_default()
+    }
+
+    #[must_use]
+    pub fn downloads(&self) -> Vec<DownloadRecord> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.list_downloads().ok())
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn multitab_create_switch_e4_hide_opener_return_and_reopen_work_end_to_end() {
+        let store = Store::open_in_memory("test-node").unwrap();
+        let (mut ctrl, init_effects) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        assert_eq!(ctrl.tab_count(), 1);
+        let tab1 = ctrl.active_tab_id().unwrap();
+        let view1 = ctrl.active_view_id().unwrap();
+        assert!(init_effects.iter().any(|e| matches!(
+            e,
+            EngineEffect::CreateCefView { view_id, route: Route::Journal, initially_hidden: false }
+            if *view_id == view1
+        )));
+
+        // Open tab 2 from tab 1 (`opener_tab_id = Some(tab1)`).
+        let (tab2, fx2) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), Some(tab1), true)
+            .unwrap();
+        let view2 = ctrl.active_view_id().unwrap();
+        assert_eq!(ctrl.tab_count(), 2);
+        assert_eq!(ctrl.active_tab_id(), Some(tab2));
+        // E4 invariant: switching away from tab 1 immediately hides view 1!
+        assert!(fx2.contains(&EngineEffect::SetHidden {
+            view_id: view1,
+            hidden: true
+        }));
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            EngineEffect::CreateCefView { view_id, route: Route::Draft, .. }
+            if *view_id == view2
+        )));
+
+        // Open tab 3 (unconnected opener) and test Ctrl+1 / Ctrl+PageUp / Ctrl+PageDown.
+        let (tab3, fx3) = ctrl
+            .open_new_tab(Page::Web(Route::Geometry), None, true)
+            .unwrap();
+        assert_eq!(ctrl.tab_count(), 3);
+        assert!(fx3.contains(&EngineEffect::SetHidden {
+            view_id: view2,
+            hidden: true
+        }));
+
+        // Ctrl+1 activates tab 1 and hides tab 3.
+        let view3 = ctrl.tab(tab3).unwrap().view_id.unwrap();
+        let fx_slot1 = ctrl.activate_rail_slot(1).unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(tab1));
+        assert!(fx_slot1.contains(&EngineEffect::SetHidden {
+            view_id: view3,
+            hidden: true
+        }));
+        assert!(fx_slot1.contains(&EngineEffect::SetHidden {
+            view_id: view1,
+            hidden: false
+        }));
+
+        // Ctrl+PageDown moves to tab 2; closing tab 2 returns focus to opener tab 1!
+        let _ = ctrl.step_rail_tab(true).unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(tab2));
+        let (next, fx_close) = ctrl.close_tab(tab2).unwrap();
+        assert_eq!(next, Some(tab1));
+        assert_eq!(ctrl.active_tab_id(), Some(tab1));
+        assert!(fx_close.contains(&EngineEffect::CloseCefView {
+            view_id: view2,
+            forced: true
+        }));
+        assert_eq!(ctrl.closed_tabs().len(), 1);
+
+        // Ctrl+Shift+T reopens tab 2 at its former index (1) and activates it!
+        let (reopened_id, _fx_reopen) = ctrl.reopen_closed_tab().unwrap().unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(reopened_id));
+        assert_eq!(ctrl.tab_count(), 3);
+        assert_eq!(
+            ctrl.state().window(ctrl.window_id()).unwrap().tabs[1],
+            reopened_id
+        );
+        assert_eq!(
+            ctrl.tab(reopened_id).unwrap().current_url,
+            "omasium://draft/"
+        );
+    }
+
+    #[test]
+    fn store_persists_session_visits_and_bookmarks_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium.sqlite");
+        let store = Store::open(&db, "local").unwrap();
+
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let v1 = ctrl.active_view_id().unwrap();
+        ctrl.on_cef_committed(v1, 1, &Route::Journal);
+        ctrl.on_cef_title(v1, 1, "Following the Scheldt");
+
+        // Bookmark active tab (`Ctrl+D`) and verify persistence.
+        assert!(!ctrl.is_active_bookmarked());
+        assert!(ctrl.toggle_bookmark_active());
+        assert!(ctrl.is_active_bookmarked());
+        assert_eq!(ctrl.saved_bookmarks().len(), 1);
+        assert!(!ctrl.recent_visits(10).is_empty());
+
+        // Open a second tab and persist snapshot.
+        let _ = ctrl
+            .open_new_tab(Page::Web(Route::Draft), None, true)
+            .unwrap();
+        ctrl.save_session_snapshot();
+        drop(ctrl);
+
+        // Reopen store and restore session: both tabs restored with active tab live!
+        let store2 = Store::open(&db, "local").unwrap();
+        let (restored, _) =
+            ShellController::new_restoring_or_default(Page::Start, Some(store2), true);
+        assert_eq!(restored.tab_count(), 2);
+        assert_eq!(restored.active_page(), Page::Web(Route::Draft));
+        assert_eq!(restored.saved_bookmarks().len(), 1);
+    }
+
+    #[test]
+    fn pin_and_mru_cycle_follow_browser_state_single_source_of_truth() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Start, None);
+        let t1 = ctrl.active_tab_id().unwrap();
+        let (t2, _) = ctrl.open_new_tab(Page::About, Some(t1), true).unwrap();
+
+        // Pin active tab -> appears as RailEntry::Pin in visible_rail_entries.
+        assert!(ctrl.toggle_pin_active().unwrap());
+        assert!(
+            ctrl.rail_entries()
+                .iter()
+                .any(|e| matches!(e, RailEntry::Pin(_)))
+        );
+
+        // Frozen Ctrl+Tab MRU cycle previews t1 without changing active tab until commit.
+        let preview = ctrl.begin_or_step_mru(true);
+        assert_eq!(preview, Some(t1));
+        assert_eq!(ctrl.active_tab_id(), Some(t2));
+        let _ = ctrl.commit_mru().unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(t1));
+    }
+
+    #[test]
+    fn native_to_cef_transition_and_host_disconnect_recovery_succeed() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Start, None);
+        let tab_id = ctrl.active_tab_id().unwrap();
+        let view1 = ctrl.active_view_id().unwrap();
+        assert_eq!(ctrl.tab(tab_id).unwrap().current_url, "omasium://start");
+
+        // Navigate native Start tab -> CEF Route::Journal; CEF starts at document 1.
+        let fx = ctrl.navigate_active(Page::Web(Route::Journal)).unwrap();
+        assert!(fx.iter().any(|e| matches!(
+            e,
+            EngineEffect::CreateCefView { view_id, route: Route::Journal, initially_hidden: false }
+            if *view_id == view1
+        )));
+        ctrl.on_cef_committed(view1, 1, &Route::Journal);
+        ctrl.on_cef_title(view1, 1, "Following the Scheldt");
+        assert_eq!(ctrl.tab(tab_id).unwrap().current_url, "omasium://journal/");
+        assert_eq!(ctrl.tab(tab_id).unwrap().title, "Following the Scheldt");
+
+        // Helper crash disconnects all views; reload wakes tab cleanly with a new view!
+        ctrl.on_cef_host_disconnected(vec![view1]);
+        assert!(ctrl.tab(tab_id).unwrap().crashed);
+        assert!(ctrl.active_view_id().is_none());
+
+        let recover_fx = ctrl.reload_active().unwrap();
+        let new_view = ctrl.active_view_id().unwrap();
+        assert_ne!(new_view, view1);
+        assert!(recover_fx.iter().any(|e| matches!(
+            e,
+            EngineEffect::CreateCefView { view_id, route: Route::Journal, initially_hidden: false }
+            if *view_id == new_view
+        )));
+    }
+}

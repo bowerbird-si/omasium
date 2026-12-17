@@ -1,8 +1,21 @@
-//! One windowless browser. CEF owns the main thread and blocks in its native
-//! pump. The socket reader only posts UI tasks, including the final close.
+//! Windowless CEF live host.
+//!
+//! Supports both:
+//! - Legacy single-tab `--live` mode (when `OMASIUM_MULTI_TAB` is unset) for
+//!   Phase 1/2 tests (`tests/gpu_accelerated_live.rs`).
+//! - Multi-tab shared-helper `--live` mode (when `OMASIUM_MULTI_TAB=1`), hosting
+//!   multiple windowless `CefBrowser` tabs inside one `omasium-cef` process with
+//!   Phase 3 E4 mandatory immediate GPU slot pool retirement on `WasHidden(true)`.
+
+#[path = "../../shell/host_protocol.rs"]
+mod host_protocol;
+
+use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::AsFd;
+#[cfg(target_os = "linux")]
+use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc, Mutex,
@@ -13,13 +26,31 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use cef::*;
+#[cfg(target_os = "linux")]
+use omasium::FRAME_SOCKET_FD_ENV;
+#[cfg(target_os = "linux")]
+use omasium::frame_channel::FrameChannel;
+#[cfg(target_os = "linux")]
+use omasium::frame_protocol::{
+    ConsumerCapabilities, DeviceIdentity, DocumentId, FramePublication, FrameSequence,
+    ImageLayoutContract, MAX_SLOT_COUNT, POPUP_POOL_GEN_OFFSET, PixelFormat as WirePixelFormat,
+    PoolAllocation, PoolGeneration, PoolRebuildReason, ProducerMessage, ProducerSync, SessionId,
+    SinglePlaneLayout, SlotAllocationDescriptor, SlotIndex, SurfaceKind,
+};
 use omasium::frame_protocol::{ConsumerMessage, GeometryRevision};
 use omasium::geometry::LogicalRect;
+#[cfg(target_os = "linux")]
+use omasium::gpu::{
+    BorrowedDmaBufFrame, BorrowedDmaBufPlane, CropRect, GpuDeviceIdentity, GpuError,
+    GpuFrameProducer, PixelFormat as GpuPixelFormat,
+};
 use omasium::pointer::CursorKind;
 use omasium::{
     Control, DEFAULT_FRAME_RATE, Event, FRAME_RATE_ENV, Input, MAX_FRAME_RATE, PageLayout, Route,
     ScaleMode, Update, is_incomplete_bgra, pixel_bytes, receive, send,
 };
+
+use host_protocol::{HelperMessage, HostCommand, MULTI_TAB_ENV};
 
 #[cfg(target_os = "linux")]
 use super::accelerated;
@@ -94,6 +125,22 @@ struct PopupState {
     pending_rect: Option<LogicalRect>,
 }
 
+// ============================================================================
+// Entry point dispatcher
+// ============================================================================
+
+pub fn run() -> Result<()> {
+    if std::env::var_os(MULTI_TAB_ENV).is_some() {
+        run_multi_tab()
+    } else {
+        run_single_tab()
+    }
+}
+
+// ============================================================================
+// Legacy Single-Tab Mode (preserved intact for Phase 1/2 tests)
+// ============================================================================
+
 struct Bridge {
     socket: UnixStream,
     state: Mutex<LayoutState>,
@@ -115,8 +162,6 @@ impl Bridge {
         self.state.lock().unwrap().layout
     }
 
-    // Only the CEF UI thread writes. A disconnected host also wakes the
-    // command reader, which schedules close outside the current callback.
     fn report(&self, kind: Update, pixels: &[u8]) {
         self.report_for_document(self.document(), kind, pixels);
     }
@@ -158,6 +203,7 @@ impl Bridge {
         let delay = SCALE_FALLBACK_GRACE.as_millis() as i64 + 15;
         let _ = post_delayed_task(ThreadId::UI, Some(&mut check), delay);
     }
+
     fn reset_document_state(&self) {
         let mut popup = self.popup.lock().unwrap();
         popup.id = popup.id.saturating_add(1);
@@ -200,9 +246,6 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            // Keep target=_blank / window.open distinct from CEF popup widgets
-            // on local fixture pages; on web pages navigate the active tab when
-            // the target is a validated http(s) URL so links remain usable.
             if let (Some(browser), Some(target_url)) = (browser, target_url)
                 && let Some(main_frame) = browser.main_frame()
             {
@@ -300,7 +343,6 @@ wrap_load_handler! {
                     .on_document_loaded(doc, browser.as_deref());
             }
         }
-        // OnLoadStart fires after commit. Never publish a requested or provisional URL.
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             _transition: TransitionType) {
             let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
@@ -519,7 +561,6 @@ wrap_render_handler! {
                 self.state.report(Update::PopupPaint { popup_id, rect, width, height }, bytes);
                 return;
             }
-            // Never mask incomplete GPU acceleration with software CPU pixels.
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.accelerated {
                 if kind == PaintElementType::VIEW {
@@ -567,7 +608,6 @@ wrap_render_handler! {
                 },
                 bytes,
             );
-
         }
         fn start_dragging(
             &self,
@@ -577,7 +617,6 @@ wrap_render_handler! {
             _x: i32,
             _y: i32,
         ) -> i32 {
-            // Abort native OS drag cleanly; cross-window drag-and-drop is Phase 2.6.
             0
         }
         fn on_accelerated_paint(
@@ -679,7 +718,6 @@ wrap_task! {
                 host.invalidate(PaintElementType::VIEW);
             }
         }
-
     }
 }
 
@@ -779,7 +817,7 @@ wrap_task! {
     }
 }
 
-pub fn run() -> Result<()> {
+fn run_single_tab() -> Result<()> {
     ensure!(pages::register(), "could not register local pages");
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let (route, layout): (Route, PageLayout) = receive(&socket)?;
@@ -879,6 +917,2072 @@ pub fn run() -> Result<()> {
     }
     Ok(())
 }
+
+// ============================================================================
+// Multi-Tab Shared-Helper Mode (`OMASIUM_MULTI_TAB=1`) with E4 GPU Retirement
+// ============================================================================
+
+fn write_helper_message(socket: &Mutex<UnixStream>, msg: &HelperMessage, pixels: &[u8]) {
+    let stream = socket.lock().unwrap();
+    if send(&*stream, msg)
+        .and_then(|_| (&*stream).write_all(pixels))
+        .is_err()
+    {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ViewAccelState {
+    session: SessionId,
+    producer: Option<GpuFrameProducer>,
+    /// Cumulative base added to `producer.pool_generation()` so wire
+    /// `PoolGeneration` remains strictly monotonic across E4 hide/retire/reveal.
+    pool_gen_base: u64,
+    popup_pool_gen_base: u64,
+    active_geometry: GeometryRevision,
+    committed_document: u64,
+    document_loaded: bool,
+    invalidated_on_load: bool,
+    commit_min_capture_counter: Option<u64>,
+    last_capture_counter: Option<u64>,
+    exported_pool_generation: Option<u64>,
+    exported_pool_geometry: Option<GeometryRevision>,
+    force_pool_rebuild: bool,
+    exported_popup_pool_generation: Option<u64>,
+    exported_popup_id: Option<u64>,
+    force_popup_pool_rebuild: bool,
+    hidden: bool,
+    accelerated_paints: u64,
+    skipped_sequence: u64,
+    consecutive_oom_paints: u32,
+}
+
+#[cfg(target_os = "linux")]
+impl ViewAccelState {
+    fn new(view_id: u64, geometry: GeometryRevision, initially_hidden: bool) -> Self {
+        Self {
+            session: SessionId(view_id),
+            producer: None,
+            pool_gen_base: 0,
+            popup_pool_gen_base: 0,
+            active_geometry: geometry,
+            committed_document: 0,
+            document_loaded: false,
+            invalidated_on_load: false,
+            commit_min_capture_counter: None,
+            last_capture_counter: None,
+            exported_pool_generation: None,
+            exported_pool_geometry: None,
+            force_pool_rebuild: true,
+            exported_popup_pool_generation: None,
+            exported_popup_id: None,
+            force_popup_pool_rebuild: false,
+            hidden: initially_hidden,
+            accelerated_paints: 0,
+            skipped_sequence: 0,
+            consecutive_oom_paints: 0,
+        }
+    }
+
+    fn clear_popup_pool(&mut self, channel: &FrameChannel, channel_closed: bool) {
+        if let Some(wire_gen) = self.exported_popup_pool_generation.take() {
+            let local = wire_gen.saturating_sub(POPUP_POOL_GEN_OFFSET);
+            self.popup_pool_gen_base = self.popup_pool_gen_base.max(local);
+            if !channel_closed {
+                let _ = channel.send_producer_nonblocking(ProducerMessage::PoolDestroy {
+                    session: self.session,
+                    pool: PoolGeneration(wire_gen),
+                });
+            }
+        }
+        self.exported_popup_id = None;
+        self.force_popup_pool_rebuild = false;
+        if let Some(producer) = self.producer.as_mut() {
+            producer.release_all_popup_slots();
+        }
+    }
+
+    /// Phase 3 E4 mandatory immediate pool retirement when a tab is hidden or closed:
+    /// emits `PoolDestroy`, advances monotonic generation bases, destroys all
+    /// owned Vulkan slot images/memory, and drops `GpuFrameProducer`.
+    fn retire_pool_immediately(&mut self, channel: &FrameChannel, channel_closed: bool) {
+        self.clear_popup_pool(channel, channel_closed);
+        if let Some(wire_gen) = self.exported_pool_generation.take() {
+            self.pool_gen_base = self.pool_gen_base.max(wire_gen);
+            if !channel_closed {
+                let _ = channel.send_producer_nonblocking(ProducerMessage::PoolDestroy {
+                    session: self.session,
+                    pool: PoolGeneration(wire_gen),
+                });
+            }
+        }
+        self.exported_pool_geometry = None;
+        self.force_pool_rebuild = true;
+        if let Some(mut prod) = self.producer.take() {
+            prod.release_all_slots();
+            drop(prod);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct MultiTabAccel {
+    channel: FrameChannel,
+    expected_uuid: Option<[u8; 16]>,
+    common_mods: Vec<u64>,
+    slot_count: usize,
+    shared_texture_enabled: bool,
+    failed_closed: Option<(String, Vec<String>)>,
+    channel_closed: bool,
+    views: HashMap<u64, ViewAccelState>,
+}
+
+#[cfg(target_os = "linux")]
+struct MultiTabAccelInit {
+    accel: Arc<Mutex<MultiTabAccel>>,
+    frame_reader: Option<FrameChannel>,
+    shared_texture_enabled: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl MultiTabAccel {
+    fn try_init_from_env() -> Result<Option<MultiTabAccelInit>> {
+        let Some(raw) = std::env::var_os(FRAME_SOCKET_FD_ENV) else {
+            return Ok(None);
+        };
+        let fd: RawFd = raw
+            .to_string_lossy()
+            .parse()
+            .context("invalid OMASIUM_FRAME_SOCKET_FD")?;
+        ensure!(fd > 2, "invalid inherited frame socket fd {fd}");
+        // SAFETY: GPUI passed this newly duplicated, inheritable `SOCK_SEQPACKET`
+        // descriptor solely to this helper process.
+        let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
+        let channel = FrameChannel::from_owned_fd(owned);
+
+        let mut host = Self {
+            channel,
+            expected_uuid: None,
+            common_mods: Vec::new(),
+            slot_count: 3,
+            shared_texture_enabled: false,
+            failed_closed: None,
+            channel_closed: false,
+            views: HashMap::new(),
+        };
+
+        match recv_initial_capabilities_multi(&host.channel, Duration::from_secs(2)) {
+            Ok(caps) => host.configure_for_capabilities(&caps),
+            Err(reason) => {
+                host.failed_closed = Some((
+                    reason,
+                    vec!["Initial ConsumerCapabilities handshake failed".into()],
+                ));
+            }
+        }
+
+        if host.failed_closed.is_none()
+            && let Some(reason) = chromium_gpu_disabled_reason_multi()
+        {
+            host.shared_texture_enabled = false;
+            host.failed_closed = Some((reason.clone(), vec![reason]));
+        }
+
+        let enabled = host.shared_texture_enabled && host.failed_closed.is_none();
+        let reader = if enabled {
+            Some(
+                host.channel
+                    .try_clone()
+                    .context("failed to clone multi-tab frame channel")?,
+            )
+        } else {
+            None
+        };
+        Ok(Some(MultiTabAccelInit {
+            accel: Arc::new(Mutex::new(host)),
+            frame_reader: reader,
+            shared_texture_enabled: enabled,
+        }))
+    }
+
+    fn configure_for_capabilities(&mut self, caps: &ConsumerCapabilities) {
+        if !caps.supports_dmabuf_import() {
+            let reason = caps
+                .unavailable_reason()
+                .unwrap_or_else(|| "GPUI consumer does not support DMA-BUF import".into());
+            self.shared_texture_enabled = false;
+            self.failed_closed = Some((reason, caps.missing_guarantees.clone()));
+            return;
+        }
+        let slot_count = (caps.max_slots as usize).clamp(1, MAX_SLOT_COUNT);
+        let expected_uuid = caps.device_identity.map(|d| d.device_uuid);
+        let probe = match GpuFrameProducer::new_for_device(slot_count, expected_uuid) {
+            Ok(p) => p,
+            Err(err) => {
+                let mut missing = caps.missing_guarantees.clone();
+                missing.push(err.to_string());
+                self.shared_texture_enabled = false;
+                self.failed_closed = Some((
+                    format!("Hardware Vulkan GPU producer unavailable: {err}"),
+                    missing,
+                ));
+                return;
+            }
+        };
+        let consumer_mods: Vec<u64> = caps
+            .supported_bgra8_modifiers
+            .iter()
+            .filter(|m| m.plane_count == 1 && m.sampled_importable)
+            .map(|m| m.modifier)
+            .collect();
+        let common_mods: Vec<u64> = probe
+            .query_single_plane_modifiers()
+            .into_iter()
+            .filter(|m| m.export_and_import_owned && consumer_mods.contains(&m.modifier))
+            .map(|m| m.modifier)
+            .collect();
+        drop(probe);
+
+        if common_mods.is_empty() {
+            let mut missing = caps.missing_guarantees.clone();
+            missing.push("No common single-plane BGRA8888 DRM format modifier".into());
+            self.shared_texture_enabled = false;
+            self.failed_closed = Some((
+                "Producer and GPUI consumer share no compatible single-plane BGRA8888 DRM modifier"
+                    .into(),
+                missing,
+            ));
+            return;
+        }
+
+        self.slot_count = slot_count;
+        self.expected_uuid = expected_uuid;
+        self.common_mods = common_mods;
+        self.shared_texture_enabled = true;
+        self.failed_closed = None;
+    }
+
+    fn register_view(&mut self, view_id: u64, revision: GeometryRevision, initially_hidden: bool) {
+        self.views.insert(
+            view_id,
+            ViewAccelState::new(view_id, revision, initially_hidden),
+        );
+        if let Some((reason, missing)) = &self.failed_closed
+            && !self.channel_closed
+        {
+            let _ =
+                self.channel
+                    .send_producer_nonblocking(ProducerMessage::AcceleratedUnavailable {
+                        session: SessionId(view_id),
+                        reason: reason.clone(),
+                        missing_guarantees: missing.clone(),
+                    });
+        }
+    }
+
+    fn remove_view(&mut self, view_id: u64) {
+        if let Some(mut v) = self.views.remove(&view_id) {
+            v.retire_pool_immediately(&self.channel, self.channel_closed);
+        }
+    }
+
+    fn on_view_hidden(&mut self, view_id: u64, hidden: bool) {
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return;
+        };
+        if hidden {
+            v.hidden = true;
+            // E4 mandatory immediate GPU slot pool retirement on hide.
+            v.retire_pool_immediately(&self.channel, self.channel_closed);
+        } else {
+            v.hidden = false;
+            v.force_pool_rebuild = true;
+        }
+    }
+
+    fn on_document_committed(&mut self, view_id: u64, document: u64, is_local: bool) {
+        let channel_closed = self.channel_closed;
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.committed_document = document;
+            v.document_loaded = !is_local;
+            v.invalidated_on_load = false;
+            v.commit_min_capture_counter = v.last_capture_counter;
+            v.clear_popup_pool(&self.channel, channel_closed);
+        }
+    }
+
+    fn on_document_loaded(&mut self, view_id: u64, document: u64, browser: Option<&Browser>) {
+        if !self.shared_texture_enabled || self.failed_closed.is_some() {
+            return;
+        }
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return;
+        };
+        if document == 0 || document != v.committed_document || v.invalidated_on_load {
+            return;
+        }
+        let was_gated = !v.document_loaded;
+        v.document_loaded = true;
+        v.invalidated_on_load = true;
+        if !v.hidden
+            && let Some(host) = browser.and_then(|b| b.host())
+        {
+            if was_gated {
+                v.commit_min_capture_counter = v.last_capture_counter;
+            }
+            host.invalidate(PaintElementType::VIEW);
+        }
+    }
+
+    fn on_resize(&mut self, view_id: u64, revision: GeometryRevision) {
+        let channel_closed = self.channel_closed;
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.active_geometry = revision;
+            v.force_pool_rebuild = true;
+            if let Some(wire_gen) = v.exported_pool_generation.take() {
+                v.pool_gen_base = v.pool_gen_base.max(wire_gen);
+                if !channel_closed {
+                    let _ = self
+                        .channel
+                        .send_producer_nonblocking(ProducerMessage::PoolDestroy {
+                            session: v.session,
+                            pool: PoolGeneration(wire_gen),
+                        });
+                }
+            }
+            v.exported_pool_geometry = None;
+            if let Some(producer) = v.producer.as_mut() {
+                producer.retire_idle_slots();
+            }
+        }
+    }
+
+    fn on_popup_show(&mut self, view_id: u64, visible: bool) {
+        let channel_closed = self.channel_closed;
+        if let Some(v) = self.views.get_mut(&view_id) {
+            if visible {
+                v.force_popup_pool_rebuild = true;
+            } else {
+                v.clear_popup_pool(&self.channel, channel_closed);
+            }
+        }
+    }
+
+    fn on_popup_size(&mut self, view_id: u64) {
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.force_popup_pool_rebuild = true;
+        }
+    }
+
+    fn on_unexpected_software_paint(&mut self, view_id: u64) {
+        if self.failed_closed.is_some() || !self.shared_texture_enabled {
+            return;
+        }
+        let Some(v) = self.views.get(&view_id) else {
+            return;
+        };
+        if v.accelerated_paints > 0 || v.hidden {
+            return;
+        }
+        let reason =
+            "Chromium fell back to software OnPaint instead of OnAcceleratedPaint".to_owned();
+        let missing =
+            vec!["CEF shared_texture_enabled=1 did not deliver OnAcceleratedPaint".into()];
+        self.fail_view_closed(view_id, reason, missing);
+    }
+
+    fn fail_view_closed(&mut self, view_id: u64, reason: String, missing: Vec<String>) {
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.retire_pool_immediately(&self.channel, self.channel_closed);
+        }
+        if !self.channel_closed {
+            let _ =
+                self.channel
+                    .send_producer_nonblocking(ProducerMessage::AcceleratedUnavailable {
+                        session: SessionId(view_id),
+                        reason,
+                        missing_guarantees: missing,
+                    });
+        }
+    }
+
+    fn ensure_view_producer(&mut self, view_id: u64) -> Result<(), String> {
+        let slot_count = self.slot_count;
+        let expected_uuid = self.expected_uuid;
+        let common_mods = self.common_mods.clone();
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return Err("unknown view".into());
+        };
+        if v.producer.is_none() {
+            let mut prod = GpuFrameProducer::new_for_device(slot_count, expected_uuid)
+                .map_err(|e| format!("Failed creating GPU producer on reveal: {e}"))?;
+            prod.set_allowed_modifiers(common_mods);
+            v.producer = Some(prod);
+            v.force_pool_rebuild = true;
+        }
+        Ok(())
+    }
+
+    fn on_accelerated_paint(
+        &mut self,
+        view_id: u64,
+        kind: PaintElementType,
+        info: Option<&AcceleratedPaintInfo>,
+        layout: PageLayout,
+        document: u64,
+        popup: Option<(u64, LogicalRect)>,
+    ) -> bool {
+        if !self.shared_texture_enabled || self.failed_closed.is_some() || self.channel_closed {
+            return false;
+        }
+        if kind == PaintElementType::POPUP {
+            self.on_accelerated_popup_paint(view_id, info, layout, document, popup);
+            return false;
+        }
+        if kind != PaintElementType::VIEW {
+            return false;
+        }
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return false;
+        };
+        if v.hidden {
+            return false;
+        }
+        if let Some(info) = info
+            && info.extra.has_capture_counter != 0
+        {
+            v.last_capture_counter = Some(info.extra.capture_counter);
+        }
+        if document == 0 || document != v.committed_document || !v.document_loaded {
+            return false;
+        }
+        let Some(info) = info else {
+            self.fail_view_closed(
+                view_id,
+                "OnAcceleratedPaint delivered null AcceleratedPaintInfo".into(),
+                vec!["Null AcceleratedPaintInfo from CEF".into()],
+            );
+            return false;
+        };
+        if info.extra.has_capture_counter != 0 {
+            let counter = info.extra.capture_counter;
+            if let Some(min_counter) = v.commit_min_capture_counter {
+                if counter == min_counter {
+                    return false;
+                }
+                v.commit_min_capture_counter = None;
+            }
+        }
+        v.accelerated_paints = v.accelerated_paints.saturating_add(1);
+        if info.format != ColorType::BGRA_8888 {
+            self.fail_view_closed(
+                view_id,
+                format!(
+                    "Unsupported CEF accelerated color format ({})",
+                    info.format.get_raw()
+                ),
+                vec!["Only single-plane BGRA_8888 accelerated frames are supported".into()],
+            );
+            return false;
+        }
+        let coded_width = info.extra.coded_size.width.max(0) as u32;
+        let coded_height = info.extra.coded_size.height.max(0) as u32;
+        let visible_rect =
+            if info.extra.visible_rect.width > 0 && info.extra.visible_rect.height > 0 {
+                CropRect {
+                    x: info.extra.visible_rect.x.max(0) as u32,
+                    y: info.extra.visible_rect.y.max(0) as u32,
+                    width: info.extra.visible_rect.width as u32,
+                    height: info.extra.visible_rect.height as u32,
+                }
+            } else {
+                CropRect::full(coded_width, coded_height)
+            };
+        if !extent_matches_layout_multi(visible_rect.width, visible_rect.height, layout) {
+            return false;
+        }
+        let borrowed = BorrowedDmaBufFrame {
+            format: GpuPixelFormat::Bgra8888,
+            coded_width,
+            coded_height,
+            visible_rect,
+            modifier: info.modifier,
+            plane_count: info.plane_count,
+            plane: BorrowedDmaBufPlane {
+                fd: info.planes[0].fd,
+                offset: info.planes[0].offset,
+                stride: info.planes[0].stride,
+                size: info.planes[0].size,
+            },
+        };
+
+        if let Err(err) = self.ensure_view_producer(view_id) {
+            self.fail_view_closed(view_id, err.clone(), vec![err]);
+            return false;
+        }
+
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return false;
+        };
+        let Some(producer) = v.producer.as_mut() else {
+            return false;
+        };
+        if v.force_pool_rebuild || v.exported_pool_geometry != Some(v.active_geometry) {
+            producer.force_reallocate_pool();
+            v.force_pool_rebuild = false;
+        }
+
+        let published = match producer.copy_from_borrowed(&borrowed) {
+            Ok(frame) => {
+                v.consecutive_oom_paints = 0;
+                frame
+            }
+            Err(GpuError::PoolExhausted) => {
+                let wire_gen = v.pool_gen_base.saturating_add(producer.pool_generation());
+                v.skipped_sequence = v.skipped_sequence.saturating_add(1);
+                if wire_gen > 0 {
+                    let _ = self.channel.send_producer_nonblocking(
+                        ProducerMessage::ProducerCongested {
+                            session: v.session,
+                            document: DocumentId(document),
+                            geometry: v.active_geometry,
+                            surface: SurfaceKind::MainPage,
+                            pool: PoolGeneration(wire_gen),
+                            skipped_sequence: FrameSequence(v.skipped_sequence),
+                        },
+                    );
+                }
+                return false;
+            }
+            Err(GpuError::Vulkan { code, .. })
+                if (code == -2 || code == -1) && v.consecutive_oom_paints < 8 =>
+            {
+                v.consecutive_oom_paints += 1;
+                v.force_pool_rebuild = true;
+                v.skipped_sequence = v.skipped_sequence.saturating_add(1);
+                let wire_gen = v.pool_gen_base.saturating_add(producer.pool_generation());
+                let _ =
+                    self.channel
+                        .send_producer_nonblocking(ProducerMessage::ProducerCongested {
+                            session: v.session,
+                            document: DocumentId(document),
+                            geometry: v.active_geometry,
+                            surface: SurfaceKind::MainPage,
+                            pool: PoolGeneration(wire_gen),
+                            skipped_sequence: FrameSequence(v.skipped_sequence),
+                        });
+                return true;
+            }
+            Err(err) => {
+                let msg = format!("GPU producer failed closed inside OnAcceleratedPaint: {err}");
+                self.fail_view_closed(view_id, msg, vec![err.to_string()]);
+                return false;
+            }
+        };
+
+        let wire_pool_gen = v.pool_gen_base.saturating_add(published.pool_generation);
+        if v.exported_pool_generation != Some(wire_pool_gen)
+            || v.exported_pool_geometry != Some(v.active_geometry)
+        {
+            let alloc = match build_pool_allocation_multi(
+                producer,
+                v.session,
+                v.active_geometry,
+                SurfaceKind::MainPage,
+                wire_pool_gen,
+            ) {
+                Ok(a) => a,
+                Err(err) => {
+                    self.fail_view_closed(
+                        view_id,
+                        format!("Failed to export owned GPU slot pool: {err}"),
+                        vec![err.to_string()],
+                    );
+                    return false;
+                }
+            };
+            match self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::PoolAllocate(alloc))
+            {
+                Ok(()) => {
+                    v.exported_pool_generation = Some(wire_pool_gen);
+                    v.exported_pool_geometry = Some(v.active_geometry);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(_) => {
+                    self.channel_closed = true;
+                    return false;
+                }
+            }
+        }
+
+        let (seq, _) =
+            match producer.mark_slot_in_use(published.pool_generation, published.slot_index) {
+                Ok(res) => res,
+                Err(err) => {
+                    self.fail_view_closed(
+                        view_id,
+                        format!("Failed transitioning owned GPU slot to InUse: {err}"),
+                        vec![err.to_string()],
+                    );
+                    return false;
+                }
+            };
+
+        let frame_msg = ProducerMessage::FrameReady(FramePublication {
+            session: v.session,
+            document: DocumentId(document),
+            geometry: v.active_geometry,
+            surface: SurfaceKind::MainPage,
+            pool: PoolGeneration(wire_pool_gen),
+            slot: SlotIndex(published.slot_index as u32),
+            sequence: FrameSequence(seq),
+            width: published.layout.width,
+            height: published.layout.height,
+            sync: ProducerSync::ProducerCompleted,
+        });
+        if let Err(err) = self.channel.send_producer_nonblocking(frame_msg) {
+            let _ = producer.release_slot(published.pool_generation, published.slot_index);
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.channel_closed = true;
+            }
+        }
+        false
+    }
+
+    fn on_accelerated_popup_paint(
+        &mut self,
+        view_id: u64,
+        info: Option<&AcceleratedPaintInfo>,
+        layout: PageLayout,
+        document: u64,
+        popup: Option<(u64, LogicalRect)>,
+    ) {
+        let Some((popup_id, rect)) = popup else {
+            return;
+        };
+        let Some(info) = info else { return };
+        if info.format != ColorType::BGRA_8888 || document == 0 {
+            return;
+        }
+        let Some(v) = self.views.get_mut(&view_id) else {
+            return;
+        };
+        if v.hidden || document != v.committed_document {
+            return;
+        }
+        let coded_width = info.extra.coded_size.width.max(0) as u32;
+        let coded_height = info.extra.coded_size.height.max(0) as u32;
+        let visible_rect =
+            if info.extra.visible_rect.width > 0 && info.extra.visible_rect.height > 0 {
+                CropRect {
+                    x: info.extra.visible_rect.x.max(0) as u32,
+                    y: info.extra.visible_rect.y.max(0) as u32,
+                    width: info.extra.visible_rect.width as u32,
+                    height: info.extra.visible_rect.height as u32,
+                }
+            } else {
+                CropRect::full(coded_width, coded_height)
+            };
+        let expected = omasium::expected_pixels(rect.width, rect.height, layout.scale);
+        let matches_logical =
+            (visible_rect.width, visible_rect.height) == (rect.width as u32, rect.height as u32);
+        let matches_scaled = visible_rect.width.abs_diff(expected.0) <= 1
+            && visible_rect.height.abs_diff(expected.1) <= 1;
+        if !matches_logical && !matches_scaled {
+            return;
+        }
+        let borrowed = BorrowedDmaBufFrame {
+            format: GpuPixelFormat::Bgra8888,
+            coded_width,
+            coded_height,
+            visible_rect,
+            modifier: info.modifier,
+            plane_count: info.plane_count,
+            plane: BorrowedDmaBufPlane {
+                fd: info.planes[0].fd,
+                offset: info.planes[0].offset,
+                stride: info.planes[0].stride,
+                size: info.planes[0].size,
+            },
+        };
+        let Some(producer) = v.producer.as_mut() else {
+            return;
+        };
+        if v.force_popup_pool_rebuild || v.exported_popup_id != Some(popup_id) {
+            producer.force_reallocate_popup_pool();
+            v.force_popup_pool_rebuild = false;
+        }
+        let Ok(published) = producer.copy_popup_from_borrowed(&borrowed) else {
+            return;
+        };
+        let local_gen = published
+            .pool_generation
+            .saturating_sub(POPUP_POOL_GEN_OFFSET);
+        let wire_pool_gen = POPUP_POOL_GEN_OFFSET
+            .saturating_add(v.popup_pool_gen_base)
+            .saturating_add(local_gen);
+        let popup_geom = GeometryRevision(popup_id);
+        if v.exported_popup_pool_generation != Some(wire_pool_gen)
+            || v.exported_popup_id != Some(popup_id)
+        {
+            let Ok(alloc) =
+                build_popup_pool_allocation_multi(producer, v.session, popup_geom, wire_pool_gen)
+            else {
+                return;
+            };
+            match self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::PoolAllocate(alloc))
+            {
+                Ok(()) => {
+                    v.exported_popup_pool_generation = Some(wire_pool_gen);
+                    v.exported_popup_id = Some(popup_id);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.channel_closed = true;
+                    return;
+                }
+            }
+        }
+        let Ok((seq, _)) =
+            producer.mark_popup_slot_in_use(published.pool_generation, published.slot_index)
+        else {
+            return;
+        };
+        let frame_msg = ProducerMessage::FrameReady(FramePublication {
+            session: v.session,
+            document: DocumentId(document),
+            geometry: popup_geom,
+            surface: SurfaceKind::Popup,
+            pool: PoolGeneration(wire_pool_gen),
+            slot: SlotIndex(published.slot_index as u32),
+            sequence: FrameSequence(seq),
+            width: published.layout.width,
+            height: published.layout.height,
+            sync: ProducerSync::ProducerCompleted,
+        });
+        if let Err(err) = self.channel.send_producer_nonblocking(frame_msg) {
+            let _ = producer.release_popup_slot(published.pool_generation, published.slot_index);
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.channel_closed = true;
+            }
+        }
+    }
+
+    fn handle_consumer_message(
+        &mut self,
+        message: ConsumerMessage,
+        registry: &Mutex<MultiTabRegistry>,
+    ) {
+        match message {
+            ConsumerMessage::SlotReleased {
+                session,
+                pool,
+                slot,
+                ..
+            } => {
+                let Some(v) = self.views.get_mut(&session.0) else {
+                    return;
+                };
+                if let Some(producer) = v.producer.as_mut() {
+                    if pool.0 > POPUP_POOL_GEN_OFFSET {
+                        let local = pool.0.saturating_sub(POPUP_POOL_GEN_OFFSET);
+                        if local > v.popup_pool_gen_base {
+                            let prod_gen = POPUP_POOL_GEN_OFFSET + (local - v.popup_pool_gen_base);
+                            let _ = producer.release_popup_slot(prod_gen, slot.0 as usize);
+                        }
+                    } else if pool.0 > v.pool_gen_base {
+                        let prod_gen = pool.0 - v.pool_gen_base;
+                        let _ = producer.release_slot(prod_gen, slot.0 as usize);
+                    }
+                }
+            }
+            ConsumerMessage::RequestFreshFrame {
+                session,
+                geometry,
+                surface,
+                ..
+            } => {
+                let browser_id = registry
+                    .lock()
+                    .unwrap()
+                    .views
+                    .get(&session.0)
+                    .map(|e| e.browser_id);
+                let browser = browser_id.and_then(browser_host_get_browser_by_identifier);
+                let Some(v) = self.views.get_mut(&session.0) else {
+                    return;
+                };
+                if surface == SurfaceKind::Popup {
+                    if self.shared_texture_enabled
+                        && !v.hidden
+                        && let Some(host) = browser.as_ref().and_then(|b| b.host())
+                    {
+                        host.invalidate(PaintElementType::POPUP);
+                    }
+                    return;
+                }
+                if geometry > v.active_geometry {
+                    v.active_geometry = geometry;
+                    v.force_pool_rebuild = true;
+                }
+                if self.shared_texture_enabled
+                    && !v.hidden
+                    && let Some(host) = browser.as_ref().and_then(|b| b.host())
+                {
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            }
+            ConsumerMessage::RequestPoolRebuild {
+                session,
+                geometry,
+                surface,
+                reason,
+            } => {
+                let browser_id = registry
+                    .lock()
+                    .unwrap()
+                    .views
+                    .get(&session.0)
+                    .map(|e| e.browser_id);
+                let browser = browser_id.and_then(browser_host_get_browser_by_identifier);
+                let channel_closed = self.channel_closed;
+                let Some(v) = self.views.get_mut(&session.0) else {
+                    return;
+                };
+                if surface == SurfaceKind::Popup {
+                    v.clear_popup_pool(&self.channel, channel_closed);
+                    v.force_popup_pool_rebuild = true;
+                    if self.shared_texture_enabled
+                        && !v.hidden
+                        && let Some(host) = browser.as_ref().and_then(|b| b.host())
+                    {
+                        host.invalidate(PaintElementType::POPUP);
+                    }
+                    return;
+                }
+                if geometry > v.active_geometry {
+                    v.active_geometry = geometry;
+                }
+                if matches!(
+                    reason,
+                    PoolRebuildReason::DeviceLost | PoolRebuildReason::ImportFailed
+                ) {
+                    v.retire_pool_immediately(&self.channel, channel_closed);
+                }
+                v.force_pool_rebuild = true;
+                if self.shared_texture_enabled
+                    && !v.hidden
+                    && let Some(host) = browser.as_ref().and_then(|b| b.host())
+                {
+                    host.invalidate(PaintElementType::VIEW);
+                }
+            }
+            ConsumerMessage::SetThrottled { session, throttled } => {
+                let browser_id = registry
+                    .lock()
+                    .unwrap()
+                    .views
+                    .get(&session.0)
+                    .map(|e| e.browser_id);
+                let browser = browser_id.and_then(browser_host_get_browser_by_identifier);
+                self.on_view_hidden(session.0, throttled);
+                if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
+                    host.was_hidden(i32::from(throttled));
+                    if !throttled && self.shared_texture_enabled {
+                        host.invalidate(PaintElementType::VIEW);
+                    }
+                }
+            }
+            ConsumerMessage::Capabilities(caps) => {
+                let channel_closed = self.channel_closed;
+                for v in self.views.values_mut() {
+                    v.retire_pool_immediately(&self.channel, channel_closed);
+                }
+                self.configure_for_capabilities(&caps);
+                let visible_ids: Vec<i32> = {
+                    let reg = registry.lock().unwrap();
+                    self.views
+                        .iter()
+                        .filter(|(_, v)| !v.hidden)
+                        .filter_map(|(vid, _)| reg.views.get(vid).map(|e| e.browser_id))
+                        .collect()
+                };
+                if self.shared_texture_enabled {
+                    for bid in visible_ids {
+                        if let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                            && let Some(host) = browser.host()
+                        {
+                            host.invalidate(PaintElementType::VIEW);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn shutdown(&mut self) {
+        let ids: Vec<u64> = self.views.keys().copied().collect();
+        for id in ids {
+            if let Some(mut v) = self.views.remove(&id) {
+                v.retire_pool_immediately(&self.channel, self.channel_closed);
+            }
+        }
+        self.channel_closed = true;
+        self.channel.shutdown();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn chromium_gpu_disabled_reason_multi() -> Option<String> {
+    let mut headless = false;
+    let mut disable_gpu = false;
+    for arg in std::env::args() {
+        if arg == "--disable-gpu" {
+            disable_gpu = true;
+        } else if arg == "--ozone-platform=headless" {
+            headless = true;
+        }
+    }
+    if disable_gpu || headless {
+        Some(
+            "CEF helper is running without hardware Wayland GPU acceleration (--ozone-platform=headless / --disable-gpu)"
+                .into(),
+        )
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn recv_initial_capabilities_multi(
+    channel: &FrameChannel,
+    timeout: Duration,
+) -> std::result::Result<ConsumerCapabilities, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("Timed out waiting for GPUI ConsumerCapabilities handshake".into());
+        }
+        let mut pfd = libc::pollfd {
+            fd: channel.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let timeout_ms = remaining.as_millis().min(i32::MAX as u128) as i32;
+        // SAFETY: `pfd` points to one valid `libc::pollfd`.
+        let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("poll on frame channel failed: {err}"));
+        }
+        if rc == 0 {
+            return Err("Timed out waiting for GPUI ConsumerCapabilities handshake".into());
+        }
+        match channel.recv_consumer() {
+            Ok(ConsumerMessage::Capabilities(caps)) => return Ok(caps),
+            Ok(other) => {
+                return Err(format!(
+                    "Unexpected message before ConsumerCapabilities handshake: {other:?}"
+                ));
+            }
+            Err(err) => return Err(format!("Failed reading ConsumerCapabilities: {err}")),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn extent_matches_layout_multi(width: u32, height: u32, layout: PageLayout) -> bool {
+    layout.classify_paint(width, height).is_some()
+        || (width.abs_diff(layout.expected_width) <= 1
+            && height.abs_diff(layout.expected_height) <= 1)
+}
+
+#[cfg(target_os = "linux")]
+fn to_wire_device_identity_multi(id: &GpuDeviceIdentity) -> DeviceIdentity {
+    DeviceIdentity {
+        vendor_id: id.vendor_id,
+        device_id: id.device_id,
+        device_uuid: id.device_uuid,
+        driver_uuid: id.driver_uuid,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn build_pool_allocation_multi(
+    producer: &GpuFrameProducer,
+    session: SessionId,
+    geometry: GeometryRevision,
+    surface: SurfaceKind,
+    wire_pool_gen: u64,
+) -> std::result::Result<PoolAllocation, GpuError> {
+    let (_, exported) = producer.export_active_pool()?;
+    let device = to_wire_device_identity_multi(producer.device_identity());
+    let slots = exported
+        .into_iter()
+        .map(|(desc, fd)| SlotAllocationDescriptor {
+            slot: SlotIndex(desc.slot_index as u32),
+            plane: SinglePlaneLayout {
+                width: desc.layout.width,
+                height: desc.layout.height,
+                format: WirePixelFormat::Bgra8Unorm,
+                drm_modifier: desc.layout.modifier,
+                stride: desc.layout.stride,
+                offset: desc.layout.offset,
+                size_bytes: desc.layout.allocation_size,
+                layout: ImageLayoutContract::General,
+            },
+            fd,
+        })
+        .collect();
+    Ok(PoolAllocation {
+        session,
+        geometry,
+        surface,
+        pool: PoolGeneration(wire_pool_gen),
+        device: Some(device),
+        slots,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn build_popup_pool_allocation_multi(
+    producer: &GpuFrameProducer,
+    session: SessionId,
+    geometry: GeometryRevision,
+    wire_pool_gen: u64,
+) -> std::result::Result<PoolAllocation, GpuError> {
+    let (_, exported) = producer.export_active_popup_pool()?;
+    let device = to_wire_device_identity_multi(producer.device_identity());
+    let slots = exported
+        .into_iter()
+        .map(|(desc, fd)| SlotAllocationDescriptor {
+            slot: SlotIndex(desc.slot_index as u32),
+            plane: SinglePlaneLayout {
+                width: desc.layout.width,
+                height: desc.layout.height,
+                format: WirePixelFormat::Bgra8Unorm,
+                drm_modifier: desc.layout.modifier,
+                stride: desc.layout.stride,
+                offset: desc.layout.offset,
+                size_bytes: desc.layout.allocation_size,
+                layout: ImageLayoutContract::General,
+            },
+            fd,
+        })
+        .collect();
+    Ok(PoolAllocation {
+        session,
+        geometry,
+        surface: SurfaceKind::Popup,
+        pool: PoolGeneration(wire_pool_gen),
+        device: Some(device),
+        slots,
+    })
+}
+
+struct LiveViewEntry {
+    browser_id: i32,
+    bridge: Arc<MultiViewBridge>,
+    _cdp_observer: Option<Registration>,
+}
+
+struct MultiTabRegistry {
+    views: HashMap<u64, LiveViewEntry>,
+    shutting_down: bool,
+}
+
+struct MultiTabContext {
+    socket: Arc<Mutex<UnixStream>>,
+    registry: Arc<Mutex<MultiTabRegistry>>,
+    #[cfg(target_os = "linux")]
+    accel: Option<Arc<Mutex<MultiTabAccel>>>,
+    shared_texture_enabled: bool,
+}
+
+struct MultiViewBridge {
+    view_id: u64,
+    ctx: Arc<MultiTabContext>,
+    state: Mutex<LayoutState>,
+    popup: Mutex<PopupState>,
+    cursor: Mutex<CursorKind>,
+    document: AtomicU64,
+    ime: Mutex<input::ImeTracker>,
+    a11y: Arc<A11yBridge>,
+}
+
+impl MultiViewBridge {
+    fn document(&self) -> u64 {
+        self.document.load(Ordering::Relaxed)
+    }
+
+    fn layout(&self) -> PageLayout {
+        self.state.lock().unwrap().layout
+    }
+
+    fn report(&self, kind: Update, pixels: &[u8]) {
+        let msg = HelperMessage::ViewEvent {
+            view_id: self.view_id,
+            event: Event {
+                document: self.document(),
+                kind,
+            },
+        };
+        write_helper_message(&self.ctx.socket, &msg, pixels);
+    }
+
+    fn view_rect(&self) -> Rect {
+        let layout = self.layout();
+        Rect {
+            width: layout.logical_width.max(1),
+            height: layout.logical_height.max(1),
+            ..Default::default()
+        }
+    }
+
+    fn screen_rect(&self) -> Rect {
+        let layout = self.layout();
+        let (width, height) = layout.screen_bounds_dip();
+        Rect {
+            width: width.max(1),
+            height: height.max(1),
+            ..Default::default()
+        }
+    }
+
+    fn schedule_fallback_check(self: &Arc<Self>, browser_id: i32, layout: PageLayout) {
+        if !layout.expects_scaled_pixels() {
+            return;
+        }
+        let mut check = MultiScaleFallbackCheck::new(browser_id, self.clone(), layout.revision);
+        let delay = SCALE_FALLBACK_GRACE.as_millis() as i64 + 15;
+        let _ = post_delayed_task(ThreadId::UI, Some(&mut check), delay);
+    }
+
+    fn reset_document_state(&self) {
+        let mut popup = self.popup.lock().unwrap();
+        popup.id = popup.id.saturating_add(1);
+        popup.visible = false;
+        popup.rect = None;
+        popup.pending_rect = None;
+        drop(popup);
+        *self.cursor.lock().unwrap() = CursorKind::Default;
+    }
+}
+
+wrap_client! {
+    struct MultiClient { state: Arc<MultiViewBridge> }
+    impl Client {
+        fn render_handler(&self) -> Option<RenderHandler> { Some(MultiView::new(self.state.clone())) }
+        fn display_handler(&self) -> Option<DisplayHandler> { Some(MultiDisplay::new(self.state.clone())) }
+        fn load_handler(&self) -> Option<LoadHandler> { Some(MultiLoads::new(self.state.clone())) }
+        fn request_handler(&self) -> Option<RequestHandler> { Some(MultiRequests::new(self.state.clone())) }
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(MultiLifetime::new(self.state.clone())) }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> { Some(ContextMenus::new()) }
+    }
+}
+
+wrap_life_span_handler! {
+    struct MultiLifetime { state: Arc<MultiViewBridge> }
+    impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>,
+            _window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            _settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            if let (Some(browser), Some(target_url)) = (browser, target_url)
+                && let Some(main_frame) = browser.main_frame()
+            {
+                let current_url = CefString::from(&main_frame.url()).to_string();
+                let target = target_url.to_string();
+                if matches!(Route::resolve_navigable(&current_url), Some(Route::Web(_)))
+                    && matches!(Route::resolve_navigable(&target), Some(Route::Web(_)))
+                {
+                    main_frame.load_url(Some(&target.as_str().into()));
+                }
+            }
+            1
+        }
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.ctx.accel {
+                accel.lock().unwrap().remove_view(self.state.view_id);
+            }
+            let should_quit = {
+                let mut reg = self.state.ctx.registry.lock().unwrap();
+                reg.views.remove(&self.state.view_id);
+                reg.shutting_down && reg.views.is_empty()
+            };
+            write_helper_message(
+                &self.state.ctx.socket,
+                &HelperMessage::ViewClosed {
+                    view_id: self.state.view_id,
+                },
+                &[],
+            );
+            if should_quit {
+                quit_message_loop();
+            }
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct MultiRequests { state: Arc<MultiViewBridge> }
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _gesture: i32,
+            _redirect: i32,
+        ) -> i32 {
+            let Some(frame) = frame else { return 1; };
+            let Some(request) = request else { return 1; };
+            let url = CefString::from(&request.url()).to_string();
+            let allowed = if frame.is_main() != 0 {
+                Route::resolve_navigable(&url).is_some()
+            } else {
+                matches!(Route::resolve_navigable(&url), Some(Route::Web(_)))
+                    || url == "about:blank"
+                    || url.starts_with("blob:https://")
+                    || url.starts_with("blob:http://")
+                    || url.starts_with("data:")
+            };
+            i32::from(!allowed)
+        }
+        fn on_render_process_terminated(
+            &self,
+            _browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            code: i32,
+            _error: Option<&CefString>,
+        ) {
+            self.state.reset_document_state();
+            self.state.a11y.on_renderer_exited();
+            self.state.report(Update::RendererExited(code), &[]);
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct MultiLoads { state: Arc<MultiViewBridge> }
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            busy: i32,
+            back: i32,
+            forward: i32,
+        ) {
+            self.state.report(
+                Update::Loading {
+                    busy: busy != 0,
+                    back: back != 0,
+                    forward: forward != 0,
+                },
+                &[],
+            );
+            #[cfg(target_os = "linux")]
+            if busy == 0
+                && let Some(accel) = &self.state.ctx.accel
+            {
+                let doc = self.state.document();
+                accel.lock().unwrap().on_document_loaded(
+                    self.state.view_id,
+                    doc,
+                    browser.as_deref(),
+                );
+            }
+        }
+        fn on_load_start(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition: TransitionType,
+        ) {
+            let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
+            let url = CefString::from(&frame.url()).to_string();
+            let document = self.state.document.fetch_add(1, Ordering::Relaxed) + 1;
+            self.state.ime.lock().unwrap().reset_for_document();
+            let zoom_level = self.state.state.lock().unwrap().zoom_level;
+            if zoom_level != 0.0
+                && let Some(host) = browser.as_deref().and_then(|b| b.host())
+            {
+                host.set_zoom_level(zoom_level);
+            }
+            self.state.reset_document_state();
+            let resolved = Route::resolve_navigable(&url);
+            let is_local = resolved.as_ref().is_none_or(Route::is_local);
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.ctx.accel {
+                accel
+                    .lock()
+                    .unwrap()
+                    .on_document_committed(self.state.view_id, document, is_local);
+            }
+            let update = resolved
+                .map(Update::Committed)
+                .unwrap_or_else(|| Update::Failed("Unsupported origin".into()));
+            self.state.report(update, &[]);
+            self.state.a11y.on_document_committed(document);
+            if self.state.a11y.is_enabled()
+                && let Some(host) = browser.and_then(|b| b.host())
+            {
+                host.set_accessibility_state(State::ENABLED);
+            }
+        }
+        fn on_load_end(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _http_status: i32,
+        ) {
+            if !frame.is_some_and(|f| f.is_main() != 0) {
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.ctx.accel {
+                let doc = self.state.document();
+                accel.lock().unwrap().on_document_loaded(
+                    self.state.view_id,
+                    doc,
+                    browser.as_deref(),
+                );
+            }
+        }
+        fn on_load_error(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            code: Errorcode,
+            error: Option<&CefString>,
+            _url: Option<&CefString>,
+        ) {
+            if code != Errorcode::ABORTED && frame.is_some_and(|f| f.is_main() != 0) {
+                let reason = error
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| "Load failed".into());
+                self.state.report(Update::Failed(reason), &[]);
+            }
+        }
+    }
+}
+
+wrap_display_handler! {
+    struct MultiDisplay { state: Arc<MultiViewBridge> }
+    impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if !frame.is_some_and(|f| f.is_main() != 0) || self.state.document() == 0 {
+                return;
+            }
+            if let Some(url) = url
+                && let Some(route) = Route::resolve_navigable(&url.to_string())
+            {
+                self.state.report(Update::Address(route), &[]);
+            }
+        }
+        fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
+            if let Some(title) = title {
+                self.state.report(Update::Title(title.to_string()), &[]);
+            }
+        }
+        fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: i32) {
+            self.state.report(Update::Fullscreen(fullscreen != 0), &[]);
+        }
+        fn on_cursor_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            _cursor: std::os::raw::c_ulong,
+            type_: CursorType,
+            _custom_cursor_info: Option<&CursorInfo>,
+        ) -> i32 {
+            let next = pointer::cursor_kind(type_);
+            let mut current = self.state.cursor.lock().unwrap();
+            if *current != next {
+                *current = next;
+                drop(current);
+                self.state.report(Update::Cursor(next), &[]);
+            }
+            1
+        }
+    }
+}
+
+wrap_render_handler! {
+    struct MultiView { state: Arc<MultiViewBridge> }
+    impl RenderHandler {
+        fn accessibility_handler(&self) -> Option<AccessibilityHandler> {
+            Some(self.state.a11y.handler())
+        }
+        fn root_screen_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) -> i32 {
+            let Some(rect) = rect else { return 0 };
+            *rect = self.state.screen_rect();
+            1
+        }
+        fn view_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) {
+            if let Some(rect) = rect {
+                *rect = self.state.view_rect();
+            }
+        }
+        fn screen_point(
+            &self,
+            _browser: Option<&mut Browser>,
+            view_x: i32,
+            view_y: i32,
+            screen_x: Option<&mut i32>,
+            screen_y: Option<&mut i32>,
+        ) -> i32 {
+            let (sx, sy) = self.state.layout().view_to_screen_pixels(view_x, view_y);
+            if let Some(x) = screen_x {
+                *x = sx;
+            }
+            if let Some(y) = screen_y {
+                *y = sy;
+            }
+            1
+        }
+        fn screen_info(&self, _browser: Option<&mut Browser>, info: Option<&mut ScreenInfo>) -> i32 {
+            let Some(info) = info else { return 0 };
+            let layout = self.state.layout();
+            let screen = self.state.screen_rect();
+            info.device_scale_factor = layout.scale;
+            info.depth = 24;
+            info.depth_per_component = 8;
+            info.is_monochrome = 0;
+            info.rect = screen.clone();
+            info.available_rect = screen;
+            1
+        }
+        fn on_popup_show(&self, _browser: Option<&mut Browser>, show: i32) {
+            let mut popup = self.state.popup.lock().unwrap();
+            if show != 0 {
+                popup.id = popup.id.saturating_add(1);
+                popup.visible = true;
+                let id = popup.id;
+                let pending = popup.pending_rect.take();
+                popup.rect = pending;
+                drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.ctx.accel {
+                    accel.lock().unwrap().on_popup_show(self.state.view_id, true);
+                }
+                self.state.report(Update::PopupShow { popup_id: id, visible: true }, &[]);
+                if let Some(rect) = pending {
+                    self.state.report(Update::PopupRect { popup_id: id, rect }, &[]);
+                }
+            } else {
+                let id = popup.id;
+                popup.visible = false;
+                popup.rect = None;
+                popup.pending_rect = None;
+                drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.ctx.accel {
+                    accel.lock().unwrap().on_popup_show(self.state.view_id, false);
+                }
+                self.state.report(Update::PopupShow { popup_id: id, visible: false }, &[]);
+            }
+        }
+        fn on_popup_size(&self, _browser: Option<&mut Browser>, rect: Option<&Rect>) {
+            let Some(rect) = rect else { return };
+            let logical = LogicalRect::new(rect.x, rect.y, rect.width, rect.height);
+            if logical.is_empty() {
+                return;
+            }
+            let mut popup = self.state.popup.lock().unwrap();
+            if popup.visible {
+                let id = popup.id;
+                popup.rect = Some(logical);
+                drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.ctx.accel {
+                    accel.lock().unwrap().on_popup_size(self.state.view_id);
+                }
+                self.state.report(Update::PopupRect { popup_id: id, rect: logical }, &[]);
+            } else {
+                popup.pending_rect = Some(logical);
+            }
+        }
+        fn on_paint(
+            &self,
+            _browser: Option<&mut Browser>,
+            kind: PaintElementType,
+            _dirty: Option<&[Rect]>,
+            buffer: *const u8,
+            width: i32,
+            height: i32,
+        ) {
+            if buffer.is_null() || width <= 0 || height <= 0 || self.state.document() == 0 {
+                return;
+            }
+            if kind == PaintElementType::POPUP {
+                let (popup_id, rect) = {
+                    let popup = self.state.popup.lock().unwrap();
+                    if !popup.visible { return; }
+                    let Some(rect) = popup.rect else { return };
+                    (popup.id, rect)
+                };
+                let (width, height) = (width as u32, height as u32);
+                let expected = omasium::expected_pixels(rect.width, rect.height, self.state.layout().scale);
+                if (width, height) != (rect.width as u32, rect.height as u32)
+                    && (width.abs_diff(expected.0) > 1 || height.abs_diff(expected.1) > 1)
+                {
+                    return;
+                }
+                let Ok(size) = pixel_bytes(width, height) else { return; };
+                // SAFETY: CEF owns the callback's BGRA buffer until on_paint returns.
+                let bytes = unsafe { std::slice::from_raw_parts(buffer, size) };
+                self.state
+                    .report(Update::PopupPaint { popup_id, rect, width, height }, bytes);
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.ctx.accel {
+                if kind == PaintElementType::VIEW {
+                    accel
+                        .lock()
+                        .unwrap()
+                        .on_unexpected_software_paint(self.state.view_id);
+                }
+                return;
+            }
+            if kind != PaintElementType::VIEW {
+                return;
+            }
+            let (width, height) = (width as u32, height as u32);
+            let Some((layout, scale_mode, first_fallback)) = self
+                .state
+                .state
+                .lock()
+                .unwrap()
+                .accept_paint(width, height, Instant::now())
+            else {
+                return;
+            };
+            let Ok(size) = pixel_bytes(width, height) else {
+                self.state
+                    .report(Update::Failed("Window exceeds software frame limit".into()), &[]);
+                return;
+            };
+            // SAFETY: CEF owns the width * height BGRA buffer until OnPaint returns.
+            let bytes = unsafe { std::slice::from_raw_parts(buffer, size) };
+            if is_incomplete_bgra(bytes, width, height) {
+                return;
+            }
+            if first_fallback {
+                eprintln!(
+                    "omasium-cef: view {} scale fallback rev {} · requested {}× ({}×{}), painted {}×{}",
+                    self.state.view_id,
+                    layout.revision,
+                    layout.scale,
+                    layout.expected_width,
+                    layout.expected_height,
+                    width,
+                    height
+                );
+            }
+            self.state.state.lock().unwrap().painted_revision = layout.revision;
+            self.state.report(
+                Update::Paint {
+                    layout_revision: layout.revision,
+                    logical_width: layout.logical_width,
+                    logical_height: layout.logical_height,
+                    scale: layout.scale,
+                    scale_mode,
+                    width,
+                    height,
+                },
+                bytes,
+            );
+        }
+        fn start_dragging(
+            &self,
+            _browser: Option<&mut Browser>,
+            _drag_data: Option<&mut DragData>,
+            _allowed_ops: DragOperationsMask,
+            _x: i32,
+            _y: i32,
+        ) -> i32 {
+            0
+        }
+        fn on_accelerated_paint(
+            &self,
+            browser: Option<&mut Browser>,
+            kind: PaintElementType,
+            _dirty: Option<&[Rect]>,
+            info: Option<&AcceleratedPaintInfo>,
+        ) {
+            #[cfg(target_os = "linux")]
+            if let Some(accel) = &self.state.ctx.accel {
+                let layout = self.state.layout();
+                let doc = self.state.document();
+                let popup_snapshot = if kind == PaintElementType::POPUP {
+                    let popup = self.state.popup.lock().unwrap();
+                    popup
+                        .visible
+                        .then_some(popup.rect)
+                        .flatten()
+                        .map(|r| (popup.id, r))
+                } else {
+                    None
+                };
+                let retry_oom = accel.lock().unwrap().on_accelerated_paint(
+                    self.state.view_id,
+                    kind,
+                    info,
+                    layout,
+                    doc,
+                    popup_snapshot,
+                );
+                if retry_oom && let Some(browser) = browser {
+                    let mut task = OomRetryInvalidate::new(browser.identifier());
+                    let _ = post_delayed_task(ThreadId::UI, Some(&mut task), 60);
+                }
+            }
+        }
+        fn on_ime_composition_range_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            selected_range: Option<&Range>,
+            character_bounds: Option<&[Rect]>,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_ime_composition_range_changed(
+                selected_range,
+                character_bounds,
+                |update| self.state.report(update, &[]),
+            );
+        }
+        fn on_text_selection_changed(
+            &self,
+            _browser: Option<&mut Browser>,
+            selected_text: Option<&CefString>,
+            selected_range: Option<&Range>,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_text_selection_changed(
+                selected_text,
+                selected_range,
+                &self.state.ime,
+                |update| self.state.report(update, &[]),
+            );
+        }
+        fn on_virtual_keyboard_requested(
+            &self,
+            _browser: Option<&mut Browser>,
+            input_mode: TextInputMode,
+        ) {
+            if self.state.document() == 0 { return; }
+            input::handle_virtual_keyboard_requested(
+                input_mode,
+                &self.state.ime,
+                |update| self.state.report(update, &[]),
+            );
+        }
+    }
+}
+
+wrap_task! {
+    struct MultiScaleFallbackCheck { id: i32, state: Arc<MultiViewBridge>, revision: u64 }
+    impl Task {
+        fn execute(&self) {
+            let needs_refresh = {
+                let st = self.state.state.lock().unwrap();
+                st.layout.revision == self.revision
+                    && st.painted_revision < self.revision
+                    && st.awaiting_exact_since.is_some()
+            };
+            if needs_refresh
+                && let Some(browser) = browser_host_get_browser_by_identifier(self.id)
+                && let Some(host) = browser.host()
+            {
+                host.invalidate(PaintElementType::VIEW);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct DispatchMulti { ctx: Arc<MultiTabContext>, command: HostCommand }
+    impl Task {
+        fn execute(&self) {
+            match &self.command {
+                HostCommand::CreateView {
+                    view_id,
+                    route,
+                    layout,
+                    target_fps,
+                    initially_hidden,
+                    a11y_enabled,
+                } => {
+                    let view_id = *view_id;
+                    let a11y_socket = Arc::clone(&self.ctx.socket);
+                    let a11y = A11yBridge::new(Arc::new(move |document, kind| {
+                        let msg = HelperMessage::ViewEvent {
+                            view_id,
+                            event: Event { document, kind },
+                        };
+                        write_helper_message(&a11y_socket, &msg, &[]);
+                    }));
+                    let bridge = Arc::new(MultiViewBridge {
+                        view_id,
+                        ctx: Arc::clone(&self.ctx),
+                        state: Mutex::new(LayoutState::new(*layout)),
+                        popup: Mutex::new(PopupState::default()),
+                        cursor: Mutex::new(CursorKind::Default),
+                        document: AtomicU64::new(0),
+                        ime: Mutex::new(input::ImeTracker::default()),
+                        a11y,
+                    });
+                    #[cfg(target_os = "linux")]
+                    if let Some(accel) = &self.ctx.accel {
+                        accel.lock().unwrap().register_view(
+                            view_id,
+                            GeometryRevision(layout.revision),
+                            *initially_hidden,
+                        );
+                    }
+                    let mut client = MultiClient::new(Arc::clone(&bridge));
+                    let mut window_info = WindowInfo::default().set_as_windowless(0);
+                    window_info.shared_texture_enabled = i32::from(self.ctx.shared_texture_enabled);
+                    let fps = (*target_fps).clamp(1, MAX_FRAME_RATE) as i32;
+                    match browser_host_create_browser_sync(
+                        Some(&window_info),
+                        Some(&mut client),
+                        Some(&route.url().into()),
+                        Some(&BrowserSettings {
+                            windowless_frame_rate: fps,
+                            ..Default::default()
+                        }),
+                        None,
+                        None,
+                    ) {
+                        Some(browser) => {
+                            let bid = browser.identifier();
+                            let cdp_observer = browser.host().and_then(|host| {
+                                let obs = bridge.a11y.attach_observer(&host);
+                                if *a11y_enabled {
+                                    bridge.a11y.set_enabled(&host, true);
+                                }
+                                host.notify_screen_info_changed();
+                                if *initially_hidden {
+                                    host.was_hidden(1);
+                                    host.set_focus(0);
+                                } else {
+                                    host.set_focus(1);
+                                }
+                                obs
+                            });
+                            bridge.schedule_fallback_check(bid, *layout);
+                            self.ctx.registry.lock().unwrap().views.insert(
+                                view_id,
+                                LiveViewEntry {
+                                    browser_id: bid,
+                                    bridge,
+                                    _cdp_observer: cdp_observer,
+                                },
+                            );
+                            write_helper_message(
+                                &self.ctx.socket,
+                                &HelperMessage::ViewCreated { view_id },
+                                &[],
+                            );
+                        }
+                        None => {
+                            #[cfg(target_os = "linux")]
+                            if let Some(accel) = &self.ctx.accel {
+                                accel.lock().unwrap().remove_view(view_id);
+                            }
+                            write_helper_message(
+                                &self.ctx.socket,
+                                &HelperMessage::ViewCreateFailed {
+                                    view_id,
+                                    reason: "could not create windowless CEF browser".into(),
+                                },
+                                &[],
+                            );
+                        }
+                    }
+                }
+                HostCommand::CloseView { view_id, forced } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    #[cfg(target_os = "linux")]
+                    if let Some(accel) = &self.ctx.accel {
+                        accel.lock().unwrap().remove_view(*view_id);
+                    }
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        host.close_browser(i32::from(*forced));
+                    }
+                }
+                HostCommand::SetHidden { view_id, hidden } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        if *hidden {
+                            host.was_hidden(1);
+                            // Phase 3 E4: retire hidden GPU slot pools immediately on WasHidden(true).
+                            #[cfg(target_os = "linux")]
+                            if let Some(accel) = &self.ctx.accel {
+                                accel.lock().unwrap().on_view_hidden(*view_id, true);
+                            }
+                        } else {
+                            #[cfg(target_os = "linux")]
+                            if let Some(accel) = &self.ctx.accel {
+                                accel.lock().unwrap().on_view_hidden(*view_id, false);
+                            }
+                            host.was_hidden(0);
+                            host.invalidate(PaintElementType::VIEW);
+                        }
+                    }
+                }
+                HostCommand::ViewControl { view_id, control } => {
+                    let entry = {
+                        let reg = self.ctx.registry.lock().unwrap();
+                        reg.views
+                            .get(view_id)
+                            .map(|e| (e.browser_id, Arc::clone(&e.bridge)))
+                    };
+                    let Some((bid, bridge)) = entry else { return };
+                    let Some(browser) = browser_host_get_browser_by_identifier(bid) else {
+                        return;
+                    };
+                    let Some(host) = browser.host() else { return };
+                    match control {
+                        Control::Resize(next) => {
+                            let Some(prev) = bridge.state.lock().unwrap().apply_resize(*next) else {
+                                return;
+                            };
+                            #[cfg(target_os = "linux")]
+                            if let Some(accel) = &self.ctx.accel {
+                                accel
+                                    .lock()
+                                    .unwrap()
+                                    .on_resize(*view_id, GeometryRevision(next.revision));
+                            }
+                            let scale_changed = next.scale_changed_from(&prev);
+                            let view_changed = next.view_changed_from(&prev);
+                            let origin_changed = next.origin_changed_from(&prev);
+                            if scale_changed || origin_changed {
+                                host.notify_screen_info_changed();
+                            }
+                            if view_changed && !(scale_changed || origin_changed) {
+                                host.was_resized();
+                            }
+                            if !view_changed || scale_changed {
+                                host.invalidate(PaintElementType::VIEW);
+                            }
+                            bridge.schedule_fallback_check(bid, *next);
+                        }
+                        Control::SetFrameRate(fps) => {
+                            host.set_windowless_frame_rate((*fps).clamp(1, MAX_FRAME_RATE) as i32);
+                        }
+                        Control::SetZoom(level) => {
+                            let level = if level.is_finite() {
+                                level.clamp(-8.0, 9.0)
+                            } else {
+                                0.0
+                            };
+                            bridge.state.lock().unwrap().zoom_level = level;
+                            host.set_zoom_level(level);
+                        }
+                        Control::Navigate(route) => {
+                            if let Some(frame) = browser.main_frame() {
+                                frame.load_url(Some(&route.url().into()));
+                            }
+                        }
+                        Control::Reload => browser.reload(),
+                        Control::Back => browser.go_back(),
+                        Control::Forward => browser.go_forward(),
+                        Control::Focus(focused) => host.set_focus(i32::from(*focused)),
+                        Control::DismissPopup => host.notify_move_or_resize_started(),
+                        Control::CancelCapture => host.send_capture_lost_event(),
+                        Control::Input {
+                            document,
+                            layout_revision,
+                            input,
+                        } => {
+                            if *document != bridge.document() {
+                                return;
+                            }
+                            if matches!(input, Input::Pointer { .. } | Input::Drag(_))
+                                && *layout_revision != bridge.layout().revision
+                            {
+                                return;
+                            }
+                            input::dispatch_input(&browser, &host, input, &bridge.ime, |update| {
+                                bridge.report(update, &[])
+                            });
+                        }
+                        Control::SetAccessibility(enabled) => {
+                            bridge.a11y.set_enabled(&host, *enabled);
+                        }
+                        Control::A11yAction(request) => {
+                            bridge.a11y.dispatch_action(&host, request.clone());
+                        }
+                    }
+                }
+                HostCommand::Shutdown => {
+                    let bids: Vec<i32> = {
+                        let mut reg = self.ctx.registry.lock().unwrap();
+                        reg.shutting_down = true;
+                        reg.views.values().map(|e| e.browser_id).collect()
+                    };
+                    if bids.is_empty() {
+                        quit_message_loop();
+                    } else {
+                        for bid in bids {
+                            if let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                                && let Some(host) = browser.host()
+                            {
+                                host.close_browser(1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+wrap_task! {
+    struct DispatchMultiFrameControl { ctx: Arc<MultiTabContext>, message: ConsumerMessage }
+    impl Task {
+        fn execute(&self) {
+            if let Some(accel) = &self.ctx.accel {
+                accel
+                    .lock()
+                    .unwrap()
+                    .handle_consumer_message(self.message.clone(), &self.ctx.registry);
+            }
+        }
+    }
+}
+
+fn run_multi_tab() -> Result<()> {
+    ensure!(pages::register(), "could not register local pages");
+    let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
+    let input_stream = socket.try_clone()?;
+
+    #[cfg(target_os = "linux")]
+    let (accel, frame_reader, shared_texture_enabled) = match MultiTabAccel::try_init_from_env()? {
+        Some(init) => (
+            Some(init.accel),
+            init.frame_reader,
+            init.shared_texture_enabled,
+        ),
+        None => (None, None, false),
+    };
+    #[cfg(not(target_os = "linux"))]
+    let shared_texture_enabled = false;
+
+    let ctx = Arc::new(MultiTabContext {
+        socket: Arc::new(Mutex::new(socket)),
+        registry: Arc::new(Mutex::new(MultiTabRegistry {
+            views: HashMap::new(),
+            shutting_down: false,
+        })),
+        #[cfg(target_os = "linux")]
+        accel,
+        shared_texture_enabled,
+    });
+
+    #[cfg(target_os = "linux")]
+    let frame_input = frame_reader.map(|channel| {
+        let frame_ctx = Arc::clone(&ctx);
+        thread::Builder::new()
+            .name("omasium-frame-rx".into())
+            .spawn(move || {
+                while let Ok(message) = channel.recv_consumer() {
+                    let mut task = DispatchMultiFrameControl::new(Arc::clone(&frame_ctx), message);
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn multi-tab frame consumer reader thread")
+    });
+
+    let cmd_ctx = Arc::clone(&ctx);
+    let input = thread::Builder::new()
+        .name("omasium-cmd-rx".into())
+        .spawn(move || {
+            let mut buffered = BufReader::new(input_stream);
+            loop {
+                let command =
+                    receive::<HostCommand>(&mut buffered).unwrap_or(HostCommand::Shutdown);
+                let is_shutdown = matches!(command, HostCommand::Shutdown);
+                let mut task = DispatchMulti::new(Arc::clone(&cmd_ctx), command);
+                if post_task(ThreadId::UI, Some(&mut task)) == 0 || is_shutdown {
+                    break;
+                }
+            }
+        })
+        .expect("spawn multi-tab command reader thread");
+
+    run_message_loop();
+
+    if let Ok(stream) = ctx.socket.lock() {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(accel) = &ctx.accel {
+        accel.lock().unwrap().shutdown();
+    }
+    let _ = input.join();
+    #[cfg(target_os = "linux")]
+    if let Some(handle) = frame_input {
+        let _ = handle.join();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -894,22 +2998,17 @@ mod tests {
             Some(ScaleMode::Exact)
         );
         assert!(st.apply_resize(r2).is_some());
-        // Retired revision is ignored.
         assert!(st.apply_resize(r1).is_none());
-        // Stale 1× frame right after moving to 2× is dropped during grace window.
         assert!(
             st.accept_paint(800, 600, t0 + Duration::from_millis(20))
                 .is_none()
         );
-        // Exact 2× frame is accepted immediately.
         assert_eq!(
             st.accept_paint(1600, 1200, t0 + Duration::from_millis(40))
                 .map(|(_, m, fb)| (m, fb)),
             Some((ScaleMode::Exact, false))
         );
 
-        // If scale negotiation genuinely fails on a subsequent transition, the
-        // logical frame is accepted after the grace window with fallback flagged.
         let r3 = PageLayout::from_view(3, 800, 600, 1.25);
         assert!(st.apply_resize(r3).is_some());
         let after_grace = st.awaiting_exact_since.unwrap() + SCALE_FALLBACK_GRACE;
@@ -918,7 +3017,6 @@ mod tests {
                 .map(|(_, m, fb)| (m, fb)),
             Some((ScaleMode::FallbackLogical, true))
         );
-        // Subsequent fallback frames do not repeat the first-fallback log flag.
         assert_eq!(
             st.accept_paint(800, 600, after_grace + Duration::from_millis(50))
                 .map(|(_, m, fb)| (m, fb)),

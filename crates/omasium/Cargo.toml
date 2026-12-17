@@ -30,6 +30,10 @@ tempfile = "3"
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+omasium-core = { path = "../omasium-core" }
+omasium-engine = { path = "../omasium-engine" }
+omasium-protocol = { path = "../omasium-protocol" }
+omasium-store = { path = "../omasium-store" }
 
 [build-dependencies]
 sha2 = "0.11"
