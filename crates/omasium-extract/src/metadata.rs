@@ -141,7 +141,9 @@ pub fn harvest_metadata(
                         }
                     }
                     "author" | "article:author" | "dc.creator" | "byl" => {
-                        if meta_author.is_none() {
+                        // `article:author` is frequently a profile URL (Medium, Facebook);
+                        // only human-readable names qualify.
+                        if meta_author.is_none() && !looks_like_url(&content) {
                             meta_author = Some(content);
                         }
                     }
@@ -211,15 +213,16 @@ pub fn harvest_metadata(
         }
     }
 
-    // Priority order: JSON-LD > Wikipedia #firstHeading > OpenGraph > H1 / cleaned <title>
-    meta.title = jsonld_title
-        .map(|t| clean_wiki_title_suffix(&t))
-        .or(first_heading_h1)
+    // Priority order: Wikipedia #firstHeading > JSON-LD > OpenGraph > H1 / cleaned <title>.
+    // MediaWiki puts Wikidata's short description in JSON-LD `headline`, so an explicit
+    // `#firstHeading` / `.mw-first-heading` must win over JSON-LD.
+    meta.title = first_heading_h1
+        .or_else(|| jsonld_title.map(|t| clean_wiki_title_suffix(&t)))
         .or(og_title)
         .or(h1_text)
         .or_else(|| title_tag.map(|t| clean_title_suffix(&t)));
 
-    meta.author = jsonld_author.or(meta_author);
+    meta.author = jsonld_author.filter(|a| !looks_like_url(a)).or(meta_author);
     meta.published = jsonld_published
         .or(meta_published)
         .or(time_datetime)
@@ -250,6 +253,25 @@ pub fn harvest_metadata(
         }
     } else if meta.url.is_some() {
         meta.canonical_url = meta.url.clone();
+    }
+
+    // Strip `| VRT NWS Nieuws`, `- Ars Technica`, `| by Author | Medium` publisher suffixes
+    // that sites bake into `og:title` / JSON-LD `headline`.
+    if let Some(title) = meta.title.take() {
+        let mut site_names: Vec<&str> = Vec::new();
+        site_names.extend(jsonld_site.as_deref());
+        site_names.extend(og_site.as_deref());
+        let host_label = meta
+            .site
+            .as_deref()
+            .and_then(registrable_label)
+            .map(str::to_owned);
+        site_names.extend(host_label.as_deref());
+        meta.title = Some(strip_site_suffix(
+            &title,
+            &site_names,
+            meta.author.as_deref(),
+        ));
     }
 
     if let Some(site) = jsonld_site.or(og_site) {
@@ -336,6 +358,12 @@ fn is_article_jsonld_type(ty: &serde_json::Value) -> bool {
         "ScholarlyArticle",
         "Report",
         "DiscussionForumPosting",
+        "SocialMediaPosting",
+        "LiveBlogPosting",
+        "ReportageNewsArticle",
+        "AnalysisNewsArticle",
+        "OpinionNewsArticle",
+        "BackgroundNewsArticle",
         "WebPage",
     ];
     match ty {
@@ -401,6 +429,72 @@ fn collect_clean_heading_text(dom: &Dom, root: NodeId) -> String {
     out
 }
 
+fn looks_like_url(raw: &str) -> bool {
+    let t = raw.trim().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://") || t.starts_with("www.")
+}
+
+/// `www.vrt.be` -> `vrt`, `arstechnica.com` -> `arstechnica`, `x.medium.com` -> `medium`.
+fn registrable_label(host: &str) -> Option<&str> {
+    let mut labels: Vec<&str> = host.split('.').filter(|l| !l.is_empty()).collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    labels.pop();
+    labels.pop().filter(|l| l.len() >= 3)
+}
+
+fn alnum_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+/// Repeatedly strips trailing ` | Site`, ` - Site`, ` — Site` and ` | by Author` segments
+/// whose text matches a known publisher / host name (never the main title itself).
+fn strip_site_suffix(title: &str, site_names: &[&str], author: Option<&str>) -> String {
+    let site_keys: Vec<String> = site_names
+        .iter()
+        .map(|s| alnum_key(s))
+        .filter(|k| k.len() >= 3)
+        .collect();
+    let author_key = author.map(alnum_key).filter(|k| k.len() >= 3);
+    let mut current = title.trim().to_owned();
+    for _ in 0..3 {
+        let mut stripped = false;
+        for sep in [" | ", " — ", " – ", " - ", " · "] {
+            let Some((head, tail)) = current.rsplit_once(sep) else {
+                continue;
+            };
+            let head = head.trim();
+            if head.chars().count() < 8 || tail.split_whitespace().count() > 6 {
+                continue;
+            }
+            let tail_key = alnum_key(tail);
+            if tail_key.is_empty() {
+                continue;
+            }
+            let is_site = site_keys
+                .iter()
+                .any(|k| tail_key.contains(k.as_str()) || k.contains(tail_key.as_str()));
+            let lower_tail = tail.trim().to_lowercase();
+            let is_byline = lower_tail.starts_with("by ")
+                && (author_key.as_deref().is_some_and(|a| tail_key.contains(a))
+                    || tail.split_whitespace().count() <= 4);
+            if is_site || is_byline {
+                current = head.to_owned();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    current
+}
+
 fn clean_wiki_title_suffix(title: &str) -> String {
     for suffix in [
         " - Wikipedia",
@@ -437,7 +531,7 @@ fn clean_title_suffix(title: &str) -> String {
     title.to_owned()
 }
 
-fn normalize_date_str(raw: &str) -> String {
+pub(crate) fn normalize_date_str(raw: &str) -> String {
     let trimmed = raw.trim();
     // Preserve full ISO timestamp or clean YYYY-MM-DD date.
     if trimmed.len() >= 10

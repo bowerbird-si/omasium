@@ -9,11 +9,14 @@
 
 pub mod adapters;
 pub mod ast;
+mod boilerplate;
 pub mod convert;
 pub mod dom;
 pub mod emit;
+mod hackernews;
 pub mod metadata;
 pub mod prune;
+mod sites;
 pub mod snapshot;
 pub mod url_hygiene;
 
@@ -74,6 +77,16 @@ pub fn extract_html(html: &str, options: &ExtractOptions) -> Result<ExtractResul
 
     let mut metadata = harvested.metadata;
     metadata.adapter = stage2.adapter;
+    if metadata.author.is_none() {
+        metadata.author = stage2.hints.author.clone();
+    }
+    if metadata.published.is_none() {
+        metadata.published = stage2
+            .hints
+            .published
+            .as_deref()
+            .map(metadata::normalize_date_str);
+    }
     metadata.mode = options.mode;
 
     let mut document = DocumentAst {

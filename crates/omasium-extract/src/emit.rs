@@ -680,7 +680,7 @@ fn escape_leading_block_marker(line: &str) -> String {
     if line.starts_with("# ")
         || line.starts_with("## ")
         || line.starts_with("### ")
-        || line.starts_with("> ")
+        || line.starts_with('>')
         || line.starts_with("- ")
         || line.starts_with("+ ")
     {

@@ -14,7 +14,16 @@ use crate::url_hygiene::{UrlOutcome, sanitize_and_resolve_url};
 use std::collections::HashMap;
 use url::Url;
 
+/// Optional page metadata discovered by a site-shape adapter (e.g. the Hacker News
+/// submitter and timestamp) used to fill gaps left by `<head>` metadata harvesting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MetadataHints {
+    pub author: Option<String>,
+    pub published: Option<String>,
+}
+
 /// Result of Stage 2 + Stage 3 content selection and AST construction.
+#[derive(Default)]
 pub struct Stage2Output {
     pub adapter: AdapterKind,
     pub confidence: Confidence,
@@ -22,6 +31,7 @@ pub struct Stage2Output {
     pub footnotes: Vec<crate::ast::FootnoteDefinition>,
     pub sanitized_urls: usize,
     pub extra_stripped_nodes: usize,
+    pub hints: MetadataHints,
 }
 
 /// Runs Stage 2 (adapter / readability / full / selection) and Stage 3 (AST conversion).
@@ -48,6 +58,14 @@ fn run_full_mode(
     options: &ExtractOptions,
     base_url: Option<&Url>,
 ) -> Stage2Output {
+    // Hacker News layout tables are meaningless outside the dedicated adapter: render the
+    // same structured submission + comment tree in Full mode.
+    if crate::hackernews::is_hackernews_page(dom)
+        && let Some(out) = crate::hackernews::extract_hackernews_page(dom, prune, options, base_url)
+    {
+        return out;
+    }
+
     let body = dom.body_or_root();
     let mut ctx = ConvertCtx {
         dom,
@@ -73,6 +91,7 @@ fn run_full_mode(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: ctx.stripped_nodes,
+        ..Stage2Output::default()
     }
 }
 
@@ -122,6 +141,7 @@ fn run_selection_mode(
             footnotes: ctx.footnotes,
             sanitized_urls: ctx.sanitized_urls,
             extra_stripped_nodes: ctx.stripped_nodes,
+            ..Stage2Output::default()
         };
     }
 
@@ -144,6 +164,7 @@ fn run_selection_mode(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: ctx.stripped_nodes,
+        ..Stage2Output::default()
     }
 }
 
@@ -495,7 +516,14 @@ fn run_article_mode(
         return out;
     }
 
-    // 3. Forum / Hacker News threaded discussion adapter.
+    // 3a. Dedicated Hacker News item adapter (submission header + nested comment tree).
+    if crate::hackernews::is_hackernews_page(dom)
+        && let Some(out) = crate::hackernews::extract_hackernews_page(dom, prune, options, base_url)
+    {
+        return out;
+    }
+
+    // 3b. Generic forum threaded discussion adapter.
     if is_forum_page(dom, base_url)
         && let Some(out) = extract_forum_page(dom, prune, options, base_url)
     {
@@ -815,6 +843,7 @@ fn extract_wikipedia_page(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
+        ..Stage2Output::default()
     })
 }
 
@@ -935,6 +964,22 @@ fn extract_github_page(
         }
     }
 
+    // 1b. React issue view (2024+): `<bdi data-testid="issue-title">` inside the page header.
+    if blocks.is_empty()
+        && let Some(title_node) = (0..dom.len())
+            .map(NodeId)
+            .find(|&id| !local_pruned[id.0] && dom.attr(id, "data-testid") == Some("issue-title"))
+    {
+        let title_text = collapse_ws(&dom.text_content(title_node, Some(&local_pruned)));
+        if !title_text.is_empty() {
+            blocks.push(Block::Heading {
+                level: 1,
+                id: None,
+                content: vec![Inline::Text(title_text)],
+            });
+        }
+    }
+
     // 2. PR / Issue status & meta line.
     if let Some(meta_node) = (0..dom.len())
         .map(NodeId)
@@ -981,6 +1026,36 @@ fn extract_github_page(
                 }
                 blocks.extend(body_blocks);
             }
+        }
+    }
+
+    // 3b. React issue view comments: `[data-testid="markdown-body"]` bodies whose author is
+    //     the nearest `a[data-testid="avatar-link"]` in the enclosing comment container.
+    if comment_containers.is_empty() {
+        let react_bodies: Vec<NodeId> = (0..dom.len())
+            .map(NodeId)
+            .filter(|&id| {
+                !local_pruned[id.0] && dom.attr(id, "data-testid") == Some("markdown-body")
+            })
+            .collect();
+        for (c_idx, body) in react_bodies.into_iter().enumerate() {
+            let body_blocks = ctx.convert_children_to_blocks(body);
+            if body_blocks.is_empty() {
+                continue;
+            }
+            if let Some(auth) = find_react_comment_author(dom, body, &local_pruned) {
+                let heading_label = if c_idx == 0 {
+                    format!("Description ({auth})")
+                } else {
+                    format!("Comment by {auth}")
+                };
+                blocks.push(Block::Heading {
+                    level: 2,
+                    id: None,
+                    content: vec![Inline::Text(heading_label)],
+                });
+            }
+            blocks.extend(body_blocks);
         }
     }
 
@@ -1048,7 +1123,35 @@ fn extract_github_page(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
+        ..Stage2Output::default()
     })
+}
+
+fn find_react_comment_author(dom: &Dom, body: NodeId, pruned: &[bool]) -> Option<String> {
+    let mut cur = dom.parent(body);
+    for _ in 0..10 {
+        let anc = cur?;
+        let mut stack = vec![anc];
+        while let Some(n) = stack.pop() {
+            if pruned[n.0] || n == body {
+                continue;
+            }
+            if dom.tag(n) == Some("a")
+                && matches!(
+                    dom.attr(n, "data-testid"),
+                    Some("avatar-link" | "issue-body-header-author")
+                )
+            {
+                let name = collapse_ws(&dom.text_content(n, Some(pruned)));
+                if !name.is_empty() {
+                    return Some(name);
+                }
+            }
+            stack.extend(dom.children(n).iter().rev().copied());
+        }
+        cur = dom.parent(anc);
+    }
+    None
 }
 
 fn extract_github_diff_table(dom: &Dom, table_id: NodeId, pruned: &[bool]) -> Option<String> {
@@ -1225,6 +1328,7 @@ fn extract_documentation_page(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
+        ..Stage2Output::default()
     })
 }
 
@@ -1385,10 +1489,11 @@ fn extract_forum_page(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: ctx.stripped_nodes,
+        ..Stage2Output::default()
     })
 }
 
-fn detect_hn_comment_depth(dom: &Dom, row: NodeId, pruned: &[bool]) -> usize {
+pub(crate) fn detect_hn_comment_depth(dom: &Dom, row: NodeId, pruned: &[bool]) -> usize {
     if let Some(ind) = find_descendant_class(dom, row, pruned, "ind") {
         if let Some(raw_indent) = dom.attr(ind, "indent")
             && let Ok(level) = raw_indent.trim().parse::<usize>()
@@ -1418,11 +1523,28 @@ fn extract_general_article(
     let mut local_pruned = prune.pruned.clone();
     let mut extra_stripped = 0usize;
 
+    // 0. Publishing-platform profiles (Medium / Substack): harvest the header, then strip
+    //    clap / like / restack / share bars, audio players and subscribe widgets.
+    let site_header = crate::sites::detect_site_profile(dom, base_url).map(|profile| {
+        crate::sites::apply_site_profile(profile, dom, &mut local_pruned, &mut extra_stripped)
+    });
+
     // 1. Prune semantic/ARIA/class boilerplate chrome before scoring.
     prune_article_boilerplate(
         dom,
         dom.body_or_root(),
         false,
+        &mut local_pruned,
+        &mut extra_stripped,
+    );
+
+    // 1b. Label-led related cards / chrome sections, CTA & email-capture widgets, and
+    //     stand-alone UI buttons (`Lees ook`, `Meest gelezen`, `Subscribe`, `Meer info`).
+    //     Interactive controls are counted on the pre-eyesore state for honest SPA confidence.
+    let controls_pruned = local_pruned.clone();
+    crate::boilerplate::prune_reader_eyesores(
+        dom,
+        dom.body_or_root(),
         &mut local_pruned,
         &mut extra_stripped,
     );
@@ -1434,7 +1556,7 @@ fn extract_general_article(
     let (best_node, best_score, link_density) = select_best_article_root(dom, body, &local_pruned);
 
     // Count interactive controls on the chosen root BEFORE button stripping for honest SPA confidence.
-    let interactive_controls = count_interactive_controls(dom, best_node, &local_pruned);
+    let interactive_controls = count_interactive_controls(dom, best_node, &controls_pruned);
     let has_article_tag = dom.tag(best_node) == Some("article")
         || subtree_contains_tag(dom, best_node, &local_pruned, "article");
 
@@ -1451,7 +1573,13 @@ fn extract_general_article(
     };
 
     let mut blocks = ctx.convert_children_to_blocks(best_node);
+    crate::boilerplate::merge_implicit_figures(&mut blocks);
+    crate::boilerplate::dedupe_consecutive_blocks(&mut blocks, &mut extra_stripped);
     post_process_blocks(&mut blocks, &mut extra_stripped, true);
+    crate::boilerplate::hoist_title_heading(&mut blocks);
+    if let Some(header) = site_header {
+        crate::sites::insert_site_header(&mut blocks, header);
+    }
 
     // Compute honest confidence (`docs/reader.md` §2), distinguishing sustained prose articles
     // from interactive dashboards / web apps / card directories.
@@ -1493,6 +1621,7 @@ fn extract_general_article(
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
+        ..Stage2Output::default()
     }
 }
 
@@ -2166,7 +2295,7 @@ fn block_word_count(block: &Block) -> usize {
     }
 }
 
-fn find_descendant_class(
+pub(crate) fn find_descendant_class(
     dom: &Dom,
     root: NodeId,
     pruned: &[bool],

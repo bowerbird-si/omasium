@@ -91,6 +91,13 @@ impl<'a> ConvertCtx<'a> {
                     return;
                 }
 
+                // Substack footnote definition (`div.footnote > a.footnote-number + .footnote-content`).
+                if crate::sites::is_substack_footnote(self.dom, id) {
+                    flush_inlines_as_paragraph(pending_inlines, blocks);
+                    self.collect_substack_footnote(id);
+                    return;
+                }
+
                 // Check for footnote definitions section.
                 if self.is_footnotes_section(id) {
                     flush_inlines_as_paragraph(pending_inlines, blocks);
@@ -123,6 +130,21 @@ impl<'a> ConvertCtx<'a> {
                 // Strip standalone UI buttons ("Copy", "Copied", "Edit", theme toggles, etc.) outside prose.
                 if tag == "button" && self.is_chrome_button(id) {
                     self.stripped_nodes += 1;
+                    return;
+                }
+
+                // Substack / WordPress pull quotes (`<div class="pullquote"><p>…</p></div>`).
+                if matches!(tag, "div" | "aside" | "section" | "figure")
+                    && self.dom.attr(id, "class").is_some_and(|c| {
+                        c.split_whitespace()
+                            .any(|t| matches!(t, "pullquote" | "pull-quote" | "wp-block-pullquote"))
+                    })
+                {
+                    flush_inlines_as_paragraph(pending_inlines, blocks);
+                    let inner = self.convert_children_to_blocks(id);
+                    if !inner.is_empty() {
+                        blocks.push(Block::BlockQuote(inner));
+                    }
                     return;
                 }
 
@@ -425,6 +447,16 @@ impl<'a> ConvertCtx<'a> {
                     "input" => {
                         // Handled inside list items for task checkboxes; ignore raw inputs elsewhere.
                     }
+                    _ if is_block_level_tag(tag) => {
+                        // Block-level element flattened into an inline context (card links
+                        // wrapping `<div>Dossier</div><span>Natuurbranden</span>`): keep a
+                        // word boundary so labels never glue together.
+                        push_collapsed_text(out, " ");
+                        for &child in self.dom.children(id) {
+                            self.collect_node_into_inlines(child, out);
+                        }
+                        push_collapsed_text(out, " ");
+                    }
                     _ => {
                         for &child in self.dom.children(id) {
                             self.collect_node_into_inlines(child, out);
@@ -460,13 +492,27 @@ impl<'a> ConvertCtx<'a> {
             .map(collapse_ws)
             .filter(|s| !s.is_empty());
 
-        match pick_best_image_src(
+        let mut outcome = pick_best_image_src(
             src,
             srcset,
             data_src,
             self.base_url,
             self.options.strip_tracking_params,
-        ) {
+        );
+        // JS-hydrated lazy images keep a `data:image/svg+xml` placeholder (or a tiny
+        // `/freeze/` blur-up preview) in `src` and the real image inside a sibling
+        // `<noscript><img …></noscript>` fallback.
+        if !matches!(outcome, UrlOutcome::Safe(_)) {
+            if let Some(fallback) = self.find_noscript_img_fallback(id) {
+                outcome = fallback;
+            }
+        } else if self.is_blur_placeholder_img(id)
+            && let Some(fallback @ UrlOutcome::Safe(_)) = self.find_noscript_img_fallback(id)
+        {
+            outcome = fallback;
+        }
+
+        match outcome {
             UrlOutcome::Safe(resolved) => {
                 if self.is_decorative_or_tracking_img(id, &resolved, &alt) {
                     self.stripped_nodes += 1;
@@ -485,6 +531,61 @@ impl<'a> ConvertCtx<'a> {
             }
             UrlOutcome::Empty => None,
         }
+    }
+
+    fn has_ancestor_tag(&self, id: NodeId, tags: &[&str], max_hops: usize) -> bool {
+        let mut cur = self.dom.parent(id);
+        let mut hops = 0usize;
+        while let Some(p) = cur {
+            if hops >= max_hops {
+                break;
+            }
+            if self.dom.tag(p).is_some_and(|t| tags.contains(&t)) {
+                return true;
+            }
+            hops += 1;
+            cur = self.dom.parent(p);
+        }
+        false
+    }
+
+    /// Finds a `<noscript><img src="…"></noscript>` fallback next to a lazy `<img>`
+    /// (siblings of the image or of its wrapper).
+    fn find_noscript_img_fallback(&self, img_id: NodeId) -> Option<UrlOutcome> {
+        let mut scope = self.dom.parent(img_id);
+        for _ in 0..2 {
+            let parent = scope?;
+            for &sib in self.dom.children(parent) {
+                if self.dom.tag(sib) == Some("noscript")
+                    && let Some(outcome) = self.noscript_img_outcome(sib)
+                {
+                    return Some(outcome);
+                }
+            }
+            scope = self.dom.parent(parent);
+        }
+        None
+    }
+
+    /// Parses the first `<img>` inside a `<noscript>` (html5ever keeps its content as raw
+    /// text because scripting is enabled) and resolves its best source.
+    fn noscript_img_outcome(&self, noscript: NodeId) -> Option<UrlOutcome> {
+        let raw = self.dom.text_content(noscript, None);
+        let attrs = parse_raw_img_attrs(&raw)?;
+        let get = |name: &str| {
+            attrs
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.as_str())
+        };
+        let outcome = pick_best_image_src(
+            get("src"),
+            get("srcset"),
+            get("data-src"),
+            self.base_url,
+            self.options.strip_tracking_params,
+        );
+        matches!(outcome, UrlOutcome::Safe(_)).then_some(outcome)
     }
 
     fn find_picture_source_srcset(&self, img_id: NodeId) -> Option<String> {
@@ -521,7 +622,10 @@ impl<'a> ConvertCtx<'a> {
     fn is_decorative_or_tracking_img(&self, id: NodeId, resolved_src: &str, alt: &str) -> bool {
         if let Some(role) = self.dom.attr(id, "role")
             && (role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none"))
+            && !self.has_ancestor_tag(id, &["figure", "picture"], 4)
         {
+            // Medium marks every content `<figure><picture><img role="presentation">` as
+            // presentational; only bare decorative images are dropped.
             return true;
         }
 
@@ -779,12 +883,38 @@ impl<'a> ConvertCtx<'a> {
                     out.push('\n');
                     return;
                 }
+                // Syntax highlighters / Medium / Substack wrap each code line in a block
+                // `<div>` / `<p>` or a `<span class="line">` without literal newlines.
+                let is_line_wrapper = matches!(tag, "div" | "p" | "li" | "tr")
+                    || (tag == "span" && self.is_code_line_span(id));
+                if is_line_wrapper && !out.is_empty() && !out.ends_with('\n') {
+                    out.push('\n');
+                }
                 for &child in self.dom.children(id) {
                     self.collect_code_text(child, out);
+                }
+                if is_line_wrapper && tag != "span" && !out.ends_with('\n') {
+                    out.push('\n');
                 }
             }
             _ => {}
         }
+    }
+
+    fn is_code_line_span(&self, id: NodeId) -> bool {
+        self.dom.attr(id, "class").is_some_and(|cls| {
+            cls.split_whitespace().any(|t| {
+                matches!(
+                    t,
+                    "line"
+                        | "code-line"
+                        | "token-line"
+                        | "highlight-line"
+                        | "cm-line"
+                        | "ql-code-block"
+                )
+            })
+        })
     }
 
     fn is_code_gutter(&self, id: NodeId) -> bool {
@@ -1539,21 +1669,46 @@ impl<'a> ConvertCtx<'a> {
 
     fn convert_figure(&mut self, fig_id: NodeId) -> Option<Block> {
         let mut stack = vec![fig_id];
-        let mut chosen_img: Option<(String, String, Option<String>)> = None;
+        let mut imgs = Vec::new();
+        let mut noscripts = Vec::new();
 
         while let Some(nid) = stack.pop() {
             if self.is_pruned(nid) {
+                if self.dom.tag(nid) == Some("noscript") {
+                    noscripts.push(nid);
+                }
                 continue;
             }
             if self.dom.tag(nid) == Some("img") {
-                if let Some(Inline::Image { src, alt, title }) = self.convert_img(nid) {
-                    chosen_img = Some((src, alt, title));
-                    break;
-                }
+                imgs.push(nid);
                 continue;
             }
             for &child in self.dom.children(nid).iter().rev() {
                 stack.push(child);
+            }
+        }
+
+        // Progressive / LQIP blur placeholders (`progressiveMedia-thumbnail`, `/freeze/`,
+        // `blur`) are only used when no full-resolution rendition exists.
+        imgs.sort_by_key(|&img| self.is_blur_placeholder_img(img));
+        let mut chosen_img: Option<(String, String, Option<String>)> = None;
+        for img in imgs {
+            if let Some(Inline::Image { src, alt, title }) = self.convert_img(img) {
+                chosen_img = Some((src, alt, title));
+                break;
+            }
+        }
+        if chosen_img.is_none() {
+            for ns in noscripts {
+                if let Some(UrlOutcome::Safe(src)) = self.noscript_img_outcome(ns) {
+                    let raw = self.dom.text_content(ns, None);
+                    let alt = parse_raw_img_attrs(&raw)
+                        .and_then(|a| a.into_iter().find(|(k, _)| k == "alt"))
+                        .map(|(_, v)| collapse_ws(&v))
+                        .unwrap_or_default();
+                    chosen_img = Some((src, alt, None));
+                    break;
+                }
             }
         }
 
@@ -1574,6 +1729,21 @@ impl<'a> ConvertCtx<'a> {
             title,
             caption,
         })
+    }
+
+    fn is_blur_placeholder_img(&self, img: NodeId) -> bool {
+        let cls = self
+            .dom
+            .attr(img, "class")
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let src = self.dom.attr(img, "src").unwrap_or("").to_ascii_lowercase();
+        cls.contains("thumbnail")
+            || cls.contains("placeholder")
+            || cls.contains("blur")
+            || cls.contains("lqip")
+            || src.contains("/freeze/")
+            || src.contains("q=20")
     }
 
     fn convert_wiki_thumb_figure(&mut self, thumb_id: NodeId) -> Option<Block> {
@@ -1707,6 +1877,37 @@ impl<'a> ConvertCtx<'a> {
         }
     }
 
+    fn collect_substack_footnote(&mut self, div_id: NodeId) {
+        let mut number = None;
+        let mut content = None;
+        for &c in self.dom.children(div_id) {
+            if self.is_pruned(c) {
+                continue;
+            }
+            if self.dom.has_class(c, "footnote-number") {
+                number = self
+                    .dom
+                    .id_attr(c)
+                    .map(normalize_footnote_id)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some(collapse_ws(&self.dom.text_content(c, Some(self.pruned)))));
+            } else if self.dom.has_class(c, "footnote-content") {
+                content = Some(c);
+            }
+        }
+        let Some(content) = content else {
+            return;
+        };
+        let fn_id = number
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| (self.footnotes.len() + 1).to_string());
+        let blocks = self.convert_children_to_blocks(content);
+        if !blocks.is_empty() {
+            self.footnotes
+                .push(FootnoteDefinition { id: fn_id, blocks });
+        }
+    }
+
     fn convert_footnote_item_blocks(&mut self, li_id: NodeId) -> Vec<Block> {
         self.convert_children_to_blocks(li_id)
     }
@@ -1754,6 +1955,7 @@ impl<'a> ConvertCtx<'a> {
         // Never treat footnote backlinks (`#fnref1`, `#cite_ref-1`, `↩`, `^`, `footnote-backref`) as references.
         if target.starts_with("fnref")
             || target.starts_with("cite_ref")
+            || target.starts_with("footnote-anchor")
             || self.dom.has_class(a_id, "footnote-backref")
             || self.dom.has_attr(a_id, "data-footnote-backref")
             || self.dom.attr(a_id, "role") == Some("doc-backlink")
@@ -1770,6 +1972,8 @@ impl<'a> ConvertCtx<'a> {
                 .parent(a_id)
                 .is_some_and(|p| self.dom.has_class(p, "reference"));
         let is_fn_href = target.starts_with("fn")
+            || target.starts_with("footnote-")
+            || self.dom.has_class(a_id, "footnote-anchor")
             || target.starts_with("user-content-fn")
             || is_wiki_ref
             || self.dom.attr(a_id, "role") == Some("doc-noteref")
@@ -1805,6 +2009,8 @@ fn normalize_footnote_id(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .trim_start_matches("user-content-")
+        .trim_start_matches("footnote-anchor-")
+        .trim_start_matches("footnote-")
         .trim_start_matches("cite_note-")
         .trim_start_matches("cite_ref-")
         .trim_start_matches("fnref")
@@ -1980,4 +2186,104 @@ pub(crate) fn inlines_plain_text(inlines: &[Inline]) -> String {
         }
     }
     out
+}
+
+/// Block-level HTML elements (used to keep word boundaries when they are flattened into
+/// inline content).
+fn is_block_level_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "div"
+            | "p"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "aside"
+            | "nav"
+            | "li"
+            | "ul"
+            | "ol"
+            | "dl"
+            | "dt"
+            | "dd"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "figure"
+            | "figcaption"
+            | "blockquote"
+            | "address"
+    )
+}
+
+/// Minimal attribute parser for the first `<img …>` tag inside raw `<noscript>` text.
+fn parse_raw_img_attrs(raw: &str) -> Option<Vec<(String, String)>> {
+    let lower = raw.to_ascii_lowercase();
+    let start = lower.find("<img")?;
+    let rest = &raw[start + 4..];
+    let end = rest.find('>').unwrap_or(rest.len());
+    let tag_body = &rest[..end];
+    let bytes = tag_body.as_bytes();
+    let mut attrs = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+        {
+            i += 1;
+        }
+        if name_start == i {
+            break;
+        }
+        let name = tag_body[name_start..i].to_ascii_lowercase();
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut value = String::new();
+        if i < bytes.len() && bytes[i] == b'=' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'"' || bytes[i] == b'\'') {
+                let quote = bytes[i];
+                i += 1;
+                let v_start = i;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+                value = tag_body[v_start..i].to_owned();
+                i += 1;
+            } else {
+                let v_start = i;
+                while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                value = tag_body[v_start..i].to_owned();
+            }
+        }
+        attrs.push((name, decode_basic_entities(&value)));
+    }
+    (!attrs.is_empty()).then_some(attrs)
+}
+
+fn decode_basic_entities(raw: &str) -> String {
+    if !raw.contains('&') {
+        return raw.to_owned();
+    }
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
 }

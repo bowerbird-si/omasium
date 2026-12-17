@@ -159,7 +159,8 @@ pub fn pick_best_image_src(
         }
     }
 
-    // 2. Prefer lazy-loaded `data-src` when `src` is absent or a placeholder `data:` URI.
+    // 2. Prefer lazy-loaded `data-src` when `src` is absent, a placeholder `data:` URI, or a
+    //    low-quality progressive / blur-up preview (`/freeze/`, `q=20`, `blur`, `lqip`).
     let src_is_placeholder = src.is_none_or(|s| {
         let t = s.trim();
         let lower = t.to_ascii_lowercase();
@@ -171,6 +172,10 @@ pub fn pick_best_image_src(
             || lower.contains("1x1.gif")
             || lower.contains("1x1.png")
             || lower.contains("placeholder.")
+            || lower.contains("/freeze/")
+            || lower.contains("q=20")
+            || lower.contains("lqip")
+            || lower.contains("blur")
     });
     if src_is_placeholder && let Some(ds) = data_src {
         let out = sanitize_and_resolve_url(ds, base, strip_tracking);
