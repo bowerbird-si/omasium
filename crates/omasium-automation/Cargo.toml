@@ -6,9 +6,9 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
-getrandom = "0.3"
+getrandom = "0.4"
 hex = "0.4"
-mlua = { version = "0.10", features = ["lua54", "vendored", "serialize"] }
+mlua = { version = "0.12", features = ["lua54", "vendored", "serialize"] }
 omasium-broker = { path = "../omasium-broker" }
 omasium-core = { path = "../omasium-core" }
 omasium-engine = { path = "../omasium-engine" }

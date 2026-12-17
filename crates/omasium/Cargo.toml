@@ -22,7 +22,7 @@ gpui_platform = { version = "=0.3.0", default-features = false, features = ["way
 gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
 libc = "0.2"
 async-channel = "2"
-notify = "8"
+notify = "9"
 toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
 anyhow = { version = "1", optional = true }
 cef = { version = "=158.1.1", default-features = false, features = ["sandbox"], optional = true }

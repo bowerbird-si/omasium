@@ -23,7 +23,7 @@ use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath, OwnedValue, Value};
+use zbus::{ObjectPath, OwnedObjectPath, OwnedVariant, Variant};
 
 /// Well-known session D-Bus name owned by Omasium's MPRIS2 service.
 pub const MPRIS_BUS_NAME: &str = "org.mpris.MediaPlayer2.omasium";
@@ -165,47 +165,47 @@ impl MprisMetadata {
 
     /// Convert into the exact D-Bus `a{sv}` dictionary required by `org.mpris.MediaPlayer2.Player.Metadata`.
     #[must_use]
-    pub fn to_dbus_map(&self) -> HashMap<String, OwnedValue> {
-        let mut map: HashMap<String, OwnedValue> = HashMap::new();
+    pub fn to_dbus_map(&self) -> HashMap<String, OwnedVariant> {
+        let mut map: HashMap<String, OwnedVariant> = HashMap::new();
         if let Some(track_id) = &self.track_id
             && let Ok(path) = ObjectPath::try_from(track_id.as_str())
         {
             let owned_path: OwnedObjectPath = path.into();
-            if let Ok(val) = OwnedValue::try_from(Value::from(owned_path)) {
+            if let Ok(val) = OwnedVariant::try_from(Variant::from(owned_path)) {
                 map.insert("mpris:trackid".to_owned(), val);
             }
         }
         if let Some(title) = &self.title
-            && let Ok(val) = OwnedValue::try_from(Value::from(title.as_str()))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(title.as_str()))
         {
             map.insert("xesam:title".to_owned(), val);
         }
         if !self.artist.is_empty()
-            && let Ok(val) = OwnedValue::try_from(Value::from(self.artist.clone()))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(self.artist.clone()))
         {
             map.insert("xesam:artist".to_owned(), val);
         }
         if let Some(album) = &self.album
             && !album.is_empty()
-            && let Ok(val) = OwnedValue::try_from(Value::from(album.as_str()))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(album.as_str()))
         {
             map.insert("xesam:album".to_owned(), val);
         }
         if let Some(url) = &self.url
             && !url.is_empty()
-            && let Ok(val) = OwnedValue::try_from(Value::from(url.as_str()))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(url.as_str()))
         {
             map.insert("xesam:url".to_owned(), val);
         }
         if let Some(art_url) = &self.art_url
             && !art_url.is_empty()
-            && let Ok(val) = OwnedValue::try_from(Value::from(art_url.as_str()))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(art_url.as_str()))
         {
             map.insert("mpris:artUrl".to_owned(), val);
         }
         if let Some(len) = self.length_us
             && len >= 0
-            && let Ok(val) = OwnedValue::try_from(Value::from(len))
+            && let Ok(val) = OwnedVariant::try_from(Variant::from(len))
         {
             map.insert("mpris:length".to_owned(), val);
         }
@@ -687,7 +687,7 @@ impl MprisPlayerInterface {
     }
 
     #[zbus(property)]
-    fn metadata(&self) -> HashMap<String, OwnedValue> {
+    fn metadata(&self) -> HashMap<String, OwnedVariant> {
         self.controller.metadata().to_dbus_map()
     }
 
@@ -758,13 +758,9 @@ impl MprisDbusService {
         let root_iface = MprisRootInterface::new(Arc::clone(&controller));
         let player_iface = MprisPlayerInterface::new(Arc::clone(&controller));
         let connection = zbus::connection::Builder::session()
-            .map_err(|e| OmarchyError::MprisDbus(e.to_string()))?
             .name(MPRIS_BUS_NAME)
-            .map_err(|e| OmarchyError::MprisDbus(e.to_string()))?
             .serve_at(MPRIS_OBJECT_PATH, root_iface)
-            .map_err(|e| OmarchyError::MprisDbus(e.to_string()))?
             .serve_at(MPRIS_OBJECT_PATH, player_iface)
-            .map_err(|e| OmarchyError::MprisDbus(e.to_string()))?
             .build()
             .await
             .map_err(|e| OmarchyError::MprisDbus(e.to_string()))?;
