@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Nomad Watch — Live City Index for Remote Workers</title>
+  <meta property="og:site_name" content="Nomad Watch">
+  <link rel="canonical" href="https://nomad.watch/">
+</head>
+<body>
+  <div id="__next">
+    <header class="sticky top-0 z-50 navbar" role="banner">
+      <a href="/" class="brand">
+        <img src="/icons/brand.png" class="brand-icon" width="24" height="24" alt="">
+        <span>Nomad Watch</span>
+      </a>
+      <nav role="navigation" aria-label="Primary">
+        <a href="/cities">Cities</a>
+        <a href="/visas">Visas</a>
+        <a href="/cost-of-living">Cost Index</a>
+        <a href="/weather">Weather</a>
+        <a href="/pricing">Pricing</a>
+      </nav>
+      <div class="header-actions">
+        <button class="theme-toggle" aria-label="Toggle dark mode">
+          <svg viewBox="0 0 24 24"><path d="M12 2a10 10 0 1 0 10 10"/></svg>
+        </button>
+        <button class="auth-btn">Sign in</button>
+      </div>
+    </header>
+
+    <!-- Login modal hidden by computed style (stamped by live_dom_snapshot_js) -->
+    <div class="login-modal-wrapper" data-omasium-hidden="1">
+      <h2>Sign in to Nomad Watch</h2>
+      <p>SECRET_HIDDEN_LOGIN_MODAL: Enter your magic link email to unlock pro filters.</p>
+      <button>Continue with GitHub</button>
+    </div>
+
+    <!-- Cookie banner hidden via inline style & role=dialog -->
+    <div role="dialog" aria-modal="true" style="display: none;">
+      <p>SECRET_COOKIE_DIALOG: Accept tracking cookies to personalize city rankings.</p>
+      <button>Accept all</button>
+    </div>
+
+    <!-- Search & filter form chrome -->
+    <form role="search" class="search-toolbar">
+      <input type="search" placeholder="Search 120+ cities">
+      <button type="submit">Filter</button>
+      <button type="reset">Reset</button>
+    </form>
+
+    <main role="main" class="container mx-auto px-4">
+      <div class="hero-header">
+        <h1>Live City Index for Remote Workers</h1>
+        <h1 class="mobile-duplicate-title">Live City Index for Remote Workers</h1>
+        <p>Real-time fiber speed, cost of living, and visa scores.</p>
+      </div>
+
+      <!-- High link-density region pill strip (> 0.55 link density, no prose) -->
+      <div class="region-pills">
+        <a href="/region/europe">Europe</a>
+        <a href="/region/asia">Asia</a>
+        <a href="/region/latam">Latin America</a>
+        <a href="/region/north-america">North America</a>
+        <a href="/region/africa">Africa</a>
+        <a href="/region/oceania">Oceania</a>
+      </div>
+
+      <img src="https://tracker.nomad.watch/pixel.gif" width="1" height="1" alt="">
+
+      <div class="city-grid">
+        <div class="city-card">
+          <figure>
+            <img src="/images/lisbon-400.jpg" srcset="/images/lisbon-400.jpg 400w, /images/lisbon-800.jpg 800w" width="400" height="250" alt="Lisbon waterfront">
+            <figcaption>Lisbon, Portugal — Tagus riverfront</figcaption>
+          </figure>
+          <img src="/avatars/curator-1.png" class="author-avatar" width="28" height="28" alt="Curator">
+          <h2><a href="/cities/lisbon">Lisbon, Portugal</a></h2>
+          <p>185 Mbps fiber · $2,450/mo · 21°C</p>
+          <div class="card-controls">
+            <button class="icon-btn" aria-label="Favorite"><svg><circle cx="12" cy="12" r="8"/></svg></button>
+            <button>Bookmark</button>
+            <p>Compare</p>
+          </div>
+        </div>
+
+        <div class="city-card">
+          <figure>
+            <img src="/images/tokyo-400.jpg" srcset="/images/tokyo-400.jpg 400w, /images/tokyo-800.jpg 800w" width="400" height="250" alt="Tokyo skyline">
+            <figcaption>Tokyo, Japan — Shibuya crossing</figcaption>
+          </figure>
+          <h2><a href="/cities/tokyo">Tokyo, Japan</a></h2>
+          <p>320 Mbps fiber · $2,890/mo · 17°C</p>
+          <div class="card-controls">
+            <button class="icon-btn" aria-label="Favorite"><svg><circle cx="12" cy="12" r="8"/></svg></button>
+            <button>Bookmark</button>
+            <p>Compare</p>
+          </div>
+        </div>
+
+        <div class="city-card">
+          <figure>
+            <img src="/images/medellin-400.jpg" srcset="/images/medellin-400.jpg 400w, /images/medellin-800.jpg 800w" width="400" height="250" alt="Medellin valley">
+            <figcaption>Medellín, Colombia — Aburrá Valley</figcaption>
+          </figure>
+          <h2><a href="/cities/medellin">Medellín, Colombia</a></h2>
+          <p>140 Mbps fiber · $1,520/mo · 24°C</p>
+          <div class="card-controls">
+            <button class="icon-btn" aria-label="Favorite"><svg><circle cx="12" cy="12" r="8"/></svg></button>
+            <button>Bookmark</button>
+            <p>Compare</p>
+          </div>
+        </div>
+
+        <div class="city-card">
+          <h2><a href="/cities/tallinn">Tallinn, Estonia</a></h2>
+          <p>210 Mbps fiber · $2,180/mo · Digital Nomad Visa</p>
+          <div class="card-controls">
+            <button>Bookmark</button>
+            <p>Compare</p>
+          </div>
+        </div>
+      </div>
+
+      <h2 id="summary-table">Top Metrics Comparison</h2>
+      <table>
+        <thead>
+          <tr>
+            <th align="left">City</th>
+            <th align="right">Fiber</th>
+            <th align="right">Monthly</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td>Lisbon</td><td>185 Mbps</td><td>$2,450</td></tr>
+          <tr><td>Tokyo</td><td>320 Mbps</td><td>$2,890</td></tr>
+          <tr><td>Medellín</td><td>140 Mbps</td><td>$1,520</td></tr>
+          <tr><td>Tallinn</td><td>210 Mbps</td><td>$2,180</td></tr>
+        </tbody>
+      </table>
+    </main>
+
+    <!-- Plain div footer link farm (no <footer> tag) -->
+    <div class="border-t mt-16 py-8">
+      <div class="links-wrapper">
+        <a href="/about">About</a>
+        <a href="/blog">Blog</a>
+        <a href="/careers">Careers</a>
+        <a href="/api">API Docs</a>
+        <a href="/status">Status</a>
+        <a href="/privacy">Privacy Policy</a>
+        <a href="/terms">Terms of Service</a>
+        <a href="/contact">Contact</a>
+      </div>
+    </div>
+  </div>
+</body>
+</html>

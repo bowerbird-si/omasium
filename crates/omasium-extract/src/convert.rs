@@ -9,7 +9,7 @@ use crate::ast::{
     OmittedFrame, TableAlign,
 };
 use crate::dom::{Dom, NodeId, NodeKind};
-use crate::metadata::collapse_ws;
+use crate::metadata::{collapse_ws, strip_invisible_and_collapse};
 use crate::prune::is_math_tex_script;
 use crate::url_hygiene::{UrlOutcome, pick_best_image_src, sanitize_and_resolve_url};
 use std::collections::HashMap;
@@ -23,6 +23,7 @@ pub struct ConvertCtx<'a> {
     pub base_url: Option<&'a Url>,
     pub options: &'a ExtractOptions,
     pub sanitized_urls: usize,
+    pub stripped_nodes: usize,
     pub footnotes: Vec<FootnoteDefinition>,
     /// Whether cross-origin frames should emit visible `Block::OmittedFrameNotice` markers.
     pub emit_frame_notices: bool,
@@ -119,9 +120,19 @@ impl<'a> ConvertCtx<'a> {
                     return;
                 }
 
-                // Strip standalone UI buttons ("Copy", "Copied", "Edit") outside prose.
+                // Strip standalone UI buttons ("Copy", "Copied", "Edit", theme toggles, etc.) outside prose.
                 if tag == "button" && self.is_chrome_button(id) {
+                    self.stripped_nodes += 1;
                     return;
+                }
+
+                // Classic MediaWiki `<div class="thumb">` image figure container.
+                if tag == "div" && self.dom.has_class(id, "thumb") {
+                    flush_inlines_as_paragraph(pending_inlines, blocks);
+                    if let Some(fig) = self.convert_wiki_thumb_figure(id) {
+                        blocks.push(fig);
+                        return;
+                    }
                 }
 
                 match tag {
@@ -133,7 +144,8 @@ impl<'a> ConvertCtx<'a> {
                             .id_attr(id)
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
-                            .map(str::to_owned);
+                            .map(str::to_owned)
+                            .or_else(|| self.find_mw_headline_id(id));
                         let content = self.convert_heading_inlines(id);
                         if !inlines_are_empty(&content) {
                             blocks.push(Block::Heading {
@@ -169,7 +181,11 @@ impl<'a> ConvertCtx<'a> {
                     }
                     "table" => {
                         flush_inlines_as_paragraph(pending_inlines, blocks);
-                        if self.is_layout_table(id) {
+                        if self.is_infobox_table(id) {
+                            if let Some(tbl) = self.convert_infobox_table(id) {
+                                blocks.push(tbl);
+                            }
+                        } else if self.is_layout_table(id) {
                             let unwrapped = self.unwrap_layout_table(id);
                             blocks.extend(unwrapped);
                         } else if let Some(table_block) = self.convert_data_table(id) {
@@ -180,16 +196,30 @@ impl<'a> ConvertCtx<'a> {
                         flush_inlines_as_paragraph(pending_inlines, blocks);
                         if let Some(fig) = self.convert_figure(id) {
                             blocks.push(fig);
-                        } else {
+                        } else if !self.subtree_has_tag(id, &["img", "picture"]) {
+                            // Non-image `<figure>` (e.g. code or table figure): convert normally.
+                            // For image figures whose `<img>` was a tracking pixel / blocked / icon,
+                            // never promote `<figcaption>` into a stray body paragraph.
                             let fallback = self.convert_children_to_blocks(id);
                             blocks.extend(fallback);
                         }
                     }
+                    "figcaption" => {
+                        // Never promote a stray `<figcaption>` into a duplicate body paragraph
+                        // outside `convert_figure`.
+                        self.stripped_nodes += 1;
+                    }
                     "dl" => {
                         flush_inlines_as_paragraph(pending_inlines, blocks);
-                        let dl = self.convert_definition_list(id);
-                        if !dl.is_empty() {
-                            blocks.push(Block::DefinitionList(dl));
+                        // MediaWiki indented display equations (`: <math>...</math>`) render as
+                        // `<dl><dd><span class="mwe-math-element">...</span></dd></dl>`.
+                        if let Some(tex) = self.try_extract_dl_display_math(id) {
+                            blocks.push(Block::MathBlock { tex });
+                        } else {
+                            let dl = self.convert_definition_list(id);
+                            if !dl.is_empty() {
+                                blocks.push(Block::DefinitionList(dl));
+                            }
                         }
                     }
                     "hr" => {
@@ -233,15 +263,37 @@ impl<'a> ConvertCtx<'a> {
         normalize_inlines(out)
     }
 
+    fn find_mw_headline_id(&self, heading: NodeId) -> Option<String> {
+        for &child in self.dom.children(heading) {
+            if self.is_pruned(child) {
+                continue;
+            }
+            if self.dom.has_class(child, "mw-headline")
+                && let Some(id_attr) = self.dom.id_attr(child)
+            {
+                let trimmed = id_attr.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_owned());
+                }
+            }
+        }
+        None
+    }
+
     fn convert_heading_inlines(&mut self, heading: NodeId) -> Vec<Inline> {
         let mut out = Vec::new();
         for &child in self.dom.children(heading) {
-            if self.is_heading_permalink_chrome(child) {
+            if self.is_heading_permalink_chrome(child) || self.is_heading_edit_chrome(child) {
+                self.stripped_nodes += 1;
                 continue;
             }
             self.collect_node_into_inlines(child, &mut out);
         }
         normalize_inlines(out)
+    }
+
+    fn is_heading_edit_chrome(&self, id: NodeId) -> bool {
+        self.dom.has_class(id, "mw-editsection") || self.dom.has_class(id, "mw-editsection-bracket")
     }
 
     fn is_heading_permalink_chrome(&self, id: NodeId) -> bool {
@@ -283,6 +335,12 @@ impl<'a> ConvertCtx<'a> {
                 }
 
                 if tag == "button" && self.is_chrome_button(id) {
+                    self.stripped_nodes += 1;
+                    return;
+                }
+
+                if (tag == "sup" || tag == "span") && self.is_inline_wiki_maintenance_noise(id) {
+                    self.stripped_nodes += 1;
                     return;
                 }
 
@@ -380,7 +438,12 @@ impl<'a> ConvertCtx<'a> {
 
     fn convert_img(&mut self, id: NodeId) -> Option<Inline> {
         let src = self.dom.attr(id, "src");
-        let srcset = self.dom.attr(id, "srcset");
+        let picture_srcset = self.find_picture_source_srcset(id);
+        let srcset = self
+            .dom
+            .attr(id, "srcset")
+            .or_else(|| self.dom.attr(id, "data-srcset"))
+            .or(picture_srcset.as_deref());
         let data_src = self
             .dom
             .attr(id, "data-src")
@@ -404,17 +467,202 @@ impl<'a> ConvertCtx<'a> {
             self.base_url,
             self.options.strip_tracking_params,
         ) {
-            UrlOutcome::Safe(resolved) => Some(Inline::Image {
-                src: resolved,
-                alt,
-                title,
-            }),
+            UrlOutcome::Safe(resolved) => {
+                if self.is_decorative_or_tracking_img(id, &resolved, &alt) {
+                    self.stripped_nodes += 1;
+                    return None;
+                }
+                Some(Inline::Image {
+                    src: resolved,
+                    alt,
+                    title,
+                })
+            }
             UrlOutcome::BlockedScheme => {
                 self.sanitized_urls += 1;
+                self.stripped_nodes += 1;
                 None
             }
             UrlOutcome::Empty => None,
         }
+    }
+
+    fn find_picture_source_srcset(&self, img_id: NodeId) -> Option<String> {
+        let parent = self.dom.parent(img_id)?;
+        if self.dom.tag(parent) != Some("picture") {
+            return None;
+        }
+        let mut best: Option<String> = None;
+        for &sibling in self.dom.children(parent) {
+            if self.is_pruned(sibling) || self.dom.tag(sibling) != Some("source") {
+                continue;
+            }
+            if let Some(ss) = self
+                .dom
+                .attr(sibling, "srcset")
+                .or_else(|| self.dom.attr(sibling, "data-srcset"))
+            {
+                let trimmed = ss.trim();
+                if !trimmed.is_empty() {
+                    let ty = self.dom.attr(sibling, "type").unwrap_or("");
+                    if best.is_none()
+                        || ty.contains("png")
+                        || ty.contains("jpeg")
+                        || ty.contains("webp")
+                    {
+                        best = Some(trimmed.to_owned());
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn is_decorative_or_tracking_img(&self, id: NodeId, resolved_src: &str, alt: &str) -> bool {
+        if let Some(role) = self.dom.attr(id, "role")
+            && (role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none"))
+        {
+            return true;
+        }
+
+        let lower_src = resolved_src.to_ascii_lowercase();
+        for tracker in [
+            "spacer.gif",
+            "blank.gif",
+            "pixel.gif",
+            "pixel.png",
+            "transparent.gif",
+            "1x1.gif",
+            "1x1.png",
+            "/1x1.",
+            "/pixel?",
+            "/beacon",
+            "doubleclick.net",
+            "googlesyndication.com",
+            "facebook.com/tr",
+            "bat.bing.com",
+        ] {
+            if lower_src.contains(tracker) {
+                return true;
+            }
+        }
+
+        let width_px = self.parse_img_dimension_px(id, "width");
+        let height_px = self.parse_img_dimension_px(id, "height");
+        if width_px.is_some_and(|w| w <= 2.0) || height_px.is_some_and(|h| h <= 2.0) {
+            return true;
+        }
+
+        let mut has_icon_or_avatar_class = false;
+        if let Some(cls) = self.dom.attr(id, "class") {
+            for raw_tok in cls.split_whitespace() {
+                let tok = raw_tok.to_ascii_lowercase();
+                if matches!(
+                    tok.as_str(),
+                    "icon"
+                        | "avatar"
+                        | "user-avatar"
+                        | "author-avatar"
+                        | "profile-avatar"
+                        | "profile-pic"
+                        | "favicon"
+                        | "emoji"
+                        | "ui-icon"
+                        | "mw-ui-icon"
+                        | "badge-icon"
+                        | "social-icon"
+                        | "brand-icon"
+                        | "nav-icon"
+                        | "sprite"
+                        | "noviewer"
+                ) {
+                    has_icon_or_avatar_class = true;
+                    break;
+                }
+            }
+        }
+        if has_icon_or_avatar_class {
+            let is_large =
+                width_px.is_some_and(|w| w >= 120.0) || height_px.is_some_and(|h| h >= 120.0);
+            if !is_large {
+                return true;
+            }
+        }
+
+        if let (Some(w), Some(h)) = (width_px, height_px)
+            && w <= 32.0
+            && h <= 32.0
+            && (alt.is_empty()
+                || lower_src.contains("icon")
+                || lower_src.contains("avatar")
+                || lower_src.contains("favicon")
+                || lower_src.contains("emoji")
+                || lower_src.contains("badge"))
+        {
+            return true;
+        }
+
+        false
+    }
+
+    fn parse_img_dimension_px(&self, id: NodeId, prop: &str) -> Option<f64> {
+        if let Some(raw) = self.dom.attr(id, prop) {
+            let trimmed = raw.trim().trim_end_matches("px").trim();
+            if let Ok(v) = trimmed.parse::<f64>()
+                && v >= 0.0
+            {
+                return Some(v);
+            }
+        }
+        if let Some(style) = self.dom.attr(id, "style") {
+            for decl in style.split(';') {
+                if let Some((k, v)) = decl.split_once(':')
+                    && k.trim().eq_ignore_ascii_case(prop)
+                {
+                    let val = v
+                        .split("!important")
+                        .next()
+                        .unwrap_or(v)
+                        .trim()
+                        .to_ascii_lowercase();
+                    if let Some(num) = val
+                        .strip_suffix("px")
+                        .or_else(|| (val == "0").then_some("0"))
+                        && let Ok(parsed) = num.trim().parse::<f64>()
+                        && parsed >= 0.0
+                    {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn is_inline_wiki_maintenance_noise(&self, id: NodeId) -> bool {
+        if self.dom.has_class(id, "mw-editsection")
+            || self.dom.has_class(id, "Inline-Template")
+            || self.dom.has_class(id, "Template-Fact")
+        {
+            return true;
+        }
+        let text = collapse_ws(&self.dom.text_content(id, Some(self.pruned))).to_ascii_lowercase();
+        matches!(
+            text.as_str(),
+            "[edit]"
+                | "[citation needed]"
+                | "[clarification needed]"
+                | "[verification needed]"
+                | "[better source needed]"
+                | "[needs update]"
+                | "[who?]"
+                | "[when?]"
+                | "[where?]"
+                | "[why?]"
+                | "[original research?]"
+                | "[dead link]"
+                | "[failed verification]"
+        )
     }
 
     // -----------------------------------------------------------------------
@@ -576,19 +824,110 @@ impl<'a> ConvertCtx<'a> {
     fn is_chrome_button(&self, id: NodeId) -> bool {
         if let Some(cls) = self.dom.attr(id, "class") {
             let lower = cls.to_ascii_lowercase();
-            if lower.contains("copy") || lower.contains("share") || lower.contains("reaction") {
-                return true;
+            for marker in [
+                "copy",
+                "share",
+                "reaction",
+                "toggle",
+                "theme",
+                "menu",
+                "close",
+                "dismiss",
+                "icon-btn",
+                "icon-button",
+                "action-btn",
+                "bookmark",
+                "favorite",
+                "follow",
+                "auth",
+                "login",
+                "signin",
+                "signup",
+            ] {
+                if lower.contains(marker) {
+                    return true;
+                }
             }
         }
         let text = collapse_ws(&self.dom.text_content(id, Some(self.pruned))).to_ascii_lowercase();
+        if text.is_empty()
+            || text.chars().all(|c| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '×' | '✕'
+                            | '✖'
+                            | '☰'
+                            | '⋯'
+                            | '⋮'
+                            | '+'
+                            | '-'
+                            | '‹'
+                            | '›'
+                            | '«'
+                            | '»'
+                            | '↑'
+                            | '↓'
+                            | '★'
+                            | '☆'
+                            | '♡'
+                            | '♥'
+                    )
+            })
+        {
+            return true;
+        }
         matches!(
             text.as_str(),
-            "" | "copy" | "copied" | "copy code" | "edit" | "run" | "share" | "subscribe"
+            "copy"
+                | "copied"
+                | "copy code"
+                | "copy link"
+                | "edit"
+                | "run"
+                | "share"
+                | "subscribe"
+                | "sign in"
+                | "log in"
+                | "login"
+                | "sign up"
+                | "signup"
+                | "register"
+                | "close"
+                | "dismiss"
+                | "cancel"
+                | "accept"
+                | "accept all"
+                | "reject"
+                | "reject all"
+                | "menu"
+                | "open menu"
+                | "close menu"
+                | "search"
+                | "filter"
+                | "filters"
+                | "sort"
+                | "reset"
+                | "clear"
+                | "toggle theme"
+                | "dark mode"
+                | "light mode"
+                | "save"
+                | "saved"
+                | "bookmark"
+                | "compare"
+                | "follow"
+                | "following"
+                | "load more"
+                | "show more"
+                | "see more"
+                | "back to top"
+                | "skip to content"
         )
     }
 
     // -----------------------------------------------------------------------
-    // Math (KaTeX & MathJax)
+    // Math (KaTeX, MathJax & MediaWiki `.mwe-math-element`)
     // -----------------------------------------------------------------------
 
     fn try_extract_block_math(&self, id: NodeId) -> Option<String> {
@@ -600,7 +939,7 @@ impl<'a> ConvertCtx<'a> {
                 .attr(id, "type")
                 .is_some_and(|t| t.to_ascii_lowercase().contains("mode=display"))
         {
-            let tex = self.dom.text_content(id, None).trim().to_owned();
+            let tex = clean_extracted_tex(&self.dom.text_content(id, None));
             return (!tex.is_empty()).then_some(tex);
         }
         if self.dom.has_class(id, "katex-display")
@@ -610,19 +949,77 @@ impl<'a> ConvertCtx<'a> {
                     .attr(id, "display")
                     .is_some_and(|d| d.eq_ignore_ascii_case("block")))
             || (self.dom.has_class(id, "math-display") && self.dom.has_attr(id, "data-latex"))
+            || (self.dom.has_class(id, "mwe-math-element") && self.is_display_mwe_math(id))
         {
             return self.find_tex_annotation(id);
         }
         None
     }
 
+    fn try_extract_dl_display_math(&self, dl_id: NodeId) -> Option<String> {
+        let mut math_node = None;
+        for &child in self.dom.children(dl_id) {
+            if self.is_pruned(child) {
+                continue;
+            }
+            if self.dom.tag(child) == Some("dt") {
+                return None;
+            }
+            if self.dom.tag(child) == Some("dd") {
+                for &grand in self.dom.children(child) {
+                    if self.is_pruned(grand) {
+                        continue;
+                    }
+                    match &self.dom.nodes[grand.0].kind {
+                        NodeKind::Text(t) if t.trim().is_empty() => {}
+                        NodeKind::Element(_)
+                            if self.dom.has_class(grand, "mwe-math-element")
+                                || self.dom.tag(grand) == Some("math") =>
+                        {
+                            if math_node.is_some() {
+                                return None;
+                            }
+                            math_node = Some(grand);
+                        }
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        self.find_tex_annotation(math_node?)
+    }
+
+    fn is_display_mwe_math(&self, root: NodeId) -> bool {
+        let mut stack = vec![root];
+        while let Some(nid) = stack.pop() {
+            if self.dom.has_class(nid, "mwe-math-mathml-display")
+                || self.dom.has_class(nid, "mwe-math-fallback-image-display")
+                || (self.dom.tag(nid) == Some("math")
+                    && self
+                        .dom
+                        .attr(nid, "display")
+                        .is_some_and(|d| d.eq_ignore_ascii_case("block")))
+            {
+                return true;
+            }
+            for &child in self.dom.children(nid) {
+                stack.push(child);
+            }
+        }
+        false
+    }
+
     fn try_extract_inline_math(&self, id: NodeId) -> Option<String> {
         let tag = self.dom.tag(id)?;
         if tag == "script" && is_math_tex_script(self.dom, id) {
-            let tex = self.dom.text_content(id, None).trim().to_owned();
+            let tex = clean_extracted_tex(&self.dom.text_content(id, None));
             return (!tex.is_empty()).then_some(tex);
         }
-        if self.dom.has_class(id, "katex") || tag == "math" || self.dom.has_attr(id, "data-latex") {
+        if self.dom.has_class(id, "katex")
+            || self.dom.has_class(id, "mwe-math-element")
+            || tag == "math"
+            || self.dom.has_attr(id, "data-latex")
+        {
             return self.find_tex_annotation(id);
         }
         None
@@ -630,9 +1027,9 @@ impl<'a> ConvertCtx<'a> {
 
     fn find_tex_annotation(&self, root: NodeId) -> Option<String> {
         if let Some(latex) = self.dom.attr(root, "data-latex") {
-            let t = latex.trim();
+            let t = clean_extracted_tex(latex);
             if !t.is_empty() {
-                return Some(t.to_owned());
+                return Some(t);
             }
         }
         // Depth-first search for `<annotation encoding="application/x-tex">` or `<math alttext="...">`.
@@ -649,7 +1046,7 @@ impl<'a> ConvertCtx<'a> {
                         lower.contains("x-tex") || lower.contains("latex")
                     })
                 {
-                    let tex = self.dom.text_content(nid, None).trim().to_owned();
+                    let tex = clean_extracted_tex(&self.dom.text_content(nid, None));
                     if !tex.is_empty() {
                         return Some(tex);
                     }
@@ -658,9 +1055,20 @@ impl<'a> ConvertCtx<'a> {
                     && alttext_fallback.is_none()
                     && let Some(alt) = self.dom.attr(nid, "alttext")
                 {
-                    let trimmed = alt.trim();
+                    let trimmed = clean_extracted_tex(alt);
                     if !trimmed.is_empty() {
-                        alttext_fallback = Some(trimmed.to_owned());
+                        alttext_fallback = Some(trimmed);
+                    }
+                }
+                if tag == "img"
+                    && alttext_fallback.is_none()
+                    && (self.dom.has_class(nid, "mwe-math-fallback-image-inline")
+                        || self.dom.has_class(nid, "mwe-math-fallback-image-display"))
+                    && let Some(alt) = self.dom.attr(nid, "alt")
+                {
+                    let trimmed = clean_extracted_tex(alt);
+                    if !trimmed.is_empty() {
+                        alttext_fallback = Some(trimmed);
                     }
                 }
             }
@@ -851,7 +1259,63 @@ impl<'a> ConvertCtx<'a> {
     // Tables (Data vs. Layout)
     // -----------------------------------------------------------------------
 
+    pub(crate) fn is_infobox_table(&self, table_id: NodeId) -> bool {
+        self.dom.has_class(table_id, "infobox")
+            || self.dom.has_class(table_id, "infobox_v2")
+            || self.dom.has_class(table_id, "infobox_v3")
+    }
+
+    /// Converts a Wikipedia/MediaWiki `.infobox` table (when preserved in `Full` mode)
+    /// into a clean, compact 2-column key-fact table instead of 40 layout fragments.
+    fn convert_infobox_table(&mut self, table_id: NodeId) -> Option<Block> {
+        let mut title_header: Option<Vec<Inline>> = self
+            .dom
+            .children(table_id)
+            .iter()
+            .copied()
+            .find(|&c| !self.is_pruned(c) && self.dom.tag(c) == Some("caption"))
+            .map(|cap| self.convert_children_to_inlines(cap))
+            .filter(|inls| !inlines_are_empty(inls));
+
+        let rows = self.collect_direct_table_rows(table_id);
+        let mut fact_rows: Vec<Vec<Vec<Inline>>> = Vec::new();
+
+        for row_id in rows {
+            let cells = self.collect_row_cells(row_id);
+            if cells.len() == 1 && title_header.is_none() && self.dom.tag(cells[0]) == Some("th") {
+                let inlines = self.convert_children_to_inlines(cells[0]);
+                if !inlines_are_empty(&inlines) {
+                    title_header = Some(inlines);
+                }
+            } else if cells.len() >= 2
+                && (self.dom.tag(cells[0]) == Some("th")
+                    || self.dom.has_class(cells[0], "infobox-label"))
+            {
+                let key = self.convert_children_to_inlines(cells[0]);
+                let val = self.convert_children_to_inlines(cells[1]);
+                if !inlines_are_empty(&key) && !inlines_are_empty(&val) {
+                    fact_rows.push(vec![key, val]);
+                }
+            }
+        }
+
+        if fact_rows.is_empty() {
+            return self.convert_data_table(table_id);
+        }
+
+        let col0 = title_header.unwrap_or_else(|| vec![Inline::Text("Field".to_owned())]);
+        let col1 = vec![Inline::Text("Value".to_owned())];
+        Some(Block::Table {
+            headers: vec![col0, col1],
+            alignments: vec![TableAlign::Left, TableAlign::Left],
+            rows: fact_rows,
+        })
+    }
+
     pub(crate) fn is_layout_table(&self, table_id: NodeId) -> bool {
+        if self.dom.has_class(table_id, "wikitable") {
+            return false;
+        }
         if let Some(role) = self.dom.attr(table_id, "role")
             && (role.eq_ignore_ascii_case("presentation") || role.eq_ignore_ascii_case("none"))
         {
@@ -1074,13 +1538,26 @@ impl<'a> ConvertCtx<'a> {
     // -----------------------------------------------------------------------
 
     fn convert_figure(&mut self, fig_id: NodeId) -> Option<Block> {
-        let img_id = self.dom.find_first_tag(fig_id, "img")?;
-        if self.is_pruned(img_id) {
-            return None;
+        let mut stack = vec![fig_id];
+        let mut chosen_img: Option<(String, String, Option<String>)> = None;
+
+        while let Some(nid) = stack.pop() {
+            if self.is_pruned(nid) {
+                continue;
+            }
+            if self.dom.tag(nid) == Some("img") {
+                if let Some(Inline::Image { src, alt, title }) = self.convert_img(nid) {
+                    chosen_img = Some((src, alt, title));
+                    break;
+                }
+                continue;
+            }
+            for &child in self.dom.children(nid).iter().rev() {
+                stack.push(child);
+            }
         }
-        let Inline::Image { src, alt, title } = self.convert_img(img_id)? else {
-            return None;
-        };
+
+        let (src, alt, title) = chosen_img?;
         let caption = self
             .dom
             .find_first_tag(fig_id, "figcaption")
@@ -1091,6 +1568,43 @@ impl<'a> ConvertCtx<'a> {
                 let inlines = self.convert_children_to_inlines(cap);
                 (!inlines_are_empty(&inlines)).then_some(inlines)
             });
+        Some(Block::Figure {
+            src,
+            alt,
+            title,
+            caption,
+        })
+    }
+
+    fn convert_wiki_thumb_figure(&mut self, thumb_id: NodeId) -> Option<Block> {
+        let mut stack = vec![thumb_id];
+        let mut chosen_img: Option<(String, String, Option<String>)> = None;
+        let mut caption_node: Option<NodeId> = None;
+
+        while let Some(nid) = stack.pop() {
+            if self.is_pruned(nid) || self.dom.has_class(nid, "magnify") {
+                continue;
+            }
+            if chosen_img.is_none() && self.dom.tag(nid) == Some("img") {
+                if let Some(Inline::Image { src, alt, title }) = self.convert_img(nid) {
+                    chosen_img = Some((src, alt, title));
+                }
+                continue;
+            }
+            if caption_node.is_none() && self.dom.has_class(nid, "thumbcaption") {
+                caption_node = Some(nid);
+                continue;
+            }
+            for &child in self.dom.children(nid).iter().rev() {
+                stack.push(child);
+            }
+        }
+
+        let (src, alt, title) = chosen_img?;
+        let caption = caption_node.and_then(|cap| {
+            let inlines = self.convert_children_to_inlines(cap);
+            (!inlines_are_empty(&inlines)).then_some(inlines)
+        });
         Some(Block::Figure {
             src,
             alt,
@@ -1145,9 +1659,11 @@ impl<'a> ConvertCtx<'a> {
             return true;
         }
         if let Some(cls) = self.dom.attr(id, "class")
-            && cls
-                .split_whitespace()
-                .any(|t| t.eq_ignore_ascii_case("footnotes"))
+            && cls.split_whitespace().any(|t| {
+                t.eq_ignore_ascii_case("footnotes")
+                    || t.eq_ignore_ascii_case("reflist")
+                    || (self.dom.tag(id) == Some("ol") && t.eq_ignore_ascii_case("references"))
+            })
         {
             return true;
         }
@@ -1217,9 +1733,27 @@ impl<'a> ConvertCtx<'a> {
 
     fn try_extract_footnote_ref_anchor(&self, a_id: NodeId) -> Option<String> {
         let href = self.dom.attr(a_id, "href")?.trim();
-        let target = href.strip_prefix('#')?;
-        // Never treat footnote backlinks (`#fnref1`, `↩`, `footnote-backref`) as references.
+        let target = if let Some(frag) = href.strip_prefix('#') {
+            frag
+        } else if let Some((before, frag)) = href.split_once('#') {
+            // Support live DOM snapshots where `el.href` resolved `#fn1` / `#cite_note-1`
+            // into a full same-document URL.
+            let same_doc = self.base_url.is_some_and(|base| {
+                let mut base_no_frag = base.clone();
+                base_no_frag.set_fragment(None);
+                before == base_no_frag.as_str()
+            });
+            if !same_doc {
+                return None;
+            }
+            frag
+        } else {
+            return None;
+        };
+
+        // Never treat footnote backlinks (`#fnref1`, `#cite_ref-1`, `↩`, `^`, `footnote-backref`) as references.
         if target.starts_with("fnref")
+            || target.starts_with("cite_ref")
             || self.dom.has_class(a_id, "footnote-backref")
             || self.dom.has_attr(a_id, "data-footnote-backref")
             || self.dom.attr(a_id, "role") == Some("doc-backlink")
@@ -1227,11 +1761,17 @@ impl<'a> ConvertCtx<'a> {
             return None;
         }
         let anchor_text = self.dom.text_content(a_id, Some(self.pruned));
-        if matches!(anchor_text.trim(), "↩" | "↩︎" | "↩️" | "↑") {
+        if matches!(anchor_text.trim(), "↩" | "↩︎" | "↩️" | "↑" | "^") {
             return None;
         }
+        let is_wiki_ref = target.starts_with("cite_note-")
+            || self
+                .dom
+                .parent(a_id)
+                .is_some_and(|p| self.dom.has_class(p, "reference"));
         let is_fn_href = target.starts_with("fn")
             || target.starts_with("user-content-fn")
+            || is_wiki_ref
             || self.dom.attr(a_id, "role") == Some("doc-noteref")
             || self.dom.has_class(a_id, "footnote-ref");
         if !is_fn_href {
@@ -1242,10 +1782,31 @@ impl<'a> ConvertCtx<'a> {
     }
 }
 
+fn clean_extracted_tex(raw: &str) -> String {
+    let mut s = raw.trim();
+    // MediaWiki wraps TeX annotations as `{\displaystyle ...}` or `{\textstyle ...}`.
+    for prefix in [
+        "{\\displaystyle",
+        "{\\textstyle",
+        "{\\scriptstyle",
+        "{\\scriptscriptstyle",
+    ] {
+        if let Some(rest) = s.strip_prefix(prefix)
+            && let Some(inner) = rest.strip_suffix('}')
+        {
+            s = inner.trim();
+            break;
+        }
+    }
+    s.to_owned()
+}
+
 fn normalize_footnote_id(raw: &str) -> String {
     let trimmed = raw
         .trim()
         .trim_start_matches("user-content-")
+        .trim_start_matches("cite_note-")
+        .trim_start_matches("cite_ref-")
         .trim_start_matches("fnref")
         .trim_start_matches("fn")
         .trim_start_matches(['-', ':', '_']);
@@ -1263,7 +1824,7 @@ fn strip_footnote_backlinks(blocks: &mut [Block]) {
                 Inline::Link { content, .. } => {
                     let txt = inlines_plain_text(content);
                     let t = txt.trim();
-                    !matches!(t, "↩" | "↩︎" | "↩️" | "↑" | "Back" | "back")
+                    !matches!(t, "↩" | "↩︎" | "↩️" | "↑" | "^" | "Back" | "back")
                 }
                 _ => true,
             });
@@ -1313,19 +1874,7 @@ fn push_collapsed_text(out: &mut Vec<Inline>, raw: &str) {
     if raw.is_empty() {
         return;
     }
-    let mut collapsed = String::with_capacity(raw.len());
-    let mut prev_ws = false;
-    for ch in raw.chars() {
-        if ch.is_whitespace() {
-            if !prev_ws {
-                collapsed.push(' ');
-                prev_ws = true;
-            }
-        } else {
-            collapsed.push(ch);
-            prev_ws = false;
-        }
-    }
+    let collapsed = strip_invisible_and_collapse(raw, false);
     if collapsed.is_empty() {
         return;
     }
@@ -1340,7 +1889,29 @@ fn push_collapsed_text(out: &mut Vec<Inline>, raw: &str) {
     }
 }
 
-pub(crate) fn normalize_inlines(mut inlines: Vec<Inline>) -> Vec<Inline> {
+pub(crate) fn normalize_inlines(inlines: Vec<Inline>) -> Vec<Inline> {
+    // Coalesce any adjacent `Inline::Text` nodes and collapse boundary double spaces.
+    let mut merged: Vec<Inline> = Vec::with_capacity(inlines.len());
+    for inl in inlines {
+        match inl {
+            Inline::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                if let Some(Inline::Text(prev)) = merged.last_mut() {
+                    if prev.ends_with(' ') && t.starts_with(' ') {
+                        prev.push_str(&t[1..]);
+                    } else {
+                        prev.push_str(&t);
+                    }
+                } else {
+                    merged.push(Inline::Text(t));
+                }
+            }
+            other => merged.push(other),
+        }
+    }
+    let mut inlines = merged;
     // Trim leading whitespace from first text node.
     while let Some(first) = inlines.first_mut() {
         if let Inline::Text(t) = first {

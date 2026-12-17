@@ -1,15 +1,17 @@
-//! Stage 2: Site-shape adapters (GitHub, Documentation, Forum), Readability Article
-//! scorer, Full mode, and Selection Range extraction (`docs/reader.md` §2 Stage 2).
+//! Stage 2: Site-shape adapters (Wikipedia, GitHub, Documentation, Forum),
+//! Readability Article / SPA scorer, Full mode, and Selection Range extraction
+//! (`docs/reader.md` §2 Stage 2).
 
 use crate::ast::{
     AdapterKind, Block, Confidence, ExtractMode, ExtractOptions, Inline, ListItem,
     SelectionAncestor, TableAlign,
 };
-use crate::convert::{ConvertCtx, inlines_are_empty};
+use crate::convert::{ConvertCtx, inlines_are_empty, inlines_plain_text};
 use crate::dom::{Dom, NodeId, NodeKind};
 use crate::metadata::collapse_ws;
 use crate::prune::{PruneResult, mark_subtree_pruned};
 use crate::url_hygiene::{UrlOutcome, sanitize_and_resolve_url};
+use std::collections::HashMap;
 use url::Url;
 
 /// Result of Stage 2 + Stage 3 content selection and AST construction.
@@ -54,6 +56,7 @@ fn run_full_mode(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: true,
     };
@@ -69,7 +72,7 @@ fn run_full_mode(
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: 0,
+        extra_stripped_nodes: ctx.stripped_nodes,
     }
 }
 
@@ -90,6 +93,7 @@ fn run_selection_mode(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: false,
     };
@@ -117,7 +121,7 @@ fn run_selection_mode(
             blocks,
             footnotes: ctx.footnotes,
             sanitized_urls: ctx.sanitized_urls,
-            extra_stripped_nodes: 0,
+            extra_stripped_nodes: ctx.stripped_nodes,
         };
     }
 
@@ -139,7 +143,7 @@ fn run_selection_mode(
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: 0,
+        extra_stripped_nodes: ctx.stripped_nodes,
     }
 }
 
@@ -477,29 +481,377 @@ fn run_article_mode(
     options: &ExtractOptions,
     base_url: Option<&Url>,
 ) -> Stage2Output {
-    // 1. GitHub / Code Forge PR / Issue / Diff adapter.
+    // 1. Wikipedia / MediaWiki encyclopedia adapter.
+    if is_wikipedia_page(dom, base_url)
+        && let Some(out) = extract_wikipedia_page(dom, prune, options, base_url)
+    {
+        return out;
+    }
+
+    // 2. GitHub / Code Forge PR / Issue / Diff adapter.
     if is_github_page(dom, base_url)
         && let Some(out) = extract_github_page(dom, prune, options, base_url)
     {
         return out;
     }
 
-    // 2. Forum / Hacker News threaded discussion adapter.
+    // 3. Forum / Hacker News threaded discussion adapter.
     if is_forum_page(dom, base_url)
         && let Some(out) = extract_forum_page(dom, prune, options, base_url)
     {
         return out;
     }
 
-    // 3. Technical documentation (Rustdoc / MDN / Docusaurus / Sphinx / VitePress) adapter.
+    // 4. Technical documentation (Rustdoc / MDN / Docusaurus / Sphinx / VitePress) adapter.
     if is_documentation_page(dom, base_url)
         && let Some(out) = extract_documentation_page(dom, prune, options, base_url)
     {
         return out;
     }
 
-    // 4. General Readability Article / Blog scorer.
+    // 5. General Readability Article / Blog / SPA scorer.
     extract_general_article(dom, prune, options, base_url)
+}
+
+// ---------------------------------------------------------------------------
+// Adapter 0: Wikipedia / MediaWiki
+// ---------------------------------------------------------------------------
+
+fn is_wikipedia_page(dom: &Dom, base_url: Option<&Url>) -> bool {
+    let host_match = base_url.and_then(Url::host_str).is_some_and(|h| {
+        let lower = h.to_ascii_lowercase();
+        lower == "wikipedia.org"
+            || lower.ends_with(".wikipedia.org")
+            || lower.ends_with(".wiktionary.org")
+            || lower.ends_with(".wikibooks.org")
+            || lower.ends_with(".wikisource.org")
+            || lower.ends_with(".wikiversity.org")
+            || lower.ends_with(".wikivoyage.org")
+            || lower.ends_with(".wikiquote.org")
+            || lower.ends_with(".mediawiki.org")
+    });
+    if host_match {
+        return true;
+    }
+    (0..dom.len()).map(NodeId).any(|id| {
+        dom.id_attr(id) == Some("mw-content-text")
+            || dom.has_class(id, "mw-parser-output")
+            || dom.has_class(id, "mw-body-content")
+            || (dom.tag(id) == Some("meta")
+                && dom
+                    .attr(id, "name")
+                    .is_some_and(|n| n.eq_ignore_ascii_case("generator"))
+                && dom
+                    .attr(id, "content")
+                    .is_some_and(|c| c.to_ascii_lowercase().contains("mediawiki")))
+    })
+}
+
+fn is_protected_wiki_container(dom: &Dom, id: NodeId) -> bool {
+    matches!(dom.tag(id), Some("html" | "body" | "main" | "article"))
+        || matches!(
+            dom.id_attr(id),
+            Some("mw-content-text" | "bodyContent" | "content" | "firstHeading")
+        )
+        || dom.has_class(id, "mw-parser-output")
+        || dom.has_class(id, "mw-body-content")
+        || dom.has_class(id, "mw-first-heading")
+}
+
+fn is_wikipedia_chrome(dom: &Dom, id: NodeId, pruned: &[bool]) -> bool {
+    if is_protected_wiki_container(dom, id) {
+        return false;
+    }
+
+    if let Some(id_attr) = dom.id_attr(id)
+        && matches!(
+            id_attr,
+            "toc"
+                | "siteSub"
+                | "contentSub"
+                | "contentSub2"
+                | "catlinks"
+                | "jump-to-nav"
+                | "mw-navigation"
+                | "mw-head"
+                | "mw-panel"
+                | "mw-page-base"
+                | "mw-head-base"
+                | "footer"
+                | "vector-toc"
+                | "vector-main-menu-dropdown"
+                | "p-lang-btn"
+                | "coordinates"
+                | "centralNotice"
+                | "siteNotice"
+                | "mw-data-after-content"
+        )
+    {
+        return true;
+    }
+
+    if let Some(role) = dom.attr(id, "role") {
+        let r = role.to_ascii_lowercase();
+        if matches!(
+            r.as_str(),
+            "navigation" | "banner" | "contentinfo" | "search" | "dialog" | "alertdialog"
+        ) {
+            return true;
+        }
+    }
+
+    let tag = dom.tag(id).unwrap_or("");
+    if matches!(tag, "nav" | "footer" | "aside" | "form") {
+        return true;
+    }
+
+    const WIKI_CHROME_CLASSES: &[&str] = &[
+        "mw-editsection",
+        "mw-editsection-bracket",
+        "mw-editsection-visualeditor",
+        "mw-editsection-divider",
+        "mw-jump-link",
+        "mw-indicators",
+        "mw-empty-elt",
+        "mw-footer",
+        "mw-footer-container",
+        "mw-navigation",
+        "mw-cite-backlink",
+        "mw-collapsible-toggle",
+        "mw-kartographer-map",
+        "vector-header",
+        "vector-header-container",
+        "vector-sticky-header",
+        "vector-page-toolbar",
+        "vector-page-toolbar-container",
+        "vector-column-start",
+        "vector-column-end",
+        "vector-toc",
+        "vector-toc-landmark",
+        "vector-main-menu",
+        "vector-main-menu-landmark",
+        "vector-page-titlebar-toc",
+        "vector-pinnable-header",
+        "vector-sitenotice-container",
+        "vector-body-before-content",
+        "navbox",
+        "navbox-styles",
+        "navbox-inner",
+        "vertical-navbox",
+        "sistersitebox",
+        "side-box",
+        "side-box-right",
+        "side-box-flex",
+        "portalbox",
+        "barbox",
+        "metadata",
+        "ambox",
+        "tmbox",
+        "ombox",
+        "cmbox",
+        "imbox",
+        "fmbox",
+        "mbox-small",
+        "hatnote",
+        "dablink",
+        "rellink",
+        "shortdescription",
+        "catlinks",
+        "printfooter",
+        "noprint",
+        "reference-accessdate",
+        "Inline-Template",
+        "Template-Fact",
+        "asbox",
+        "authority-control",
+        "infobox",
+        "infobox_v2",
+        "infobox_v3",
+        "sidebar",
+        "biota",
+        "magnify",
+        "toc",
+    ];
+
+    if let Some(cls) = dom.attr(id, "class")
+        && cls
+            .split_whitespace()
+            .any(|tok| WIKI_CHROME_CLASSES.contains(&tok))
+    {
+        return true;
+    }
+
+    if matches!(tag, "sup" | "span") {
+        let text = collapse_ws(&dom.text_content(id, Some(pruned))).to_ascii_lowercase();
+        if matches!(
+            text.as_str(),
+            "[edit]"
+                | "[citation needed]"
+                | "[clarification needed]"
+                | "[verification needed]"
+                | "[better source needed]"
+                | "[needs update]"
+                | "[who?]"
+                | "[when?]"
+                | "[where?]"
+                | "[why?]"
+                | "[original research?]"
+                | "[dead link]"
+                | "[failed verification]"
+        ) {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn find_wikipedia_content_root(dom: &Dom, pruned: &[bool]) -> Option<NodeId> {
+    if let Some(content_text) = (0..dom.len())
+        .map(NodeId)
+        .find(|&id| !pruned[id.0] && dom.id_attr(id) == Some("mw-content-text"))
+    {
+        if let Some(parser_out) =
+            find_descendant_class(dom, content_text, pruned, "mw-parser-output")
+        {
+            return Some(parser_out);
+        }
+        return Some(content_text);
+    }
+
+    let best_parser_out = (0..dom.len())
+        .map(NodeId)
+        .filter(|&id| !pruned[id.0] && dom.has_class(id, "mw-parser-output"))
+        .max_by_key(|&id| dom.text_content(id, Some(pruned)).trim().len());
+    if best_parser_out.is_some() {
+        return best_parser_out;
+    }
+
+    (0..dom.len())
+        .map(NodeId)
+        .find(|&id| !pruned[id.0] && dom.id_attr(id) == Some("bodyContent"))
+        .or_else(|| {
+            dom.find_first_tag(dom.body_or_root(), "main")
+                .filter(|&id| !pruned[id.0])
+        })
+        .or_else(|| {
+            dom.find_first_tag(dom.body_or_root(), "article")
+                .filter(|&id| !pruned[id.0])
+        })
+}
+
+fn extract_wikipedia_page(
+    dom: &Dom,
+    prune: &PruneResult,
+    options: &ExtractOptions,
+    base_url: Option<&Url>,
+) -> Option<Stage2Output> {
+    let mut local_pruned = prune.pruned.clone();
+    let mut extra_stripped = 0usize;
+
+    for idx in 0..dom.len() {
+        let id = NodeId(idx);
+        if local_pruned[idx] {
+            continue;
+        }
+        if is_wikipedia_chrome(dom, id, &local_pruned) {
+            mark_subtree_pruned(dom, id, &mut local_pruned, &mut extra_stripped);
+        }
+    }
+
+    let content_root = find_wikipedia_content_root(dom, &local_pruned)?;
+
+    let mut ctx = ConvertCtx {
+        dom,
+        pruned: &local_pruned,
+        cross_origin_frames: &prune.cross_origin_frames,
+        base_url,
+        options,
+        sanitized_urls: 0,
+        stripped_nodes: 0,
+        footnotes: Vec::new(),
+        emit_frame_notices: false,
+    };
+
+    let mut blocks = Vec::new();
+
+    if let Some(first_heading) = (0..dom.len()).map(NodeId).find(|&id| {
+        !local_pruned[id.0]
+            && (dom.id_attr(id) == Some("firstHeading") || dom.has_class(id, "mw-first-heading"))
+    }) && !is_descendant_of(dom, first_heading, content_root)
+    {
+        let title_inlines = ctx.convert_children_to_inlines(first_heading);
+        if !inlines_are_empty(&title_inlines) {
+            blocks.push(Block::Heading {
+                level: 1,
+                id: Some("firstHeading".to_owned()),
+                content: title_inlines,
+            });
+        }
+    }
+
+    blocks.extend(ctx.convert_children_to_blocks(content_root));
+
+    prune_empty_section_headings(&mut blocks, &mut extra_stripped);
+    post_process_blocks(&mut blocks, &mut extra_stripped, false);
+
+    if blocks.is_empty() {
+        return None;
+    }
+
+    let total_words: usize = blocks.iter().map(block_word_count).sum();
+    let confidence = if total_words >= 25 {
+        Confidence::High
+    } else if total_words >= 8 {
+        Confidence::Medium
+    } else {
+        Confidence::Low
+    };
+
+    Some(Stage2Output {
+        adapter: AdapterKind::Wikipedia,
+        confidence,
+        blocks,
+        footnotes: ctx.footnotes,
+        sanitized_urls: ctx.sanitized_urls,
+        extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
+    })
+}
+
+fn prune_empty_section_headings(blocks: &mut Vec<Block>, stripped: &mut usize) {
+    loop {
+        let mut to_remove = vec![false; blocks.len()];
+        let mut any = false;
+        for i in 0..blocks.len() {
+            if let Block::Heading { level, .. } = &blocks[i]
+                && *level >= 2
+            {
+                let next_is_empty_boundary = match blocks.get(i + 1) {
+                    None => true,
+                    Some(Block::Heading {
+                        level: next_level, ..
+                    }) => *next_level <= *level,
+                    Some(_) => false,
+                };
+                if next_is_empty_boundary {
+                    to_remove[i] = true;
+                    any = true;
+                }
+            }
+        }
+        if !any {
+            break;
+        }
+        let mut idx = 0usize;
+        blocks.retain(|_| {
+            let keep = !to_remove[idx];
+            if !keep {
+                *stripped += 1;
+            }
+            idx += 1;
+            keep
+        });
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -561,6 +913,7 @@ fn extract_github_page(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: false,
     };
@@ -686,13 +1039,15 @@ fn extract_github_page(
         return None;
     }
 
+    post_process_blocks(&mut blocks, &mut extra_stripped, false);
+
     Some(Stage2Output {
         adapter: AdapterKind::GitHub,
         confidence: Confidence::High,
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: extra_stripped,
+        extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
     })
 }
 
@@ -852,13 +1207,16 @@ fn extract_documentation_page(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: false,
     };
-    let blocks = ctx.convert_children_to_blocks(content_root);
+    let mut blocks = ctx.convert_children_to_blocks(content_root);
     if blocks.is_empty() {
         return None;
     }
+
+    post_process_blocks(&mut blocks, &mut extra_stripped, false);
 
     Some(Stage2Output {
         adapter: AdapterKind::Documentation,
@@ -866,7 +1224,7 @@ fn extract_documentation_page(
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: extra_stripped,
+        extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
     })
 }
 
@@ -903,6 +1261,7 @@ fn extract_forum_page(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: false,
     };
@@ -1025,7 +1384,7 @@ fn extract_forum_page(
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: 0,
+        extra_stripped_nodes: ctx.stripped_nodes,
     })
 }
 
@@ -1047,7 +1406,7 @@ fn detect_hn_comment_depth(dom: &Dom, row: NodeId, pruned: &[bool]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// Adapter 4: General Readability Article / Blog Scorer
+// Adapter 4: General Readability Article / Blog / SPA Scorer
 // ---------------------------------------------------------------------------
 
 fn extract_general_article(
@@ -1059,7 +1418,7 @@ fn extract_general_article(
     let mut local_pruned = prune.pruned.clone();
     let mut extra_stripped = 0usize;
 
-    // Prune non-content boilerplate chrome before scoring.
+    // 1. Prune semantic/ARIA/class boilerplate chrome before scoring.
     prune_article_boilerplate(
         dom,
         dom.body_or_root(),
@@ -1068,8 +1427,16 @@ fn extract_general_article(
         &mut extra_stripped,
     );
 
+    // 2. Prune high link-density (> 0.55) nav clusters & footer link farms in O(N).
+    prune_high_link_density_nav_clusters(dom, &mut local_pruned, &mut extra_stripped);
+
     let body = dom.body_or_root();
     let (best_node, best_score, link_density) = select_best_article_root(dom, body, &local_pruned);
+
+    // Count interactive controls on the chosen root BEFORE button stripping for honest SPA confidence.
+    let interactive_controls = count_interactive_controls(dom, best_node, &local_pruned);
+    let has_article_tag = dom.tag(best_node) == Some("article")
+        || subtree_contains_tag(dom, best_node, &local_pruned, "article");
 
     let mut ctx = ConvertCtx {
         dom,
@@ -1078,20 +1445,40 @@ fn extract_general_article(
         base_url,
         options,
         sanitized_urls: 0,
+        stripped_nodes: 0,
         footnotes: Vec::new(),
         emit_frame_notices: false,
     };
 
-    let blocks = ctx.convert_children_to_blocks(best_node);
+    let mut blocks = ctx.convert_children_to_blocks(best_node);
+    post_process_blocks(&mut blocks, &mut extra_stripped, true);
 
-    // Compute honest confidence (`docs/reader.md` §2).
-    let text_words = dom
-        .text_content(best_node, Some(&local_pruned))
-        .split_whitespace()
-        .count();
+    // Compute honest confidence (`docs/reader.md` §2), distinguishing sustained prose articles
+    // from interactive dashboards / web apps / card directories.
+    let text_words: usize = blocks.iter().map(block_word_count).sum();
+    let (prose_paragraphs, prose_words) = measure_prose_stats(&blocks);
+    let prose_ratio = prose_words as f64 / text_words.max(1) as f64;
+
+    let is_interactive_app = !has_article_tag
+        && (prose_paragraphs == 0
+            || (prose_words < 45 && interactive_controls >= 4)
+            || (prose_ratio < 0.25 && interactive_controls >= 3));
+
     let confidence = if blocks.is_empty() || text_words < 10 {
         Confidence::Low
-    } else if best_score >= 40.0 && link_density <= 0.35 {
+    } else if is_interactive_app {
+        if (prose_paragraphs == 0
+            && (interactive_controls >= 3 || link_density > 0.30 || text_words < 80))
+            || (prose_words < 30 && interactive_controls >= 4)
+        {
+            Confidence::Low
+        } else {
+            Confidence::Medium
+        }
+    } else if best_score >= 40.0
+        && link_density <= 0.35
+        && (has_article_tag || (prose_paragraphs >= 2 && prose_words >= 50 && prose_ratio >= 0.35))
+    {
         Confidence::High
     } else if best_score >= 15.0 && link_density <= 0.55 {
         Confidence::Medium
@@ -1105,7 +1492,7 @@ fn extract_general_article(
         blocks,
         footnotes: ctx.footnotes,
         sanitized_urls: ctx.sanitized_urls,
-        extra_stripped_nodes: extra_stripped,
+        extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
     }
 }
 
@@ -1130,11 +1517,37 @@ fn prune_article_boilerplate(
                 || l.contains("markdown-alert")
         });
 
+        let is_protected_landmark = matches!(tag, "html" | "body" | "main" | "article")
+            || dom
+                .attr(id, "role")
+                .is_some_and(|r| r.eq_ignore_ascii_case("main"));
+
+        let is_boilerplate_role = !is_protected_landmark
+            && !is_admonition
+            && dom.attr(id, "role").is_some_and(|r| {
+                matches!(
+                    r.trim().to_ascii_lowercase().as_str(),
+                    "navigation"
+                        | "banner"
+                        | "contentinfo"
+                        | "complementary"
+                        | "search"
+                        | "menubar"
+                        | "toolbar"
+                        | "tablist"
+                        | "dialog"
+                        | "alertdialog"
+                )
+            });
+
         let is_boilerplate_tag = matches!(tag, "nav" | "footer" | "form")
             || (tag == "aside" && !is_admonition)
             || (tag == "header" && !inside_article && !contains_primary_h1(dom, id, pruned));
 
-        if is_boilerplate_tag || (!is_admonition && is_boilerplate_class_or_id(dom, id)) {
+        if is_boilerplate_tag
+            || is_boilerplate_role
+            || (!is_admonition && is_boilerplate_class_or_id(dom, id))
+        {
             mark_subtree_pruned(dom, id, pruned, stripped);
             return;
         }
@@ -1150,6 +1563,138 @@ fn prune_article_boilerplate(
     let children = dom.children(id).to_vec();
     for child in children {
         prune_article_boilerplate(dom, child, inside_article, pruned, stripped);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct SubtreeLinkStats {
+    total_chars: usize,
+    link_chars: usize,
+    link_count: usize,
+    has_protected_descendant: bool,
+    has_rich_content: bool,
+    has_long_para: bool,
+}
+
+/// Single O(N) bottom-up pass that prunes navigation link clusters and footer link farms
+/// (`link_density > 0.55` with short link labels and no prose/tables/figures/cards).
+fn prune_high_link_density_nav_clusters(dom: &Dom, pruned: &mut [bool], stripped: &mut usize) {
+    let n = dom.len();
+    let mut stats = vec![SubtreeLinkStats::default(); n];
+
+    let mut order = Vec::with_capacity(n);
+    let mut stack = vec![(dom.root, false)];
+    while let Some((id, expanded)) = stack.pop() {
+        if pruned[id.0] {
+            continue;
+        }
+        if expanded {
+            order.push(id);
+        } else {
+            stack.push((id, true));
+            for &c in dom.children(id).iter().rev() {
+                if !pruned[c.0] {
+                    stack.push((c, false));
+                }
+            }
+        }
+    }
+
+    for &id in &order {
+        let mut st = SubtreeLinkStats::default();
+        match &dom.nodes[id.0].kind {
+            NodeKind::Text(t) => {
+                st.total_chars = t.chars().filter(|c| !c.is_whitespace()).count();
+            }
+            NodeKind::Element(e) => {
+                let tag = e.tag.as_str();
+                for &c in dom.children(id) {
+                    if pruned[c.0] {
+                        continue;
+                    }
+                    let cs = stats[c.0];
+                    st.total_chars += cs.total_chars;
+                    st.link_chars += cs.link_chars;
+                    st.link_count += cs.link_count;
+                    st.has_protected_descendant |= cs.has_protected_descendant;
+                    st.has_rich_content |= cs.has_rich_content;
+                    st.has_long_para |= cs.has_long_para;
+                }
+                if matches!(tag, "main" | "article")
+                    || dom
+                        .attr(id, "role")
+                        .is_some_and(|r| r.eq_ignore_ascii_case("main"))
+                {
+                    st.has_protected_descendant = true;
+                }
+                if matches!(tag, "table" | "pre" | "blockquote" | "figure" | "math") {
+                    st.has_rich_content = true;
+                }
+                if tag == "img" {
+                    let is_tiny = dom
+                        .attr(id, "width")
+                        .and_then(|w| w.trim().trim_end_matches("px").parse::<f64>().ok())
+                        .is_some_and(|w| w <= 32.0);
+                    if !is_tiny {
+                        st.has_rich_content = true;
+                    }
+                }
+                if tag == "p" && st.total_chars >= 60 {
+                    st.has_long_para = true;
+                }
+                if tag == "a" && st.total_chars > 0 {
+                    st.link_chars = st.total_chars;
+                    st.link_count = 1;
+                }
+            }
+            NodeKind::Document => {
+                for &c in dom.children(id) {
+                    if !pruned[c.0] {
+                        let cs = stats[c.0];
+                        st.total_chars += cs.total_chars;
+                        st.link_chars += cs.link_chars;
+                        st.link_count += cs.link_count;
+                    }
+                }
+            }
+            _ => {}
+        }
+        stats[id.0] = st;
+    }
+
+    let mut walk = vec![dom.body_or_root()];
+    while let Some(id) = walk.pop() {
+        if pruned[id.0] {
+            continue;
+        }
+        if let Some(tag) = dom.tag(id) {
+            let is_container = matches!(tag, "div" | "ul" | "ol" | "section" | "header" | "footer");
+            let is_protected = matches!(tag, "html" | "body" | "main" | "article")
+                || dom
+                    .attr(id, "role")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("main"));
+            if is_container && !is_protected {
+                let st = stats[id.0];
+                if !st.has_protected_descendant
+                    && !st.has_rich_content
+                    && !st.has_long_para
+                    && st.link_count >= 3
+                    && st.total_chars > 0
+                {
+                    let link_density = st.link_chars as f64 / st.total_chars as f64;
+                    let avg_link_chars = st.link_chars as f64 / st.link_count as f64;
+                    if link_density > 0.55 && avg_link_chars <= 32.0 {
+                        mark_subtree_pruned(dom, id, pruned, stripped);
+                        continue;
+                    }
+                }
+            }
+        }
+        for &c in dom.children(id).iter().rev() {
+            if !pruned[c.0] {
+                walk.push(c);
+            }
+        }
     }
 }
 
@@ -1174,7 +1719,11 @@ fn contains_primary_h1(dom: &Dom, id: NodeId, pruned: &[bool]) -> bool {
 
 fn is_boilerplate_class_or_id(dom: &Dom, id: NodeId) -> bool {
     let tag = dom.tag(id).unwrap_or("");
-    if matches!(tag, "html" | "body" | "main" | "article") {
+    if matches!(tag, "html" | "body" | "main" | "article")
+        || dom
+            .attr(id, "role")
+            .is_some_and(|r| r.eq_ignore_ascii_case("main"))
+    {
         return false;
     }
     let combined = format!(
@@ -1187,11 +1736,12 @@ fn is_boilerplate_class_or_id(dom: &Dom, id: NodeId) -> bool {
         return false;
     }
 
-    // Do not strip elements with strong positive article signals.
     if combined.contains("article-body")
         || combined.contains("post-content")
         || combined.contains("entry-content")
         || combined.contains("markdown-body")
+        || combined.contains("main-content")
+        || combined.contains("page-content")
         || combined.contains("footnotes")
     {
         return false;
@@ -1218,6 +1768,38 @@ fn is_boilerplate_class_or_id(dom: &Dom, id: NodeId) -> bool {
         "site-nav",
         "site-header",
         "site-footer",
+        "navbar",
+        "nav-bar",
+        "nav-menu",
+        "topbar",
+        "top-bar",
+        "sticky-header",
+        "sticky-nav",
+        "app-header",
+        "app-bar",
+        "app-nav",
+        "global-nav",
+        "primary-nav",
+        "mobile-menu",
+        "mobile-nav",
+        "auth-banner",
+        "login-banner",
+        "login-modal",
+        "auth-modal",
+        "signin-modal",
+        "signup-modal",
+        "paywall",
+        "theme-toggle",
+        "color-mode-toggle",
+        "dark-mode-toggle",
+        "footer-links",
+        "footer-nav",
+        "footer-grid",
+        "link-farm",
+        "floating-cta",
+        "toast-container",
+        "modal-backdrop",
+        "modal-overlay",
         "cookie-",
         "consent-",
         "signup-box",
@@ -1247,6 +1829,27 @@ fn select_best_article_root(dom: &Dom, body: NodeId, pruned: &[bool]) -> (NodeId
         }
     }
 
+    let has_any_article = candidates.iter().any(|&c| dom.tag(c) == Some("article"));
+    if !has_any_article
+        && let Some(&main_node) = candidates.iter().find(|&&c| {
+            dom.tag(c) == Some("main")
+                || dom
+                    .attr(c, "role")
+                    .is_some_and(|r| r.eq_ignore_ascii_case("main"))
+        })
+        && best_node != main_node
+        && is_descendant_of(dom, best_node, main_node)
+    {
+        let main_chars = dom.text_content(main_node, Some(pruned)).trim().len();
+        let best_chars = dom.text_content(best_node, Some(pruned)).trim().len();
+        let (main_score, main_ld) = score_container(dom, main_node, pruned);
+        if main_chars > 0 && best_chars * 100 < main_chars * 40 && main_ld <= 0.65 {
+            best_node = main_node;
+            best_score = main_score;
+            best_ld = main_ld;
+        }
+    }
+
     (best_node, best_score, best_ld)
 }
 
@@ -1271,6 +1874,7 @@ fn score_container(dom: &Dom, root: NodeId, pruned: &[bool]) -> (f64, f64) {
     let mut link_chars = 0usize;
     let mut para_score = 0.0f64;
     let mut rich_bonus = 0.0f64;
+    let mut list_item_bonus = 0.0f64;
 
     let mut stack = vec![(root, false)];
     while let Some((nid, in_link)) = stack.pop() {
@@ -1296,8 +1900,13 @@ fn score_container(dom: &Dom, root: NodeId, pruned: &[bool]) -> (f64, f64) {
                     }
                 } else if matches!(tag, "pre" | "table" | "blockquote" | "figure" | "math") {
                     rich_bonus += 6.0;
-                } else if matches!(tag, "h1" | "h2" | "h3") {
+                } else if matches!(tag, "h1" | "h2" | "h3" | "h4") {
                     rich_bonus += 3.0;
+                } else if tag == "li" && list_item_bonus < 12.0 {
+                    let li_len = dom.text_content(nid, Some(pruned)).trim().len();
+                    if li_len >= 25 {
+                        list_item_bonus += 1.0;
+                    }
                 }
                 let next_in_link = in_link || tag == "a";
                 for &c in dom.children(nid) {
@@ -1340,10 +1949,221 @@ fn score_container(dom: &Dom, root: NodeId, pruned: &[bool]) -> (f64, f64) {
         }
     }
 
-    let raw_score =
-        landmark_bonus + para_score + rich_bonus + (total_chars as f64 / 200.0).min(20.0);
+    let raw_score = landmark_bonus
+        + para_score
+        + rich_bonus
+        + list_item_bonus
+        + (total_chars as f64 / 200.0).min(20.0);
     let final_score = raw_score * (1.0 - link_density * 0.85);
     (final_score, link_density)
+}
+
+fn count_interactive_controls(dom: &Dom, root: NodeId, pruned: &[bool]) -> usize {
+    let mut count = 0usize;
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        if pruned[nid.0] {
+            continue;
+        }
+        if let Some(tag) = dom.tag(nid) {
+            let is_ctrl = matches!(tag, "button" | "input" | "select" | "textarea")
+                || dom.attr(nid, "role").is_some_and(|r| {
+                    matches!(
+                        r.trim().to_ascii_lowercase().as_str(),
+                        "button" | "switch" | "tab" | "slider" | "combobox" | "searchbox"
+                    )
+                });
+            if is_ctrl {
+                count += 1;
+            }
+        }
+        for &c in dom.children(nid) {
+            stack.push(c);
+        }
+    }
+    count
+}
+
+fn subtree_contains_tag(dom: &Dom, root: NodeId, pruned: &[bool], target_tag: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(nid) = stack.pop() {
+        if pruned[nid.0] {
+            continue;
+        }
+        if dom.tag(nid) == Some(target_tag) {
+            return true;
+        }
+        for &c in dom.children(nid) {
+            stack.push(c);
+        }
+    }
+    false
+}
+
+/// Deduplicates duplicate title headings, consecutive duplicate headings, and (when enabled)
+/// repeated short UI/button/nav label paragraphs across SPA card lists.
+fn post_process_blocks(blocks: &mut Vec<Block>, stripped: &mut usize, dedup_short_ui_labels: bool) {
+    if blocks.is_empty() {
+        return;
+    }
+
+    let mut short_label_counts: HashMap<String, usize> = HashMap::new();
+    if dedup_short_ui_labels {
+        for block in blocks.iter() {
+            if let Some(label) = extract_repeatable_ui_label(block) {
+                *short_label_counts.entry(label).or_insert(0) += 1;
+            }
+        }
+    }
+
+    let mut out = Vec::with_capacity(blocks.len());
+    let mut first_h1_norm: Option<String> = None;
+    let mut last_heading_norm: Option<String> = None;
+    let mut last_short_para_norm: Option<String> = None;
+
+    for block in blocks.drain(..) {
+        match &block {
+            Block::Heading { level, content, .. } => {
+                let norm = normalize_heading_key(&inlines_plain_text(content));
+                if norm.is_empty() {
+                    *stripped += 1;
+                    continue;
+                }
+                if last_heading_norm.as_deref() == Some(norm.as_str()) {
+                    *stripped += 1;
+                    continue;
+                }
+                if let Some(ref h1) = first_h1_norm
+                    && *level <= 2
+                    && h1 == &norm
+                {
+                    *stripped += 1;
+                    continue;
+                }
+                if *level == 1 && first_h1_norm.is_none() {
+                    first_h1_norm = Some(norm.clone());
+                }
+                last_heading_norm = Some(norm);
+                last_short_para_norm = None;
+                out.push(block);
+            }
+            Block::Paragraph(_) => {
+                last_heading_norm = None;
+                if dedup_short_ui_labels && let Some(label) = extract_repeatable_ui_label(&block) {
+                    if last_short_para_norm.as_deref() == Some(label.as_str())
+                        || short_label_counts.get(&label).copied().unwrap_or(0) >= 3
+                    {
+                        *stripped += 1;
+                        continue;
+                    }
+                    last_short_para_norm = Some(label);
+                } else {
+                    last_short_para_norm = None;
+                }
+                out.push(block);
+            }
+            _ => {
+                last_heading_norm = None;
+                last_short_para_norm = None;
+                out.push(block);
+            }
+        }
+    }
+
+    *blocks = out;
+}
+
+fn normalize_heading_key(raw: &str) -> String {
+    collapse_ws(raw).to_ascii_lowercase()
+}
+
+fn extract_repeatable_ui_label(block: &Block) -> Option<String> {
+    let Block::Paragraph(inlines) = block else {
+        return None;
+    };
+    if !inlines.iter().all(|i| matches!(i, Inline::Text(_))) {
+        return None;
+    }
+    let text = collapse_ws(&inlines_plain_text(inlines));
+    if text.is_empty() || text.len() > 24 {
+        return None;
+    }
+    let word_count = text.split_whitespace().count();
+    if word_count == 0 || word_count > 3 {
+        return None;
+    }
+    if text.ends_with(['.', '!', '?']) || text.chars().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    Some(text.to_ascii_lowercase())
+}
+
+fn measure_prose_stats(blocks: &[Block]) -> (usize, usize) {
+    let mut prose_paragraphs = 0usize;
+    let mut prose_words = 0usize;
+    for block in blocks {
+        match block {
+            Block::Paragraph(inlines) => {
+                let words = inlines_plain_text(inlines).split_whitespace().count();
+                if words >= 14 {
+                    prose_paragraphs += 1;
+                    prose_words += words;
+                }
+            }
+            Block::BlockQuote(inner) | Block::Alert { blocks: inner, .. } => {
+                let (p, w) = measure_prose_stats(inner);
+                prose_paragraphs += p;
+                prose_words += w;
+            }
+            _ => {}
+        }
+    }
+    (prose_paragraphs, prose_words)
+}
+
+fn block_word_count(block: &Block) -> usize {
+    match block {
+        Block::Heading { content, .. } | Block::Paragraph(content) => {
+            inlines_plain_text(content).split_whitespace().count()
+        }
+        Block::CodeBlock { code, .. } => code.split_whitespace().count(),
+        Block::BlockQuote(inner) | Block::Alert { blocks: inner, .. } => {
+            inner.iter().map(block_word_count).sum()
+        }
+        Block::List { items, .. } => items
+            .iter()
+            .flat_map(|it| it.blocks.iter())
+            .map(block_word_count)
+            .sum(),
+        Block::Table { headers, rows, .. } => {
+            headers
+                .iter()
+                .map(|c| inlines_plain_text(c).split_whitespace().count())
+                .sum::<usize>()
+                + rows
+                    .iter()
+                    .flat_map(|r| r.iter())
+                    .map(|c| inlines_plain_text(c).split_whitespace().count())
+                    .sum::<usize>()
+        }
+        Block::MathBlock { tex } => tex.split_whitespace().count(),
+        Block::Figure { alt, caption, .. } => caption.as_ref().map_or_else(
+            || alt.split_whitespace().count(),
+            |c| inlines_plain_text(c).split_whitespace().count(),
+        ),
+        Block::DefinitionList(items) => items
+            .iter()
+            .map(|it| {
+                inlines_plain_text(&it.term).split_whitespace().count()
+                    + it.definitions
+                        .iter()
+                        .flat_map(|d| d.iter())
+                        .map(block_word_count)
+                        .sum::<usize>()
+            })
+            .sum(),
+        Block::ThematicBreak | Block::OmittedFrameNotice { .. } => 0,
+    }
 }
 
 fn find_descendant_class(

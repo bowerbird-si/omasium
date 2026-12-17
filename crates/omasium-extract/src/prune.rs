@@ -117,6 +117,22 @@ fn prune_walk(
             return;
         }
 
+        // Preserve MediaWiki / KaTeX MathML annotation containers even when styled `display:none`
+        // or `aria-hidden` so Stage 3 can recover clean TeX from `<annotation encoding="application/x-tex">`.
+        if is_preserved_mathml_container(dom, id) {
+            return;
+        }
+
+        // Prune MediaWiki fallback math images when their enclosing `.mwe-math-element` already
+        // contains a MathML `<math>`/`<annotation>` source so formulas are never duplicated.
+        if (dom.has_class(id, "mwe-math-fallback-image-inline")
+            || dom.has_class(id, "mwe-math-fallback-image-display"))
+            && has_sibling_mathml_annotation(dom, id)
+        {
+            mark_subtree_pruned(dom, id, pruned, stripped_nodes);
+            return;
+        }
+
         // Hidden / zero-area / prompt-injection visibility pruning.
         if is_hidden_or_prompt_injection(dom, id) {
             let before = *stripped_nodes;
@@ -125,8 +141,15 @@ fn prune_walk(
             return;
         }
 
-        // Offscreen skip links and overlay/cookie dialogs outside `<main>`/`<article>`.
+        // Prune SVG/icon-only `<button>` elements (zero visible text, purely graphical chrome).
+        if tag == "button" && is_icon_only_button(dom, id) {
+            mark_subtree_pruned(dom, id, pruned, stripped_nodes);
+            return;
+        }
+
+        // Offscreen skip links, explicit modal dialogs, and overlay/cookie banners outside `<main>`/`<article>`.
         if is_offscreen_skip_link(dom, id)
+            || is_explicit_modal_dialog(dom, id)
             || (!inside_main_or_article && is_overlay_or_cookie_dialog(dom, id))
         {
             let before = *stripped_nodes;
@@ -210,6 +233,80 @@ pub(crate) fn is_math_tex_script(dom: &Dom, id: NodeId) -> bool {
     })
 }
 
+pub(crate) fn is_node_explicitly_hidden(dom: &Dom, id: NodeId) -> bool {
+    is_hidden_or_prompt_injection(dom, id) || is_offscreen_skip_link(dom, id)
+}
+
+fn is_preserved_mathml_container(dom: &Dom, id: NodeId) -> bool {
+    dom.has_class(id, "katex-mathml")
+        || dom.has_class(id, "mwe-math-mathml-a11y")
+        || dom.has_class(id, "mwe-math-mathml-inline")
+        || dom.has_class(id, "mwe-math-mathml-display")
+        || dom.tag(id) == Some("math")
+}
+
+fn has_sibling_mathml_annotation(dom: &Dom, id: NodeId) -> bool {
+    let mut cur = dom.parent(id);
+    let mut hops = 0usize;
+    while let Some(p) = cur {
+        hops += 1;
+        if hops > 4 {
+            break;
+        }
+        if dom.has_class(p, "mwe-math-element") {
+            return dom.find_first_tag(p, "math").is_some()
+                || dom.find_first_tag(p, "annotation").is_some();
+        }
+        cur = dom.parent(p);
+    }
+    false
+}
+
+fn is_icon_only_button(dom: &Dom, id: NodeId) -> bool {
+    let mut has_icon_child = false;
+    let mut stack = dom.children(id).to_vec();
+    while let Some(nid) = stack.pop() {
+        match &dom.nodes[nid.0].kind {
+            NodeKind::Text(t) => {
+                let cleaned = t.trim();
+                if !cleaned.is_empty()
+                    && !cleaned.chars().all(|c| {
+                        c.is_whitespace() || matches!(c, '×' | '✕' | '✖' | '☰' | '⋯' | '⋮')
+                    })
+                {
+                    return false;
+                }
+            }
+            NodeKind::Element(e) => {
+                if matches!(e.tag.as_str(), "svg" | "path" | "use" | "i") {
+                    has_icon_child = true;
+                    continue;
+                }
+                if e.tag == "img" {
+                    let alt = dom.attr(nid, "alt").unwrap_or("").trim();
+                    if !alt.is_empty() {
+                        return false;
+                    }
+                    has_icon_child = true;
+                    continue;
+                }
+                for &c in dom.children(nid) {
+                    stack.push(c);
+                }
+            }
+            _ => {}
+        }
+    }
+    has_icon_child
+}
+
+fn is_truthy_hidden_attr(val: &str) -> bool {
+    matches!(
+        val.trim().to_ascii_lowercase().as_str(),
+        "" | "1" | "true" | "yes"
+    )
+}
+
 fn is_hidden_or_prompt_injection(dom: &Dom, id: NodeId) -> bool {
     if dom.has_attr(id, "hidden") || dom.has_attr(id, "inert") {
         return true;
@@ -219,16 +316,15 @@ fn is_hidden_or_prompt_injection(dom: &Dom, id: NodeId) -> bool {
         .attr(id, "aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
     {
-        // Exception: KaTeX puts `aria-hidden="true"` on `.katex-html` (handled above) and
-        // occasionally on decorative wrappers, never on `.katex-mathml` / `<math>`.
-        if dom.tag(id) != Some("math") && !dom.has_class(id, "katex-mathml") {
+        // Exception: KaTeX/MediaWiki put `aria-hidden` on visual spans, never prune preserved MathML.
+        if !is_preserved_mathml_container(dom, id) {
             return true;
         }
     }
 
     if dom
         .attr(id, "data-omasium-hidden")
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+        .is_some_and(is_truthy_hidden_attr)
     {
         return true;
     }
@@ -432,7 +528,7 @@ fn is_offscreen_skip_link(dom: &Dom, id: NodeId) -> bool {
     false
 }
 
-fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
+fn is_explicit_modal_dialog(dom: &Dom, id: NodeId) -> bool {
     if let Some(role) = dom.attr(id, "role")
         && (role.eq_ignore_ascii_case("dialog") || role.eq_ignore_ascii_case("alertdialog"))
     {
@@ -444,7 +540,11 @@ fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
     {
         return true;
     }
-    if dom.tag(id) == Some("dialog") {
+    dom.tag(id) == Some("dialog")
+}
+
+fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
+    if is_explicit_modal_dialog(dom, id) {
         return true;
     }
 
@@ -465,6 +565,10 @@ fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
         "gdpr-banner",
         "onetrust",
         "cookiebot",
+        "login-modal",
+        "auth-modal",
+        "signin-modal",
+        "signup-modal",
     ] {
         if id_cls.contains(token) {
             return true;

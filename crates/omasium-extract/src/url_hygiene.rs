@@ -63,15 +63,31 @@ pub fn sanitize_and_resolve_url(raw: &str, base: Option<&Url>, strip_tracking: b
         return UrlOutcome::BlockedScheme;
     }
 
-    // Preserve intra-document fragment anchors cleanly.
+    // Resolve intra-document fragment anchors against `base` when available so
+    // Reader Mode and Markdown outputs always have fully-qualified link targets.
     if trimmed.starts_with('#') {
+        if let Some(b) = base
+            && let Ok(mut joined) = b.join(trimmed)
+        {
+            if strip_tracking && matches!(joined.scheme(), "http" | "https") {
+                strip_tracking_query_params(&mut joined);
+            }
+            return UrlOutcome::Safe(joined.to_string());
+        }
         return UrlOutcome::Safe(trimmed.to_owned());
     }
 
-    // Parse absolute URL or resolve relative URL against base.
-    let parsed = match Url::parse(trimmed) {
-        Ok(u) => Some(u),
-        Err(_) => base.and_then(|b| b.join(trimmed).ok()),
+    // Resolve protocol-relative URLs (`//upload.wikimedia.org/...`) cleanly against `base`,
+    // defaulting to `https:` when no HTTP(S) base URL is present.
+    let parsed = if trimmed.starts_with("//") {
+        base.filter(|b| matches!(b.scheme(), "http" | "https"))
+            .and_then(|b| b.join(trimmed).ok())
+            .or_else(|| Url::parse(&format!("https:{trimmed}")).ok())
+    } else {
+        match Url::parse(trimmed) {
+            Ok(u) => Some(u),
+            Err(_) => base.and_then(|b| b.join(trimmed).ok()),
+        }
     };
 
     match parsed {
@@ -146,10 +162,15 @@ pub fn pick_best_image_src(
     // 2. Prefer lazy-loaded `data-src` when `src` is absent or a placeholder `data:` URI.
     let src_is_placeholder = src.is_none_or(|s| {
         let t = s.trim();
+        let lower = t.to_ascii_lowercase();
         t.is_empty()
             || has_dangerous_scheme(t)
-            || t.contains("spacer.gif")
-            || t.contains("blank.gif")
+            || lower.contains("spacer.gif")
+            || lower.contains("blank.gif")
+            || lower.contains("transparent.gif")
+            || lower.contains("1x1.gif")
+            || lower.contains("1x1.png")
+            || lower.contains("placeholder.")
     });
     if src_is_placeholder && let Some(ds) = data_src {
         let out = sanitize_and_resolve_url(ds, base, strip_tracking);
@@ -170,21 +191,65 @@ pub fn pick_best_image_src(
     UrlOutcome::Empty
 }
 
+/// HTML5-compliant `srcset` candidate parser (`WHATWG §4.8.4.2.1`) that handles
+/// commas embedded inside Wikimedia / Cloudinary / Imgix URLs cleanly.
 fn parse_best_srcset_candidate(srcset: &str) -> Option<&str> {
     let mut best: Option<(&str, f64)> = None;
-    for entry in srcset.split(',') {
-        let trimmed = entry.trim();
-        if trimmed.is_empty() {
-            continue;
+    let bytes = srcset.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        // Skip leading whitespace and stray commas.
+        while i < len && (bytes[i].is_ascii_whitespace() || bytes[i] == b',') {
+            i += 1;
         }
-        let mut parts = trimmed.split_whitespace();
-        let Some(url_part) = parts.next() else {
-            continue;
+        if i >= len {
+            break;
+        }
+
+        // Collect URL up to first ASCII whitespace.
+        let url_start = i;
+        while i < len && !bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let mut url_end = i;
+
+        // If the URL token ends with ',', it has no descriptor; strip trailing commas.
+        // Otherwise consume the descriptor up to the next top-level ','.
+        let (url_part, desc_str) = if url_end > url_start && bytes[url_end - 1] == b',' {
+            while url_end > url_start && bytes[url_end - 1] == b',' {
+                url_end -= 1;
+            }
+            (&srcset[url_start..url_end], "")
+        } else {
+            let url_slice = &srcset[url_start..url_end];
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let desc_start = i;
+            let mut in_parens = false;
+            while i < len {
+                match bytes[i] {
+                    b'(' => in_parens = true,
+                    b')' => in_parens = false,
+                    b',' if !in_parens => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            let desc_slice = srcset[desc_start..i].trim();
+            if i < len && bytes[i] == b',' {
+                i += 1;
+            }
+            (url_slice, desc_slice)
         };
-        if has_dangerous_scheme(url_part) {
+
+        if url_part.is_empty() || has_dangerous_scheme(url_part) {
             continue;
         }
-        let weight = match parts.next() {
+
+        let weight = match desc_str.split_whitespace().next() {
             Some(desc) if desc.ends_with('w') => {
                 desc[..desc.len() - 1].parse::<f64>().unwrap_or(1.0)
             }
@@ -197,6 +262,7 @@ fn parse_best_srcset_candidate(srcset: &str) -> Option<&str> {
             best = Some((url_part, weight));
         }
     }
+
     best.map(|(u, _)| u)
 }
 

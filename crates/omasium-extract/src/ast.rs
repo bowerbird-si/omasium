@@ -34,6 +34,8 @@ pub enum HeaderFormat {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdapterKind {
+    /// Wikipedia / MediaWiki encyclopedia articles.
+    Wikipedia,
     /// GitHub / GitLab / Forgejo PRs, issues, review threads, and diffs.
     #[serde(rename = "github")]
     GitHub,
@@ -52,6 +54,7 @@ impl AdapterKind {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::Wikipedia => "wikipedia",
             Self::GitHub => "github",
             Self::Documentation => "documentation",
             Self::Forum => "forum",
