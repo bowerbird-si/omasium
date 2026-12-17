@@ -10,8 +10,10 @@
 //! - Verifies exact format, single-plane DRM modifier, usage, extent, and
 //!   device UUID compatibility before importing or exporting any image.
 
+use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::sync::Mutex;
 use std::time::Instant;
 
 use ash::{ext, khr, vk};
@@ -29,6 +31,13 @@ use super::{
 };
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds
+
+use crate::frame_protocol::POPUP_POOL_GEN_OFFSET;
+
+const POPUP_SLOT_CAPACITY: usize = 2;
+
+type CachedFormatProps =
+    HashMap<(u64, u32), Option<(vk::Extent3D, vk::ExternalMemoryFeatureFlags)>>;
 
 /// Queried Vulkan capability summary for one DRM format modifier on BGRA8888.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +88,8 @@ pub struct VulkanContext {
     drm_modifier: ext::image_drm_format_modifier::Device,
     memory_properties: vk::PhysicalDeviceMemoryProperties,
     identity: GpuDeviceIdentity,
+    cached_modifiers: Mutex<Option<Vec<ModifierSupport>>>,
+    cached_format_props: Mutex<CachedFormatProps>,
 }
 
 impl VulkanContext {
@@ -287,6 +298,8 @@ impl VulkanContext {
                 drm_modifier,
                 memory_properties,
                 identity,
+                cached_modifiers: Mutex::new(None),
+                cached_format_props: Mutex::new(HashMap::new()),
             });
         }
 
@@ -338,7 +351,13 @@ impl VulkanContext {
 
     /// Query every single-plane DRM format modifier reported by this GPU for
     /// `VK_FORMAT_B8G8R8A8_UNORM`, including external DMA-BUF import/export support.
+    ///
+    /// Cached per `VulkanContext` because physical-device format properties are
+    /// immutable, avoiding repeated Vulkan driver queries on every 120 Hz frame.
     pub fn query_single_plane_modifiers(&self) -> Vec<ModifierSupport> {
+        if let Some(cached) = self.cached_modifiers.lock().unwrap().as_ref() {
+            return cached.clone();
+        }
         let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
         let mut fmt_props = vk::FormatProperties2::default().push_next(&mut mod_list);
         unsafe {
@@ -350,6 +369,7 @@ impl VulkanContext {
         }
         let count = mod_list.drm_format_modifier_count as usize;
         if count == 0 {
+            *self.cached_modifiers.lock().unwrap() = Some(Vec::new());
             return Vec::new();
         }
         let mut mods = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
@@ -403,6 +423,7 @@ impl VulkanContext {
                 max_height,
             });
         }
+        *self.cached_modifiers.lock().unwrap() = Some(out.clone());
         out
     }
 
@@ -411,6 +432,10 @@ impl VulkanContext {
         modifier: u64,
         usage: vk::ImageUsageFlags,
     ) -> Option<(vk::Extent3D, vk::ExternalMemoryFeatureFlags)> {
+        let key = (modifier, usage.as_raw());
+        if let Some(&cached) = self.cached_format_props.lock().unwrap().get(&key) {
+            return cached;
+        }
         let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
             .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
         let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
@@ -434,15 +459,18 @@ impl VulkanContext {
                 &mut out_props,
             )
         };
-        if res.is_err() {
-            return None;
-        }
-        Some((
-            out_props.image_format_properties.max_extent,
-            ext_props
-                .external_memory_properties
-                .external_memory_features,
-        ))
+        let value = if res.is_err() {
+            None
+        } else {
+            Some((
+                out_props.image_format_properties.max_extent,
+                ext_props
+                    .external_memory_properties
+                    .external_memory_features,
+            ))
+        };
+        self.cached_format_props.lock().unwrap().insert(key, value);
+        value
     }
 
     /// Verify exact single-plane modifier compatibility for a specific usage
@@ -870,6 +898,8 @@ pub struct GpuFrameProducer {
     slot_capacity: usize,
     pool: SlotPool<OwnedGpuSlot>,
     active_extent: Option<(u32, u32)>,
+    popup_pool: SlotPool<OwnedGpuSlot>,
+    popup_extent: Option<(u32, u32)>,
     allowed_modifiers: Option<Vec<u64>>,
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
@@ -965,6 +995,8 @@ impl GpuFrameProducer {
             slot_capacity,
             pool: SlotPool::new(0, Vec::new()),
             active_extent: None,
+            popup_pool: SlotPool::new(POPUP_POOL_GEN_OFFSET, Vec::new()),
+            popup_extent: None,
             allowed_modifiers: None,
             command_pool,
             command_buffer,
@@ -1216,7 +1248,7 @@ impl GpuFrameProducer {
 
         // Run the GPU copy + fence wait; always destroy temporary source import
         // BEFORE returning regardless of success or error.
-        let copy_result = self.execute_gpu_copy(src_image, source_sync_fd, slot_index, vis);
+        let copy_result = self.execute_gpu_copy(src_image, source_sync_fd, slot_index, vis, false);
 
         // Destroy temporary source import BEFORE returning from callback!
         unsafe {
@@ -1252,21 +1284,270 @@ impl GpuFrameProducer {
         })
     }
 
+    pub fn popup_pool_generation(&self) -> u64 {
+        self.popup_pool.generation()
+    }
+
+    pub fn force_reallocate_popup_pool(&mut self) {
+        self.popup_extent = None;
+    }
+
+    fn ensure_popup_pool_for(
+        &mut self,
+        width: u32,
+        height: u32,
+        preferred_modifier: u64,
+    ) -> Result<(), GpuError> {
+        if self.popup_extent == Some((width, height))
+            && self.popup_pool.capacity() == POPUP_SLOT_CAPACITY
+        {
+            return Ok(());
+        }
+
+        let owned_modifier = self.ctx.choose_owned_modifier(
+            preferred_modifier,
+            width,
+            height,
+            self.allowed_modifiers.as_deref(),
+        )?;
+        let usage = vk::ImageUsageFlags::TRANSFER_DST
+            | vk::ImageUsageFlags::SAMPLED
+            | vk::ImageUsageFlags::TRANSFER_SRC;
+
+        let mut new_slots = Vec::with_capacity(POPUP_SLOT_CAPACITY);
+        for _ in 0..POPUP_SLOT_CAPACITY {
+            match self
+                .ctx
+                .create_exportable_image(width, height, owned_modifier, usage)
+            {
+                Ok((image, memory, dmabuf_fd, layout)) => {
+                    new_slots.push(OwnedGpuSlot {
+                        image,
+                        memory,
+                        dmabuf_fd,
+                        layout,
+                        ready_sync_fd: None,
+                    });
+                }
+                Err(e) => {
+                    for s in new_slots {
+                        unsafe {
+                            self.ctx.device.destroy_image(s.image, None);
+                            self.ctx.device.free_memory(s.memory, None);
+                        }
+                    }
+                    return Err(e);
+                }
+            }
+        }
+
+        let to_destroy = self.popup_pool.reallocate(new_slots);
+        for slot in to_destroy {
+            unsafe {
+                self.ctx.device.destroy_image(slot.image, None);
+                self.ctx.device.free_memory(slot.memory, None);
+            }
+            drop(slot.dmabuf_fd);
+            drop(slot.ready_sync_fd);
+        }
+        self.popup_extent = Some((width, height));
+        Ok(())
+    }
+
+    /// Borrow a CEF popup DMA-BUF strictly inside `OnAcceleratedPaint(POPUP)`
+    /// and GPU-copy it into the lazy popup pool with full sync and completion.
+    pub fn copy_popup_from_borrowed(
+        &mut self,
+        source: &BorrowedDmaBufFrame,
+    ) -> Result<PublishedFrame, GpuError> {
+        let validated = validate_borrowed_layout(source)?;
+        // SAFETY: `source.plane.fd` is validated non-negative and borrowed for
+        // the duration of this call.
+        let borrowed_fd = unsafe { BorrowedFd::borrow_raw(source.plane.fd) };
+        let fd_size = dmabuf::dmabuf_byte_size(borrowed_fd)?;
+        let required_end = validated
+            .offset
+            .checked_add(validated.min_plane_bytes.max(validated.reported_size))
+            .ok_or_else(|| GpuError::InvalidLayout("plane byte range overflow".into()))?;
+        if fd_size < required_end {
+            return Err(GpuError::InvalidLayout(format!(
+                "DMA-BUF size {fd_size} is smaller than required offset+plane span {required_end}"
+            )));
+        }
+
+        let source_sync_fd = dmabuf::export_sync_file(borrowed_fd, DMA_BUF_SYNC_READ)?;
+        let source_sync_was_pending = !dmabuf::sync_file_is_signaled(source_sync_fd.as_fd())
+            .map_err(|e| GpuError::UnsupportedSync(format!("sync_file poll failed: {e}")))?;
+
+        self.ctx.verify_single_plane_modifier(
+            validated.modifier,
+            vk::ImageUsageFlags::TRANSFER_SRC,
+            vk::ExternalMemoryFeatureFlags::IMPORTABLE,
+            validated.coded_width,
+            validated.coded_height,
+        )?;
+
+        let vis = validated.visible_rect;
+        self.ensure_popup_pool_for(vis.width, vis.height, validated.modifier)?;
+        let (generation, slot_index, sequence) = self.popup_pool.begin_copy()?;
+
+        let dup_fd = match dmabuf::dup_fd_cloexec(source.plane.fd) {
+            Ok(fd) => fd,
+            Err(e) => {
+                self.popup_pool.abort_copy(slot_index);
+                return Err(e);
+            }
+        };
+
+        let (src_image, src_memory) = match self.ctx.import_dmabuf_image(
+            dup_fd,
+            (validated.coded_width, validated.coded_height),
+            validated.modifier,
+            validated.offset,
+            u64::from(validated.stride),
+            vk::ImageUsageFlags::TRANSFER_SRC,
+        ) {
+            Ok(pair) => {
+                self.live_temp_source_imports += 1;
+                pair
+            }
+            Err(e) => {
+                self.popup_pool.abort_copy(slot_index);
+                return Err(e);
+            }
+        };
+
+        let copy_result = self.execute_gpu_copy(src_image, source_sync_fd, slot_index, vis, true);
+
+        unsafe {
+            self.ctx.device.destroy_image(src_image, None);
+            self.ctx.device.free_memory(src_memory, None);
+        }
+        self.live_temp_source_imports = self.live_temp_source_imports.saturating_sub(1);
+
+        let (copy_wait_us, ready_sync_fd, layout) = match copy_result {
+            Ok(res) => res,
+            Err(e) => {
+                self.popup_pool.abort_copy(slot_index);
+                return Err(e);
+            }
+        };
+
+        if let Some(slot) = self.popup_pool.resource_mut(slot_index) {
+            slot.ready_sync_fd = ready_sync_fd;
+        }
+        self.popup_pool.finish_copy(slot_index, sequence)?;
+
+        Ok(PublishedFrame {
+            pool_generation: generation,
+            slot_index,
+            sequence,
+            layout,
+            source_modifier: validated.modifier,
+            source_coded_width: validated.coded_width,
+            source_coded_height: validated.coded_height,
+            source_visible_rect: vis,
+            copy_wait_us,
+            source_sync_was_pending,
+        })
+    }
+
+    pub fn export_active_popup_pool(
+        &self,
+    ) -> Result<(u64, Vec<(OwnedSlotDescriptor, OwnedFd)>), GpuError> {
+        let generation = self.popup_pool.generation();
+        if generation <= POPUP_POOL_GEN_OFFSET || self.popup_pool.capacity() == 0 {
+            return Err(GpuError::InvalidLayout(
+                "no active GPU popup slot pool".into(),
+            ));
+        }
+        let uuid = self.ctx.identity().device_uuid;
+        let mut exported = Vec::with_capacity(self.popup_pool.capacity());
+        for idx in 0..self.popup_pool.capacity() {
+            let slot = self.popup_pool.resource(idx).ok_or(GpuError::InvalidSlot {
+                generation,
+                slot_index: idx,
+            })?;
+            let fd = dmabuf::dup_fd_cloexec(slot.dmabuf_fd.as_raw_fd())?;
+            exported.push((
+                OwnedSlotDescriptor {
+                    pool_generation: generation,
+                    slot_index: idx,
+                    layout: slot.layout,
+                    device_uuid: uuid,
+                },
+                fd,
+            ));
+        }
+        Ok((generation, exported))
+    }
+
+    pub fn mark_popup_slot_in_use(
+        &mut self,
+        generation: u64,
+        slot_index: usize,
+    ) -> Result<(u64, Option<OwnedFd>), GpuError> {
+        let sequence = self.popup_pool.acquire_slot(generation, slot_index)?;
+        let slot = self
+            .popup_pool
+            .resource_mut(slot_index)
+            .ok_or(GpuError::InvalidSlot {
+                generation,
+                slot_index,
+            })?;
+        let ready_sync_fd = slot.ready_sync_fd.take();
+        Ok((sequence, ready_sync_fd))
+    }
+
+    pub fn release_popup_slot(
+        &mut self,
+        generation: u64,
+        slot_index: usize,
+    ) -> Result<(), GpuError> {
+        if let Some(retired_slot) = self.popup_pool.release(generation, slot_index)? {
+            unsafe {
+                self.ctx.device.destroy_image(retired_slot.image, None);
+                self.ctx.device.free_memory(retired_slot.memory, None);
+            }
+            drop(retired_slot.dmabuf_fd);
+            drop(retired_slot.ready_sync_fd);
+        } else if let Some(slot) = self.popup_pool.resource_mut(slot_index) {
+            slot.ready_sync_fd = None;
+        }
+        Ok(())
+    }
+
+    pub fn release_all_popup_slots(&mut self) {
+        let slots = self.popup_pool.drain_all();
+        for slot in slots {
+            unsafe {
+                self.ctx.device.destroy_image(slot.image, None);
+                self.ctx.device.free_memory(slot.memory, None);
+            }
+            drop(slot.dmabuf_fd);
+            drop(slot.ready_sync_fd);
+        }
+        self.popup_extent = None;
+    }
+
     fn execute_gpu_copy(
         &mut self,
         src_image: vk::Image,
         source_sync_fd: OwnedFd,
         slot_index: usize,
         vis: CropRect,
+        is_popup: bool,
     ) -> Result<(u64, Option<OwnedFd>, FrameLayout), GpuError> {
+        let pool = if is_popup {
+            &self.popup_pool
+        } else {
+            &self.pool
+        };
         let (dst_image, dst_layout) = {
-            let slot = self
-                .pool
-                .resource(slot_index)
-                .ok_or(GpuError::InvalidSlot {
-                    generation: self.pool.generation(),
-                    slot_index,
-                })?;
+            let slot = pool.resource(slot_index).ok_or(GpuError::InvalidSlot {
+                generation: pool.generation(),
+                slot_index,
+            })?;
             (slot.image, slot.layout)
         };
 
@@ -1432,8 +1713,12 @@ impl GpuFrameProducer {
 
         // Also attach the readiness sync_file to the owned DMA-BUF so both
         // explicit-sync and implicit-sync consumers observe complete writes.
-        if let (Some(sync_fd), Some(slot)) =
-            (ready_sync_fd.as_ref(), self.pool.resource(slot_index))
+        let pool_ref = if is_popup {
+            &self.popup_pool
+        } else {
+            &self.pool
+        };
+        if let (Some(sync_fd), Some(slot)) = (ready_sync_fd.as_ref(), pool_ref.resource(slot_index))
         {
             let _ = dmabuf::import_sync_file(
                 slot.dmabuf_fd.as_fd(),
@@ -1534,6 +1819,7 @@ impl GpuFrameProducer {
 
     /// Destroy all allocated owned slots (e.g. before checking baseline FD count).
     pub fn release_all_slots(&mut self) {
+        self.release_all_popup_slots();
         let slots = self.pool.drain_all();
         for slot in slots {
             unsafe {

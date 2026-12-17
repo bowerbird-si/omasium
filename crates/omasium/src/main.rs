@@ -12,7 +12,7 @@ use omasium::diagnostics::{
 use omasium::gpu_surface::{
     GpuSurfaceToken, create_synthetic_checkerboard_surface, to_consumer_capabilities,
 };
-use omasium::{Control, RenderMode, Route};
+use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
 use overlay::ChromeState;
 use page_input::PageInput;
 use web::Live;
@@ -46,8 +46,8 @@ actions!(
     ]
 );
 
-/// The only documents available in the window prototype. No network fallback.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Built-in browser pages plus navigable local (`omasium://`) and web (`http(s)://`) documents.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 enum Page {
     #[default]
     Start,
@@ -57,7 +57,7 @@ enum Page {
 }
 
 impl Page {
-    fn address(self) -> &'static str {
+    fn address(&self) -> &str {
         match self {
             Self::Start => "omasium://start",
             Self::About => "omasium://about",
@@ -67,21 +67,22 @@ impl Page {
     }
 
     fn resolve(text: &str) -> Option<Self> {
-        [
-            Self::Start,
-            Self::About,
-            Self::SurfaceTest,
-            Self::Web(Route::Journal),
-            Self::Web(Route::Draft),
-            Self::Web(Route::Geometry),
-            Self::Web(Route::Controls),
-        ]
-        .into_iter()
-        .find(|page| {
-            let address = page.address();
-            text.trim() == address || address.strip_suffix('/') == Some(text.trim())
-        })
+        let trimmed = text.trim();
+        for builtin in [Self::Start, Self::About, Self::SurfaceTest] {
+            let address = builtin.address();
+            if trimmed == address || address.strip_suffix('/') == Some(trimmed) {
+                return Some(builtin);
+            }
+        }
+        Route::from_address_input(trimmed).map(Self::Web)
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RenderPreference {
+    Auto,
+    Software,
+    Accelerated,
 }
 
 struct SyntheticSurfaceState {
@@ -94,7 +95,7 @@ struct SyntheticSurfaceState {
 
 struct Shell {
     page: Page,
-    render_mode: RenderMode,
+    render_preference: RenderPreference,
     focus: FocusHandle,
     dialog_close_focus: FocusHandle,
     address: Entity<InputState>,
@@ -107,9 +108,29 @@ struct Shell {
 }
 
 impl Shell {
+    pub(crate) fn effective_render_mode(&self) -> RenderMode {
+        match self.render_preference {
+            RenderPreference::Software => RenderMode::Software,
+            RenderPreference::Accelerated => RenderMode::Accelerated,
+            RenderPreference::Auto => {
+                let has_wayland =
+                    std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
+                let supports_dmabuf =
+                    gpui_renderer_wgpu::active_surface_registry().is_some_and(|registry| {
+                        to_consumer_capabilities(&registry.capabilities()).supports_dmabuf_import()
+                    });
+                if has_wayland && supports_dmabuf {
+                    RenderMode::Accelerated
+                } else {
+                    RenderMode::Software
+                }
+            }
+        }
+    }
+
     fn new(
         page: Page,
-        render_mode: RenderMode,
+        render_preference: RenderPreference,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -118,7 +139,7 @@ impl Shell {
         focus.focus(window, cx);
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
         let address = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).default_value(page.address());
+            let mut field = InputState::new(window, cx).default_value(page.address().to_owned());
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput)).with_label(Some("Address".into())),
             );
@@ -167,6 +188,10 @@ impl Shell {
         .detach();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_window_display(window, |this, window, cx| {
+            this.sync_display_frame_rate(window, cx);
+        })
+        .detach();
         cx.observe_window_visibility(window, |this, visibility, _, _| {
             this.set_view_visible(visibility != gpui::WindowVisibility::Hidden);
         })
@@ -179,8 +204,8 @@ impl Shell {
         .detach();
 
         let mut shell = Self {
-            page,
-            render_mode,
+            page: page.clone(),
+            render_preference,
             focus,
             dialog_close_focus,
             address,
@@ -227,20 +252,21 @@ impl Shell {
             if self.live.as_ref().is_some_and(|l| l.connected()) {
                 self.send(Control::Navigate(route));
             } else {
-                self.page = page;
+                self.page = Page::Web(route.clone());
                 self.start_browser(route, window, cx);
             }
             self.restore_address(window, cx);
             self.focus_page(window, cx);
         } else {
             self.close_browser(window, cx);
+            let is_surface_test = page == Page::SurfaceTest;
             self.page = page;
-            window.set_window_title(if page == Page::SurfaceTest {
+            window.set_window_title(if is_surface_test {
                 "GPU Surface Test — omasium"
             } else {
                 "omasium"
             });
-            if page == Page::SurfaceTest && self.synthetic_surface.is_none() {
+            if is_surface_test && self.synthetic_surface.is_none() {
                 self.synthetic_surface = Some(SyntheticSurfaceState {
                     token: None,
                     device_generation: 0,
@@ -262,7 +288,7 @@ impl Shell {
 
     fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalid = false;
-        let address = self.committed_address();
+        let address = self.committed_address().to_owned();
         self.address
             .update(cx, |input, cx| input.set_value(address, window, cx));
     }
@@ -312,7 +338,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn details(&self, theme: &Theme, window: &Window) -> impl IntoElement + use<> {
+    fn details(&self, theme: &Theme, window: &Window, cx: &App) -> impl IntoElement + use<> {
         let viewport = window.viewport_size();
         let renderer = window.gpu_specs().map_or_else(
             || "Unavailable".to_string(),
@@ -357,6 +383,7 @@ impl Shell {
                 }
             },
         );
+        let hz = frame_rate_from_interval(window.refresh_interval(cx));
         let rows = [
             ("Engine", self.engine.clone().unwrap_or_default()),
             ("GPUI", renderer),
@@ -364,7 +391,7 @@ impl Shell {
             (
                 "Window",
                 format!(
-                    "{} × {} · {}×",
+                    "{} × {} · {}× · {hz} Hz",
                     u32::from(viewport.width),
                     u32::from(viewport.height),
                     window.scale_factor()
@@ -595,9 +622,9 @@ impl Render for Shell {
         };
         let status = if self.invalid {
             if compact {
-                "Local pages only"
+                "Unsupported address"
             } else {
-                "Only local pages are available"
+                "Enter an https:// URL, domain, or search"
             }
         } else if editing {
             if compact {
@@ -606,7 +633,7 @@ impl Render for Shell {
                 "Enter to open · Esc to cancel"
             }
         } else {
-            "Local preview"
+            "Enter URL or search"
         };
 
         let field = div()
@@ -645,7 +672,7 @@ impl Render for Shell {
             .cursor_pointer()
             .text_color(rgb(theme.accent))
             .hover(|style| style.underline())
-            .on_click(cx.listener(move |this, _, window, cx| this.show(target, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| this.show(target.clone(), window, cx)))
             .child(link);
         let hint = div()
             .text_color(rgb(if self.invalid {
@@ -690,7 +717,7 @@ impl Render for Shell {
                 )
             })
             .when(self.page == Page::About, |el| {
-                el.child(self.details(&theme, window))
+                el.child(self.details(&theme, window, cx))
             });
 
         div()
@@ -897,29 +924,30 @@ fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
     i32::from(report.summary.assertion_counts.fail > 0)
 }
 
-fn parse_render_mode_env() -> RenderMode {
+fn parse_render_preference_env() -> RenderPreference {
     match std::env::var("OMASIUM_RENDER_MODE").ok().as_deref() {
-        Some("accelerated") => RenderMode::Accelerated,
-        _ => RenderMode::Software,
+        Some("accelerated") => RenderPreference::Accelerated,
+        Some("software") => RenderPreference::Software,
+        _ => RenderPreference::Auto,
     }
 }
 
 fn main() {
-    let usage = "Usage: omasium [--software | --accelerated] [omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--software | --accelerated] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
     }
-    let mut render_mode = parse_render_mode_env();
+    let mut render_preference = parse_render_preference_env();
     let mut positional = Vec::new();
     for arg in raw_args {
         if arg == "--help" || arg == "-h" {
             println!("{usage}");
             return;
         } else if arg == "--accelerated" {
-            render_mode = RenderMode::Accelerated;
+            render_preference = RenderPreference::Accelerated;
         } else if arg == "--software" {
-            render_mode = RenderMode::Software;
+            render_preference = RenderPreference::Software;
         } else {
             positional.push(arg);
         }
@@ -949,7 +977,10 @@ fn main() {
                 }
             }
         }
-        [address] => address.to_str().and_then(Page::resolve),
+        [address] => address
+            .to_str()
+            .filter(|s| !s.starts_with('-'))
+            .and_then(Page::resolve),
         _ => None,
     };
     let Some(page) = page else {
@@ -1005,7 +1036,7 @@ fn main() {
         };
         let opening = cx.open_window(options, move |window, cx| {
             window.set_window_title("omasium");
-            let shell = cx.new(|cx| Shell::new(page, render_mode, window, cx));
+            let shell = cx.new(|cx| Shell::new(page, render_preference, window, cx));
             cx.new(|cx| gpui_base::Root::new(shell, window, cx))
         });
         cx.spawn(async move |_| {
@@ -1023,7 +1054,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_known_local_addresses_resolve() {
+    fn addresses_resolve_local_pages_web_urls_and_search_while_blocking_unsafe_schemes() {
         for page in [
             Page::Start,
             Page::About,
@@ -1036,12 +1067,27 @@ mod tests {
             assert_eq!(Page::resolve(page.address()), Some(page));
         }
         assert_eq!(Page::resolve("  omasium://about "), Some(Page::About));
+        assert_eq!(
+            Page::resolve("https://example.com"),
+            Some(Page::Web(Route::Web("https://example.com".into())))
+        );
+        assert_eq!(
+            Page::resolve("google.com"),
+            Some(Page::Web(Route::Web("https://google.com".into())))
+        );
+        assert_eq!(
+            Page::resolve("google"),
+            Some(Page::Web(Route::Web(
+                "https://www.google.com/search?q=google".into()
+            )))
+        );
         for other in [
             "",
             "omasium://about/extra",
             "omasium://draft//",
-            "https://example.com",
             "file:///",
+            "javascript:alert(1)",
+            "data:text/html,hi",
         ] {
             assert_eq!(Page::resolve(other), None);
         }

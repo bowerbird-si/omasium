@@ -25,7 +25,8 @@ fn help_and_argument_validation_do_not_require_a_display() {
     assert!(String::from_utf8_lossy(&frames_help.stdout).contains("--scales"));
 
     for args in [
-        vec!["https://example.com"],
+        vec!["file:///etc/passwd"],
+        vec!["--unknown-flag"],
         vec!["omasium://start", "extra"],
         vec!["--check-frames", "--unknown-flag"],
         vec!["--check-frames", "--scales", "0"],

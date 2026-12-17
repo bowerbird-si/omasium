@@ -14,12 +14,16 @@ use super::{Page, Shell, Theme};
 pub const RAIL_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 224.;
 
-const LOCAL_PAGES: [(&str, Route); 4] = [
-    ("Journal", Route::Journal),
-    ("Draft", Route::Draft),
-    ("Geometry", Route::Geometry),
-    ("Controls", Route::Controls),
-];
+fn local_pages() -> [(&'static str, Route); 4] {
+    [
+        ("Journal", Route::Journal),
+        ("Draft", Route::Draft),
+        ("Geometry", Route::Geometry),
+        ("Controls", Route::Controls),
+    ]
+}
+
+const LOCAL_PAGE_COUNT: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
@@ -43,12 +47,17 @@ impl ChromeState {
     }
 
     pub fn step(&mut self, reverse: bool) {
-        let n = LOCAL_PAGES.len();
+        let n = LOCAL_PAGE_COUNT;
         self.selected = (self.selected + if reverse { n - 1 } else { 1 }) % n;
     }
 
     pub fn selection(&self) -> Route {
-        LOCAL_PAGES[self.selected].1
+        match self.selected {
+            0 => Route::Journal,
+            1 => Route::Draft,
+            2 => Route::Geometry,
+            _ => Route::Controls,
+        }
     }
 }
 
@@ -62,8 +71,8 @@ pub fn pointer_button(button: MouseButton) -> PointerButton {
     }
 }
 
-pub fn render_rail(active: Page, theme: &Theme, cx: &Context<Shell>) -> impl IntoElement + use<> {
-    let items = LOCAL_PAGES
+pub fn render_rail(active: &Page, theme: &Theme, cx: &Context<Shell>) -> impl IntoElement + use<> {
+    let items = local_pages()
         .into_iter()
         .map(|(label, route)| (label, Page::Web(route)))
         .chain([("Window details", Page::About)]);
@@ -104,7 +113,7 @@ pub fn render_rail(active: Page, theme: &Theme, cx: &Context<Shell>) -> impl Int
                 ),
         )
         .children(items.map(|(label, target)| {
-            let current = active == target;
+            let current = *active == target;
             div()
                 .id(label)
                 .role(Role::Button)
@@ -124,18 +133,20 @@ pub fn render_rail(active: Page, theme: &Theme, cx: &Context<Shell>) -> impl Int
                 }))
                 .hover(|s| s.bg(rgb(theme.selection)))
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    this.show(target, window, cx);
+                    this.show(target.clone(), window, cx);
                 }))
                 .child(label)
         }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_inspector(
     geometry: PageGeometry,
     popup: Option<PopupPlacement>,
     cursor: CursorKind,
     captured: bool,
     document: u64,
+    frame_info: String,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -154,6 +165,7 @@ pub fn render_inspector(
     };
     let rows = [
         ("Document", document.to_string()),
+        ("Pipeline", frame_info),
         (
             "Page",
             format!(
@@ -284,7 +296,8 @@ pub fn render_overlay(
                     .flex()
                     .flex_col()
                     .gap(px(6.))
-                    .children(LOCAL_PAGES.map(|(label, route)| {
+                    .children(local_pages().into_iter().map(|(label, route)| {
+                        let is_selected = selected == route;
                         div()
                             .id(label)
                             .role(Role::Button)
@@ -292,7 +305,7 @@ pub fn render_overlay(
                             .px(px(10.))
                             .py(px(6.))
                             .aria_label(label)
-                            .bg(rgb(if selected == route {
+                            .bg(rgb(if is_selected {
                                 theme.selection
                             } else {
                                 theme.background
@@ -309,7 +322,7 @@ pub fn render_overlay(
                                         window,
                                         cx,
                                     );
-                                    this.show(Page::Web(route), window, cx);
+                                    this.show(Page::Web(route.clone()), window, cx);
                                 },
                             ))
                             .child(label)

@@ -17,8 +17,8 @@ use gpui::{
 use gpui_base::input::Input as Address;
 use omasium::accessibility::{A11yAction, A11yNodeKey};
 use omasium::frame_protocol::{
-    ConsumerMessage, DocumentId, FramePublication, GeometryRevision, PoolRebuildReason,
-    ProducerMessage, SessionId, SurfaceKind,
+    ConsumerMessage, DocumentId, FramePublication, GeometryRevision, POPUP_POOL_GEN_OFFSET,
+    PoolRebuildReason, ProducerMessage, SessionId, SurfaceKind,
 };
 use omasium::geometry::{PageBounds, PageGeometry};
 use omasium::gpu_surface::{
@@ -30,7 +30,8 @@ use omasium::pointer::{
     WheelInput,
 };
 use omasium::{
-    Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, is_incomplete_bgra,
+    Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, frame_rate_from_interval,
+    is_incomplete_bgra,
 };
 
 use super::a11y_view::PageA11yBridge;
@@ -261,10 +262,17 @@ pub(super) struct Live {
     frame_listener: Option<Task<()>>,
     release_listener: Option<Task<()>>,
     mode: RenderMode,
+    target_fps: u32,
     surface: SurfaceState,
     image: Option<Arc<RenderImage>>,
     gpu_consumer: Option<OwnedFrameConsumer>,
     gpu_token: Option<GpuSurfaceToken>,
+    // Retains the previous same-document GPU frame across resize ticks so GPUI
+    // clips it smoothly until the new geometry's first frame arrives; cleared
+    // immediately on navigation commit, error, device loss, or close.
+    retained_gpu_token: Option<GpuSurfaceToken>,
+    popup_gpu_consumer: Option<OwnedFrameConsumer>,
+    popup_gpu_token: Option<GpuSurfaceToken>,
     // Holds at most one FrameReady whose document > live.document when the
     // separate frame socket slightly beats Update::Committed on the control
     // socket; never presented before commit.
@@ -276,6 +284,7 @@ pub(super) struct Live {
     popup_image: Option<Arc<RenderImage>>,
     cursor: CursorKind,
     pointer: PointerRouter,
+    pinch_scale: f32,
     title: String,
     busy: bool,
     back: bool,
@@ -305,11 +314,24 @@ impl Live {
         }
     }
 
+    fn set_retained_gpu_token(&mut self, next: Option<GpuSurfaceToken>, window: &mut Window) {
+        if let Some(old) = std::mem::replace(&mut self.retained_gpu_token, next) {
+            let _ = window.drop_image(old.image());
+        }
+    }
+
+    fn set_popup_gpu_token(&mut self, next: Option<GpuSurfaceToken>, window: &mut Window) {
+        if let Some(old) = std::mem::replace(&mut self.popup_gpu_token, next) {
+            let _ = window.drop_image(old.image());
+        }
+    }
+
     fn clear_surface(&mut self, window: &mut Window) {
         self.surface.presented = None;
         self.release_pending_future_frame();
         self.set_image(None, window);
         self.set_gpu_token(None, window);
+        self.set_retained_gpu_token(None, window);
     }
 
     fn release_pending_future_frame(&mut self) {
@@ -326,11 +348,11 @@ impl Live {
     }
 
     fn flush_frame_control(&mut self) {
-        let Some(consumer) = &mut self.gpu_consumer else {
+        let Some(session) = &self.session else {
             return;
         };
-        let messages = consumer.drain_outgoing();
-        if let Some(session) = &self.session {
+        if let Some(consumer) = &mut self.gpu_consumer {
+            let messages = consumer.drain_outgoing();
             for msg in &messages {
                 if matches!(
                     msg,
@@ -345,6 +367,11 @@ impl Live {
                 session.send_frame_control(msg);
             }
         }
+        if let Some(popup_consumer) = &mut self.popup_gpu_consumer {
+            for msg in &popup_consumer.drain_outgoing() {
+                session.send_frame_control(msg);
+            }
+        }
     }
 
     fn set_popup_image(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
@@ -356,6 +383,14 @@ impl Live {
     fn clear_popup(&mut self, window: &mut Window) {
         self.popup.clear();
         self.set_popup_image(None, window);
+        self.set_popup_gpu_token(None, window);
+    }
+
+    fn popup_surface_image(&self) -> Option<Arc<RenderImage>> {
+        self.popup_gpu_token
+            .as_ref()
+            .map(GpuSurfaceToken::image)
+            .or_else(|| self.popup_image.clone())
     }
 
     fn fail(&mut self, error: String, window: &mut Window) {
@@ -367,10 +402,12 @@ impl Live {
         self.busy = false;
         self.cursor = CursorKind::Default;
         self.pointer.reset_document();
+        self.pinch_scale = 1.0;
         self.clear_popup(window);
         self.release_pending_future_frame();
         self.set_image(None, window);
         self.set_gpu_token(None, window);
+        self.set_retained_gpu_token(None, window);
         self.a11y.clear();
     }
 
@@ -384,7 +421,10 @@ impl Live {
                 if self.accelerated_unavailable.is_some() {
                     return None;
                 }
-                self.gpu_token.as_ref().map(GpuSurfaceToken::image)?
+                self.gpu_token
+                    .as_ref()
+                    .or(self.retained_gpu_token.as_ref())
+                    .map(GpuSurfaceToken::image)?
             }
         };
         Some(PresentedFrame {
@@ -395,11 +435,21 @@ impl Live {
 }
 
 impl Shell {
-    pub(super) fn committed_address(&self) -> &'static str {
+    pub(super) fn committed_address(&self) -> &str {
         if self.live.as_ref().is_some_and(|l| l.surface.document == 0) {
             ""
         } else {
             self.page.address()
+        }
+    }
+
+    pub(super) fn sync_display_frame_rate(&mut self, window: &Window, cx: &gpui::App) {
+        let fps = frame_rate_from_interval(window.refresh_interval(cx));
+        if let Some(live) = &mut self.live
+            && live.target_fps != fps
+        {
+            live.target_fps = fps;
+            self.send(Control::SetFrameRate(fps));
         }
     }
 
@@ -471,7 +521,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.start_browser_in_mode(route, self.render_mode, window, cx);
+        let mode = self.effective_render_mode();
+        self.start_browser_in_mode(route, mode, window, cx);
     }
 
     fn start_browser_in_mode(
@@ -482,6 +533,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.close_browser(window, cx);
+        let target_fps = frame_rate_from_interval(window.refresh_interval(cx));
         let layout = PageLayout::new(
             1,
             initial_bounds(window, self.chrome),
@@ -490,6 +542,7 @@ impl Shell {
         let session_id = SessionId(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
         let geometry_rev = GeometryRevision(layout.revision);
         let mut gpu_consumer = None;
+        let mut popup_gpu_consumer = None;
         let mut capabilities = None;
         let mut accelerated_unavailable = None;
         let mut release_rx = None;
@@ -497,15 +550,23 @@ impl Shell {
         if mode == RenderMode::Accelerated {
             if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
                 let mut consumer = OwnedFrameConsumer::new(
-                    registry,
+                    Arc::clone(&registry),
                     session_id,
                     SurfaceKind::MainPage,
                     geometry_rev,
                 );
+                let mut popup_consumer = OwnedFrameConsumer::new(
+                    registry,
+                    session_id,
+                    SurfaceKind::Popup,
+                    GeometryRevision(0),
+                );
                 let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-                consumer.set_release_waker(Arc::new(move || {
+                let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
                     let _ = wake_tx.try_send(());
-                }));
+                });
+                consumer.set_release_waker(Arc::clone(&waker));
+                popup_consumer.set_release_waker(waker);
                 release_rx = Some(wake_rx);
                 let caps = consumer.capabilities();
                 if let AcceleratedStatus::Unavailable {
@@ -518,6 +579,7 @@ impl Shell {
                 }
                 capabilities = Some(caps);
                 gpu_consumer = Some(consumer);
+                popup_gpu_consumer = Some(popup_consumer);
             } else {
                 let reason = "GPUI wgpu renderer registry is not initialized".to_string();
                 eprintln!("omasium: accelerated surface unavailable · {reason}");
@@ -533,10 +595,14 @@ impl Shell {
             frame_listener: None,
             release_listener: None,
             mode,
+            target_fps,
             surface: SurfaceState::new(layout),
             image: None,
             gpu_consumer,
             gpu_token: None,
+            retained_gpu_token: None,
+            popup_gpu_consumer,
+            popup_gpu_token: None,
             pending_future_frame: None,
             accelerated_unavailable,
             logged_revision: 0,
@@ -545,6 +611,7 @@ impl Shell {
             popup_image: None,
             cursor: CursorKind::Default,
             pointer: PointerRouter::default(),
+            pinch_scale: 1.0,
             title: String::new(),
             busy: true,
             back: false,
@@ -552,7 +619,7 @@ impl Shell {
             started: Instant::now(),
             a11y: PageA11yBridge::new(),
         };
-        match engine::Session::start(route, layout, mode, session_id, capabilities) {
+        match engine::Session::start(route, layout, mode, session_id, target_fps, capabilities) {
             Ok((session, channels)) => {
                 let sender = session.sender();
                 self.page_input.update(cx, |p, _| {
@@ -564,10 +631,10 @@ impl Shell {
                 live.session = Some(session);
                 let rx = channels.control;
                 live.listener = Some(cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(message) = rx.recv().await {
+                    while let Some(batch) = rx.recv_batch().await {
                         if this
                             .update_in(cx, |shell, window, cx| {
-                                shell.update_page(message, window, cx)
+                                shell.update_page_batch(batch, window, cx)
                             })
                             .is_err()
                         {
@@ -591,10 +658,14 @@ impl Shell {
                 }));
                 if let Some(frame_rx) = channels.frames {
                     live.frame_listener = Some(cx.spawn_in(window, async move |this, cx| {
-                        while let Ok(message) = frame_rx.recv().await {
+                        while let Ok(first) = frame_rx.recv().await {
+                            let mut batch = vec![first];
+                            while let Ok(next) = frame_rx.try_recv() {
+                                batch.push(next);
+                            }
                             if this
                                 .update_in(cx, |shell, window, cx| {
-                                    shell.update_gpu_frame(message, window, cx)
+                                    shell.update_gpu_frames(batch, window, cx)
                                 })
                                 .is_err()
                             {
@@ -636,10 +707,23 @@ impl Shell {
             if let Some(live) = &mut self.live
                 && live.mode == RenderMode::Accelerated
             {
-                live.clear_surface(window);
+                live.release_pending_future_frame();
+                if live.surface.can_display_retained() {
+                    if let Some(current) = live.gpu_token.take() {
+                        live.set_retained_gpu_token(Some(current), window);
+                    }
+                } else {
+                    live.clear_surface(window);
+                }
                 self.page_input.update(cx, |p, _| p.set_ready(false));
+                let retained_id = live
+                    .retained_gpu_token
+                    .as_ref()
+                    .map(GpuSurfaceToken::image_id);
                 if let Some(consumer) = &mut live.gpu_consumer {
-                    if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision)) {
+                    if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision))
+                        && Some(old.image_id()) != retained_id
+                    {
                         let _ = window.drop_image(old.image());
                     }
                     live.flush_frame_control();
@@ -657,82 +741,106 @@ impl Shell {
 
     fn flush_gpu_releases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(live) = &mut self.live else { return };
-        if let Some(consumer) = &mut live.gpu_consumer {
-            if let Some(old) = consumer.sync_device_generation() {
-                let _ = window.drop_image(old.image());
-                live.gpu_token = None;
-                live.surface.presented = None;
-                self.page_input.update(cx, |p, _| p.set_ready(false));
+        let mut device_lost = false;
+        if let Some(consumer) = &mut live.gpu_consumer
+            && let Some(old) = consumer.sync_device_generation()
+        {
+            let _ = window.drop_image(old.image());
+            device_lost = true;
+        }
+        if let Some(popup_consumer) = &mut live.popup_gpu_consumer
+            && let Some(old) = popup_consumer.sync_device_generation()
+        {
+            let _ = window.drop_image(old.image());
+            live.set_popup_gpu_token(None, window);
+        }
+        if device_lost {
+            live.gpu_token = None;
+            live.set_retained_gpu_token(None, window);
+            live.surface.presented = None;
+            self.page_input.update(cx, |p, _| p.set_ready(false));
+        }
+        live.flush_frame_control();
+    }
+
+    fn update_gpu_frames(
+        &mut self,
+        messages: Vec<ProducerMessage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut main_batch = Vec::new();
+        let mut popup_batch = Vec::new();
+        for message in messages {
+            let is_popup = match &message {
+                ProducerMessage::PoolAllocate(alloc) => alloc.surface == SurfaceKind::Popup,
+                ProducerMessage::FrameReady(frame) => frame.surface == SurfaceKind::Popup,
+                ProducerMessage::ProducerCongested { surface, .. } => {
+                    *surface == SurfaceKind::Popup
+                }
+                ProducerMessage::PoolDestroy { pool, .. } => pool.0 > POPUP_POOL_GEN_OFFSET,
+                ProducerMessage::AcceleratedUnavailable { .. } => false,
+            };
+            if is_popup {
+                popup_batch.push(message);
+                continue;
             }
+            // If FrameReady on the private frame socket arrives slightly ahead of
+            // Update::Committed on the control socket, hold at most one future
+            // frame without presenting it until the document commits.
+            if let ProducerMessage::FrameReady(frame) = message {
+                let Some(live) = &mut self.live else { return };
+                if frame.document.0 > live.surface.document {
+                    live.release_pending_future_frame();
+                    live.pending_future_frame = Some(frame);
+                    continue;
+                }
+                main_batch.push(ProducerMessage::FrameReady(frame));
+            } else {
+                main_batch.push(message);
+            }
+        }
+        let mut changed = false;
+        if !main_batch.is_empty() {
+            changed |= self.apply_main_gpu_messages(main_batch, window, cx);
+        }
+        if !popup_batch.is_empty() {
+            changed |= self.apply_popup_gpu_messages(popup_batch, window);
+        }
+        if let Some(live) = &mut self.live {
             live.flush_frame_control();
         }
-    }
-
-    fn update_gpu_frame(
-        &mut self,
-        message: ProducerMessage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(live) = &mut self.live else { return };
-        // If FrameReady on the private frame socket arrives slightly ahead of
-        // Update::Committed on the control socket, hold at most one future
-        // frame without presenting it until the document commits.
-        if let ProducerMessage::FrameReady(frame) = message {
-            if frame.document.0 > live.surface.document {
-                live.release_pending_future_frame();
-                live.pending_future_frame = Some(frame);
-                return;
-            }
-            self.apply_gpu_frame_message(ProducerMessage::FrameReady(frame), window, cx);
-        } else {
-            self.apply_gpu_frame_message(message, window, cx);
+        if changed {
+            cx.notify();
         }
     }
 
-    fn apply_gpu_frame_message(
+    fn apply_main_gpu_messages(
         &mut self,
-        message: ProducerMessage,
+        messages: Vec<ProducerMessage>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(live) = &mut self.live else { return };
+    ) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
         let Some(consumer) = &mut live.gpu_consumer else {
-            return;
+            return false;
         };
         if let Some(old) = consumer.sync_device_generation() {
             let _ = window.drop_image(old.image());
             live.gpu_token = None;
+            if let Some(retained) = live.retained_gpu_token.take() {
+                let _ = window.drop_image(retained.image());
+            }
             live.surface.presented = None;
             self.page_input.update(cx, |p, _| p.set_ready(false));
         }
         let mut became_ready = false;
         let mut became_unavailable = false;
-        match consumer.handle_producer_message(message) {
-            Ok(()) => {
-                if let Some((token, previous)) = consumer.acquire_next_token() {
-                    if live.gpu_token.is_none() {
-                        eprintln!(
-                            "omasium: tab 1 document {} · first GPU frame {}×{} at {} ms (cpu_upload_bytes={})",
-                            live.surface.document,
-                            token.width(),
-                            token.height(),
-                            live.started.elapsed().as_millis(),
-                            consumer.gpu_counters().cpu_upload_bytes,
-                        );
-                    }
-                    let doc = live.surface.document;
-                    let rev = live.surface.layout.revision;
-                    live.surface
-                        .accept_gpu_frame(doc, rev, token.width(), token.height());
-                    live.gpu_token = Some(token);
-                    became_ready = true;
-                    if let Some(old) = previous {
-                        let _ = window.drop_image(old.image());
-                    }
-                }
-            }
-            Err(reason) => {
+        let mut failure = None;
+        for message in messages {
+            if let Err(reason) = consumer.handle_producer_message(message) {
                 let missing = match consumer.status() {
                     AcceleratedStatus::Unavailable {
                         missing_guarantees, ..
@@ -741,19 +849,98 @@ impl Shell {
                         missing_guarantees, ..
                     } => missing_guarantees,
                 };
-                eprintln!("omasium: accelerated surface unavailable · {reason}");
-                live.accelerated_unavailable = Some((reason, missing));
-                live.clear_surface(window);
-                became_unavailable = true;
+                failure = Some((reason, missing));
+                break;
             }
         }
-        live.flush_frame_control();
+        let mut changed = false;
+        if let Some((reason, missing)) = failure {
+            eprintln!("omasium: accelerated surface unavailable · {reason}");
+            live.accelerated_unavailable = Some((reason, missing));
+            live.clear_surface(window);
+            became_unavailable = true;
+            changed = true;
+        } else if let Some((token, previous)) = consumer.acquire_next_token() {
+            let doc = live.surface.document;
+            let rev = live.surface.layout.revision;
+            if live.logged_revision != rev {
+                live.logged_revision = rev;
+                eprintln!(
+                    "omasium: tab 1 document {} · first frame {}×{} at {} ms (rev {rev}, scale {}×, GPU, cpu_upload_bytes={})",
+                    doc,
+                    token.width(),
+                    token.height(),
+                    live.started.elapsed().as_millis(),
+                    live.surface.layout.scale,
+                    consumer.gpu_counters().cpu_upload_bytes,
+                );
+            }
+            live.surface
+                .accept_gpu_frame(doc, rev, token.width(), token.height());
+            live.gpu_token = Some(token);
+            live.set_retained_gpu_token(None, window);
+            became_ready = true;
+            changed = true;
+            if let Some(old) = previous {
+                let _ = window.drop_image(old.image());
+            }
+        }
         if became_ready {
             self.page_input.update(cx, |p, _| p.set_ready(true));
         } else if became_unavailable {
             self.page_input.update(cx, |p, _| p.set_ready(false));
         }
-        cx.notify();
+        changed
+    }
+
+    fn apply_popup_gpu_messages(
+        &mut self,
+        messages: Vec<ProducerMessage>,
+        window: &mut Window,
+    ) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
+        let Some(consumer) = &mut live.popup_gpu_consumer else {
+            return false;
+        };
+        if let Some(old) = consumer.sync_device_generation() {
+            let _ = window.drop_image(old.image());
+            if let Some(popup_old) = live.popup_gpu_token.take() {
+                let _ = window.drop_image(popup_old.image());
+            }
+        }
+        for message in messages {
+            if let ProducerMessage::PoolAllocate(ref alloc) = message
+                && let Some(old) = consumer.set_geometry(alloc.geometry)
+            {
+                let _ = window.drop_image(old.image());
+            }
+            let _ = consumer.handle_producer_message(message);
+        }
+        if let Some((token, previous)) = consumer.acquire_next_token() {
+            live.popup_gpu_token = Some(token);
+            if let Some(old) = previous {
+                let _ = window.drop_image(old.image());
+            }
+            return true;
+        }
+        false
+    }
+
+    fn update_page_batch(
+        &mut self,
+        batch: Vec<engine::Message>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut notify = false;
+        for message in batch {
+            notify |= self.update_page(message, window, cx);
+        }
+        if notify {
+            cx.notify();
+        }
     }
 
     fn update_page(
@@ -761,30 +948,39 @@ impl Shell {
         message: engine::Message,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
-        let Some(live) = &mut self.live else { return };
+    ) -> bool {
+        let Some(live) = &mut self.live else {
+            return false;
+        };
         let event = message.event;
         if event.document < live.surface.document {
-            return;
+            return false;
         }
         match event.kind {
             Update::Committed(route) => {
                 live.surface.commit(event.document);
                 live.logged_revision = 0;
                 live.logged_fallback_revision = 0;
-                self.page = Page::Web(route);
+                self.page = Page::Web(route.clone());
                 live.title.clear();
                 live.cursor = CursorKind::Default;
                 live.pointer.reset_document();
+                live.pinch_scale = 1.0;
                 live.clear_popup(window);
                 live.set_image(None, window);
                 live.set_gpu_token(None, window);
-                if let Some(consumer) = &mut live.gpu_consumer {
-                    if let Some(old) = consumer.set_document(DocumentId(event.document)) {
-                        let _ = window.drop_image(old.image());
-                    }
-                    live.flush_frame_control();
+                live.set_retained_gpu_token(None, window);
+                if let Some(consumer) = &mut live.gpu_consumer
+                    && let Some(old) = consumer.set_document(DocumentId(event.document))
+                {
+                    let _ = window.drop_image(old.image());
                 }
+                if let Some(popup_consumer) = &mut live.popup_gpu_consumer
+                    && let Some(old) = popup_consumer.set_document(DocumentId(event.document))
+                {
+                    let _ = window.drop_image(old.image());
+                }
+                live.flush_frame_control();
                 let deferred_frame = match live.pending_future_frame.as_ref() {
                     Some(frame) if frame.document.0 == event.document => {
                         live.pending_future_frame.take()
@@ -810,7 +1006,16 @@ impl Shell {
                     self.focus_page(window, cx);
                 }
                 if let Some(frame) = deferred_frame {
-                    self.apply_gpu_frame_message(ProducerMessage::FrameReady(frame), window, cx);
+                    self.update_gpu_frames(vec![ProducerMessage::FrameReady(frame)], window, cx);
+                }
+            }
+            Update::Address(route) => {
+                if event.document != live.surface.document || live.surface.error.is_some() {
+                    return false;
+                }
+                self.page = Page::Web(route);
+                if !self.editing(window, cx) {
+                    self.restore_address(window, cx);
                 }
             }
             Update::Failed(reason) => {
@@ -840,20 +1045,20 @@ impl Shell {
             }
             Update::Title(title) => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 window.set_window_title(&format!("{title} — omasium"));
                 live.title = title;
             }
             Update::Cursor(cursor) => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 live.cursor = cursor;
             }
             Update::Fullscreen(fullscreen) => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 if self.chrome.fullscreen != fullscreen {
                     self.chrome.fullscreen = fullscreen;
@@ -865,7 +1070,7 @@ impl Shell {
             }
             Update::PopupShow { popup_id, visible } => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 if visible
                     && (self.chrome.overlay.is_some()
@@ -874,11 +1079,24 @@ impl Shell {
                 {
                     live.popup.on_show(popup_id, false);
                     live.set_popup_image(None, window);
+                    live.set_popup_gpu_token(None, window);
                     self.send(Control::DismissPopup);
-                    return;
+                    return false;
                 }
                 if live.popup.on_show(popup_id, visible) {
                     live.set_popup_image(None, window);
+                    if !visible {
+                        live.set_popup_gpu_token(None, window);
+                    }
+                    if let Some(popup_consumer) = &mut live.popup_gpu_consumer {
+                        if visible
+                            && let Some(old) =
+                                popup_consumer.set_geometry(GeometryRevision(popup_id))
+                        {
+                            let _ = window.drop_image(old.image());
+                        }
+                        live.flush_frame_control();
+                    }
                     self.page_input.update(cx, |p, cx| {
                         p.set_popup_open(visible, cx);
                         if visible {
@@ -889,14 +1107,15 @@ impl Shell {
             }
             Update::PopupRect { popup_id, rect } => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 let previous = live.popup.cef_rect();
                 if !live.popup.on_rect(popup_id, rect) {
-                    return;
+                    return false;
                 }
-                if previous != Some(rect) {
+                if previous.is_some() && previous != Some(rect) {
                     live.set_popup_image(None, window);
+                    live.set_popup_gpu_token(None, window);
                 }
             }
             Update::PopupPaint {
@@ -906,13 +1125,13 @@ impl Shell {
                 height,
             } => {
                 if event.document != live.surface.document || live.surface.error.is_some() {
-                    return;
+                    return false;
                 }
                 if !live.popup.accepts_paint(popup_id, rect) {
-                    return;
+                    return false;
                 }
                 let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
-                    return;
+                    return false;
                 };
                 live.set_popup_image(
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
@@ -929,7 +1148,7 @@ impl Shell {
             } => {
                 // Never mask incomplete GPU acceleration with software CPU pixels.
                 if live.mode != RenderMode::Software {
-                    return;
+                    return false;
                 }
                 let meta = FrameMeta {
                     document: event.document,
@@ -943,11 +1162,11 @@ impl Shell {
                     .surface
                     .accept_paint(event.document, meta, &message.pixels)
                 {
-                    return;
+                    return false;
                 }
                 // GPUI's RenderImage stores BGRA, matching CEF's software output.
                 let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
-                    return;
+                    return false;
                 };
                 if live.logged_revision != layout_revision {
                     live.logged_revision = layout_revision;
@@ -995,19 +1214,19 @@ impl Shell {
             }
             Update::A11yTree(delta) => {
                 if !live.a11y.on_tree_delta(event.document, delta) {
-                    return;
+                    return false;
                 }
             }
             Update::A11yLocations(changes) => {
                 if !live.a11y.on_locations(event.document, &changes) {
-                    return;
+                    return false;
                 }
             }
             Update::A11yActionResult(outcome) => {
                 live.a11y.on_action_outcome(outcome);
             }
         }
-        cx.notify();
+        true
     }
 
     pub(super) fn send(&self, command: Control) {
@@ -1112,7 +1331,7 @@ impl Shell {
         self.suspend_page_interaction(window, cx);
         if matches!(command, Control::Reload)
             && self.live.as_ref().is_some_and(|l| !l.connected())
-            && let Page::Web(route) = self.page
+            && let Page::Web(route) = self.page.clone()
         {
             self.start_browser(route, window, cx);
         } else {
@@ -1328,16 +1547,23 @@ impl Shell {
                     momentum: GesturePhase::None,
                 }
             }
-            ScrollDelta::Lines(delta) => WheelInput {
-                dx: delta.x * 40.0,
-                dy: delta.y * 40.0,
-                ticks_x: delta.x,
-                ticks_y: delta.y,
-                units: ScrollUnits::Pixel,
-                phase: GesturePhase::None,
-                momentum: GesturePhase::None,
-            },
+            ScrollDelta::Lines(delta) => {
+                let dx = delta.x * 40.0;
+                let dy = delta.y * 40.0;
+                WheelInput {
+                    dx,
+                    dy,
+                    ticks_x: dx / 120.0,
+                    ticks_y: dy / 120.0,
+                    units: ScrollUnits::Pixel,
+                    phase: GesturePhase::None,
+                    momentum: GesturePhase::None,
+                }
+            }
         };
+        if wheel.dx == 0.0 && wheel.dy == 0.0 && wheel.phase == GesturePhase::None {
+            return;
+        }
         let out = self.live.as_mut().and_then(|live| {
             live.pointer.on_wheel(
                 f32::from(event.position.x),
@@ -1356,14 +1582,25 @@ impl Shell {
         let Some(routing) = self.routing_context() else {
             return;
         };
-        let kind = match event.phase {
-            TouchPhase::Started => GestureKind::PinchBegin,
-            TouchPhase::Moved => GestureKind::PinchUpdate {
-                scale: (1.0 + event.delta).clamp(0.05, 20.0),
-            },
-            TouchPhase::Ended | TouchPhase::Cancelled => GestureKind::PinchEnd,
-        };
         let out = self.live.as_mut().and_then(|live| {
+            let kind = match event.phase {
+                TouchPhase::Started => {
+                    live.pinch_scale = 1.0;
+                    GestureKind::PinchBegin
+                }
+                TouchPhase::Moved => {
+                    let prev = live.pinch_scale.max(0.05);
+                    let next = (prev + event.delta).max(0.05);
+                    live.pinch_scale = next;
+                    GestureKind::PinchUpdate {
+                        scale: (next / prev).clamp(0.05, 20.0),
+                    }
+                }
+                TouchPhase::Ended | TouchPhase::Cancelled => {
+                    live.pinch_scale = 1.0;
+                    GestureKind::PinchEnd
+                }
+            };
             live.pointer.on_gesture(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
@@ -1381,11 +1618,12 @@ impl Shell {
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
         let live = self.live.as_ref().unwrap();
-        let popup_image = live.popup_image.clone();
+        let popup_image = live.popup_surface_image();
         let popup_tracker = live.popup;
         let cursor = gpui_cursor(live.cursor);
         let geometry_cell = live.a11y.geometry_cell();
         let bindings_cell = live.a11y.bindings_cell();
+        let has_a11y_nodes = live.a11y.document_state().node_count() > 0;
         let a11y_label = if live.title.is_empty() {
             "Web page".to_owned()
         } else {
@@ -1403,7 +1641,9 @@ impl Shell {
             .aria_label(a11y_label)
             .track_focus(&page_focus)
             .key_context(PAGE_KEY_CONTEXT)
-            .a11y_synthetic_children(live.a11y.subtree_builder(self.chrome.overlay.is_some()))
+            .when(has_a11y_nodes, |el| {
+                el.a11y_synthetic_children(live.a11y.subtree_builder(self.chrome.overlay.is_some()))
+            })
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -1584,8 +1824,15 @@ impl Shell {
                 if let Some(old) = consumer.sync_device_generation() {
                     let _ = window.drop_image(old.image());
                     live.gpu_token = None;
+                    live.set_retained_gpu_token(None, window);
                     live.surface.presented = None;
                     self.page_input.update(cx, |p, _| p.set_ready(false));
+                }
+                if let Some(popup_consumer) = &mut live.popup_gpu_consumer
+                    && let Some(old) = popup_consumer.sync_device_generation()
+                {
+                    let _ = window.drop_image(old.image());
+                    live.set_popup_gpu_token(None, window);
                 }
                 live.flush_frame_control();
             }
@@ -1657,7 +1904,7 @@ impl Shell {
                     .child(glyph)
             };
         let status = if self.invalid {
-            "Local pages only"
+            "Unsupported address"
         } else if editing {
             "Esc to cancel"
         } else if live.surface.error.is_some() {
@@ -1770,7 +2017,7 @@ impl Shell {
             .flex()
             .flex_row()
             .when(!self.chrome.fullscreen && self.chrome.rail_open, |row| {
-                row.child(overlay::render_rail(self.page, theme, cx))
+                row.child(overlay::render_rail(&self.page, theme, cx))
             })
             .map(|row| {
                 if let Some(error) = &live.surface.error {
@@ -1851,8 +2098,9 @@ impl Shell {
                                     .cursor_pointer()
                                     .text_color(rgb(theme.accent))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Page::Web(route) = this.page {
-                                            this.render_mode = RenderMode::Software;
+                                        if let Page::Web(route) = this.page.clone() {
+                                            this.render_preference =
+                                                super::RenderPreference::Software;
                                             this.start_browser_in_mode(
                                                 route,
                                                 RenderMode::Software,
@@ -1872,12 +2120,21 @@ impl Shell {
             .when(
                 !self.chrome.fullscreen && self.chrome.inspector_open,
                 |row| {
+                    let frame_info = format!(
+                        "{} · {} Hz",
+                        match live.mode {
+                            RenderMode::Accelerated => "GPU DMA-BUF",
+                            RenderMode::Software => "Software",
+                        },
+                        live.target_fps
+                    );
                     row.child(overlay::render_inspector(
                         geom,
                         popup_placement,
                         live.cursor,
                         live.pointer.is_captured(),
                         live.surface.document,
+                        frame_info,
                         theme,
                         cx,
                     ))
@@ -1966,7 +2223,7 @@ impl Shell {
                             .right_0()
                             .p(px(8.))
                             .bg(rgb(theme.background))
-                            .child("Local pages only"),
+                            .child("Unsupported address"),
                     )
                 },
             )
