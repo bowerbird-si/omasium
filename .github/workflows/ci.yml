@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: "-D warnings"
+
+jobs:
+  fmt-and-docs:
+    name: Format, docs & scripts
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+
+      - name: Check Rust formatting
+        run: cargo fmt --all -- --check
+
+      - name: Verify local Markdown links
+        run: |
+          python3 - <<'PY'
+          import pathlib, re, sys
+
+          root = pathlib.Path(".")
+          files = [
+              p for p in [
+                  root / "README.md",
+                  root / "SECURITY.md",
+                  root / "CONTRIBUTING.md",
+                  *sorted((root / "docs").glob("*.md")),
+              ]
+              if p.exists()
+          ]
+          broken = []
+          for p in files:
+              text = re.sub(r"```.*?```", "", p.read_text(encoding="utf-8"), flags=re.S)
+              for m in re.finditer(r"\[[^\]]+\]\(([^)]+)\)", text):
+                  href = m.group(1).strip()
+                  if href.startswith(("http://", "https://", "mailto:", "#")):
+                      continue
+                  target = href.split("#", 1)[0].split("?", 1)[0]
+                  if not target:
+                      continue
+                  if not (p.parent / target).resolve().exists():
+                      broken.append((str(p), href))
+
+          if broken:
+              for path, href in broken:
+                  print(f"Broken local link in {path}: {href}", file=sys.stderr)
+              sys.exit(1)
+          print(f"Verified local links across {len(files)} Markdown files.")
+          PY
+
+      - name: Syntax-check repository scripts
+        run: |
+          for script in scripts/*; do
+            [ -f "$script" ] || continue
+            head_line="$(head -n 1 "$script")"
+            case "$head_line" in
+              *python3*)
+                python3 -m py_compile "$script"
+                ;;
+              *bash*|*"/sh"*)
+                bash -n "$script"
+                ;;
+            esac
+          done
+
+  check-and-test:
+    name: Build, clippy & test (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Linux native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libvulkan-dev \
+            libasound2-dev \
+            libdbus-1-dev \
+            cmake \
+            clang
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-${{ matrix.arch }}
+
+      - name: Run Clippy across workspace
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite
+        run: cargo test --locked --workspace
+
+  dependency-review:
+    name: Dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Review dependency changes
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          fail-on-severity: high
+          comment-summary-in-pr: on-failure
