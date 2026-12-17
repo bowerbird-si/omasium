@@ -1,6 +1,6 @@
 # omasium · Decision record
 
-[Feature tree](features.md) · [Product plan](plan.md) · [Implementation plan](implementation.md) · [Memory](memory.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html)
+[Feature tree](features.md) · [Product plan](plan.md) · [Implementation plan](implementation.md) · [Memory](memory.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Open design backlog](open-questions.md) · [Screen guide](../mockups/index.html)
 
 ## Owner decisions
 
