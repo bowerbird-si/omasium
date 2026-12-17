@@ -37,7 +37,6 @@ use super::layout::{
     WorkspaceSwitcherPlacement,
 };
 use super::origin::{OriginSecurity, classify_origin};
-use super::panel::HistorySubTab;
 use super::views::OverlayKind;
 
 /// Pure testable snapshot of the Top Bar Back / Forward / Reload-Stop button state.
@@ -376,15 +375,12 @@ pub fn render_top_bar(
         .child(forward_button)
         .child(reload_stop_button);
 
-    let left_cluster = div()
-        .flex_1()
-        .flex_basis(px(0.))
-        .min_w_0()
+    let left_edge = div()
+        .flex_none()
         .flex()
         .items_center()
         .gap(px(TOP_BAR_GAP))
         .child(rail_toggle)
-        .child(nav_cluster)
         .when(show_topbar_workspace_chip, |cluster| {
             cluster.child(
                 div()
@@ -440,6 +436,17 @@ pub fn render_top_bar(
                     .child(icon_svg(Icon::ChevronDown, 12., theme.muted)),
             )
         });
+
+    let left_cluster = div()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(TOP_BAR_GAP))
+        .child(left_edge)
+        .child(nav_cluster);
 
     // Leading identity/security badge inside the Origin Pill also serves as the
     // accessible "Page details" trigger (`scripts/a11y-smoke` + site-info UX).
@@ -884,7 +891,7 @@ pub fn render_top_bar(
                     .hover(move |s| s.bg(rgb(hover_bg)))
                     .tooltip(keybind_tooltip("Downloads", Some("Ctrl J"), theme))
                     .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_right_panel_history(HistorySubTab::Downloads, window, cx);
+                        this.open_right_panel_downloads(window, cx);
                     }))
                     .child(icon_svg(
                         if is_active_dl {

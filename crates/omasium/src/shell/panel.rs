@@ -64,11 +64,12 @@ pub const fn panel_tab_label(tab: PanelTab) -> &'static str {
 }
 
 /// Surface rendered inside the Right Panel, wrapping `omasium_config::PanelTab`
-/// plus the local `History` siderail without modifying `crates/omasium-config`.
+/// plus the local `History` and `Downloads` siderails without modifying `crates/omasium-config`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RightPanelSurface {
     Tab(PanelTab),
     History,
+    Downloads,
 }
 
 impl RightPanelSurface {
@@ -77,6 +78,7 @@ impl RightPanelSurface {
         match self {
             Self::Tab(tab) => panel_tab_label(tab),
             Self::History => "History",
+            Self::Downloads => "Downloads",
         }
     }
 
@@ -89,6 +91,7 @@ impl RightPanelSurface {
             Self::Tab(PanelTab::Saved) => Icon::Bookmark,
             Self::Tab(PanelTab::Agent) => Icon::Terminal,
             Self::History => Icon::History,
+            Self::Downloads => Icon::Download,
         }
     }
 
@@ -99,17 +102,10 @@ impl RightPanelSurface {
             Self::Tab(PanelTab::Read) => Some("Ctrl ⇧ L"),
             Self::Tab(PanelTab::Agent) => Some("Ctrl Alt A"),
             Self::History => Some("Ctrl H"),
+            Self::Downloads => Some("Ctrl J"),
             Self::Tab(PanelTab::About | PanelTab::Saved) => None,
         }
     }
-}
-
-/// Sub-tab displayed inside the Right Panel `History` tile (`Visited | Downloads`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum HistorySubTab {
-    #[default]
-    Visited,
-    Downloads,
 }
 
 /// Quantization step (logical px) for CEF `Control::Resize` emissions while drag-resizing.
@@ -192,7 +188,6 @@ pub struct RightPanelState {
     pub open: bool,
     pub active_tab: PanelTab,
     pub active_surface: RightPanelSurface,
-    pub history_sub_tab: HistorySubTab,
     pub tabs: Vec<PanelTab>,
     pub width: f32,
     pub user_resized: bool,
@@ -238,7 +233,6 @@ impl RightPanelState {
             open: false,
             active_tab,
             active_surface: RightPanelSurface::Tab(active_tab),
-            history_sub_tab: HistorySubTab::Visited,
             tabs,
             width: clamp_right_panel_width(cfg.width as f32),
             user_resized: (cfg.width as f32 - RIGHT_PANEL_WIDTH).abs() > f32::EPSILON,
@@ -315,44 +309,50 @@ impl RightPanelState {
         }
     }
 
-    /// Open Right Panel directly to the `History` surface on `sub_tab` (`Visited` or `Downloads`).
-    pub fn open_history(&mut self, sub_tab: HistorySubTab) {
+    /// Open Right Panel directly to the `History` surface (browsing visits).
+    pub fn open_history(&mut self) {
         self.open = true;
         self.active_surface = RightPanelSurface::History;
-        self.history_sub_tab = sub_tab;
+    }
+
+    /// Open Right Panel directly to the dedicated `Downloads` surface.
+    pub fn open_downloads(&mut self) {
+        self.open = true;
+        self.active_surface = RightPanelSurface::Downloads;
     }
 
     /// Switch the active Right Panel surface cleanly.
     pub fn select_surface(&mut self, surface: RightPanelSurface) {
         match surface {
             RightPanelSurface::Tab(tab) => self.open_tab(tab),
-            RightPanelSurface::History => self.open_history(self.history_sub_tab),
+            RightPanelSurface::History => self.open_history(),
+            RightPanelSurface::Downloads => self.open_downloads(),
         }
     }
 
-    /// True when the Right Panel is open on `History -> Downloads`.
+    /// True when the Right Panel is open on the dedicated `Downloads` surface.
     #[must_use]
-    pub const fn is_history_downloads_open(&self) -> bool {
-        self.open
-            && matches!(self.active_surface, RightPanelSurface::History)
-            && matches!(self.history_sub_tab, HistorySubTab::Downloads)
+    pub const fn is_downloads_open(&self) -> bool {
+        self.open && matches!(self.active_surface, RightPanelSurface::Downloads)
     }
 
-    /// Ordered header tile strip: `About`, `Note`, `Read`, `Saved`, `History`, `Agent`
-    /// (inserting `History` immediately before `Agent` while preserving `config.panel.tabs`).
+    /// Ordered header tile strip: `About`, `Note`, `Read`, `Saved`, `History`, `Downloads`, `Agent`
+    /// (inserting `History` and `Downloads` immediately before `Agent` while preserving `config.panel.tabs`).
     #[must_use]
     pub fn ordered_surfaces(&self) -> Vec<RightPanelSurface> {
-        let mut out = Vec::with_capacity(self.tabs.len() + 1);
-        let mut inserted_history = false;
+        let mut out = Vec::with_capacity(self.tabs.len() + 2);
+        let mut inserted_extra = false;
         for &tab in &self.tabs {
-            if tab == PanelTab::Agent && !inserted_history {
+            if tab == PanelTab::Agent && !inserted_extra {
                 out.push(RightPanelSurface::History);
-                inserted_history = true;
+                out.push(RightPanelSurface::Downloads);
+                inserted_extra = true;
             }
             out.push(RightPanelSurface::Tab(tab));
         }
-        if !inserted_history {
+        if !inserted_extra {
             out.push(RightPanelSurface::History);
+            out.push(RightPanelSurface::Downloads);
         }
         out
     }
@@ -712,7 +712,7 @@ pub fn render_right_panel(
                 .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
-                .gap(px(3.))
+                .gap(px(1.))
                 .children(surfaces.into_iter().enumerate().map(|(idx, surface)| {
                     let is_active = surface == active_surface;
                     let label = surface.label();
@@ -728,8 +728,8 @@ pub fn render_right_panel(
                         .id(("panel-tab", idx))
                         .role(Role::Button)
                         .aria_label(format!("{label} tab"))
-                        .when(show_label, |el| el.flex_1().min_w_0().px(px(6.)))
-                        .when(!show_label, |el| el.flex_none().w(px(26.)))
+                        .when(show_label, |el| el.flex_1().min_w_0().px(px(4.)))
+                        .when(!show_label, |el| el.flex_none().w(px(21.)))
                         .h(px(24.))
                         .rounded(px(5.))
                         .border_1()
@@ -841,7 +841,10 @@ pub fn render_right_panel(
             render_saved_tab(shell, info, panel, is_maximized, saved_filter, theme, cx)
         }
         RightPanelSurface::History => {
-            render_history_tab(shell, info, panel, is_maximized, history_filter, theme, cx)
+            render_activity_tab(shell, info, false, is_maximized, history_filter, theme, cx)
+        }
+        RightPanelSurface::Downloads => {
+            render_activity_tab(shell, info, true, is_maximized, history_filter, theme, cx)
         }
         RightPanelSurface::Tab(PanelTab::Agent) => render_agent_tab(agent, agent_focus, theme, cx),
     };
@@ -2903,77 +2906,23 @@ fn format_bytes_compact(bytes: i64) -> String {
     }
 }
 
-fn render_history_tab(
+fn render_activity_tab(
     shell: &Shell,
     info: RightPanelInfo,
-    panel: &RightPanelState,
+    show_downloads: bool,
     is_maximized: bool,
     history_filter: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
     let hover_bg = theme.hover_fill();
-    let active_tile_bg = Theme::mix_rgb(theme.field, theme.selection, 0.55);
-    let sub_tab = panel.history_sub_tab;
     let query_lower = info.history_query.trim().to_ascii_lowercase();
-    let active_dl_count = info
-        .live_downloads
-        .iter()
-        .filter(|d| matches!(d.state, DownloadState::InProgress | DownloadState::Paused))
-        .count();
-    let full_archive_scope = match sub_tab {
-        HistorySubTab::Visited => ArchiveScope::Visited,
-        HistorySubTab::Downloads => ArchiveScope::Downloads,
-    };
-
-    let sub_tile = |id: &'static str, target: HistorySubTab, icon: Icon, label: String| {
-        let is_active = sub_tab == target;
-        div()
-            .id(id)
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .flex_1()
-            .h(px(24.))
-            .px(px(8.))
-            .rounded(px(5.))
-            .border_1()
-            .border_color(if is_active {
-                rgb(theme.border)
-            } else {
-                rgba(0x00000000)
-            })
-            .when(is_active, |el| el.bg(rgb(active_tile_bg)))
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(5.))
-            .cursor_pointer()
-            .text_size(px(theme.text_meta()))
-            .text_color(rgb(if is_active {
-                theme.foreground
-            } else {
-                theme.muted
-            }))
-            .when(is_active, |el| el.font_weight(FontWeight::SEMIBOLD))
-            .when(!is_active, |el| {
-                el.hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
-            })
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.set_right_panel_history_sub_tab(target, cx);
-            }))
-            .child(icon_svg(
-                icon,
-                13.,
-                if is_active { theme.accent } else { theme.muted },
-            ))
-            .child(label)
-    };
-
-    let downloads_label = if active_dl_count > 0 {
-        format!("Downloads · {active_dl_count}")
+    let full_archive_scope = if show_downloads {
+        ArchiveScope::Downloads
     } else {
-        "Downloads".to_owned()
+        ArchiveScope::Visited
     };
+    let archive_shortcut = if show_downloads { "Ctrl J" } else { "Ctrl H" };
 
     let toolbar = div()
         .flex_none()
@@ -2981,458 +2930,484 @@ fn render_history_tab(
         .border_b_1()
         .border_color(rgb(theme.hairline))
         .flex()
-        .flex_col()
-        .gap(px(8.))
+        .items_center()
+        .gap(px(6.))
         .child(
-            // 2-segment T3 sub-bar: Visited | Downloads
             div()
-                .id("history-sub-tabs")
-                .p(px(2.))
-                .rounded(px(7.))
+                .flex_1()
+                .min_w_0()
+                .h(px(26.))
+                .px(px(7.))
+                .rounded(px(5.))
                 .bg(rgb(theme.background))
                 .border_1()
                 .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
-                .gap(px(3.))
-                .child(sub_tile(
-                    "history-sub-visited",
-                    HistorySubTab::Visited,
-                    Icon::History,
-                    "Visited".to_owned(),
-                ))
-                .child(sub_tile(
-                    "history-sub-downloads",
-                    HistorySubTab::Downloads,
-                    Icon::Download,
-                    downloads_label,
-                )),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
+                .gap(px(5.))
+                .child(icon_svg(Icon::Search, 13., theme.muted))
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .h(px(26.))
-                        .px(px(7.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme.background))
-                        .border_1()
-                        .border_color(rgb(theme.hairline))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(icon_svg(Icon::Search, 13., theme.muted))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(FilterInput::new(history_filter)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("history-open-full-archive")
-                        .role(Role::Button)
-                        .aria_label("Open full Archive")
-                        .flex_none()
-                        .h(px(26.))
-                        .px(px(7.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(rgb(theme.hairline))
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .text_size(px(theme.text_meta()))
-                        .text_color(rgb(theme.accent))
-                        .hover(move |s| s.bg(rgb(hover_bg)))
-                        .tooltip(keybind_tooltip("Open full Archive", Some("Ctrl H"), theme))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_archive_at_scope(full_archive_scope, window, cx);
-                        }))
-                        .child("Archive ↗"),
+                        .child(FilterInput::new(history_filter)),
                 ),
+        )
+        .child(
+            div()
+                .id("history-open-full-archive")
+                .role(Role::Button)
+                .aria_label("Open full Archive")
+                .flex_none()
+                .h(px(26.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .cursor_pointer()
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.accent))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .tooltip(keybind_tooltip(
+                    "Open full Archive",
+                    Some(archive_shortcut),
+                    theme,
+                ))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_archive_at_scope(full_archive_scope, window, cx);
+                }))
+                .child("Archive ↗"),
         );
 
-    let list_body = match sub_tab {
-        HistorySubTab::Visited => {
-            let entries = info.visited_entries;
-            div()
-                .id("history-visited-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .bg(rgb(theme.background))
-                .p(px(if is_maximized { 20. } else { 8. }))
-                .flex()
-                .flex_col()
-                .when(is_maximized, |el| el.items_center())
-                .child(
-                    div()
-                        .w_full()
-                        .when(is_maximized, |inner| inner.max_w(px(900.)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .map(|list| {
-                            if entries.is_empty() {
-                                list.child(
-                                    div()
-                                        .px(px(6.))
-                                        .py(px(20.))
-                                        .text_size(px(theme.text_meta()))
-                                        .text_color(rgb(theme.muted))
-                                        .child(if info.is_private {
-                                            "Private window visits are never saved to history."
-                                        } else {
-                                            "No matching visited pages yet."
-                                        }),
-                                )
-                            } else {
-                                list.children(entries.into_iter().enumerate().map(|(idx, entry)| {
-                                    let url = entry.url.clone().unwrap_or_default();
-                                    let url_cur = url.clone();
-                                    let url_mid = url.clone();
-                                    let url_new = url.clone();
-                                    let favicon = shell.favicon_for_url(&url).cloned();
-                                    let time_label = format_hhmm(entry.timestamp_ms);
-                                    let host_label = if entry.meta.is_empty() {
-                                        strip_url_scheme(&url)
-                                    } else {
-                                        entry.meta.clone()
-                                    };
-                                    let row_group: SharedString =
-                                        format!("panel-hist-row-{idx}").into();
-                                    let btn_group = row_group.clone();
-
-                                    div()
-                                        .id(("panel-hist-visit", idx))
-                                        .group(row_group)
-                                        .role(Role::Button)
-                                        .w_full()
-                                        .px(px(8.))
-                                        .py(px(6.))
-                                        .rounded(px(5.))
-                                        .cursor_pointer()
-                                        .hover(move |s| s.bg(rgb(hover_bg)))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .on_mouse_down(
-                                            MouseButton::Middle,
-                                            cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                if !url_mid.is_empty() {
-                                                    this.open_page_in_new_tab(
-                                                        super::cef_engine::Page::from_stored_url(
-                                                            &url_mid,
-                                                        ),
-                                                        window,
-                                                        cx,
-                                                    );
-                                                }
-                                            }),
-                                        )
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if !url_cur.is_empty() {
-                                                this.navigate_to(
-                                                    super::cef_engine::Page::from_stored_url(
-                                                        &url_cur,
-                                                    ),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }
-                                        }))
-                                        .child(render_site_favicon(
-                                            favicon.as_ref(),
-                                            &url,
-                                            15.,
-                                            theme.muted,
-                                            false,
-                                        ))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(1.))
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(theme.text_ui()))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(rgb(theme.foreground))
-                                                        .child(entry.title),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .truncate()
-                                                        .text_size(px(theme.text_meta()))
-                                                        .text_color(rgb(theme.muted))
-                                                        .child(host_label),
-                                                ),
-                                        )
-                                        .when(!time_label.is_empty(), |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .font_family(theme.font_mono.clone())
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.muted))
-                                                    .child(time_label),
-                                            )
-                                        })
-                                        .child(
-                                            div()
-                                                .id(("panel-hist-newtab", idx))
-                                                .role(Role::Button)
-                                                .aria_label("Open in new tab")
-                                                .flex_none()
-                                                .w(px(20.))
-                                                .h(px(20.))
-                                                .rounded(px(4.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .opacity(0.)
-                                                .group_hover(btn_group, |s| s.opacity(1.))
-                                                .hover(|s| s.bg(rgb(theme.field)))
-                                                .tooltip(keybind_tooltip(
-                                                    "Open in new tab",
-                                                    None,
-                                                    theme,
-                                                ))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    if !url_new.is_empty() {
-                                                        this.open_page_in_new_tab(
-                                                            super::cef_engine::Page::from_stored_url(
-                                                                &url_new,
-                                                            ),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }
-                                                }))
-                                                .child(icon_svg(
-                                                    Icon::ExternalLink,
-                                                    12.,
-                                                    theme.muted,
-                                                )),
-                                        )
-                                }))
-                            }
-                        }),
-                )
-        }
-
-        HistorySubTab::Downloads => {
-            let mut live_items = info.live_downloads;
-            live_items.sort_by(|a, b| {
-                let a_active = matches!(a.state, DownloadState::InProgress | DownloadState::Paused);
-                let b_active = matches!(b.state, DownloadState::InProgress | DownloadState::Paused);
-                b_active
-                    .cmp(&a_active)
-                    .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
-                    .then_with(|| b.download_id.cmp(&a.download_id))
-            });
-            let mut seen_store_ids = BTreeSet::new();
-            let filtered_live: Vec<LiveDownloadItem> = live_items
-                .into_iter()
-                .filter(|dl| {
-                    if let Some(sid) = dl.store_id {
-                        seen_store_ids.insert(sid);
-                    }
-                    query_lower.is_empty()
-                        || dl.filename.to_ascii_lowercase().contains(&query_lower)
-                        || dl.url.to_ascii_lowercase().contains(&query_lower)
-                        || dl.full_path.to_ascii_lowercase().contains(&query_lower)
-                })
-                .collect();
-
-            let filtered_persisted: Vec<DownloadRecord> = if info.is_private {
-                Vec::new()
-            } else {
-                info.persisted_downloads
-                    .into_iter()
-                    .filter(|rec| {
-                        !seen_store_ids.contains(&rec.id)
-                            && (query_lower.is_empty()
-                                || rec.filename.to_ascii_lowercase().contains(&query_lower)
-                                || rec.url.to_ascii_lowercase().contains(&query_lower)
-                                || rec.target_path.to_ascii_lowercase().contains(&query_lower))
-                    })
-                    .collect()
-            };
-
-            let empty_downloads = filtered_live.is_empty() && filtered_persisted.is_empty();
-
-            div()
-                .id("history-downloads-list")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .bg(rgb(theme.background))
-                .p(px(if is_maximized { 20. } else { 8. }))
-                .flex()
-                .flex_col()
-                .when(is_maximized, |el| el.items_center())
-                .child(
-                    div()
-                        .w_full()
-                        .when(is_maximized, |inner| inner.max_w(px(900.)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .when(empty_downloads, |col| {
-                            col.child(
+    let list_body = if !show_downloads {
+        let entries = info.visited_entries;
+        div()
+            .id("history-visited-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(rgb(theme.background))
+            .p(px(if is_maximized { 20. } else { 8. }))
+            .flex()
+            .flex_col()
+            .when(is_maximized, |el| el.items_center())
+            .child(
+                div()
+                    .w_full()
+                    .when(is_maximized, |inner| inner.max_w(px(900.)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .map(|list| {
+                        if entries.is_empty() {
+                            list.child(
                                 div()
                                     .px(px(6.))
                                     .py(px(20.))
                                     .text_size(px(theme.text_meta()))
                                     .text_color(rgb(theme.muted))
-                                    .child("No active or recent downloads."),
-                            )
-                        })
-                        .children(filtered_live.into_iter().enumerate().map(|(idx, dl)| {
-                            let dl_id = dl.download_id;
-                            let is_active = matches!(
-                                dl.state,
-                                DownloadState::InProgress | DownloadState::Paused
-                            );
-                            let pct = if dl.state == DownloadState::Completed {
-                                100
-                            } else if dl.total_bytes > 0 {
-                                ((dl.received_bytes.max(0).saturating_mul(100)) / dl.total_bytes)
-                                    .clamp(0, 100) as i32
-                            } else {
-                                dl.percent_complete.clamp(0, 100)
-                            };
-                            let size_text = if dl.total_bytes > 0 {
-                                format!(
-                                    "{} / {}",
-                                    format_bytes_compact(dl.received_bytes),
-                                    format_bytes_compact(dl.total_bytes)
-                                )
-                            } else {
-                                format_bytes_compact(dl.received_bytes)
-                            };
-                            let status_line = match dl.state {
-                                DownloadState::InProgress => {
-                                    if dl.current_speed > 0 {
-                                        format!(
-                                            "{pct}% · {size_text} · {}/s",
-                                            format_bytes_compact(dl.current_speed)
-                                        )
+                                    .child(if info.is_private {
+                                        "Private window visits are never saved to history."
                                     } else {
-                                        format!("{pct}% · {size_text}")
-                                    }
-                                }
-                                DownloadState::Paused => format!("Paused · {pct}% · {size_text}"),
-                                DownloadState::Completed => format!("Completed · {size_text}"),
-                                DownloadState::Cancelled => "Cancelled".to_owned(),
-                                DownloadState::Failed => "Failed".to_owned(),
-                            };
-                            let open_path = dl.full_path.clone();
-                            let reveal_path = dl.full_path.clone();
-                            let copy_url = dl.url.clone();
-
-                            div()
-                                .id(("panel-dl-live", idx))
-                                .p(px(9.))
-                                .rounded(px(6.))
-                                .bg(rgb(theme.field))
-                                .border_1()
-                                .border_color(rgb(if is_active {
-                                    theme.accent
+                                        "No matching visited pages yet."
+                                    }),
+                            )
+                        } else {
+                            list.children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                                let url = entry.url.clone().unwrap_or_default();
+                                let url_cur = url.clone();
+                                let url_mid = url.clone();
+                                let url_new = url.clone();
+                                let favicon = shell.favicon_for_url(&url).cloned();
+                                let time_label = format_hhmm(entry.timestamp_ms);
+                                let host_label = if entry.meta.is_empty() {
+                                    strip_url_scheme(&url)
                                 } else {
-                                    theme.hairline
-                                }))
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(6.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_size(px(theme.text_ui()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme.foreground))
-                                                .child(dl.filename),
-                                        )
-                                        .when(dl.is_private, |row| {
-                                            row.child(
-                                                div()
-                                                    .flex_none()
-                                                    .px(px(5.))
-                                                    .py(px(1.))
-                                                    .rounded(px(3.))
-                                                    .bg(rgb(theme.wash))
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.warning))
-                                                    .child("Private"),
-                                            )
+                                    entry.meta.clone()
+                                };
+                                let row_group: SharedString =
+                                    format!("panel-hist-row-{idx}").into();
+                                let btn_group = row_group.clone();
+
+                                div()
+                                    .id(("panel-hist-visit", idx))
+                                    .group(row_group)
+                                    .role(Role::Button)
+                                    .w_full()
+                                    .px(px(8.))
+                                    .py(px(6.))
+                                    .rounded(px(5.))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .on_mouse_down(
+                                        MouseButton::Middle,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if !url_mid.is_empty() {
+                                                this.open_page_in_new_tab(
+                                                    super::cef_engine::Page::from_stored_url(
+                                                        &url_mid,
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }
                                         }),
-                                )
-                                .when(is_active, |card| {
-                                    let frac = (pct.clamp(0, 100) as f32) / 100.0;
-                                    card.child(
+                                    )
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !url_cur.is_empty() {
+                                            this.navigate_to(
+                                                super::cef_engine::Page::from_stored_url(&url_cur),
+                                                window,
+                                                cx,
+                                            );
+                                        }
+                                    }))
+                                    .child(render_site_favicon(
+                                        favicon.as_ref(),
+                                        &url,
+                                        15.,
+                                        theme.muted,
+                                        false,
+                                    ))
+                                    .child(
                                         div()
-                                            .w_full()
-                                            .h(px(4.))
-                                            .rounded_full()
-                                            .overflow_hidden()
-                                            .bg(rgb(theme.wash))
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.))
                                             .child(
                                                 div()
-                                                    .h_full()
-                                                    .w(gpui::relative(frac))
-                                                    .rounded_full()
-                                                    .bg(rgb(
-                                                        if dl.state == DownloadState::Paused {
-                                                            theme.warning
-                                                        } else {
-                                                            theme.accent
-                                                        },
-                                                    )),
+                                                    .truncate()
+                                                    .text_size(px(theme.text_ui()))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(theme.foreground))
+                                                    .child(entry.title),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
+                                                    .child(host_label),
                                             ),
                                     )
-                                })
-                                .child(
+                                    .when(!time_label.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .font_family(theme.font_mono.clone())
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.muted))
+                                                .child(time_label),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("panel-hist-newtab", idx))
+                                            .role(Role::Button)
+                                            .aria_label("Open in new tab")
+                                            .flex_none()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(0.)
+                                            .group_hover(btn_group, |s| s.opacity(1.))
+                                            .hover(|s| s.bg(rgb(theme.field)))
+                                            .tooltip(keybind_tooltip(
+                                                "Open in new tab",
+                                                None,
+                                                theme,
+                                            ))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if !url_new.is_empty() {
+                                                    this.open_page_in_new_tab(
+                                                        super::cef_engine::Page::from_stored_url(
+                                                            &url_new,
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }
+                                            }))
+                                            .child(icon_svg(Icon::ExternalLink, 12., theme.muted)),
+                                    )
+                            }))
+                        }
+                    }),
+            )
+    } else {
+        let mut live_items = info.live_downloads;
+        live_items.sort_by(|a, b| {
+            let a_active = matches!(a.state, DownloadState::InProgress | DownloadState::Paused);
+            let b_active = matches!(b.state, DownloadState::InProgress | DownloadState::Paused);
+            b_active
+                .cmp(&a_active)
+                .then_with(|| b.started_at_ms.cmp(&a.started_at_ms))
+                .then_with(|| b.download_id.cmp(&a.download_id))
+        });
+        let mut seen_store_ids = BTreeSet::new();
+        let filtered_live: Vec<LiveDownloadItem> = live_items
+            .into_iter()
+            .filter(|dl| {
+                if let Some(sid) = dl.store_id {
+                    seen_store_ids.insert(sid);
+                }
+                query_lower.is_empty()
+                    || dl.filename.to_ascii_lowercase().contains(&query_lower)
+                    || dl.url.to_ascii_lowercase().contains(&query_lower)
+                    || dl.full_path.to_ascii_lowercase().contains(&query_lower)
+            })
+            .collect();
+
+        let filtered_persisted: Vec<DownloadRecord> = if info.is_private {
+            Vec::new()
+        } else {
+            info.persisted_downloads
+                .into_iter()
+                .filter(|rec| {
+                    !seen_store_ids.contains(&rec.id)
+                        && (query_lower.is_empty()
+                            || rec.filename.to_ascii_lowercase().contains(&query_lower)
+                            || rec.url.to_ascii_lowercase().contains(&query_lower)
+                            || rec.target_path.to_ascii_lowercase().contains(&query_lower))
+                })
+                .collect()
+        };
+
+        let empty_downloads = filtered_live.is_empty() && filtered_persisted.is_empty();
+
+        div()
+            .id("history-downloads-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .bg(rgb(theme.background))
+            .p(px(if is_maximized { 20. } else { 8. }))
+            .flex()
+            .flex_col()
+            .when(is_maximized, |el| el.items_center())
+            .child(
+                div()
+                    .w_full()
+                    .when(is_maximized, |inner| inner.max_w(px(900.)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .when(empty_downloads, |col| {
+                        col.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(20.))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child("No active or recent downloads."),
+                        )
+                    })
+                    .children(filtered_live.into_iter().enumerate().map(|(idx, dl)| {
+                        let dl_id = dl.download_id;
+                        let is_active =
+                            matches!(dl.state, DownloadState::InProgress | DownloadState::Paused);
+                        let pct = if dl.state == DownloadState::Completed {
+                            100
+                        } else if dl.total_bytes > 0 {
+                            ((dl.received_bytes.max(0).saturating_mul(100)) / dl.total_bytes)
+                                .clamp(0, 100) as i32
+                        } else {
+                            dl.percent_complete.clamp(0, 100)
+                        };
+                        let size_text = if dl.total_bytes > 0 {
+                            format!(
+                                "{} / {}",
+                                format_bytes_compact(dl.received_bytes),
+                                format_bytes_compact(dl.total_bytes)
+                            )
+                        } else {
+                            format_bytes_compact(dl.received_bytes)
+                        };
+                        let status_line = match dl.state {
+                            DownloadState::InProgress => {
+                                if dl.current_speed > 0 {
+                                    format!(
+                                        "{pct}% · {size_text} · {}/s",
+                                        format_bytes_compact(dl.current_speed)
+                                    )
+                                } else {
+                                    format!("{pct}% · {size_text}")
+                                }
+                            }
+                            DownloadState::Paused => format!("Paused · {pct}% · {size_text}"),
+                            DownloadState::Completed => format!("Completed · {size_text}"),
+                            DownloadState::Cancelled => "Cancelled".to_owned(),
+                            DownloadState::Failed => "Failed".to_owned(),
+                        };
+                        let open_path = dl.full_path.clone();
+                        let reveal_path = dl.full_path.clone();
+                        let copy_url = dl.url.clone();
+
+                        div()
+                            .id(("panel-dl-live", idx))
+                            .p(px(9.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.field))
+                            .border_1()
+                            .border_color(rgb(if is_active {
+                                theme.accent
+                            } else {
+                                theme.hairline
+                            }))
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(theme.text_ui()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .child(dl.filename),
+                                    )
+                                    .when(dl.is_private, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(theme.wash))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.warning))
+                                                .child("Private"),
+                                        )
+                                    }),
+                            )
+                            .when(is_active, |card| {
+                                let frac = (pct.clamp(0, 100) as f32) / 100.0;
+                                card.child(
                                     div()
-                                        .truncate()
-                                        .font_family(theme.font_mono.clone())
-                                        .text_size(px(10.5))
-                                        .text_color(rgb(theme.muted))
-                                        .child(status_line),
+                                        .w_full()
+                                        .h(px(4.))
+                                        .rounded_full()
+                                        .overflow_hidden()
+                                        .bg(rgb(theme.wash))
+                                        .child(
+                                            div()
+                                                .h_full()
+                                                .w(gpui::relative(frac))
+                                                .rounded_full()
+                                                .bg(rgb(if dl.state == DownloadState::Paused {
+                                                    theme.warning
+                                                } else {
+                                                    theme.accent
+                                                })),
+                                        ),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .when(dl.state == DownloadState::InProgress, |bar| {
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.muted))
+                                    .child(status_line),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .when(dl.state == DownloadState::InProgress, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(("panel-dl-pause", idx))
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(theme.hairline))
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.foreground))
+                                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.pause_download_by_id(dl_id, cx);
+                                                }))
+                                                .child("Pause"),
+                                        )
+                                    })
+                                    .when(dl.state == DownloadState::Paused, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(("panel-dl-resume", idx))
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(theme.accent))
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.accent))
+                                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.resume_download_by_id(dl_id, cx);
+                                                }))
+                                                .child("Resume"),
+                                        )
+                                    })
+                                    .when(is_active, |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(("panel-dl-cancel", idx))
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(theme.hairline))
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.muted))
+                                                .hover(move |s| {
+                                                    s.bg(rgb(hover_bg))
+                                                        .text_color(rgb(theme.danger))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.cancel_download_by_id(dl_id, cx);
+                                                }))
+                                                .child("Cancel"),
+                                        )
+                                    })
+                                    .when(
+                                        dl.state == DownloadState::Completed
+                                            && !open_path.is_empty(),
+                                        |bar| {
                                             bar.child(
                                                 div()
-                                                    .id(("panel-dl-pause", idx))
+                                                    .id(("panel-dl-open", idx))
                                                     .role(Role::Button)
                                                     .cursor_pointer()
                                                     .px(px(6.))
@@ -3443,36 +3418,20 @@ fn render_history_tab(
                                                     .text_size(px(theme.text_meta()))
                                                     .text_color(rgb(theme.foreground))
                                                     .hover(move |s| s.bg(rgb(hover_bg)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.pause_download_by_id(dl_id, cx);
-                                                    }))
-                                                    .child("Pause"),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.open_download_file(
+                                                                open_path.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Open"),
                                             )
-                                        })
-                                        .when(dl.state == DownloadState::Paused, |bar| {
-                                            bar.child(
+                                            .child(
                                                 div()
-                                                    .id(("panel-dl-resume", idx))
-                                                    .role(Role::Button)
-                                                    .cursor_pointer()
-                                                    .px(px(6.))
-                                                    .py(px(2.))
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(rgb(theme.accent))
-                                                    .text_size(px(theme.text_meta()))
-                                                    .text_color(rgb(theme.accent))
-                                                    .hover(move |s| s.bg(rgb(hover_bg)))
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.resume_download_by_id(dl_id, cx);
-                                                    }))
-                                                    .child("Resume"),
-                                            )
-                                        })
-                                        .when(is_active, |bar| {
-                                            bar.child(
-                                                div()
-                                                    .id(("panel-dl-cancel", idx))
+                                                    .id(("panel-dl-reveal", idx))
                                                     .role(Role::Button)
                                                     .cursor_pointer()
                                                     .px(px(6.))
@@ -3484,21 +3443,112 @@ fn render_history_tab(
                                                     .text_color(rgb(theme.muted))
                                                     .hover(move |s| {
                                                         s.bg(rgb(hover_bg))
-                                                            .text_color(rgb(theme.danger))
+                                                            .text_color(rgb(theme.foreground))
                                                     })
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.cancel_download_by_id(dl_id, cx);
-                                                    }))
-                                                    .child("Cancel"),
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.reveal_download_folder(
+                                                                reveal_path.clone(),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Reveal"),
                                             )
-                                        })
-                                        .when(
-                                            dl.state == DownloadState::Completed
-                                                && !open_path.is_empty(),
-                                            |bar| {
+                                        },
+                                    )
+                                    .when(!copy_url.is_empty(), |bar| {
+                                        bar.child(
+                                            div()
+                                                .id(("panel-dl-copy-url", idx))
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .px(px(6.))
+                                                .py(px(2.))
+                                                .rounded(px(4.))
+                                                .border_1()
+                                                .border_color(rgb(theme.hairline))
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.muted))
+                                                .hover(move |s| {
+                                                    s.bg(rgb(hover_bg))
+                                                        .text_color(rgb(theme.foreground))
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.copy_text_with_toast(
+                                                            copy_url.clone(),
+                                                            "Copied source URL",
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Copy URL"),
+                                        )
+                                    }),
+                            )
+                    }))
+                    .children(
+                        filtered_persisted
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, rec)| {
+                                let size_text = format_bytes_compact(
+                                    rec.total_bytes.unwrap_or(rec.received_bytes),
+                                );
+                                let state_text = match rec.state {
+                                    DownloadState::Completed => {
+                                        format!("Completed · {size_text}")
+                                    }
+                                    DownloadState::Cancelled => "Cancelled".to_owned(),
+                                    DownloadState::Failed => "Failed".to_owned(),
+                                    DownloadState::InProgress => {
+                                        format!("In progress · {size_text}")
+                                    }
+                                    DownloadState::Paused => format!("Paused · {size_text}"),
+                                };
+                                let open_path = rec.target_path.clone();
+                                let reveal_path = rec.target_path.clone();
+                                let copy_url = rec.url.clone();
+
+                                div()
+                                    .id(("panel-dl-saved", idx))
+                                    .p(px(9.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.field))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(theme.text_ui()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .child(rec.filename),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .font_family(theme.font_mono.clone())
+                                            .text_size(px(10.5))
+                                            .text_color(rgb(theme.muted))
+                                            .child(state_text),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .when(!open_path.is_empty(), |bar| {
                                                 bar.child(
                                                     div()
-                                                        .id(("panel-dl-open", idx))
+                                                        .id(("panel-dl-saved-open", idx))
                                                         .role(Role::Button)
                                                         .cursor_pointer()
                                                         .px(px(6.))
@@ -3522,7 +3572,7 @@ fn render_history_tab(
                                                 )
                                                 .child(
                                                     div()
-                                                        .id(("panel-dl-reveal", idx))
+                                                        .id(("panel-dl-saved-reveal", idx))
                                                         .role(Role::Button)
                                                         .cursor_pointer()
                                                         .px(px(6.))
@@ -3547,185 +3597,41 @@ fn render_history_tab(
                                                         ))
                                                         .child("Reveal"),
                                                 )
-                                            },
-                                        )
-                                        .when(!copy_url.is_empty(), |bar| {
-                                            bar.child(
-                                                div()
-                                                    .id(("panel-dl-copy-url", idx))
-                                                    .role(Role::Button)
-                                                    .cursor_pointer()
-                                                    .px(px(6.))
-                                                    .py(px(2.))
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(rgb(theme.hairline))
-                                                    .text_size(px(theme.text_meta()))
-                                                    .text_color(rgb(theme.muted))
-                                                    .hover(move |s| {
-                                                        s.bg(rgb(hover_bg))
-                                                            .text_color(rgb(theme.foreground))
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            this.copy_text_with_toast(
-                                                                copy_url.clone(),
-                                                                "Copied source URL",
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        },
-                                                    ))
-                                                    .child("Copy URL"),
-                                            )
-                                        }),
-                                )
-                        }))
-                        .children(
-                            filtered_persisted
-                                .into_iter()
-                                .enumerate()
-                                .map(|(idx, rec)| {
-                                    let size_text = format_bytes_compact(
-                                        rec.total_bytes.unwrap_or(rec.received_bytes),
-                                    );
-                                    let state_text = match rec.state {
-                                        DownloadState::Completed => {
-                                            format!("Completed · {size_text}")
-                                        }
-                                        DownloadState::Cancelled => "Cancelled".to_owned(),
-                                        DownloadState::Failed => "Failed".to_owned(),
-                                        DownloadState::InProgress => {
-                                            format!("In progress · {size_text}")
-                                        }
-                                        DownloadState::Paused => format!("Paused · {size_text}"),
-                                    };
-                                    let open_path = rec.target_path.clone();
-                                    let reveal_path = rec.target_path.clone();
-                                    let copy_url = rec.url.clone();
-
-                                    div()
-                                        .id(("panel-dl-saved", idx))
-                                        .p(px(9.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(theme.field))
-                                        .border_1()
-                                        .border_color(rgb(theme.hairline))
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(theme.text_ui()))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(theme.foreground))
-                                                .child(rec.filename),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .font_family(theme.font_mono.clone())
-                                                .text_size(px(10.5))
-                                                .text_color(rgb(theme.muted))
-                                                .child(state_text),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_wrap()
-                                                .items_center()
-                                                .gap(px(4.))
-                                                .when(!open_path.is_empty(), |bar| {
-                                                    bar.child(
-                                                        div()
-                                                            .id(("panel-dl-saved-open", idx))
-                                                            .role(Role::Button)
-                                                            .cursor_pointer()
-                                                            .px(px(6.))
-                                                            .py(px(2.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(rgb(theme.hairline))
-                                                            .text_size(px(theme.text_meta()))
-                                                            .text_color(rgb(theme.foreground))
-                                                            .hover(move |s| s.bg(rgb(hover_bg)))
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.open_download_file(
-                                                                        open_path.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("Open"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id(("panel-dl-saved-reveal", idx))
-                                                            .role(Role::Button)
-                                                            .cursor_pointer()
-                                                            .px(px(6.))
-                                                            .py(px(2.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(rgb(theme.hairline))
-                                                            .text_size(px(theme.text_meta()))
-                                                            .text_color(rgb(theme.muted))
-                                                            .hover(move |s| {
-                                                                s.bg(rgb(hover_bg)).text_color(rgb(
-                                                                    theme.foreground,
-                                                                ))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.reveal_download_folder(
-                                                                        reveal_path.clone(),
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("Reveal"),
-                                                    )
-                                                })
-                                                .when(!copy_url.is_empty(), |bar| {
-                                                    bar.child(
-                                                        div()
-                                                            .id(("panel-dl-saved-url", idx))
-                                                            .role(Role::Button)
-                                                            .cursor_pointer()
-                                                            .px(px(6.))
-                                                            .py(px(2.))
-                                                            .rounded(px(4.))
-                                                            .border_1()
-                                                            .border_color(rgb(theme.hairline))
-                                                            .text_size(px(theme.text_meta()))
-                                                            .text_color(rgb(theme.muted))
-                                                            .hover(move |s| {
-                                                                s.bg(rgb(hover_bg)).text_color(rgb(
-                                                                    theme.foreground,
-                                                                ))
-                                                            })
-                                                            .on_click(cx.listener(
-                                                                move |this, _, window, cx| {
-                                                                    this.copy_text_with_toast(
-                                                                        copy_url.clone(),
-                                                                        "Copied source URL",
-                                                                        window,
-                                                                        cx,
-                                                                    );
-                                                                },
-                                                            ))
-                                                            .child("Copy URL"),
-                                                    )
-                                                }),
-                                        )
-                                }),
-                        ),
-                )
-        }
+                                            })
+                                            .when(!copy_url.is_empty(), |bar| {
+                                                bar.child(
+                                                    div()
+                                                        .id(("panel-dl-saved-url", idx))
+                                                        .role(Role::Button)
+                                                        .cursor_pointer()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(4.))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.hairline))
+                                                        .text_size(px(theme.text_meta()))
+                                                        .text_color(rgb(theme.muted))
+                                                        .hover(move |s| {
+                                                            s.bg(rgb(hover_bg))
+                                                                .text_color(rgb(theme.foreground))
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                this.copy_text_with_toast(
+                                                                    copy_url.clone(),
+                                                                    "Copied source URL",
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Copy URL"),
+                                                )
+                                            }),
+                                    )
+                            }),
+                    ),
+            )
     };
 
     div()
@@ -3881,7 +3787,7 @@ mod tests {
     }
 
     #[test]
-    fn right_panel_t3_tiles_order_history_surface_and_sub_tabs_cleanly() {
+    fn right_panel_t3_tiles_order_history_and_downloads_as_separate_surfaces() {
         let mut state = RightPanelState::default();
         assert_eq!(
             state.ordered_surfaces(),
@@ -3891,21 +3797,21 @@ mod tests {
                 RightPanelSurface::Tab(PanelTab::Read),
                 RightPanelSurface::Tab(PanelTab::Saved),
                 RightPanelSurface::History,
+                RightPanelSurface::Downloads,
                 RightPanelSurface::Tab(PanelTab::Agent),
             ]
         );
-        assert!(!state.is_history_downloads_open());
+        assert!(!state.is_downloads_open());
 
-        // Clicking Top Bar download pill opens History -> Downloads directly.
-        state.open_history(HistorySubTab::Downloads);
+        // Clicking Top Bar download pill opens the dedicated Downloads surface directly.
+        state.open_downloads();
         assert!(state.open);
-        assert_eq!(state.active_surface, RightPanelSurface::History);
-        assert_eq!(state.history_sub_tab, HistorySubTab::Downloads);
-        assert!(state.is_history_downloads_open());
+        assert_eq!(state.active_surface, RightPanelSurface::Downloads);
+        assert!(state.is_downloads_open());
 
-        // Switching sub-tab to Visited keeps History active.
-        state.history_sub_tab = HistorySubTab::Visited;
-        assert!(!state.is_history_downloads_open());
+        // Switching to History opens browsing history separately from Downloads.
+        state.select_surface(RightPanelSurface::History);
+        assert!(!state.is_downloads_open());
         assert_eq!(state.active_surface, RightPanelSurface::History);
 
         // Selecting a regular PanelTab updates both active_tab and active_surface.

@@ -67,9 +67,9 @@ use shell::overview::{
 };
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
-    HistorySubTab, RightPanelState, RightPanelSurface, open_note_in_external_editor,
-    open_path_with_xdg, page_has_note, render_right_panel, resolve_active_note_key,
-    reveal_path_in_folder, save_note_with_privacy_guard,
+    RightPanelState, RightPanelSurface, open_note_in_external_editor, open_path_with_xdg,
+    page_has_note, render_right_panel, resolve_active_note_key, reveal_path_in_folder,
+    save_note_with_privacy_guard,
 };
 use shell::passkey_modal::{
     PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
@@ -345,7 +345,7 @@ impl Shell {
         });
 
         let history_filter = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).placeholder("Filter history & downloads…");
+            let mut field = InputState::new(window, cx).placeholder("Filter…");
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Filter history and downloads".into())),
@@ -1546,7 +1546,7 @@ impl Shell {
                 self.saved_filter
                     .update(cx, |input, cx| input.focus(window, cx));
             }
-            RightPanelSurface::History => {
+            RightPanelSurface::History | RightPanelSurface::Downloads => {
                 self.history_filter
                     .update(cx, |input, cx| input.focus(window, cx));
             }
@@ -2131,32 +2131,19 @@ impl Shell {
         self.focus_right_panel_surface(window, cx);
     }
 
-    pub(crate) fn open_right_panel_history(
+    pub(crate) fn open_right_panel_downloads(
         &mut self,
-        sub_tab: HistorySubTab,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        if self.right_panel.open
-            && self.right_panel.active_surface == RightPanelSurface::History
-            && self.right_panel.history_sub_tab == sub_tab
-        {
+        if self.right_panel.is_downloads_open() {
             self.close_right_panel(window, cx);
             return;
         }
         self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
-        self.right_panel.open_history(sub_tab);
+        self.right_panel.open_downloads();
         self.focus_right_panel_surface(window, cx);
-    }
-
-    pub(crate) fn set_right_panel_history_sub_tab(
-        &mut self,
-        sub_tab: HistorySubTab,
-        cx: &mut Context<Self>,
-    ) {
-        self.right_panel.history_sub_tab = sub_tab;
-        cx.notify();
     }
 
     pub(crate) fn finish_right_panel_resize(
@@ -4872,7 +4859,7 @@ impl Render for Shell {
         let download_pill =
             compute_download_pill(&self.controller, Instant::now(), download_linger);
         let audio_pill = compute_folded_audio_pill(&self.controller);
-        let downloads_panel_open = self.right_panel.is_history_downloads_open();
+        let downloads_panel_open = self.right_panel.is_downloads_open();
         let media_popover_open = self.chrome.overlay == Some(OverlayKind::MediaPopover);
         let reader_active = self.is_active_tab_in_reader();
         let nav_state = self.active_topbar_nav_state();
