@@ -1,0 +1,76 @@
+# Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
+pkgname=omasium-bin
+pkgver=0.1.0
+_tagver=0.1.0
+pkgrel=1
+pkgdesc="Keyboard-first native Wayland browser built with Rust, GPUI, and CEF for Omarchy"
+arch=('x86_64' 'aarch64')
+url="https://github.com/bowerbird-si/omasium"
+license=('custom')
+provides=('omasium')
+conflicts=('omasium' 'omasium-git')
+depends=(
+  'alsa-lib'
+  'at-spi2-core'
+  'cairo'
+  'dbus'
+  'expat'
+  'fontconfig'
+  'freetype2'
+  'glib2'
+  'libcups'
+  'libdrm'
+  'libx11'
+  'libxcb'
+  'libxcomposite'
+  'libxdamage'
+  'libxext'
+  'libxfixes'
+  'libxkbcommon'
+  'libxrandr'
+  'mesa'
+  'nspr'
+  'nss'
+  'pango'
+  'vulkan-icd-loader'
+  'wayland'
+)
+optdepends=(
+  'hyprland: Native workspace integration, window detach, and Omarchy desktop hooks'
+  'wl-clipboard: Wayland clipboard interoperability'
+  'xdg-desktop-portal: Native file picker and color-scheme integration'
+)
+options=('!strip' '!debug')
+
+source_x86_64=("https://github.com/bowerbird-si/omasium/releases/download/v${_tagver}/omasium-${_tagver}-linux-x86_64.tar.zst")
+source_aarch64=("https://github.com/bowerbird-si/omasium/releases/download/v${_tagver}/omasium-${_tagver}-linux-aarch64.tar.zst")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  local _root="${srcdir}/omasium-${_tagver}-linux-${CARCH}"
+
+  install -dm755 "${pkgdir}/usr/lib/omasium" "${pkgdir}/usr/bin"
+  cp -a "${_root}/lib/omasium/." "${pkgdir}/usr/lib/omasium/"
+
+  # Ensure Chromium sandbox helper carries expected ownership/permissions when userns is unavailable
+  if [ -f "${pkgdir}/usr/lib/omasium/chrome-sandbox" ]; then
+    chmod 4755 "${pkgdir}/usr/lib/omasium/chrome-sandbox"
+  fi
+
+  # Symlink main GPUI binary so /proc/self/exe resolves to /usr/lib/omasium/omasium
+  # and locates sibling omasium-cef and libcef.so automatically via $ORIGIN RPATH.
+  ln -s /usr/lib/omasium/omasium "${pkgdir}/usr/bin/omasium"
+  install -Dm755 "${_root}/bin/omasium-ctl" "${pkgdir}/usr/bin/omasium-ctl"
+  install -Dm755 "${_root}/bin/omasium-mcp" "${pkgdir}/usr/bin/omasium-mcp"
+
+  install -Dm644 "${_root}/share/applications/omasium.desktop" \
+    "${pkgdir}/usr/share/applications/omasium.desktop"
+  install -Dm644 "${_root}/share/icons/hicolor/scalable/apps/omasium.svg" \
+    "${pkgdir}/usr/share/icons/hicolor/scalable/apps/omasium.svg"
+
+  install -dm755 "${pkgdir}/usr/share/licenses/${pkgname}"
+  cp -a "${_root}/share/licenses/omasium/." "${pkgdir}/usr/share/licenses/${pkgname}/"
+  install -Dm644 "${_root}/BUILD_MANIFEST.json" \
+    "${pkgdir}/usr/share/doc/${pkgname}/BUILD_MANIFEST.json"
+}

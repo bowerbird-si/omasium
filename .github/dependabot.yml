@@ -1,0 +1,65 @@
+version: 2
+
+updates:
+  # Rust workspace dependencies (Cargo.toml / Cargo.lock)
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 10
+    commit-message:
+      prefix: "deps(cargo)"
+    labels:
+      - "dependencies"
+      - "rust"
+    groups:
+      # Keep CEF/Chromium engine updates isolated for dedicated security review.
+      cef-engine:
+        patterns:
+          - "cef"
+          - "cef-*"
+      # Keep the GPUI rendering stack grouped together so version pins move atomically.
+      gpui-stack:
+        patterns:
+          - "gpui"
+          - "gpui-*"
+          - "gpui_*"
+      # Group routine minor/patch updates to keep PR noise low.
+      rust-minor-and-patch:
+        dependency-type: "production"
+        update-types:
+          - "minor"
+          - "patch"
+        exclude-patterns:
+          - "cef"
+          - "cef-*"
+          - "gpui"
+          - "gpui-*"
+          - "gpui_*"
+      rust-dev-dependencies:
+        dependency-type: "development"
+        update-types:
+          - "minor"
+          - "patch"
+
+  # GitHub Actions workflows (pinned by commit SHA; Dependabot keeps SHAs current)
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "06:00"
+      timezone: "UTC"
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci(deps)"
+    labels:
+      - "dependencies"
+      - "ci"
+    groups:
+      github-actions:
+        patterns:
+          - "*"

@@ -1,0 +1,39 @@
+changelog:
+  exclude:
+    labels:
+      - "skip-changelog"
+    authors:
+      - "dependabot"
+  categories:
+    - title: "Breaking Changes"
+      labels:
+        - "breaking-change"
+    - title: "Security & Shield"
+      labels:
+        - "security"
+        - "cef-update"
+        - "shield"
+    - title: "Engine, Rendering & Memory"
+      labels:
+        - "engine"
+        - "cef"
+        - "ram"
+        - "gpu"
+    - title: "Shell, UX & Reader Mode"
+      labels:
+        - "ui"
+        - "ux"
+        - "reader"
+    - title: "Automation, CLI & MCP"
+      labels:
+        - "cli"
+        - "automation"
+        - "mcp"
+    - title: "Packaging, CI & Maintenance"
+      labels:
+        - "packaging"
+        - "ci"
+        - "dependencies"
+    - title: "Other Changes"
+      labels:
+        - "*"

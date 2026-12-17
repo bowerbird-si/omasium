@@ -1,0 +1,16 @@
+# Default repository owner
+* @ruttydm
+
+# Security, supply chain, and release workflows
+/.github/ @ruttydm
+/SECURITY.md @ruttydm
+/deny.toml @ruttydm
+/packaging/ @ruttydm
+
+# Engine, WebAuthn, Shield, and broker security boundaries
+/crates/omasium/src/bin/omasium-cef/ @ruttydm
+/crates/omasium-broker/ @ruttydm
+/crates/omasium-webauthn/ @ruttydm
+/crates/omasium-extensions/ @ruttydm
+/crates/omasium-shield/ @ruttydm
+/crates/omasium-vault/ @ruttydm

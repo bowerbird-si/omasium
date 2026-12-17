@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a Security Vulnerability (Private)
+    url: https://github.com/bowerbird-si/omasium/security/advisories/new
+    about: Confidentially report security bugs, sandbox escapes, privacy leaks, or Chromium/CEF vulnerabilities.
+  - name: Questions & Ideas (GitHub Discussions)
+    url: https://github.com/bowerbird-si/omasium/discussions
+    about: Ask usage questions, share Lua configs/lenses, or brainstorm design ideas.

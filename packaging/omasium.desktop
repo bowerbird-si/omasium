@@ -1,0 +1,23 @@
+[Desktop Entry]
+Version=1.0
+Name=Omasium
+GenericName=Web Browser
+Comment=Keyboard-first native Wayland browser for Omarchy
+Exec=/usr/bin/omasium %U
+Terminal=false
+Type=Application
+Icon=omasium
+Categories=Network;WebBrowser;
+Keywords=browser;web;internet;omarchy;wayland;
+MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
+StartupNotify=true
+StartupWMClass=omasium
+Actions=new-window;new-private-window;
+
+[Desktop Action new-window]
+Name=New Window
+Exec=/usr/bin/omasium
+
+[Desktop Action new-private-window]
+Name=New Private Window
+Exec=/usr/bin/omasium --private
