@@ -1,13 +1,14 @@
-//! Fast arena-backed HTML5 DOM built directly on `html5ever` (`0.27`).
+//! Fast arena-backed HTML5 DOM built directly on `html5ever` (`0.40`).
 //!
-//! Uses dense `Vec<Node>` indexing (`NodeId(usize)`) with zero Rc/RefCell churn
-//! during extraction, keeping 500 KiB DOM processing well under the 15 ms budget.
+//! Uses dense `Vec<Node>` indexing (`NodeId(usize)`) with zero per-node Rc/RefCell
+//! churn during extraction, keeping 500 KiB DOM processing well under the 15 ms budget.
 
 use html5ever::tendril::{StrTendril, TendrilSink};
-use html5ever::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
-use html5ever::{Attribute, ExpandedName, QualName};
-use markup5ever::{local_name, namespace_url, ns};
+use html5ever::tree_builder::{ElemName, ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use html5ever::{Attribute, LocalName, Namespace, QualName};
+use markup5ever::{local_name, ns};
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 
 /// Dense arena index of a DOM node.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -75,8 +76,13 @@ impl Dom {
             _ => local_name!("body"),
         };
         let context = QualName::new(None, ns!(html), local);
-        let parser =
-            html5ever::parse_fragment(sink, html5ever::ParseOpts::default(), context, Vec::new());
+        let parser = html5ever::parse_fragment(
+            sink,
+            html5ever::ParseOpts::default(),
+            context,
+            Vec::new(),
+            false,
+        );
         parser.one(html)
     }
 
@@ -252,9 +258,22 @@ fn matches_single_compound(elem: &ElementData, sel: &str) -> bool {
 // html5ever TreeSink implementation
 // ---------------------------------------------------------------------------
 
+#[derive(Debug)]
+struct ArenaElemName(QualName);
+
+impl ElemName for ArenaElemName {
+    fn ns(&self) -> &Namespace {
+        &self.0.ns
+    }
+
+    fn local_name(&self) -> &LocalName {
+        &self.0.local
+    }
+}
+
 struct ArenaSink {
-    nodes: Vec<DomNode>,
-    quirks: QuirksMode,
+    nodes: RefCell<Vec<DomNode>>,
+    quirks: Cell<QuirksMode>,
 }
 
 impl ArenaSink {
@@ -265,14 +284,15 @@ impl ArenaSink {
             kind: NodeKind::Document,
         };
         Self {
-            nodes: vec![root],
-            quirks: QuirksMode::NoQuirks,
+            nodes: RefCell::new(vec![root]),
+            quirks: Cell::new(QuirksMode::NoQuirks),
         }
     }
 
-    fn alloc(&mut self, kind: NodeKind) -> NodeId {
-        let id = NodeId(self.nodes.len());
-        self.nodes.push(DomNode {
+    fn alloc(&self, kind: NodeKind) -> NodeId {
+        let mut nodes = self.nodes.borrow_mut();
+        let id = NodeId(nodes.len());
+        nodes.push(DomNode {
             parent: None,
             children: Vec::new(),
             kind,
@@ -280,55 +300,57 @@ impl ArenaSink {
         id
     }
 
-    fn detach_from_parent(&mut self, child: NodeId) {
-        if let Some(parent) = self.nodes[child.0].parent.take() {
-            self.nodes[parent.0].children.retain(|&c| c != child);
+    fn detach_from_parent(nodes: &mut [DomNode], child: NodeId) {
+        if let Some(parent) = nodes[child.0].parent.take() {
+            nodes[parent.0].children.retain(|&c| c != child);
         }
     }
 
-    fn append_child(&mut self, parent: NodeId, child: NodeId) {
-        self.detach_from_parent(child);
-        self.nodes[child.0].parent = Some(parent);
-        self.nodes[parent.0].children.push(child);
+    fn append_child(nodes: &mut [DomNode], parent: NodeId, child: NodeId) {
+        Self::detach_from_parent(nodes, child);
+        nodes[child.0].parent = Some(parent);
+        nodes[parent.0].children.push(child);
     }
 }
 
 impl TreeSink for ArenaSink {
     type Handle = NodeId;
     type Output = Dom;
+    type ElemName<'a> = ArenaElemName;
 
     fn finish(self) -> Dom {
         Dom {
-            nodes: self.nodes,
+            nodes: self.nodes.into_inner(),
             root: NodeId(0),
         }
     }
 
-    fn parse_error(&mut self, _msg: Cow<'static, str>) {}
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
 
-    fn get_document(&mut self) -> NodeId {
+    fn get_document(&self) -> NodeId {
         NodeId(0)
     }
 
-    fn elem_name<'a>(&'a self, target: &'a NodeId) -> ExpandedName<'a> {
-        match &self.nodes[target.0].kind {
-            NodeKind::Element(e) => e.name.expanded(),
+    fn elem_name<'a>(&'a self, target: &'a NodeId) -> Self::ElemName<'a> {
+        let nodes = self.nodes.borrow();
+        match &nodes[target.0].kind {
+            NodeKind::Element(e) => ArenaElemName(e.name.clone()),
             _ => panic!("elem_name called on non-element node"),
         }
     }
 
     fn create_element(
-        &mut self,
+        &self,
         name: QualName,
         attrs: Vec<Attribute>,
         _flags: ElementFlags,
     ) -> NodeId {
-        let tag = name.local.as_ref().to_ascii_lowercase();
+        let tag = name.local.to_ascii_lowercase().to_string();
         let attr_pairs = attrs
             .into_iter()
             .map(|a| {
                 (
-                    a.name.local.as_ref().to_ascii_lowercase(),
+                    a.name.local.to_ascii_lowercase().to_string(),
                     a.value.to_string(),
                 )
             })
@@ -340,38 +362,47 @@ impl TreeSink for ArenaSink {
         }))
     }
 
-    fn create_comment(&mut self, _text: StrTendril) -> NodeId {
+    fn create_comment(&self, _text: StrTendril) -> NodeId {
         self.alloc(NodeKind::Comment)
     }
 
-    fn create_pi(&mut self, _target: StrTendril, _data: StrTendril) -> NodeId {
+    fn create_pi(&self, _target: StrTendril, _data: StrTendril) -> NodeId {
         self.alloc(NodeKind::ProcessingInstruction)
     }
 
-    fn append(&mut self, parent: &NodeId, child: NodeOrText<NodeId>) {
+    fn append(&self, parent: &NodeId, child: NodeOrText<NodeId>) {
         match child {
-            NodeOrText::AppendNode(id) => self.append_child(*parent, id),
+            NodeOrText::AppendNode(id) => {
+                let mut nodes = self.nodes.borrow_mut();
+                Self::append_child(&mut nodes, *parent, id);
+            }
             NodeOrText::AppendText(text) => {
                 // Coalesce adjacent text nodes to keep arena compact and text matching clean.
-                if let Some(&last_id) = self.nodes[parent.0].children.last()
-                    && let NodeKind::Text(existing) = &mut self.nodes[last_id.0].kind
+                let mut nodes = self.nodes.borrow_mut();
+                if let Some(&last_id) = nodes[parent.0].children.last()
+                    && let NodeKind::Text(existing) = &mut nodes[last_id.0].kind
                 {
                     existing.push_str(&text);
                     return;
                 }
-                let tid = self.alloc(NodeKind::Text(text.to_string()));
-                self.append_child(*parent, tid);
+                let tid = NodeId(nodes.len());
+                nodes.push(DomNode {
+                    parent: None,
+                    children: Vec::new(),
+                    kind: NodeKind::Text(text.to_string()),
+                });
+                Self::append_child(&mut nodes, *parent, tid);
             }
         }
     }
 
     fn append_based_on_parent_node(
-        &mut self,
+        &self,
         element: &NodeId,
         prev_element: &NodeId,
         child: NodeOrText<NodeId>,
     ) {
-        let has_parent = self.nodes[element.0].parent.is_some();
+        let has_parent = self.nodes.borrow()[element.0].parent.is_some();
         if has_parent {
             self.append_before_sibling(element, child);
         } else {
@@ -380,16 +411,17 @@ impl TreeSink for ArenaSink {
     }
 
     fn append_doctype_to_document(
-        &mut self,
+        &self,
         _name: StrTendril,
         _public_id: StrTendril,
         _system_id: StrTendril,
     ) {
         let id = self.alloc(NodeKind::Doctype);
-        self.append_child(NodeId(0), id);
+        let mut nodes = self.nodes.borrow_mut();
+        Self::append_child(&mut nodes, NodeId(0), id);
     }
 
-    fn get_template_contents(&mut self, target: &NodeId) -> NodeId {
+    fn get_template_contents(&self, target: &NodeId) -> NodeId {
         *target
     }
 
@@ -397,37 +429,47 @@ impl TreeSink for ArenaSink {
         x == y
     }
 
-    fn set_quirks_mode(&mut self, mode: QuirksMode) {
-        self.quirks = mode;
+    fn set_quirks_mode(&self, mode: QuirksMode) {
+        self.quirks.set(mode);
     }
 
-    fn append_before_sibling(&mut self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
-        let Some(parent_id) = self.nodes[sibling.0].parent else {
+    fn append_before_sibling(&self, sibling: &NodeId, new_node: NodeOrText<NodeId>) {
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(parent_id) = nodes[sibling.0].parent else {
             return;
         };
         let insert_id = match new_node {
             NodeOrText::AppendNode(id) => {
-                self.detach_from_parent(id);
+                Self::detach_from_parent(&mut nodes, id);
                 id
             }
-            NodeOrText::AppendText(text) => self.alloc(NodeKind::Text(text.to_string())),
+            NodeOrText::AppendText(text) => {
+                let id = NodeId(nodes.len());
+                nodes.push(DomNode {
+                    parent: None,
+                    children: Vec::new(),
+                    kind: NodeKind::Text(text.to_string()),
+                });
+                id
+            }
         };
-        self.nodes[insert_id.0].parent = Some(parent_id);
-        if let Some(pos) = self.nodes[parent_id.0]
+        nodes[insert_id.0].parent = Some(parent_id);
+        if let Some(pos) = nodes[parent_id.0]
             .children
             .iter()
             .position(|&c| c == *sibling)
         {
-            self.nodes[parent_id.0].children.insert(pos, insert_id);
+            nodes[parent_id.0].children.insert(pos, insert_id);
         } else {
-            self.nodes[parent_id.0].children.push(insert_id);
+            nodes[parent_id.0].children.push(insert_id);
         }
     }
 
-    fn add_attrs_if_missing(&mut self, target: &NodeId, attrs: Vec<Attribute>) {
-        if let NodeKind::Element(elem) = &mut self.nodes[target.0].kind {
+    fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<Attribute>) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let NodeKind::Element(elem) = &mut nodes[target.0].kind {
             for attr in attrs {
-                let key = attr.name.local.as_ref().to_ascii_lowercase();
+                let key = attr.name.local.to_ascii_lowercase().to_string();
                 if !elem.attrs.iter().any(|(k, _)| k == &key) {
                     elem.attrs.push((key, attr.value.to_string()));
                 }
@@ -435,14 +477,16 @@ impl TreeSink for ArenaSink {
         }
     }
 
-    fn remove_from_parent(&mut self, target: &NodeId) {
-        self.detach_from_parent(*target);
+    fn remove_from_parent(&self, target: &NodeId) {
+        let mut nodes = self.nodes.borrow_mut();
+        Self::detach_from_parent(&mut nodes, *target);
     }
 
-    fn reparent_children(&mut self, node: &NodeId, new_parent: &NodeId) {
-        let children = std::mem::take(&mut self.nodes[node.0].children);
+    fn reparent_children(&self, node: &NodeId, new_parent: &NodeId) {
+        let mut nodes = self.nodes.borrow_mut();
+        let children = std::mem::take(&mut nodes[node.0].children);
         for child in children {
-            self.append_child(*new_parent, child);
+            Self::append_child(&mut nodes, *new_parent, child);
         }
     }
 }
