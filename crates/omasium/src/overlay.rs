@@ -11,6 +11,13 @@ use super::{Page, Shell, Theme};
 pub const RAIL_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 224.;
 
+const LOCAL_PAGES: [(&str, Route); 4] = [
+    ("Journal", Route::Journal),
+    ("Draft", Route::Draft),
+    ("Geometry", Route::Geometry),
+    ("Controls", Route::Controls),
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayKind {
     Palette,
@@ -23,6 +30,23 @@ pub struct ChromeState {
     pub inspector_open: bool,
     pub fullscreen: bool,
     pub overlay: Option<OverlayKind>,
+    selected: usize,
+}
+
+impl ChromeState {
+    pub fn open(&mut self, kind: OverlayKind) {
+        self.overlay = Some(kind);
+        self.selected = 0;
+    }
+
+    pub fn step(&mut self, reverse: bool) {
+        let n = LOCAL_PAGES.len();
+        self.selected = (self.selected + if reverse { n - 1 } else { 1 }) % n;
+    }
+
+    pub fn selection(&self) -> Route {
+        LOCAL_PAGES[self.selected].1
+    }
 }
 
 pub fn pointer_button(button: MouseButton) -> PointerButton {
@@ -36,12 +60,10 @@ pub fn pointer_button(button: MouseButton) -> PointerButton {
 }
 
 pub fn render_rail(active: Page, theme: &Theme, cx: &Context<Shell>) -> impl IntoElement + use<> {
-    let items = [
-        ("Journal", Page::Web(Route::Journal)),
-        ("Draft", Page::Web(Route::Draft)),
-        ("Controls", Page::Web(Route::Controls)),
-        ("Window details", Page::About),
-    ];
+    let items = LOCAL_PAGES
+        .into_iter()
+        .map(|(label, route)| (label, Page::Web(route)))
+        .chain([("Window details", Page::About)]);
     div()
         .id("browser-rail")
         .w(px(RAIL_WIDTH))
@@ -62,7 +84,7 @@ pub fn render_rail(active: Page, theme: &Theme, cx: &Context<Shell>) -> impl Int
                 .pb(px(6.))
                 .border_b_1()
                 .border_color(rgb(theme.border))
-                .child(div().text_color(rgb(theme.secondary)).child("Spaces"))
+                .child(div().text_color(rgb(theme.secondary)).child("Local pages"))
                 .child(
                     div()
                         .id("rail-close")
@@ -191,6 +213,7 @@ pub fn render_inspector(
 /// pointer suppression so dismissing it never clicks through to the page.
 pub fn render_overlay(
     kind: OverlayKind,
+    selected: Route,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -199,10 +222,8 @@ pub fn render_overlay(
         OverlayKind::Dialog => "Browser dialog",
     };
     let subtitle = match kind {
-        OverlayKind::Palette => "Click outside or press Esc to dismiss without clicking the page.",
-        OverlayKind::Dialog => {
-            "Browser-owned modal overlay. Dismissing never activates page controls."
-        }
+        OverlayKind::Palette => "↑ ↓ to choose · Enter to open",
+        OverlayKind::Dialog => "Page input is paused while this dialog is open.",
     };
     let card = div()
         .id("browser-overlay-card")
@@ -225,35 +246,42 @@ pub fn render_overlay(
         .child(div().text_size(px(theme.size + 3.)).child(title))
         .child(div().text_color(rgb(theme.secondary)).child(subtitle))
         .when(kind == OverlayKind::Palette, |card| {
-            let routes = [
-                ("Open Journal", Route::Journal),
-                ("Open Draft", Route::Draft),
-                ("Open Controls fixture", Route::Controls),
-            ];
-            card.child(div().flex().flex_col().gap(px(6.)).children(routes.map(
-                |(label, route)| {
-                    div()
-                        .id(label)
-                        .role(Role::Button)
-                        .cursor_pointer()
-                        .px(px(10.))
-                        .py(px(7.))
-                        .bg(rgb(theme.field))
-                        .hover(|s| s.bg(rgb(theme.selection)))
-                        .on_any_mouse_down(cx.listener(
-                            move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.dismiss_overlay(
-                                    Some(pointer_button(event.button)),
-                                    window,
-                                    cx,
-                                );
-                                this.show(Page::Web(route), window, cx);
-                            },
-                        ))
-                        .child(label)
-                },
-            )))
+            card.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .children(LOCAL_PAGES.map(|(label, route)| {
+                        div()
+                            .id(label)
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .px(px(10.))
+                            .py(px(6.))
+                            .aria_label(label)
+                            .bg(rgb(if selected == route {
+                                theme.selection
+                            } else {
+                                theme.background
+                            }))
+                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .on_any_mouse_down(cx.listener(
+                                move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    if event.button != MouseButton::Left {
+                                        return;
+                                    }
+                                    this.dismiss_overlay(
+                                        Some(pointer_button(event.button)),
+                                        window,
+                                        cx,
+                                    );
+                                    this.show(Page::Web(route), window, cx);
+                                },
+                            ))
+                            .child(label)
+                    })),
+            )
         })
         .child(
             div().flex().justify_end().gap(px(8.)).child(

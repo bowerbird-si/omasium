@@ -118,6 +118,16 @@ An HTML select menu is a popup surface. A CSS dialog is already part of the page
 
 **Exit test.** A fixture counts each delivered action. One click changes exactly one intended target. A click consumed by a browser overlay changes none of the page targets.
 
+#### Pointer and overlay verification · 2026-12-16
+
+The local [controls page](../fixtures/controls.html) counts input events and selected options. The page and menu share one measured layout with the IME. Menu images are clipped to that page and discarded on hide, navigation or a change of placement. The browser cancels drag capture when an overlay opens.
+
+- The CEF tests exercise cursor changes, selection, multi-click, wheel input, gestures and drag cancellation. At 1×, 1.25× and 2× they open two real select menus, choose options, dismiss a menu, enter and exit fullscreen, and navigate with a menu open.
+- In a private Sway session on Asahi, a virtual pointer dismissed the palette over Target A at all three scales. The page count stayed unchanged, advanced once on the next click and advanced once more after unfolding the rail and clicking the shifted target. Clicking the menu and using Down and Enter selected the next option at each scale.
+- The [input smoke test](../scripts/input-smoke) types while both browser overlays are open, dismisses them and checks that the original field retains its text and focus.
+
+These window checks use the software frame path. Physical touchpad momentum and pinch gestures, external drag payloads and accelerated popup presentation remain unverified.
+
 ### 2.6 Keyboard, text input and clipboard
 
 The address editor, browser overlay, page and popup need one explicit focus owner. Preserve direct browser shortcuts and leave Ctrl+Space available to the input method or site. Opening a browser surface suspends page input. Restore focus only if the previous document and target are still valid.
@@ -136,7 +146,7 @@ Run [the isolated input test](../scripts/input-smoke) on a [CEF build](../README
 
 Two checks were manual. The candidate list appeared beneath the active heading at all three scales. Clicking the address editor during composition finished the preedit in the page, and Escape returned to the draft with no address text inserted. Mozc consumed Ctrl+L during active conversion in this setup. Ctrl+L worked outside composition. Physical display moves, hardware layout switches and other input methods remain unverified.
 
-**Limits.** Copy and cut use the page selection. Both paste shortcuts insert plain text. Rich clipboard data, page-defined clipboard event payloads and external drag sources remain open. The private transport reserves 1 KiB of a 256 KiB message for metadata. Oversized text is rejected as a unit, including any JSON escaping. A rejected paste leaves the page connected. The helper-side drag commands and focus hooks still need the pointer and popup integration in 2.5.
+**Limits.** Copy and cut use the page selection. Both paste shortcuts insert plain text. Rich clipboard data, page-defined clipboard event payloads and external drag sources remain open. The private transport reserves 1 KiB of a 256 KiB message for metadata. Oversized text is rejected as a unit, including any JSON escaping. A rejected paste leaves the page connected. The shell now routes pointer capture and popup focus. External text drag commands have helper coverage only.
 
 ### 2.7 Accessibility and recovery
 

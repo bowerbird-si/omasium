@@ -221,7 +221,7 @@ impl PopupTracker {
     /// must be dropped immediately.
     pub fn on_show(&mut self, popup_id: u64, visible: bool) -> bool {
         if visible {
-            if popup_id <= self.retired_through {
+            if popup_id <= self.retired_through || self.active_id.is_some_and(|id| id > popup_id) {
                 return false;
             }
             let changed = self.active_id != Some(popup_id);
@@ -232,18 +232,18 @@ impl PopupTracker {
             changed
         } else {
             self.retired_through = self.retired_through.max(popup_id);
-            let was_active = self.active_id.is_some();
             if self.active_id.is_some_and(|id| id <= self.retired_through) {
                 self.active_id = None;
                 self.cef_rect = None;
+                return true;
             }
-            was_active
+            false
         }
     }
 
     /// Apply `Update::PopupRect`. Rejects rects for hidden or retired popups.
     pub fn on_rect(&mut self, popup_id: u64, rect: LogicalRect) -> bool {
-        if self.active_id != Some(popup_id) || popup_id <= self.retired_through {
+        if self.active_id != Some(popup_id) || popup_id <= self.retired_through || rect.is_empty() {
             return false;
         }
         self.cef_rect = Some(rect);
@@ -251,12 +251,8 @@ impl PopupTracker {
     }
 
     /// Returns `true` if a popup paint matches the active popup generation.
-    pub fn accepts_paint(&mut self, popup_id: u64, rect: LogicalRect) -> bool {
-        if self.active_id != Some(popup_id) || popup_id <= self.retired_through || rect.is_empty() {
-            return false;
-        }
-        self.cef_rect = Some(rect);
-        true
+    pub fn accepts_paint(&self, popup_id: u64, rect: LogicalRect) -> bool {
+        self.active_id == Some(popup_id) && self.cef_rect == Some(rect)
     }
 
     /// Immediately clear popup state (navigation, error, disconnect, close).
@@ -844,15 +840,31 @@ mod tests {
     }
 
     #[test]
+    fn retired_messages_cannot_move_or_hide_a_newer_popup() {
+        let mut tracker = PopupTracker::default();
+        let old = LogicalRect::new(0, 0, 100, 40);
+        let current = LogicalRect::new(20, 30, 90, 40);
+        assert!(tracker.on_show(4, true));
+        assert!(tracker.on_rect(4, old));
+        assert!(tracker.on_rect(4, current));
+        assert!(!tracker.accepts_paint(4, old));
+        assert!(!tracker.on_show(3, true));
+        assert!(!tracker.on_show(3, false));
+        assert!(tracker.accepts_paint(4, current));
+    }
+
+    #[test]
     fn hiding_popup_invalidates_queued_paints() {
         let mut tracker = PopupTracker::default();
         assert!(tracker.on_show(1, true));
+        assert!(tracker.on_rect(1, LogicalRect::new(10, 20, 100, 80)));
         assert!(tracker.accepts_paint(1, LogicalRect::new(10, 20, 100, 80)));
         assert!(tracker.on_show(1, false));
         assert!(!tracker.is_visible());
         assert!(!tracker.accepts_paint(1, LogicalRect::new(10, 20, 100, 80)));
         assert!(!tracker.on_show(1, true));
         assert!(tracker.on_show(2, true));
+        assert!(tracker.on_rect(2, LogicalRect::new(10, 20, 100, 80)));
         assert!(tracker.accepts_paint(2, LogicalRect::new(10, 20, 100, 80)));
     }
 }

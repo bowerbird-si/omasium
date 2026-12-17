@@ -488,11 +488,21 @@ impl Shell {
                 if event.document != live.surface.document || live.surface.error.is_some() {
                     return;
                 }
+                if visible
+                    && (self.chrome.overlay.is_some()
+                        || !live.surface.is_geometry_synced()
+                        || !self.page_input.read(cx).focus_handle().is_focused(window))
+                {
+                    live.popup.on_show(popup_id, false);
+                    live.set_popup_image(None, window);
+                    self.send(Control::DismissPopup);
+                    return;
+                }
                 if live.popup.on_show(popup_id, visible) {
                     live.set_popup_image(None, window);
                     self.page_input.update(cx, |p, cx| {
                         p.set_popup_open(visible, cx);
-                        if visible && p.focus_handle().is_focused(window) {
+                        if visible {
                             p.focus_popup(true, window, cx);
                         }
                     });
@@ -502,8 +512,12 @@ impl Shell {
                 if event.document != live.surface.document || live.surface.error.is_some() {
                     return;
                 }
+                let previous = live.popup.cef_rect();
                 if !live.popup.on_rect(popup_id, rect) {
                     return;
+                }
+                if previous != Some(rect) {
+                    live.set_popup_image(None, window);
                 }
             }
             Update::PopupPaint {
@@ -643,7 +657,7 @@ impl Shell {
             self.dismiss_overlay(None, window, cx);
             return;
         }
-        self.chrome.overlay = Some(kind);
+        self.chrome.open(kind);
         self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_overlay(cx));
@@ -747,7 +761,11 @@ impl Shell {
     }
 
     fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chrome.overlay.is_some() {
+        if let Some(kind) = self.chrome.overlay {
+            if kind == OverlayKind::Palette {
+                self.chrome.step(reverse);
+                cx.notify();
+            }
             return;
         }
         if self.editing(window, cx) {
@@ -794,7 +812,12 @@ impl Shell {
             out
         };
         if let Some(out) = out {
-            self.focus_page(window, cx);
+            if routing.popup.is_some() {
+                self.page_input
+                    .update(cx, |p, cx| p.focus_popup(true, window, cx));
+            } else {
+                self.focus_page(window, cx);
+            }
             self.dispatch_pointer_out(out);
             cx.notify();
         }
@@ -1200,6 +1223,8 @@ impl Shell {
             "Reload · Ctrl R"
         } else if live.busy {
             "Loading…"
+        } else if self.page == Page::Web(Route::Controls) {
+            "Input controls"
         } else {
             &live.title
         };
@@ -1248,16 +1273,9 @@ impl Shell {
             .child(tool_button(
                 "palette-toggle",
                 "Command palette",
-                "⌘",
+                ">_",
                 self.chrome.overlay == Some(OverlayKind::Palette),
                 |this, window, cx| this.open_overlay(OverlayKind::Palette, window, cx),
-            ))
-            .child(tool_button(
-                "dialog-toggle",
-                "Browser dialog",
-                "◇",
-                self.chrome.overlay == Some(OverlayKind::Dialog),
-                |this, window, cx| this.open_overlay(OverlayKind::Dialog, window, cx),
             ))
             .child(tool_button(
                 "inspector-toggle",
@@ -1341,6 +1359,29 @@ impl Shell {
             .text_size(px(theme.size.max(13.)))
             .text_color(rgb(theme.foreground))
             .bg(rgb(theme.background))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let Some(kind) = this.chrome.overlay else {
+                    return;
+                };
+                let key = &event.keystroke;
+                if key.modifiers != Modifiers::default() {
+                    return;
+                }
+                match key.key.as_str() {
+                    "up" | "down" if kind == OverlayKind::Palette => {
+                        this.chrome.step(key.key == "up");
+                        cx.notify();
+                    }
+                    "enter" => {
+                        this.dismiss_overlay(None, window, cx);
+                        if kind == OverlayKind::Palette {
+                            this.show(Page::Web(this.chrome.selection()), window, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .on_action(cx.listener(Self::focus_address))
             .on_action(cx.listener(Self::cancel))
             .on_action(
@@ -1393,7 +1434,12 @@ impl Shell {
             .child(workspace)
             // Layer 1: topmost browser dialog or palette overlay.
             .when_some(self.chrome.overlay, |root, kind| {
-                root.child(overlay::render_overlay(kind, theme, cx))
+                root.child(overlay::render_overlay(
+                    kind,
+                    self.chrome.selection(),
+                    theme,
+                    cx,
+                ))
             })
     }
 }

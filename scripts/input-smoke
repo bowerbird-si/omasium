@@ -107,6 +107,10 @@ Layout=
     expect_field("Ferry stop", "single text insertion")
     keys("-k", "End", *ctrl("l"), "-s", "200", "local", "-k", "Escape")
     expect_field("Ferry stop", "address focus and return")
+    for key, name in [("k", "palette"), ("d", "dialog")]:
+        shortcut = ctrl(key) if key == "k" else ("-M", "shift", *ctrl(key), "-m", "shift")
+        keys(*shortcut, "-s", "220", "overlay", "-s", "150", "-k", "Escape")
+        expect_field("Ferry stop", f"{name} isolates input and restores page focus")
     keys("-k", "BackSpace", *ctrl("space"))
     require(run("fcitx5-remote", "-n").strip() == b"mozc", "Ctrl+Space did not reach Mozc")
     keys("-d", "90", "kana", "-s", "250", "-k", "Escape")
@@ -139,6 +143,10 @@ Layout=
     run("wl-copy", data=b"x" * 300_000)
     keys(*ctrl("v"))
     expect_field("ée", "oversized paste leaves the page intact")
+    keys(*ctrl("k"), "-s", "180", "-k", "Down", "-k", "Down", "-k", "Return")
+    until(lambda: "committed omasium://geometry/" in log.read_text(errors="replace"),
+          "palette did not open the selected page")
+    print("passed keyboard palette navigation", flush=True)
     keys(*ctrl("w"))
     require(app.wait(timeout=7) == 0, "window failed to close")
     require("CEF shut down cleanly" in log.read_text(errors="replace"), "unclean helper exit")

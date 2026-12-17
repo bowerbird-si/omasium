@@ -48,7 +48,6 @@ struct LiveHarness {
 impl LiveHarness {
     fn start(route: Route, bounds: PageBounds, scale: f32) -> Self {
         let geometry = PageGeometry::new(1, bounds, scale);
-        let viewport = geometry;
         let home = tempfile::Builder::new()
             .prefix("omasium-test-")
             .tempdir_in("/tmp")
@@ -56,7 +55,7 @@ impl LiveHarness {
         let root = home.path();
         let (socket, peer) = UnixStream::pair().unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
-        send(&socket, &(route, viewport)).unwrap();
+        send(&socket, &(route, geometry)).unwrap();
 
         let child = Command::new(Path::new(HELPER))
             .env("HOME", root)
@@ -679,8 +678,14 @@ fn drag_crossing_rail_selection_and_capture_cancellation() {
 
 #[test]
 fn cef_popup_show_size_paint_relocation_closure_and_navigation_race() {
+    for scale in [1.0, 1.25, 2.0] {
+        exercise_popup(scale);
+    }
+}
+
+fn exercise_popup(scale: f32) {
     let bounds = PageBounds::new(0.0, 42.0, 800.0, 600.0);
-    let mut h = LiveHarness::start(Route::Controls, bounds, 1.0);
+    let mut h = LiveHarness::start(Route::Controls, bounds, scale);
     let mut router = PointerRouter::default();
 
     // 1. Open #top-select -> real CEF popup show, size and paint.

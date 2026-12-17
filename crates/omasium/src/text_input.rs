@@ -1118,13 +1118,20 @@ impl KeyModifiers {
 pub fn is_reserved_browser_shortcut(key: &str, modifiers: KeyModifiers) -> bool {
     let key = key.to_ascii_lowercase();
     if modifiers.control && !modifiers.alt && !modifiers.platform {
-        return matches!(key.as_str(), "l" | "r" | "q" | "w");
+        return if modifiers.shift {
+            matches!(key.as_str(), "i" | "d" | "+")
+        } else {
+            matches!(
+                key.as_str(),
+                "l" | "r" | "q" | "w" | "k" | "b" | "=" | "+" | "-" | "0"
+            )
+        };
     }
     if modifiers.alt && !modifiers.control && !modifiers.platform && !modifiers.shift {
         return matches!(key.as_str(), "left" | "right");
     }
     if !modifiers.control && !modifiers.alt && !modifiers.platform && !modifiers.shift {
-        return key == "f5";
+        return matches!(key.as_str(), "f5" | "f11");
     }
     false
 }
@@ -1345,6 +1352,18 @@ mod tests {
             alt: true,
             ..Default::default()
         };
+        for key in ["k", "b", "=", "+", "-", "0"] {
+            assert!(is_reserved_browser_shortcut(key, ctrl));
+        }
+        let shifted = KeyModifiers {
+            shift: true,
+            ..ctrl
+        };
+        for key in ["i", "d"] {
+            assert!(is_reserved_browser_shortcut(key, shifted));
+            assert!(!is_reserved_browser_shortcut(key, ctrl));
+        }
+        assert!(is_reserved_browser_shortcut("f11", KeyModifiers::default()));
         assert!(is_reserved_browser_shortcut("l", ctrl));
         assert!(is_reserved_browser_shortcut("r", ctrl));
         assert!(is_reserved_browser_shortcut("w", ctrl));
