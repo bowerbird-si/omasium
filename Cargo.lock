@@ -4293,6 +4293,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-extensions"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "crc32fast",
+ "flate2",
+ "omasium-config",
+ "ring",
+ "roxmltree",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "omasium-extract"
 version = "0.1.0"
 dependencies = [
