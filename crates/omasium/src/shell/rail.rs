@@ -11,7 +11,8 @@
 //!   (`Ctrl+Shift+A`) — never sidebar collapse controls.
 
 use gpui::{
-    Context, FontWeight, MouseButton, MouseDownEvent, Role, div, prelude::*, px, rgb, rgba,
+    Context, FocusHandle, FontWeight, MouseButton, MouseDownEvent, Role, div, prelude::*, px, rgb,
+    rgba,
 };
 use omasium_core::{PinId, RailEntry, TabId};
 
@@ -43,9 +44,11 @@ struct TabRow {
     is_cold: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_left_rail(
     controller: &ShellController,
     presentation: PanelPresentation,
+    rail_focus: &FocusHandle,
     ctrl_hints_visible: bool,
     active_overlay: Option<OverlayKind>,
     theme: &Theme,
@@ -406,8 +409,10 @@ pub fn render_left_rail(
         );
 
     let is_overlay = presentation == PanelPresentation::Overlay;
+    let rail_focus_handle = rail_focus.clone();
     div()
         .id("browser-rail")
+        .track_focus(&rail_focus_handle)
         .w(px(RAIL_WIDTH))
         .h_full()
         .flex_none()
@@ -423,6 +428,12 @@ pub fn render_left_rail(
             theme.border
         }))
         .text_size(px(theme.size.max(12.)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.mark_focus_in_left_rail(cx);
+            }),
+        )
         .when(is_overlay, |rail| {
             rail.absolute()
                 .top_0()

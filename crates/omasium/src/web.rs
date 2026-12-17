@@ -15,7 +15,7 @@ use gpui::{
     MouseUpEvent, PinchEvent, Pixels, RenderImage, Role, ScrollDelta, ScrollEvent, Task,
     TouchPhase, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
-use omasium::accessibility::{A11yAction, A11yNodeKey};
+use omasium::accessibility::{A11yAction, A11yDocumentState, A11yNodeKey};
 use omasium::frame_protocol::{
     ConsumerCapabilities, ConsumerMessage, DocumentId, FramePublication, GeometryRevision,
     POPUP_POOL_GEN_OFFSET, PoolRebuildReason, ProducerMessage, SessionId, SurfaceKind,
@@ -44,8 +44,9 @@ use super::page_input::{
 use super::shell::cef_engine::EngineEffect;
 use super::shell::host_protocol::{HelperMessage, HostCommand};
 use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layout};
-use super::shell::panel::RightPanelInfo;
-use super::shell::shortcuts::is_shell_shortcut;
+use super::shell::origin::host_from_url;
+use super::shell::panel::{ReaderOutlineSummary, RightPanelInfo, config_shield_to_store};
+use super::shell::shortcuts::{FocusRegion, is_shell_shortcut};
 use super::shell::views::{OverlayKind, pointer_button};
 use super::{RenderPreference, Shell, Theme};
 
@@ -283,7 +284,7 @@ pub(super) struct TabSurface {
     kinetic: KineticScroller,
     scroll_inertia_task: Option<Task<()>>,
     pinch_scale: f32,
-    title: String,
+    pub(super) title: String,
     busy: bool,
     back: bool,
     forward: bool,
@@ -535,13 +536,24 @@ impl TabSurface {
 impl Shell {
     pub(super) fn chrome_layout(&self, window: &Window) -> ChromeLayout {
         let win = window.viewport_size();
+        let split_pane_active = self
+            .controller
+            .state()
+            .window(self.controller.window_id())
+            .is_some_and(|w| matches!(w.slot, Some(omasium_core::ContentSlot::Split { .. })));
         compute_chrome_layout(ChromeLayoutInput {
             window_width: f32::from(win.width),
             window_height: f32::from(win.height),
             rail_open: !self.controller.rail_folded(),
-            right_panel_open: self.chrome.right_panel_open,
+            right_panel_open: self.right_panel.open,
+            right_panel_width: self.right_panel.width,
+            right_panel_maximized: self.right_panel.maximized,
+            panel_dock_mode: self.right_panel.dock_mode,
+            previous_right_presentation: self.right_panel.last_presentation,
+            split_pane_active,
             fullscreen: self.chrome.fullscreen,
             fullscreen_bar_revealed: self.chrome.fullscreen_bar_revealed,
+            ultra_narrow_active_side: self.chrome.ultra_narrow_active_side,
         })
     }
 
@@ -589,9 +601,47 @@ impl Shell {
         }
     }
 
-    pub(super) fn active_right_panel_info(&self) -> RightPanelInfo {
+    pub(super) fn active_a11y_state(&self) -> Option<&A11yDocumentState> {
+        self.active_view().map(|v| v.a11y.document_state())
+    }
+
+    pub(super) fn active_right_panel_info(&self, cx: &gpui::App) -> RightPanelInfo {
         let tab = self.controller.active_tab();
         let view = self.active_view();
+        let url = self.committed_address().to_owned();
+        let host = host_from_url(&url);
+        let cfg = self.config_manager.config();
+        let (shield_mode, shield_has_override) = if !host.is_empty()
+            && let Some(store) = &self.aux_store
+            && let Ok(Some(rec)) = store.get_shield_override(&host)
+        {
+            (rec.mode, true)
+        } else if let Some(rule) = cfg.sites.get(&host)
+            && let Some(site_mode) = rule.shield
+        {
+            (config_shield_to_store(site_mode), true)
+        } else {
+            (config_shield_to_store(cfg.shield.mode), false)
+        };
+        let vault_backend_label = format!("{:?}", cfg.vault.backend);
+        let site_passthrough_summary = cfg
+            .sites
+            .get(&host)
+            .filter(|r| !r.passthrough.is_empty())
+            .map(|r| format!("Key passthrough: {}", r.passthrough.join(", ")))
+            .unwrap_or_else(|| "Standard browser shortcuts".into());
+        let reader_outline = self.active_reader_state().map(|r| ReaderOutlineSummary {
+            headings: r.result.report.headings.clone(),
+            selected_heading: r.selected_heading,
+            adapter: r.result.report.adapter.as_str(),
+            confidence: r.result.report.confidence,
+            word_count: r.result.report.word_count,
+            reading_time_min: r.result.report.reading_time_min,
+            stripped_nodes: r.result.report.stripped_nodes,
+            omitted_frames: r.result.report.omitted_cross_origin_frames.len(),
+            is_offline: r.is_offline_file(),
+            cef_hidden: r.cef_hidden,
+        });
         let frame_info = match view {
             Some(v) => format!(
                 "{} · {} Hz",
@@ -609,11 +659,12 @@ impl Shell {
                 .map(|v| v.title.clone())
                 .or_else(|| tab.map(|t| t.title.clone()))
                 .unwrap_or_default(),
-            url: self.committed_address().to_owned(),
+            url,
             profile: self.controller.active_profile_name(),
             workspace: self.controller.workspace_chip_label(),
+            is_private: tab.is_some_and(|t| t.is_private),
             is_pinned: tab.is_some_and(|t| t.is_pinned()),
-            is_bookmarked: self.controller.is_active_bookmarked(),
+            is_bookmarked: self.is_active_bookmarked_live(),
             can_go_back: view.is_some_and(|v| v.back),
             can_go_forward: view.is_some_and(|v| v.forward),
             document: view.map_or(0, |v| v.surface.document),
@@ -623,6 +674,15 @@ impl Shell {
             popup: view.and_then(|v| v.popup.placement(&v.geometry())),
             cursor: view.map_or(CursorKind::Default, |v| v.cursor),
             captured: view.is_some_and(|v| v.pointer.is_captured()),
+            shield_mode,
+            shield_has_override,
+            vault_backend_label,
+            site_passthrough_summary,
+            reader_outline,
+            reading_items: self.list_reading_items_live(),
+            bookmarks: self.list_bookmarks_live(),
+            note_text: self.note_textarea.read(cx).value().to_string(),
+            saved_query: self.saved_filter.read(cx).value().to_string(),
         }
     }
 
@@ -674,6 +734,11 @@ impl Shell {
     }
 
     pub(super) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_region = FocusRegion::Page;
+        if self.is_active_tab_in_reader() {
+            self.focus.focus(window, cx);
+            return;
+        }
         let page_ready = self
             .active_view()
             .is_some_and(|v| v.surface.error.is_none() && v.accelerated_unavailable.is_none())
@@ -683,6 +748,69 @@ impl Shell {
             self.page_input.update(cx, |p, cx| p.focus_page(window, cx));
         } else {
             self.focus.focus(window, cx);
+        }
+    }
+
+    /// Hide or restore the active tab's backing CEF view (`WasHidden`) for Native
+    /// GPUI Reader Mode (`docs/reader.md` §3) with zero reload.
+    pub(super) fn set_cef_view_hidden_for_reader(
+        &mut self,
+        view_id: ViewId,
+        hidden: bool,
+        window: &mut Window,
+    ) {
+        if hidden {
+            let host_ref = self.host.as_ref();
+            if let Some(view) = self.views.get_mut(&view_id) {
+                view.hidden = true;
+                view.scroll_inertia_task = None;
+                view.kinetic.reset();
+                view.clear_popup(window);
+                let _ = view.pointer.on_overlay_opened();
+                view.clear_surface(host_ref, window);
+                if let Some(consumer) = &mut view.gpu_consumer {
+                    consumer.set_visible(false);
+                }
+                view.flush_frame_control(host_ref);
+            }
+            if let Some(host) = &self.host {
+                host.session.send(&HostCommand::SetHidden {
+                    view_id: view_id.raw(),
+                    hidden: true,
+                });
+            }
+        } else {
+            let current_bounds = self.chrome_layout(window).page_bounds;
+            let scale = window.scale_factor();
+            let resize_cmd;
+            {
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    view.hidden = false;
+                    resize_cmd = view.surface.measure(current_bounds, scale);
+                    if let Some(layout) = resize_cmd
+                        && let Some(consumer) = &mut view.gpu_consumer
+                        && let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision))
+                    {
+                        let _ = window.drop_image(old.image());
+                    }
+                    if let Some(consumer) = &mut view.gpu_consumer {
+                        consumer.set_visible(true);
+                    }
+                    view.flush_frame_control(host_ref);
+                } else {
+                    resize_cmd = None;
+                }
+            }
+            if let Some(layout) = resize_cmd {
+                self.send_to_view(view_id, Control::Resize(layout));
+            }
+            if let Some(host) = &self.host {
+                host.session.send(&HostCommand::SetHidden {
+                    view_id: view_id.raw(),
+                    hidden: false,
+                });
+            }
         }
     }
 
@@ -1538,8 +1666,11 @@ impl Shell {
                     });
                     if self.chrome.overlay.is_none() && !self.editing(window, cx) {
                         self.restore_address(window, cx);
-                        self.focus_page(window, cx);
+                        if !self.is_right_panel_text_focused(window, cx) {
+                            self.focus_page(window, cx);
+                        }
                     }
+                    self.sync_note_editor_for_active_tab(window, cx);
                 }
                 if let Some(frame) = deferred_frame {
                     self.update_gpu_frames(vec![ProducerMessage::FrameReady(frame)], window, cx);
@@ -1928,14 +2059,15 @@ impl Shell {
     pub(super) fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(kind) = self.chrome.overlay {
             if kind == OverlayKind::Palette {
-                self.chrome.step_palette(reverse);
-                cx.notify();
+                self.step_palette_selection(reverse, cx);
             }
             return;
         }
         if self.editing(window, cx) {
             self.focus_page(window, cx);
-        } else if self.active_view().is_some() {
+        } else if self.is_right_panel_text_focused(window, cx) {
+            // Keep Tab inside chrome editors / Agent PTY without leaking to CEF.
+        } else if self.active_view().is_some() && !self.is_active_tab_in_reader() {
             self.page_input
                 .update(cx, |p, _| p.handle_tab(reverse, window));
         }
@@ -1980,6 +2112,7 @@ impl Shell {
             out
         };
         if let Some(out) = out {
+            self.focus_region = FocusRegion::Page;
             if routing.popup.is_some() {
                 self.page_input
                     .update(cx, |p, cx| p.focus_popup(true, window, cx));
@@ -1997,6 +2130,12 @@ impl Shell {
         hovered: bool,
         cx: &mut Context<Self>,
     ) {
+        if let Some((start_x, start_width)) = self.right_panel.resize_drag {
+            let delta = start_x - f32::from(event.position.x);
+            self.right_panel.set_width(start_width + delta);
+            cx.notify();
+            return;
+        }
         let Some(routing) = self.routing_context() else {
             return;
         };
@@ -2030,12 +2169,16 @@ impl Shell {
         for out in outputs {
             self.dispatch_pointer_out(out);
         }
-        if self.chrome.right_panel_open {
+        if self.right_panel.open {
             cx.notify();
         }
     }
 
     fn handle_window_mouse_up(&mut self, event: &MouseUpEvent, cx: &mut Context<Self>) -> bool {
+        if self.right_panel.resize_drag.take().is_some() {
+            cx.notify();
+            return true;
+        }
         let Some(routing) = self.routing_context() else {
             return false;
         };
