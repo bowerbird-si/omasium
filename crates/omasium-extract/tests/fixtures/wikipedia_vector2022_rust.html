@@ -1,0 +1,258 @@
+<!DOCTYPE html>
+<html lang="en" class="client-js vector-feature-language-in-header-enabled">
+<head>
+  <meta charset="utf-8">
+  <title>Rust (programming language) - Wikipedia</title>
+  <meta name="generator" content="MediaWiki 1.43.0-wmf.12">
+  <meta property="og:title" content="Rust (programming language) - Wikipedia">
+  <meta property="og:site_name" content="Wikipedia">
+  <link rel="canonical" href="https://en.wikipedia.org/wiki/Rust_(programming_language)">
+</head>
+<body class="skin-vector skin-vector-search-vue mediawiki">
+  <a class="mw-jump-link" href="#bodyContent">Jump to content</a>
+
+  <div class="vector-header-container">
+    <header class="vector-header mw-header">
+      <div class="vector-header-start">
+        <nav class="vector-main-menu-landmark" aria-label="Site">
+          <div class="vector-main-menu">
+            <a href="/wiki/Main_Page">Main page</a>
+            <a href="/wiki/Wikipedia:Contents">Contents</a>
+            <a href="/wiki/Portal:Current_events">Current events</a>
+            <a href="/wiki/Special:Random">Random article</a>
+          </div>
+        </nav>
+        <a href="/wiki/Main_Page" class="mw-logo">Wikipedia The Free Encyclopedia</a>
+      </div>
+      <form role="search" action="/w/index.php" class="cdx-search-input">
+        <input type="search" name="search" placeholder="Search Wikipedia">
+        <button>Search</button>
+      </form>
+      <nav class="vector-user-links">
+        <a href="/w/index.php?title=Special:CreateAccount">Create account</a>
+        <a href="/w/index.php?title=Special:UserLogin">Log in</a>
+      </nav>
+    </header>
+  </div>
+
+  <div class="mw-page-container">
+    <div class="vector-column-start">
+      <nav id="vector-toc" class="vector-toc" aria-label="Contents">
+        <div class="vector-pinnable-header">Contents</div>
+        <ul class="vector-toc-contents">
+          <li><a href="#History">History</a></li>
+          <li><a href="#Design">Design</a></li>
+          <li><a href="#Memory_safety">Memory safety</a></li>
+          <li><a href="#Editions">Editions</a></li>
+          <li><a href="#References">References</a></li>
+        </ul>
+      </nav>
+    </div>
+
+    <div class="mw-content-container">
+      <main id="content" class="mw-body">
+        <header class="mw-body-header vector-page-titlebar">
+          <nav class="vector-page-titlebar-toc"><button>Toggle table of contents</button></nav>
+          <h1 id="firstHeading" class="firstHeading mw-first-heading">
+            <span class="mw-page-title-main">Rust (programming language)</span>
+          </h1>
+          <div id="p-lang-btn">92 languages</div>
+        </header>
+
+        <div class="vector-page-toolbar">
+          <div class="vector-page-toolbar-container">
+            <nav><a href="/wiki/Rust_(programming_language)">Article</a> <a href="/wiki/Talk:Rust_(programming_language)">Talk</a></nav>
+            <nav><a href="/wiki/Rust_(programming_language)">Read</a> <a href="/w/index.php?action=edit">Edit</a> <a href="/w/index.php?action=history">View history</a></nav>
+          </div>
+        </div>
+
+        <div id="bodyContent" class="vector-body">
+          <div class="vector-body-before-content">
+            <div class="mw-indicators"><a href="/wiki/Wikipedia:Good_articles">Good article</a></div>
+            <div id="siteSub" class="noprint">From Wikipedia, the free encyclopedia</div>
+          </div>
+          <div id="contentSub">Redirected from Rust lang</div>
+
+          <div id="mw-content-text" class="mw-body-content">
+            <div class="mw-content-ltr mw-parser-output" lang="en" dir="ltr">
+              <div class="shortdescription nomobile noexcerpt noprint searchaux">General-purpose programming language</div>
+              <div role="note" class="hatnote navigation-not-searchable">
+                For other uses, see <a href="/wiki/Rust_(disambiguation)">Rust (disambiguation)</a>.
+              </div>
+              <table class="box-More_citations_needed plainlinks metadata ambox ambox-content" role="presentation">
+                <tbody><tr><td>This article needs additional citations for verification.</td></tr></tbody>
+              </table>
+
+              <table class="infobox vevent">
+                <caption class="infobox-title summary">Rust</caption>
+                <tbody>
+                  <tr>
+                    <td colspan="2" class="infobox-image">
+                      <img src="//upload.wikimedia.org/wikipedia/commons/thumb/d/d5/Rust_logo.png/120px-Rust_logo.png" width="120" height="120" alt="Rust infobox emblem">
+                    </td>
+                  </tr>
+                  <tr><th scope="row" class="infobox-label">Paradigm</th><td class="infobox-data">Multi-paradigm: concurrent, functional, generic, imperative, structured</td></tr>
+                  <tr><th scope="row" class="infobox-label">Designed by</th><td class="infobox-data"><a href="/wiki/Graydon_Hoare">Graydon Hoare</a></td></tr>
+                  <tr><th scope="row" class="infobox-label">Developer</th><td class="infobox-data">Rust Foundation</td></tr>
+                  <tr><th scope="row" class="infobox-label">First appeared</th><td class="infobox-data">May 15, 2015</td></tr>
+                  <tr><th scope="row" class="infobox-label">Typing discipline</th><td class="infobox-data">Affine, inferred, nominal, static, strong</td></tr>
+                  <tr><th scope="row" class="infobox-label">License</th><td class="infobox-data">MIT or Apache-2.0</td></tr>
+                  <tr><th scope="row" class="infobox-label">Website</th><td class="infobox-data"><a href="https://www.rust-lang.org">rust-lang.org</a></td></tr>
+                </tbody>
+              </table>
+
+              <p class="mw-empty-elt"></p>
+              <p><b>Rust</b> is a general-purpose <a href="/wiki/Programming_language">programming language</a> emphasizing performance, type safety, and concurrency.<sup id="cite_ref-1" class="reference"><a href="#cite_note-1"><span class="cite-bracket">[</span>1<span class="cite-bracket">]</span></a></sup> It enforces <a href="/wiki/Memory_safety">memory safety</a> without requiring a <a href="/wiki/Garbage_collection_(computer_science)">garbage collector</a> or reference counting.<sup class="noprint Inline-Template Template-Fact"><span>[<i>citation needed</i>]</span></sup></p>
+
+              <p>Originally designed by Graydon Hoare at <a href="/wiki/Mozilla_Research">Mozilla Research</a>, Rust gained rapid adoption in <a href="/wiki/Systems_programming">systems programming</a>, web browsers, and operating system kernels.<sup id="cite_ref-2" class="reference"><a href="#cite_note-2">[2]</a></sup></p>
+
+              <div class="mw-heading mw-heading2">
+                <h2 id="History">History</h2>
+                <span class="mw-editsection">
+                  <span class="mw-editsection-bracket">[</span><a href="/w/index.php?title=Rust_(programming_language)&amp;action=edit&amp;section=1">edit</a><span class="mw-editsection-bracket">]</span>
+                </span>
+              </div>
+
+              <figure class="mw-default-size" typeof="mw:File/Thumb">
+                <a href="/wiki/File:Rust_logo_black.svg" class="mw-file-description">
+                  <img src="//upload.wikimedia.org/wikipedia/commons/thumb/d/d5/Rust,_logo.png/220px-Rust,_logo.png"
+                       srcset="//upload.wikimedia.org/wikipedia/commons/thumb/d/d5/Rust,_logo.png/330px-Rust,_logo.png 1.5x, //upload.wikimedia.org/wikipedia/commons/thumb/d/d5/Rust,_logo.png/440px-Rust,_logo.png 2x"
+                       class="mw-file-element" width="220" height="220" alt="Rust gear emblem">
+                </a>
+                <figcaption>The official <a href="/wiki/Rust_Foundation">Rust Foundation</a> emblem.</figcaption>
+              </figure>
+
+              <p>Work on Rust began in 2006 as a personal project, and Mozilla sponsored the effort in 2009 to support the <a href="/wiki/Servo_(software)">Servo</a> browser engine. The first stable release, Rust 1.0, shipped in May 2015.</p>
+
+              <div class="mw-heading mw-heading2">
+                <h2 id="Design">Design</h2>
+                <span class="mw-editsection">
+                  <span class="mw-editsection-bracket">[</span><a href="/w/index.php?title=Rust_(programming_language)&amp;action=edit&amp;section=2">edit</a><span class="mw-editsection-bracket">]</span>
+                </span>
+              </div>
+
+              <p>Rust combines zero-cost abstractions with compile-time ownership checks. Accessing a slice element runs in
+                <span class="mwe-math-element">
+                  <span class="mwe-math-mathml-inline mwe-math-mathml-a11y" style="display: none;">
+                    <math xmlns="http://www.w3.org/1998/Math/MathML" alttext="{\displaystyle O(1)}">
+                      <semantics>
+                        <mrow><mi>O</mi><mo>(</mo><mn>1</mn><mo>)</mo></mrow>
+                        <annotation encoding="application/x-tex">{\displaystyle O(1)}</annotation>
+                      </semantics>
+                    </math>
+                  </span>
+                  <img src="https://wikimedia.org/api/rest_v1/media/math/render/svg/abc" class="mwe-math-fallback-image-inline" aria-hidden="true" alt="{\displaystyle O(1)}">
+                </span>
+                amortized time while guaranteeing bounds safety.</p>
+
+              <dl>
+                <dd>
+                  <span class="mwe-math-element">
+                    <span class="mwe-math-mathml-display mwe-math-mathml-a11y" style="display: none;">
+                      <math xmlns="http://www.w3.org/1998/Math/MathML" display="block" alttext="{\displaystyle T(n) = \sum_{i=1}^{n} c_i}">
+                        <semantics>
+                          <annotation encoding="application/x-tex">{\displaystyle T(n) = \sum_{i=1}^{n} c_i}</annotation>
+                        </semantics>
+                      </math>
+                    </span>
+                    <img src="https://wikimedia.org/api/rest_v1/media/math/render/svg/def" class="mwe-math-fallback-image-display" aria-hidden="true" alt="{\displaystyle T(n) = \sum_{i=1}^{n} c_i}">
+                  </span>
+                </dd>
+              </dl>
+
+              <div class="mw-heading mw-heading3">
+                <h3 id="Memory_safety">Memory safety</h3>
+                <span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/index.php?action=edit&amp;section=3">edit</a><span class="mw-editsection-bracket">]</span></span>
+              </div>
+
+              <p>The borrow checker validates references statically, eliminating use-after-free and data races in safe Rust code.</p>
+
+              <div class="mw-heading mw-heading2">
+                <h2 id="Editions">Editions</h2>
+                <span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/index.php?action=edit&amp;section=4">edit</a><span class="mw-editsection-bracket">]</span></span>
+              </div>
+
+              <table class="wikitable">
+                <thead>
+                  <tr>
+                    <th align="left">Edition</th>
+                    <th align="right">Year</th>
+                    <th align="left">Highlights</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td>Rust 2015</td>
+                    <td>2015</td>
+                    <td>Initial stable release</td>
+                  </tr>
+                  <tr>
+                    <td>Rust 2021</td>
+                    <td>2021</td>
+                    <td>Disjoint closure captures</td>
+                  </tr>
+                  <tr>
+                    <td>Rust 2024</td>
+                    <td>2024</td>
+                    <td>Async closures and RPIT lifetime capture</td>
+                  </tr>
+                </tbody>
+              </table>
+
+              <div class="mw-heading mw-heading2">
+                <h2 id="References">References</h2>
+                <span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/index.php?action=edit&amp;section=5">edit</a><span class="mw-editsection-bracket">]</span></span>
+              </div>
+              <div class="reflist">
+                <ol class="references">
+                  <li id="cite_note-1">
+                    <span class="mw-cite-backlink"><b><a href="#cite_ref-1">^</a></b></span>
+                    <span class="reference-text">Klabnik, Steve. <a href="https://doc.rust-lang.org/book/">The Rust Programming Language</a>.<span class="reference-accessdate"> Retrieved 2026-12-01.</span></span>
+                  </li>
+                  <li id="cite_note-2">
+                    <span class="mw-cite-backlink"><b><a href="#cite_ref-2">^</a></b></span>
+                    <span class="reference-text">Matsakis, Nicholas D. &ldquo;The Rust Language&rdquo;.<span class="reference-accessdate"> Retrieved 2026-12-02.</span></span>
+                  </li>
+                </ol>
+              </div>
+
+              <div class="mw-heading mw-heading2">
+                <h2 id="External_links">External links</h2>
+                <span class="mw-editsection"><span class="mw-editsection-bracket">[</span><a href="/w/index.php?action=edit&amp;section=6">edit</a><span class="mw-editsection-bracket">]</span></span>
+              </div>
+              <div class="side-box sistersitebox">
+                <p>Wikimedia Commons has media related to Rust.</p>
+              </div>
+
+              <div role="navigation" class="navbox" aria-labelledby="Programming_languages">
+                <table class="navbox-inner">
+                  <tbody>
+                    <tr><th>Programming languages</th></tr>
+                    <tr><td><a href="/wiki/C_(programming_language)">C</a> · <a href="/wiki/C%2B%2B">C++</a> · <a href="/wiki/Zig">Zig</a></td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="vertical-navbox">Side navigation series</div>
+            </div>
+            <div class="printfooter">Retrieved from &ldquo;https://en.wikipedia.org/w/index.php?title=Rust_(programming_language)&rdquo;</div>
+          </div>
+
+          <div id="catlinks" class="catlinks">
+            <a href="/wiki/Category:Rust">Rust</a> · <a href="/wiki/Category:Systems_programming_languages">Systems programming languages</a>
+          </div>
+        </div>
+      </main>
+
+      <div class="vector-column-end">
+        <aside class="vector-appearance-landmark">Appearance: Small / Standard / Large</aside>
+      </div>
+    </div>
+  </div>
+
+  <div class="mw-footer-container">
+    <footer id="footer" class="mw-footer">
+      <p>This page was last edited on 17 December 2026. Text is available under CC BY-SA 4.0.</p>
+    </footer>
+  </div>
+</body>
+</html>

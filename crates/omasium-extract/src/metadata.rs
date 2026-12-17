@@ -5,6 +5,7 @@
 
 use crate::ast::{DocumentMetadata, ExtractOptions};
 use crate::dom::{Dom, NodeId, NodeKind};
+use crate::prune::is_node_explicitly_hidden;
 use crate::url_hygiene::{UrlOutcome, sanitize_and_resolve_url};
 use url::Url;
 
@@ -52,10 +53,12 @@ pub fn harvest_metadata(
 
     let mut og_title: Option<String> = None;
     let mut og_site: Option<String> = None;
+    let mut og_url: Option<String> = None;
     let mut meta_author: Option<String> = None;
     let mut meta_published: Option<String> = None;
     let mut link_canonical: Option<String> = None;
     let mut title_tag: Option<String> = None;
+    let mut first_heading_h1: Option<String> = None;
     let mut h1_text: Option<String> = None;
     let mut time_datetime: Option<String> = None;
 
@@ -124,12 +127,17 @@ pub fn harvest_metadata(
                 match key.as_str() {
                     "og:title" | "twitter:title" | "dc.title" => {
                         if og_title.is_none() {
-                            og_title = Some(content);
+                            og_title = Some(clean_wiki_title_suffix(&content));
                         }
                     }
                     "og:site_name" => {
                         if og_site.is_none() {
                             og_site = Some(content);
+                        }
+                    }
+                    "og:url" => {
+                        if og_url.is_none() {
+                            og_url = Some(content);
                         }
                     }
                     "author" | "article:author" | "dc.creator" | "byl" => {
@@ -168,8 +176,13 @@ pub fn harvest_metadata(
                 }
             }
             "h1" => {
-                if h1_text.is_none() {
-                    let raw = collapse_ws(&dom.text_content(id, None));
+                let is_wiki_first = dom.id_attr(id) == Some("firstHeading")
+                    || dom.has_class(id, "mw-first-heading");
+                if (is_wiki_first && first_heading_h1.is_none()) || h1_text.is_none() {
+                    if has_hidden_ancestor_or_self(dom, id) {
+                        continue;
+                    }
+                    let raw = collapse_ws(&collect_clean_heading_text(dom, id));
                     let t = raw
                         .trim_end_matches(|c: char| {
                             matches!(c, '§' | '#' | '¶') || c.is_whitespace()
@@ -177,7 +190,11 @@ pub fn harvest_metadata(
                         .trim()
                         .to_owned();
                     if !t.is_empty() {
-                        h1_text = Some(t);
+                        if is_wiki_first {
+                            first_heading_h1 = Some(t);
+                        } else if h1_text.is_none() {
+                            h1_text = Some(t);
+                        }
                     }
                 }
             }
@@ -194,8 +211,10 @@ pub fn harvest_metadata(
         }
     }
 
-    // Priority order: JSON-LD > OpenGraph > H1 / cleaned <title>
+    // Priority order: JSON-LD > Wikipedia #firstHeading > OpenGraph > H1 / cleaned <title>
     meta.title = jsonld_title
+        .map(|t| clean_wiki_title_suffix(&t))
+        .or(first_heading_h1)
         .or(og_title)
         .or(h1_text)
         .or_else(|| title_tag.map(|t| clean_title_suffix(&t)));
@@ -206,13 +225,27 @@ pub fn harvest_metadata(
         .or(time_datetime)
         .map(|d| normalize_date_str(&d));
 
-    let raw_canonical = link_canonical.or(jsonld_canonical);
+    let raw_canonical = link_canonical.or(jsonld_canonical).or(og_url);
     if let Some(canon) = raw_canonical {
         if let UrlOutcome::Safe(clean) = sanitize_and_resolve_url(
             &canon,
             effective_base.as_ref(),
             options.strip_tracking_params,
         ) {
+            if effective_base.is_none()
+                && let Ok(parsed) = Url::parse(&clean)
+                && matches!(parsed.scheme(), "http" | "https")
+            {
+                if meta.site.is_none()
+                    && let Some(host) = parsed.host_str()
+                {
+                    meta.site = Some(host.to_owned());
+                }
+                effective_base = Some(parsed);
+            }
+            if meta.url.is_none() {
+                meta.url = Some(clean.clone());
+            }
             meta.canonical_url = Some(clean);
         }
     } else if meta.url.is_some() {
@@ -331,7 +364,68 @@ fn extract_jsonld_author(val: &serde_json::Value) -> Option<String> {
     }
 }
 
+fn has_hidden_ancestor_or_self(dom: &Dom, id: NodeId) -> bool {
+    let mut cur = Some(id);
+    while let Some(n) = cur {
+        if is_node_explicitly_hidden(dom, n) {
+            return true;
+        }
+        cur = dom.parent(n);
+    }
+    false
+}
+
+fn collect_clean_heading_text(dom: &Dom, root: NodeId) -> String {
+    let mut out = String::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if id != root
+            && (is_node_explicitly_hidden(dom, id)
+                || dom.has_class(id, "mw-editsection")
+                || dom.has_class(id, "mw-editsection-bracket")
+                || dom.has_class(id, "headerlink")
+                || dom.has_class(id, "anchor"))
+        {
+            continue;
+        }
+        match &dom.nodes[id.0].kind {
+            NodeKind::Text(t) => out.push_str(t),
+            NodeKind::Element(_) => {
+                for &child in dom.children(id).iter().rev() {
+                    stack.push(child);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn clean_wiki_title_suffix(title: &str) -> String {
+    for suffix in [
+        " - Wikipedia",
+        " — Wikipedia",
+        " – Wikipedia",
+        " - Wiktionary",
+        " - Wikimedia Commons",
+        " - Wikibooks",
+        " - Wikisource",
+    ] {
+        if let Some(stripped) = title.strip_suffix(suffix) {
+            let trimmed = stripped.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+    }
+    title.to_owned()
+}
+
 fn clean_title_suffix(title: &str) -> String {
+    let wiki_cleaned = clean_wiki_title_suffix(title);
+    if wiki_cleaned != title {
+        return wiki_cleaned;
+    }
     for sep in [" | ", " — ", " – ", " - "] {
         if let Some((head, tail)) = title.rsplit_once(sep)
             && head.chars().count() >= 12
@@ -361,22 +455,63 @@ fn normalize_date_str(raw: &str) -> String {
     trimmed.to_owned()
 }
 
-pub(crate) fn collapse_ws(input: &str) -> String {
+/// Returns `true` for noisy zero-width, soft-hyphen, BOM, and bidirectional
+/// formatting characters that should be stripped from extracted prose.
+#[inline]
+pub(crate) fn is_noisy_invisible_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}' // SOFT HYPHEN
+            | '\u{180E}' // MONGOLIAN VOWEL SEPARATOR
+            | '\u{200B}' // ZERO WIDTH SPACE
+            | '\u{200C}' // ZERO WIDTH NON-JOINER
+            | '\u{200E}' // LEFT-TO-RIGHT MARK
+            | '\u{200F}' // RIGHT-TO-LEFT MARK
+            | '\u{202A}'..='\u{202E}' // BIDI OVERRIDE / EMBEDDING
+            | '\u{2060}' // WORD JOINER
+            | '\u{2061}'..='\u{2064}' // INVISIBLE MATH OPERATORS
+            | '\u{2066}'..='\u{2069}' // BIDI ISOLATES
+            | '\u{FEFF}' // BOM / ZERO WIDTH NO-BREAK SPACE
+    )
+}
+
+/// Strips noisy invisible / zero-width characters (preserving ZWJ only inside
+/// non-ASCII sequences such as emoji) and collapses whitespace runs into single ASCII spaces.
+pub(crate) fn strip_invisible_and_collapse(input: &str, trim_edges: bool) -> String {
     let mut out = String::with_capacity(input.len());
     let mut in_ws = false;
-    for ch in input.chars() {
+    let mut prev_non_ascii = false;
+    let mut chars = input.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        if is_noisy_invisible_char(ch) {
+            continue;
+        }
+        if ch == '\u{200D}' {
+            let next_non_ascii = chars.peek().is_some_and(|c| !c.is_ascii());
+            if prev_non_ascii && next_non_ascii {
+                out.push(ch);
+            }
+            continue;
+        }
         if ch.is_whitespace() {
-            if !in_ws && !out.is_empty() {
+            if !in_ws && (!trim_edges || !out.is_empty()) {
                 out.push(' ');
             }
             in_ws = true;
+            prev_non_ascii = false;
         } else {
             out.push(ch);
             in_ws = false;
+            prev_non_ascii = !ch.is_ascii();
         }
     }
-    if out.ends_with(' ') {
+    if trim_edges && out.ends_with(' ') {
         out.pop();
     }
     out
+}
+
+pub(crate) fn collapse_ws(input: &str) -> String {
+    strip_invisible_and_collapse(input, true)
 }

@@ -14,6 +14,7 @@ pub mod dom;
 pub mod emit;
 pub mod metadata;
 pub mod prune;
+pub mod snapshot;
 pub mod url_hygiene;
 
 pub use ast::{
@@ -23,6 +24,7 @@ pub use ast::{
     TableAlign,
 };
 pub use emit::{choose_code_fence, emit_markdown};
+pub use snapshot::{LIVE_DOM_SNAPSHOT_MAX_HTML_BYTES, LiveDomSnapshot, live_dom_snapshot_js};
 pub use url_hygiene::{UrlOutcome, has_dangerous_scheme, sanitize_and_resolve_url};
 
 use url::Url;
