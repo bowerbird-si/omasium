@@ -34,9 +34,13 @@ jobs:
 
           manifest = tomllib.loads(pathlib.Path("crates/omasium/Cargo.toml").read_text(encoding="utf-8"))
           cef_dep = manifest["dependencies"]["cef"]
-          pinned_crate = (cef_dep["version"] if isinstance(cef_dep, dict) else cef_dep).lstrip("=^~")
+          manifest_pin = (cef_dep["version"] if isinstance(cef_dep, dict) else cef_dep).lstrip("=^~")
 
           lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          pinned_crate = next(
+              (p["version"] for p in lock.get("package", []) if p.get("name") == "cef"),
+              manifest_pin,
+          )
           pinned_sys = next(
               (p["version"] for p in lock.get("package", []) if p.get("name") == "cef-dll-sys"),
               "unknown",
@@ -70,13 +74,23 @@ jobs:
           except Exception as exc:
               latest_spotify["error"] = str(exc)
 
-          def parse_ver(v: str):
-              return tuple(int(x) for x in re.findall(r"\d+", v)[:4])
+          def parse_nums(s: str):
+              return tuple(int(x) for x in re.findall(r"\d+", s))
 
-          pinned_major = parse_ver(pinned_crate)[0] if parse_ver(pinned_crate) else 0
-          latest_crate_ver = parse_ver(latest_crate)
-          pinned_crate_ver = parse_ver(pinned_crate)
-          crate_behind = latest_crate_ver > pinned_crate_ver
+          def parse_cef_crate_ver(v: str):
+              # e.g. "158.1.1+158.0.7" -> ((158, 1, 1), (158, 0, 7))
+              parts = v.split("+", 1)
+              return (parse_nums(parts[0]), parse_nums(parts[1]) if len(parts) > 1 else ())
+
+          pinned_semver, pinned_build = parse_cef_crate_ver(pinned_crate)
+          latest_semver, latest_build = parse_cef_crate_ver(latest_crate)
+          pinned_major = pinned_semver[0] if pinned_semver else 0
+          crate_behind = (latest_semver > pinned_semver) or (
+              latest_semver == pinned_semver
+              and bool(latest_build)
+              and bool(pinned_build)
+              and latest_build > pinned_build
+          )
 
           chromium_versions = {
               plat: info.get("chromium", "unknown")
@@ -84,14 +98,14 @@ jobs:
               if isinstance(info, dict)
           }
           upstream_chromium_majors = [
-              parse_ver(v)[0] for v in chromium_versions.values() if parse_ver(v)
+              parse_nums(v)[0] for v in chromium_versions.values() if parse_nums(v)
           ]
           chromium_behind = any(m > pinned_major for m in upstream_chromium_majors)
 
           update_needed = crate_behind or chromium_behind
 
           lines = [
-              f"Pinned `cef` crate: `{pinned_crate}` (`cef-dll-sys` `{pinned_sys}`)",
+              f"Locked `cef` crate: `{pinned_crate}` (manifest `={manifest_pin}`, `cef-dll-sys` `{pinned_sys}`)",
               f"Latest crates.io `cef`: `{latest_crate}`",
               f"Latest Spotify CEF `linux64`: `{latest_spotify.get('linux64', {})}`",
               f"Latest Spotify CEF `linuxarm64`: `{latest_spotify.get('linuxarm64', {})}`",
@@ -105,7 +119,7 @@ jobs:
 
           | Component | Pinned in Omasium | Latest Upstream |
           | --- | --- | --- |
-          | `cef` crate (`crates/omasium/Cargo.toml`) | `{pinned_crate}` | `{latest_crate}` |
+          | `cef` crate (`Cargo.lock`) | `{pinned_crate}` | `{latest_crate}` |
           | `cef-dll-sys` (`Cargo.lock`) | `{pinned_sys}` | — |
           | Spotify CEF `linux64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linux64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linux64', {}).get('chromium', 'n/a')}`) |
           | Spotify CEF `linuxarm64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linuxarm64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linuxarm64', {}).get('chromium', 'n/a')}`) |
@@ -128,27 +142,31 @@ jobs:
               out.write(f"latest_crate={latest_crate}\n")
           PY
 
-      - name: Open or update tracking issue when upstream is ahead
-        if: steps.check.outputs.update_needed == 'true'
+      - name: Sync tracking issue with freshness check
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPDATE_NEEDED: ${{ steps.check.outputs.update_needed }}
           PINNED_CRATE: ${{ steps.check.outputs.pinned_crate }}
           LATEST_CRATE: ${{ steps.check.outputs.latest_crate }}
         run: |
-          # Ensure labels exist without failing if already present
-          gh label create "security" --color "d73a4a" --description "Security boundary or CVE fix" 2>/dev/null || true
-          gh label create "cef-update" --color "0052cc" --description "Chromium / CEF engine update" 2>/dev/null || true
-
           EXISTING="$(gh issue list --state open --label "cef-update" --json number --jq '.[0].number // empty')"
-          TITLE="security(cef): upstream CEF/Chromium update available (pinned ${PINNED_CRATE} -> latest ${LATEST_CRATE})"
 
-          if [ -n "$EXISTING" ]; then
-            gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/cef-freshness-report.md
-            echo "Updated existing CEF freshness issue #$EXISTING"
-          else
-            gh issue create \
-              --title "$TITLE" \
-              --label "security" \
-              --label "cef-update" \
-              --body-file /tmp/cef-freshness-report.md
+          if [ "$UPDATE_NEEDED" = "true" ]; then
+            gh label create "security" --color "d73a4a" --description "Security boundary or CVE fix" 2>/dev/null || true
+            gh label create "cef-update" --color "0052cc" --description "Chromium / CEF engine update" 2>/dev/null || true
+            TITLE="security(cef): upstream CEF/Chromium update available (pinned ${PINNED_CRATE} -> latest ${LATEST_CRATE})"
+
+            if [ -n "$EXISTING" ]; then
+              gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/cef-freshness-report.md
+              echo "Updated existing CEF freshness issue #$EXISTING"
+            else
+              gh issue create \
+                --title "$TITLE" \
+                --label "security" \
+                --label "cef-update" \
+                --body-file /tmp/cef-freshness-report.md
+            fi
+          elif [ -n "$EXISTING" ]; then
+            gh issue close "$EXISTING" --comment "Pinned CEF (\`${PINNED_CRATE}\`) is now up to date with latest upstream (\`${LATEST_CRATE}\`). Closing automatically."
+            echo "Closed up-to-date CEF freshness issue #$EXISTING"
           fi
