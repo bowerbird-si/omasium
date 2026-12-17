@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Omasium Passkey Conflict Sim (Phase 3 Probe)",
+  "version": "0.1.0",
+  "description": "Second synthetic MV3 passkey extension to test dual-extension world:MAIN navigator.credentials hook races.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAkWlQa7g1W36Oohoav3hQRwYNqD2Flqacd+wUNmJhY73MalSMpE7gCJbYiGf/HQ3jbiOSYtl6eQNEuu1R5nVQ/ubRyBpjQ3/ruaY5amuNx+V11xHUs3tyMj1VEIWyOOsx/brLb+qdqpokkJZe+UgEkTssKJkAllRlPb06OWMfMrC+rF23OFcWp4QAP+m9aDzoRoalUvox6YwunmLiD63oTF/+KBd77RjGwCMhdW2dRkCDeQFEjonVK0cHYovGY9unvTqPj9O9BKaAvGmwTTafrw3jSAJMB0MuX8jYRITSRb1SmvtVJ41W1sbBlhV6tWtt/1BL4FgM8ApWLqcUsmM5KQIDAQAB",
+  "permissions": [
+    "storage"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://localhost/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://localhost/*"
+      ],
+      "js": ["conflict_main.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    }
+  ]
+}
