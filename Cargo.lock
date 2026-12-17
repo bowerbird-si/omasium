@@ -4300,6 +4300,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-library"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "omasium-config",
+ "omasium-core",
+ "omasium-engine",
+ "omasium-extract",
+ "omasium-store",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "omasium-notes"
 version = "0.1.0"
 dependencies = [
@@ -4324,6 +4342,22 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "omasium-routing"
+version = "0.1.0"
+dependencies = [
+ "omasium-config",
+ "omasium-core",
+ "omasium-engine",
+ "omasium-extract",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "url",
 ]
 
 [[package]]

@@ -1,0 +1,22 @@
+[package]
+name = "omasium-library"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+hex = "0.4"
+omasium-config = { path = "../omasium-config" }
+omasium-core = { path = "../omasium-core" }
+omasium-extract = { path = "../omasium-extract" }
+omasium-store = { path = "../omasium-store" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+thiserror = "2"
+url = "2"
+
+[dev-dependencies]
+omasium-engine = { path = "../omasium-engine" }
+tempfile = "3"
