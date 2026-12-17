@@ -1,6 +1,6 @@
 # Omasium Open Design & Functionality Backlog (Decide Later)
 
-17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Shield](shield.md) · [Auth & extensions](auth-extensions.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
+17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Shield](shield.md) · [Auth & extensions](auth-extensions.md) · [Routing & Peek](routing-peek.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
 
 **Purpose.** Track high-leverage UX surfaces and daily-driver functionality that are intentionally parked for later design passes — so nothing gets forgotten, without stalling Phase 2–4 engineering.
 
@@ -11,7 +11,7 @@
 | # | Area | Decide before | Priority |
 | --- | --- | --- | --- |
 | 1 | ~~Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`)~~ → **Locked in [shield.md](shield.md)** | Locked | Done |
-| 2 | [External Links, "Little Omasium" & Site Routing Rules](#2-external-links-little-omasium--site-routing-rules) | Phase 6 / 7 | High |
+| 2 | ~~External Links, "Little Omasium" & Site Routing Rules~~ → **Locked in [routing-peek.md](routing-peek.md)** | Locked | Done |
 | 3 | [Downloads, Media Controls & Auto Picture-in-Picture](#3-downloads-media-controls--auto-picture-in-picture) | Phase 5 / 6 | High |
 | 4 | [DevTools, "Inspect → Agent" Bridge & Native Page Capture](#4-devtools-inspect--agent-bridge--native-page-capture) | Phase 5 / 9 | High |
 | 5 | [Omarchy Web-App / SSB Runtime (`omasium --app`)](#5-omarchy-web-app--ssb-runtime-omasium---app) | Phase 6 | Medium |
@@ -28,12 +28,8 @@
 ### 1. Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`) — **Locked**
 - **Decision:** Locked in [shield.md](shield.md) (`omasium-shield` crate backed by `adblock-rust`, 6-layer pipeline, quiet `About`-tab UX, `omasium shield` CLI, `config.lua`, and syncable `custom-filters.txt`). Kept here only as a breadcrumb.
 
-### 2. External Links, "Little Omasium" & Site Routing Rules
-- **Current state:** Marked *"Explore"* in [decisions.md](decisions.md#arc-workflows) and [features.md](features.md#11-later-and-exploratory-work).
-- **Why decide:** Clicking links in T3 Code, Slack, Discord, or email on Hyprland either hijacks your active browser window or opens in the wrong profile/workspace.
-- **Options to decide later:**
-  - **Little Omasium:** Optional floating Hyprland quick-peek window (`--peek`) for external app links, with one-chord `Promote to workspace` (`Ctrl+O`) and instant `Esc` dismissal.
-  - **Lua Site Routing:** Optional URL/host rules in `config.lua` (e.g. `github.com/ginger/*` → `ginger` workspace / `Studio` profile; `localhost:*` → active dev workspace) with explicit account preview whenever destination is ambiguous.
+### 2. External Links, "Little Omasium" & Site Routing Rules — **Locked**
+- **Decision:** Locked in [routing-peek.md](routing-peek.md) (normal `xdg-open` clicks always open as regular tabs after Shield URL unwrap + built-in OAuth Callback Guard; floating **Little Omasium** `app_id = omasium-peek` is strictly keybind/CLI-only on `Super+Alt+B` / `Super+Ctrl+B` with zero hidden tabs, zero-reload `Ctrl+O` Promote, smart `Esc`/`Ctrl+W`, and `ephemeral_history = true`; declarative Lua `routing.rules` with `omasium route test` and 1-click `About`/`Ctrl+K` rule creation). Kept here only as a breadcrumb.
 
 ### 3. Downloads, Media Controls & Auto Picture-in-Picture
 - **Current state:** Only single-line mentions in [features.md](features.md#1-everyday-browsing).
