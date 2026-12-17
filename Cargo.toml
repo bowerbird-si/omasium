@@ -8,6 +8,7 @@ members = [
     "crates/omasium-store",
     "crates/omasium-config",
     "crates/omasium-extract",
+    "crates/omasium-shield",
 ]
 resolver = "3"
 
@@ -21,6 +22,10 @@ debug = 0
 
 # The CEF build script decompresses several GiB on a cold build.
 [profile.dev.package.libbz2-rs-sys]
+opt-level = 3
+
+# Keep adblock-rust matching within the < 0.15 ms IO-thread gate in dev builds.
+[profile.dev.package.adblock]
 opt-level = 3
 
 # Small isolated patch to pinned gpui_renderer_wgpu 0.3.0 adding external GPU
