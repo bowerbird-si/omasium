@@ -1,0 +1,837 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Omasium · Right Panel (Option B) &amp; Zero-Jump Chrome</title>
+<style>
+*{box-sizing:border-box}
+:root{
+  --c-bg:var(--background,#161616);
+  --c-card:var(--card,#242424);
+  --c-pop:var(--popover,#1d1d1d);
+  --c-sec:var(--secondary,#312e2c);
+  --c-fg:var(--foreground,#e6dcc8);
+  --c-mut:var(--muted-foreground,#9e9587);
+  --c-line:var(--border,#3d3834);
+  --c-pri:var(--primary,#7daea3);
+  --c-pri-fg:var(--primary-foreground,#161616);
+  --c-acc-surf:var(--accent-surface,color-mix(in srgb,var(--primary,#7daea3) 14%,transparent));
+  --c-ok:var(--success,#a9b665);
+  --c-warn:var(--warning,#d8a657);
+  --c-warn-surf:var(--warning-surface,color-mix(in srgb,var(--warning,#d8a657) 14%,transparent));
+  --c-bad:var(--destructive,#ea6962);
+  --c-code:var(--code-background,#1b1a18);
+  --r:var(--radius,8px);
+  --sans:var(--font-sans,system-ui,-apple-system,sans-serif);
+  --mono:var(--font-mono,"JetBrains Mono","Cascadia Mono",ui-monospace,monospace);
+  --ease:cubic-bezier(0.22,1,0.36,1);
+}
+@media(prefers-reduced-motion:reduce){*{animation-duration:0ms!important;transition-duration:0ms!important}}
+html,body{margin:0;padding:0;font:12.5px/1.45 var(--sans);color:var(--c-fg);-webkit-font-smoothing:antialiased}
+h1,h2,h3,h4,p{margin:0}
+button,input,textarea{font:inherit;color:inherit;background:none;border:0;padding:0;margin:0}
+button{cursor:pointer;text-align:left}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--c-pri);outline-offset:-1px}
+svg{display:block;flex:none}
+[hidden]{display:none!important}
+.ico{width:14px;height:14px}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.mono{font-family:var(--mono)}
+.mut{color:var(--c-mut)}
+kbd{font:10px/1.35 var(--mono);padding:1px 4px;border-radius:4px;border:1px solid var(--c-line);background:var(--c-code);color:var(--c-mut);white-space:nowrap}
+
+.app{display:flex;flex-direction:column;gap:9px;width:100%}
+
+/* Scenario + Tour Deck (single clean strip) */
+.controls{display:flex;align-items:center;gap:4px;flex-wrap:wrap;padding:5px 8px;border-radius:var(--r);background:var(--c-card);border:1px solid var(--c-line);font-size:11px}
+.ctrlGroup{display:flex;align-items:center;gap:2px}
+.ctrlLabel{font:9.5px/1 var(--mono);color:var(--c-mut);text-transform:uppercase;letter-spacing:.03em;margin-right:2px}
+.pillBtn{display:inline-flex;align-items:center;gap:3px;padding:3px 6px;border-radius:5px;border:1px solid transparent;color:var(--c-mut);font-size:10.5px;white-space:nowrap;transition:background 120ms ease,color 120ms ease,border-color 120ms ease}
+.pillBtn:hover{background:var(--c-sec);color:var(--c-fg)}
+.pillBtn.on{background:var(--c-acc-surf);border-color:color-mix(in srgb,var(--c-pri) 45%,transparent);color:var(--c-fg);font-weight:600}
+.ctrlSep{width:1px;height:14px;background:var(--c-line);margin:0 2px}
+.tourBtn{display:inline-flex;align-items:center;gap:5px;margin-left:auto;padding:4px 10px;border-radius:6px;background:var(--c-pri);color:var(--c-pri-fg);font-size:11px;font-weight:650;white-space:nowrap;transition:filter 120ms ease}
+.tourBtn:hover{filter:brightness(1.08)}
+.tourBtn.playing{background:var(--c-warn);color:#1a1610}
+
+/* Tour HUD Banner */
+.tourHud{display:flex;flex-direction:column;gap:5px;padding:8px 11px;border-radius:var(--r);background:var(--c-card);border:1px solid color-mix(in srgb,var(--c-pri) 55%,var(--c-line))}
+.tourTop{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.tourStep{font:10px/1 var(--mono);padding:2px 6px;border-radius:99px;background:var(--c-acc-surf);color:var(--c-pri);font-weight:650;white-space:nowrap}
+.tourTitle{font-size:12px;font-weight:650;flex:1;min-width:140px}
+.tourNav{display:flex;align-items:center;gap:4px}
+.miniCtl{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-sec);font-size:10.5px;color:var(--c-fg);white-space:nowrap}
+.miniCtl:hover{border-color:var(--c-pri);color:var(--c-pri)}
+.tourDesc{font-size:11.5px;color:var(--c-mut);line-height:1.42}
+.tourBar{height:3px;border-radius:99px;background:var(--c-sec);overflow:hidden}
+.tourFill{height:100%;width:0%;background:var(--c-pri);border-radius:99px;transition:width 260ms var(--ease)}
+
+/* Simulated Omasium Browser Window */
+.simWrap{display:flex;justify-content:center;width:100%}
+.sim{position:relative;display:flex;flex-direction:column;width:100%;height:444px;border-radius:var(--r);background:var(--c-card);border:1px solid color-mix(in srgb,var(--c-pri) 50%,var(--c-line));overflow:hidden;box-shadow:0 8px 24px rgba(0,0,0,.22);transition:width 260ms var(--ease)}
+.sim.half{width:min(540px,100%)}
+
+/* Unified Fixed 30px Top Chrome Bar — ZERO BUTTON TELEPORTATION */
+.topBar{display:flex;align-items:center;gap:6px;height:32px;padding:0 7px;background:var(--c-code);border-bottom:1px solid var(--c-line);flex:none;z-index:5}
+.topBtn{position:relative;width:26px;height:24px;border-radius:5px;display:grid;place-items:center;color:var(--c-mut);flex:none;transition:background 120ms ease,color 120ms ease}
+.topBtn:hover{background:var(--c-sec);color:var(--c-fg)}
+.topBtn.on{background:var(--c-acc-surf);color:var(--c-pri)}
+.dotBadge{position:absolute;top:3px;right:3px;width:5px;height:5px;border-radius:50%;background:var(--c-pri);box-shadow:0 0 0 1.5px var(--c-code)}
+.wsPill{display:inline-flex;align-items:center;gap:4px;padding:3px 7px;border-radius:5px;font:600 11px/1 var(--mono);color:var(--c-fg);white-space:nowrap}
+.wsPill:hover{background:var(--c-sec)}
+.wsPill .prof{font-weight:400;color:var(--c-mut);font-size:10px}
+.addrPill{flex:1;min-width:0;display:flex;align-items:center;gap:6px;height:23px;padding:0 8px;border-radius:5px;background:var(--c-card);border:1px solid var(--c-line);font:11px/1 var(--mono);color:var(--c-fg)}
+.addrPill .path{color:var(--c-mut)}
+.metricPill{display:inline-flex;align-items:center;gap:4px;padding:2px 6px;border-radius:99px;border:1px solid var(--c-line);background:var(--c-card);font:9.5px/1 var(--mono);color:var(--c-mut);white-space:nowrap}
+.metricPill.dock{border-color:color-mix(in srgb,var(--c-ok) 55%,transparent);color:var(--c-ok)}
+.metricPill.overlay{border-color:color-mix(in srgb,var(--c-warn) 55%,transparent);color:var(--c-warn)}
+.metricPill.max{border-color:color-mix(in srgb,var(--c-pri) 65%,transparent);color:var(--c-pri)}
+
+/* Main Shell below fixed 32px Top Bar */
+.shell{position:relative;display:flex;flex:1;min-height:0;overflow:hidden}
+
+/* Left Rail — Collapses cleanly to 0px; ZERO collapse buttons at bottom */
+.rail{display:flex;flex-direction:column;width:170px;flex:none;background:var(--c-card);border-right:1px solid var(--c-line);padding:7px 7px 6px;overflow:hidden;transition:width 220ms var(--ease),padding 220ms var(--ease),opacity 170ms ease}
+.sim.folded .rail{width:0;padding-left:0;padding-right:0;opacity:0;border-right-color:transparent;pointer-events:none}
+.railList{flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:2px}
+.secTag{font:9.5px/1.2 var(--mono);color:var(--c-mut);padding:3px 6px 2px;display:flex;align-items:center;justify-content:space-between}
+.rItem{display:flex;align-items:center;gap:6px;width:100%;padding:5px 6px;border-radius:4px;font-size:11.5px;color:var(--c-fg);transition:background 110ms ease,color 110ms ease}
+.rItem:hover{background:var(--c-sec)}
+.rItem.on{background:var(--c-sec);box-shadow:inset 2px 0 var(--c-pri);font-weight:550}
+.rItem.sub{padding-left:16px;font-size:11px;color:var(--c-mut)}
+.rItem.sub.on{color:var(--c-fg)}
+.rItem .ico{width:12px;height:12px;color:var(--c-mut)}
+.rItem.on .ico{color:var(--c-pri)}
+.nDot{width:5px;height:5px;border-radius:50%;background:var(--c-pri);flex:none;margin-left:auto}
+.railDiv{height:1px;background:var(--c-line);margin:6px 4px}
+.newTabRow{display:flex;align-items:center;justify-content:center;width:100%;height:26px;margin-top:3px;border-radius:4px;color:var(--c-mut);transition:background 110ms ease,color 110ms ease}
+.newTabRow:hover{background:var(--c-sec);color:var(--c-fg)}
+.newTabRow .ico{width:13px;height:13px}
+
+/* Bottom-left footer: ONLY quiet Archive + Tab Overview (no collapse toggles!) */
+.railFoot{display:flex;align-items:center;gap:4px;padding-top:6px;margin-top:4px;border-top:1px solid var(--c-line)}
+.footChip{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:5px;height:25px;border-radius:5px;font:10.5px/1 var(--mono);color:var(--c-mut);transition:background 120ms ease,color 120ms ease}
+.footChip:hover{background:var(--c-sec);color:var(--c-fg)}
+.footChip.on{background:var(--c-acc-surf);color:var(--c-pri)}
+.footChip .ico{width:12px;height:12px}
+
+/* Center Column */
+.center{position:relative;flex:1;min-width:0;display:flex;flex-direction:column;background:var(--c-bg);overflow:hidden}
+.watchStrip{display:flex;align-items:center;gap:6px;padding:5px 10px;background:var(--c-warn-surf);border-bottom:1px solid color-mix(in srgb,var(--c-warn) 55%,transparent);font:11px/1.2 var(--mono);flex:none}
+.watchStrip .grow{flex:1;min-width:0}
+.stripBtn{padding:2px 7px;border-radius:4px;border:1px solid var(--c-line);background:var(--c-card);font:10px/1.2 var(--mono);color:var(--c-fg)}
+.stripBtn:hover{border-color:var(--c-warn);color:var(--c-warn)}
+
+.stageRow{position:relative;display:flex;flex:1;min-height:0;overflow:hidden}
+.page{flex:1;min-height:0;overflow:auto;padding:12px 14px;position:relative}
+.pageCard{display:flex;flex-direction:column;gap:8px;max-width:560px;margin:0 auto}
+.pageKicker{font:10px/1.2 var(--mono);color:var(--c-mut);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.statusBadge{padding:2px 6px;border-radius:99px;background:color-mix(in srgb,var(--c-ok) 18%,transparent);color:var(--c-ok);font:600 10px/1 var(--mono)}
+.pageCard h2{font-size:15px;line-height:1.25;letter-spacing:-.01em}
+.pageCard p{font-size:12px;line-height:1.5;color:var(--c-mut)}
+.diffBox{border:1px solid var(--c-line);border-radius:6px;overflow:hidden;background:var(--c-code);font:10.5px/1.55 var(--mono)}
+.diffHead{padding:4px 8px;background:var(--c-card);border-bottom:1px solid var(--c-line);color:var(--c-mut);display:flex;justify-content:space-between}
+.diffLine{padding:1px 8px;white-space:pre;overflow:hidden;text-overflow:ellipsis}
+.diffLine.add{background:color-mix(in srgb,var(--c-ok) 14%,transparent);color:var(--c-ok)}
+.diffLine.del{background:color-mix(in srgb,var(--c-bad) 14%,transparent);color:var(--c-bad)}
+.quoteAction{display:inline-flex;align-items:center;gap:5px;align-self:flex-start;padding:4px 8px;border-radius:5px;border:1px solid var(--c-line);background:var(--c-card);font-size:11px;color:var(--c-fg)}
+.quoteAction:hover{border-color:var(--c-pri);color:var(--c-pri)}
+
+.readerArt{max-width:440px;margin:0 auto;display:flex;flex-direction:column;gap:8px}
+.readerArt h2{font:650 16px/1.25 Georgia,serif}
+.readerArt h3{font:600 12.5px/1.3 var(--sans);color:var(--c-pri);margin-top:4px}
+.readerArt p{font:12.5px/1.6 Georgia,serif;color:var(--c-fg);opacity:.9}
+.readerArt blockquote{margin:2px 0;padding:5px 9px;border-left:2px solid var(--c-pri);background:var(--c-card);font-size:11.5px;color:var(--c-mut);border-radius:0 4px 4px 0}
+
+.splitGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px;height:100%}
+.pane{display:flex;flex-direction:column;border-radius:6px;border:1px solid var(--c-line);background:var(--c-card);overflow:hidden;cursor:pointer;transition:border-color 140ms ease,box-shadow 140ms ease}
+.pane.focused{border-color:var(--c-pri);box-shadow:0 0 0 1px color-mix(in srgb,var(--c-pri) 45%,transparent)}
+.paneHead{display:flex;align-items:center;justify-content:space-between;padding:4px 8px;background:var(--c-code);border-bottom:1px solid var(--c-line);font:10px/1.2 var(--mono);color:var(--c-mut)}
+.pane.focused .paneHead{color:var(--c-pri)}
+.paneBody{padding:8px;font-size:11px;line-height:1.45;color:var(--c-mut);overflow:auto;display:flex;flex-direction:column;gap:5px}
+.paneBody strong{color:var(--c-fg);font-size:12px}
+
+.archiveView{display:flex;flex-direction:column;gap:8px;height:100%}
+.archTop{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.archScopes{display:flex;gap:3px;flex-wrap:wrap}
+.scopeBtn{padding:3px 7px;border-radius:5px;font-size:10.5px;color:var(--c-mut);border:1px solid var(--c-line);background:var(--c-card)}
+.scopeBtn.on{background:var(--c-acc-surf);border-color:var(--c-pri);color:var(--c-fg);font-weight:600}
+.archList{display:flex;flex-direction:column;gap:4px;overflow:auto}
+.archRow{display:flex;align-items:center;gap:8px;padding:6px 9px;border-radius:6px;background:var(--c-card);border:1px solid var(--c-line);transition:border-color 120ms ease}
+.archRow:hover{border-color:var(--c-pri)}
+.archMeta{font:10px/1.2 var(--mono);color:var(--c-mut)}
+.pathChip{font:9.5px/1 var(--mono);padding:2px 5px;border-radius:4px;background:var(--c-sec);color:var(--c-mut);white-space:nowrap}
+
+/* Option B T3-Style Right Panel — 0px when closed, Dock or Overlay, + Maximize */
+.drawer{display:flex;flex-direction:column;width:270px;flex:none;background:var(--c-card);border-left:1px solid var(--c-line);overflow:hidden;z-index:4;transition:width 220ms var(--ease),transform 220ms var(--ease),opacity 170ms ease,box-shadow 220ms ease}
+.drawer.closed{width:0;border-left-color:transparent;opacity:0;pointer-events:none}
+.drawer.overlay{position:absolute;top:0;right:0;bottom:0;width:278px;box-shadow:-12px 0 28px rgba(0,0,0,.38);transform:translateX(0)}
+.drawer.overlay.closed{width:278px;transform:translateX(104%);opacity:0;pointer-events:none}
+.drawer.maximized{position:absolute;inset:0;width:100%!important;border-left:0;box-shadow:none;transform:none}
+
+.dHead{display:flex;align-items:center;gap:2px;padding:5px 5px;border-bottom:1px solid var(--c-line);background:var(--c-card);flex:none}
+.dTabs{display:flex;align-items:center;gap:1px;flex:1;min-width:0}
+.dTab{padding:3.5px 5px;border-radius:5px;font-size:10px;font-weight:500;color:var(--c-mut);white-space:nowrap;transition:background 110ms ease,color 110ms ease}
+.dTab:hover{background:var(--c-sec);color:var(--c-fg)}
+.dTab.on{background:var(--c-acc-surf);color:var(--c-pri);font-weight:650}
+.dAct{width:22px;height:22px;border-radius:4px;display:grid;place-items:center;color:var(--c-mut);flex:none}
+.dAct:hover{background:var(--c-sec);color:var(--c-fg)}
+.dAct.on{background:var(--c-acc-surf);color:var(--c-pri)}
+
+.dSub{display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 9px;background:var(--c-code);border-bottom:1px solid var(--c-line);font:10px/1.2 var(--mono);color:var(--c-mut);flex:none}
+.dBody{flex:1;min-height:0;overflow:auto;padding:9px;display:flex;flex-direction:column;gap:8px}
+
+.dSec{display:flex;flex-direction:column;gap:3px;padding-bottom:7px;border-bottom:1px solid var(--c-line)}
+.dSec:last-child{border-bottom:0;padding-bottom:0}
+.dLabel{font:9.5px/1.2 var(--mono);text-transform:uppercase;letter-spacing:.04em;color:var(--c-mut)}
+.dVal{font-size:11.5px;color:var(--c-fg);word-break:break-word}
+.tocLink{display:flex;align-items:center;gap:6px;padding:4px 6px;border-radius:4px;font-size:11.5px;color:var(--c-mut)}
+.tocLink:hover,.tocLink.on{background:var(--c-sec);color:var(--c-pri)}
+
+.noteScope{display:flex;align-items:center;justify-content:space-between;gap:4px}
+.seg{display:inline-flex;padding:2px;border-radius:5px;background:var(--c-code);border:1px solid var(--c-line)}
+.segBtn{padding:2px 7px;border-radius:3px;font-size:10.5px;color:var(--c-mut)}
+.segBtn.on{background:var(--c-card);color:var(--c-fg);font-weight:600}
+.privTag{font:9.5px/1 var(--mono);color:var(--c-ok)}
+.noteGrid{display:flex;flex:1;min-height:185px;gap:8px}
+.noteArea{flex:1;width:100%;min-height:185px;resize:none;padding:8px;border-radius:5px;background:var(--c-code);border:1px solid var(--c-line);font:11.5px/1.55 var(--mono);color:var(--c-fg)}
+.notePreview{display:none;flex:1;padding:10px 12px;border-radius:5px;background:var(--c-bg);border:1px solid var(--c-line);font-size:12px;line-height:1.55;overflow:auto}
+.drawer.maximized .notePreview{display:block}
+.noteFoot{display:flex;align-items:center;justify-content:space-between;gap:6px;font:10px/1.2 var(--mono);color:var(--c-mut)}
+
+.dListGrid{display:flex;flex-direction:column;gap:6px}
+.drawer.maximized .dListGrid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.dItem{display:flex;flex-direction:column;gap:3px;padding:7px 8px;border-radius:5px;background:var(--c-code);border:1px solid var(--c-line);transition:border-color 110ms ease}
+.dItem:hover{border-color:var(--c-pri)}
+.dItemTitle{font-size:11.5px;font-weight:550;color:var(--c-fg);display:flex;align-items:center;justify-content:space-between;gap:6px}
+.dItemMeta{font:10px/1.2 var(--mono);color:var(--c-mut);display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+
+/* Embedded Omarchy Default Agent PTY Tab — pure minimal terminal */
+.termShell{flex:1;min-height:230px;display:flex;flex-direction:column;border-radius:5px;background:var(--c-bg);border:1px solid var(--c-line);overflow:hidden}
+.termBox{flex:1;min-height:0;overflow:auto;padding:9px 10px;font:10.5px/1.55 var(--mono);display:flex;flex-direction:column;gap:5px}
+.termLine .p{color:var(--c-pri);font-weight:700}
+.termLine .ok{color:var(--c-ok)}
+.termLine .cmd{color:var(--c-warn)}
+.termLine .dim{color:var(--c-mut)}
+.termPrompt{display:flex;align-items:center;gap:6px;padding:6px 10px;border-top:1px solid color-mix(in srgb,var(--c-line) 65%,transparent);font:11px/1.3 var(--mono)}
+.termPrompt input{flex:1;min-width:0;outline:none}
+
+.toast{position:absolute;left:50%;bottom:10px;transform:translateX(-50%) translateY(8px);padding:5px 10px;border-radius:6px;background:var(--c-pop);border:1px solid var(--c-pri);font:11px/1.3 var(--mono);color:var(--c-fg);box-shadow:0 6px 18px rgba(0,0,0,.35);opacity:0;pointer-events:none;transition:opacity 160ms ease,transform 160ms var(--ease);z-index:10;white-space:nowrap;max-width:92%;overflow:hidden;text-overflow:ellipsis}
+.toast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+
+.pulse{box-shadow:0 0 0 2px var(--c-pri),0 0 0 5px color-mix(in srgb,var(--c-pri) 28%,transparent)!important;position:relative;z-index:7}
+
+/* Locked Invariants Footer Strip */
+.invariants{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+.inv{padding:8px 10px;border-radius:var(--r);background:var(--c-card);border:1px solid var(--c-line);display:flex;flex-direction:column;gap:3px}
+.inv b{font-size:11.5px;display:flex;align-items:center;justify-content:space-between;gap:6px}
+.inv span{font-size:10.5px;color:var(--c-mut);line-height:1.38}
+
+/* Standalone / full-viewport presentation (only outside iframes, e.g. recording or Vivaldi) */
+html.standalone{background:#161616}
+html.standalone body{padding:14px 22px;max-width:1200px;margin:0 auto}
+html.standalone .sim{height:504px}
+html.standalone .sim.half{width:min(680px,100%)}
+html.standalone .rail{width:224px}
+html.standalone .drawer{width:348px}
+html.standalone .drawer.overlay{width:356px}
+html.standalone .noteGrid,html.standalone .noteArea{min-height:230px}
+
+@media(max-width:620px){
+  .invariants{grid-template-columns:1fr}
+  .rail{width:144px}
+  .drawer{width:214px}
+  .splitGrid{grid-template-columns:1fr}
+  .metricPill{display:none}
+}
+</style>
+</head>
+<body>
+<div class="app">
+
+  <!-- Scenario Controls + Guided Tour -->
+  <div class="controls">
+    <div class="ctrlGroup">
+      <span class="ctrlLabel">Tile</span>
+      <button class="pillBtn on" data-tile="desktop" type="button">1512px</button>
+      <button class="pillBtn" data-tile="half" type="button">750px</button>
+      <button class="pillBtn" data-tile="split" type="button">Split</button>
+    </div>
+    <span class="ctrlSep"></span>
+    <div class="ctrlGroup">
+      <span class="ctrlLabel">Page</span>
+      <button class="pillBtn on" data-ctx="pr" type="button">PR #482</button>
+      <button class="pillBtn" data-ctx="reader" type="button">Reader</button>
+      <button class="pillBtn" data-ctx="cli" type="button">CLI</button>
+    </div>
+    <span class="ctrlSep"></span>
+    <button class="pillBtn" id="escBtn" type="button" title="Test Escape stack rule">Test <kbd>Esc</kbd></button>
+    <button class="tourBtn" id="tourBtn" type="button">
+      <svg class="ico" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      <span id="tourBtnText">Watch Tour</span>
+    </button>
+  </div>
+
+  <!-- Tour HUD -->
+  <div class="tourHud" id="tourHud" hidden>
+    <div class="tourTop">
+      <span class="tourStep" id="tourStep">Step 1 / 7</span>
+      <span class="tourTitle" id="tourTitle"></span>
+      <div class="tourNav">
+        <button class="miniCtl" id="tourPrev" type="button">← Prev</button>
+        <button class="miniCtl" id="tourPause" type="button">Pause</button>
+        <button class="miniCtl" id="tourNext" type="button">Next →</button>
+      </div>
+    </div>
+    <div class="tourDesc" id="tourDesc"></div>
+    <div class="tourBar"><div class="tourFill" id="tourFill"></div></div>
+  </div>
+
+  <!-- Live Omasium Window (Option B + Fixed 32px Top Chrome Bar) -->
+  <div class="simWrap">
+    <div class="sim" id="sim">
+      <!-- Fixed Top Chrome Bar: left (◧ shell), center origin, right trigger (◨•) -->
+      <header class="topBar">
+        <button class="topBtn on" id="topLeftToggle" type="button" title="Toggle Left Rail · Ctrl+Shift+B (0px jump)">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        </button>
+        <button class="wsPill" id="wsBtn" type="button" title="Switch workspace · Ctrl+Shift+J">
+          <span>shell ▾</span><span class="prof">Main</span>
+        </button>
+        <div class="addrPill" title="Origin & Address · Ctrl+L">
+          <svg class="ico mut" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 11h14v9H5zM8 11V8a4 4 0 0 1 8 0v3"/></svg>
+          <span class="clip"><strong id="topHost">github.com</strong><span class="path" id="topPath">/omarchy/shell/pull/482</span></span>
+          <span class="mut" style="margin-left:auto">⌕</span>
+        </div>
+        <span class="metricPill dock" id="layoutMetric">DOCK · 980px</span>
+        <button class="topBtn on" id="topRightToggle" type="button" title="Toggle Right Panel · Ctrl+Alt+B / Ctrl+Shift+. (0px jump)">
+          <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M15 4v16"/></svg>
+          <span class="dotBadge" id="topNoteDot"></span>
+        </button>
+      </header>
+
+      <div class="shell">
+        <!-- Left Rail -->
+        <aside class="rail" id="rail" aria-label="Left tab rail">
+          <div class="railList">
+            <div class="secTag"><span>▾ Sprint 14</span><span>2</span></div>
+            <button class="rItem sub on" data-tab="pr" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M6 8.5v7M18 15.5V10a4 4 0 0 0-4-4h-3"/></svg>
+              <span class="clip">#482 hotplug</span>
+              <span class="nDot" title="Saved page note"></span>
+            </button>
+            <button class="rItem sub" data-tab="reader" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 5h16M4 10h12M4 15h16M4 20h10"/></svg>
+              <span class="clip">Wayland scaling.md</span>
+            </button>
+
+            <div class="railDiv"></div>
+
+            <button class="rItem" data-tab="cli" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m7 8-4 4 4 4m10-8 4 4-4 4M14 5l-4 14"/></svg>
+              <span class="clip">QScreen · Codex</span>
+            </button>
+            <button class="rItem" data-tab="split" type="button">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg>
+              <span class="clip">PR #482 | QScreen</span>
+            </button>
+
+            <button class="newTabRow" id="railNewTab" type="button" title="New tab · Ctrl+T" aria-label="New tab">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>
+            </button>
+          </div>
+
+          <!-- Clean Bottom-Left Footer: Archive + Overview only (zero collapse buttons!) -->
+          <div class="railFoot">
+            <button class="footChip" id="footArchive" type="button" title="Unified Archive · Ctrl+H">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5M12 7v5l3 2"/></svg>
+              <span>Archive</span>
+            </button>
+            <button class="footChip" id="footOverview" type="button" title="Tab Overview · Ctrl+Shift+A">
+              <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+              <span>Tabs</span>
+            </button>
+          </div>
+        </aside>
+
+        <!-- Center Content + Right Panel -->
+        <div class="center">
+          <div class="watchStrip" id="watchStrip" hidden>
+            <span style="color:var(--c-warn);font-weight:700">▸ Codex</span>
+            <span class="grow clip">reading doc.qt.io · panel never auto-opens</span>
+            <button class="stripBtn" id="btnTakeover" type="button">Take over</button>
+            <button class="stripBtn" id="btnDisconn" type="button">Disconnect</button>
+          </div>
+
+          <div class="stageRow">
+            <div class="page" id="page"></div>
+
+            <!-- T3-Style Option B Right Panel -->
+            <aside class="drawer" id="drawer" aria-label="Right panel">
+              <div class="dHead">
+                <div class="dTabs" id="dTabs"></div>
+                <button class="dAct" id="dMax" type="button" title="Maximize / Restore · Ctrl+Alt+E">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7"/></svg>
+                </button>
+                <button class="dAct" id="dClose" type="button" title="Close panel · Ctrl+Alt+B">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M6 18 18 6"/></svg>
+                </button>
+              </div>
+              <div class="dSub">
+                <span class="clip" id="dTarget">github.com · PR #482</span>
+                <span id="dModeTag">DOCK</span>
+              </div>
+              <div class="dBody" id="dBody"></div>
+            </aside>
+          </div>
+        </div>
+
+        <div class="toast" id="toast" role="status"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3 Locked Design Invariants -->
+  <div class="invariants">
+    <div class="inv">
+      <b>Zero-jump top bar <kbd>◧ … ◨•</kbd></b>
+      <span>Left rail toggle stays top-left; right panel toggle stays <strong>on the right</strong>. Collapsing moves 0 px.</span>
+    </div>
+    <div class="inv">
+      <b>T3 RightPanelTabs <kbd>Ctrl+Alt+A</kbd></b>
+      <span><code>About · Note · Read · Saved · Agent</code> (0 px closed) with <code>omarchy agent --inline</code> &amp; <code>Ctrl+Alt+E</code> Maximize.</span>
+    </div>
+    <div class="inv">
+      <b>Smart dock &amp; Esc <kbd>≥ 720px</kbd></b>
+      <span>Overlays on 750 px tiles (no CEF reflow). <code>Esc</code> closes overlay/max; docked returns focus to page.</span>
+    </div>
+  </div>
+
+</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+
+const state={
+  tile:'desktop',  // 'desktop' | 'half' | 'split'
+  ctx:'pr',        // 'pr' | 'reader' | 'cli'
+  pane:1,
+  folded:false,
+  archiveOpen:false,
+  archiveScope:'visited',
+  drawerOpen:true,
+  drawerFace:'agent', // 'about' | 'note' | 'read' | 'saved' | 'agent'
+  drawerMax:false,
+  noteScope:'page',  // 'page' | 'workspace'
+  defaultAgentIdx:0,
+  agentLog:[
+    {cls:'dim',txt:'$ omarchy agent --inline'},
+    {cls:'ok',txt:'● cwd ~/Projects/omarchy-shell · tab #482 · shell'},
+    {cls:'dim',txt:'  broker: page read + undoable organize (notes/ private)'},
+    {cls:'cmd',txt:'$ omasium read t1 --format markdown'},
+    {cls:'',txt:'PR #482 keys hotplug slots by model+serialNumber. Mira flagged empty serialNumber in Workspaces.qml:75 — want me to patch it?'}
+  ],
+  savedPages:{'github.com/omarchy/shell/pull/482':true},
+  notes:{
+    'github.com/omarchy/shell/pull/482':'- Check monitorKey() when serialNumber is empty\n- Verify USB-C dock hotplug on Asahi\n> mira: keep two identical displays separate',
+    'doc.qt.io/qt-6/qscreen.html':'- QScreen::serialNumber can be empty on HDMI\n- Fallback to EDID hash if model collides',
+    'omarchy.org/wayland-scaling':'',
+    'ws:shell':'# shell workspace scratchpad\n- [x] Lock Option B (T3 Right Panel + Maximize)\n- [x] Fix zero-jump top-left ◧ & top-right ◨•\n- [ ] Wire Ctrl+Alt+B / Ctrl+Alt+E in GPUI'
+  }
+};
+
+const READING=[
+  {title:'Wayland fractional scaling notes',host:'omarchy.org',words:'1,420 words · 6m',unread:true,ctx:'reader'},
+  {title:'GPUI rendering pipeline deep dive',host:'zed.dev/blog',words:'2,850 words · 11m',unread:true,ctx:'reader'},
+  {title:'Linux passkeys & FIDO2 status',host:'archlinux.org',words:'980 words · 4m',unread:false,ctx:'reader'}
+];
+const SAVED=[
+  {title:'#482 · Keep workspace names on hotplug',host:'github.com',path:'omarchy/pr',ctx:'pr'},
+  {title:'QScreen Class · Qt 6 Reference',host:'doc.qt.io',path:'dev/qt',ctx:'cli'},
+  {title:'Hyprland Window Rules v0.47',host:'wiki.hyprland.org',path:'dev/wayland',ctx:'reader'},
+  {title:'CEF Off-Screen RenderHandler API',host:'cef-builds.spotifycdn.com',path:'omasium/cef',ctx:'cli'}
+];
+const VISITED=[
+  {title:'#482 · Keep workspace names on hotplug',host:'github.com',when:'2m ago',ctx:'pr'},
+  {title:'QScreen Class · Qt 6',host:'doc.qt.io',when:'11m ago',ctx:'cli'},
+  {title:'Wayland fractional scaling notes',host:'omarchy.org',when:'38m ago',ctx:'reader'},
+  {title:'Herdr Desktop defaults/keys.json',host:'github.com',when:'2h ago',ctx:'pr'}
+];
+
+function activeInfo(){
+  if(state.tile==='split'){
+    return state.pane===1
+      ? {key:'github.com/omarchy/shell/pull/482',host:'github.com',path:'/omarchy/shell/pull/482',short:'Pane 1 · github.com #482'}
+      : {key:'doc.qt.io/qt-6/qscreen.html',host:'doc.qt.io',path:'/qt-6/qscreen.html',short:'Pane 2 · doc.qt.io'};
+  }
+  if(state.ctx==='reader') return {key:'omarchy.org/wayland-scaling',host:'omarchy.org',path:'/wayland-scaling',short:'omarchy.org · Reader'};
+  if(state.ctx==='cli') return {key:'doc.qt.io/qt-6/qscreen.html',host:'doc.qt.io',path:'/qt-6/qscreen.html',short:'doc.qt.io · CLI Watch'};
+  return {key:'github.com/omarchy/shell/pull/482',host:'github.com',path:'/omarchy/shell/pull/482',short:'github.com · PR #482'};
+}
+function hasPageNote(){return Boolean((state.notes[activeInfo().key]||'').trim())}
+function isOverlayMode(){
+  if(!state.drawerOpen || state.drawerMax) return false;
+  if(state.tile==='half') return true;
+  if(state.tile==='split') return !state.folded;
+  return false;
+}
+function simPagePx(){
+  const win=state.tile==='half'?750:1512;
+  const rail=state.folded?0:232;
+  if(state.drawerOpen && state.drawerMax) return win-rail;
+  const dock=(state.drawerOpen && !isOverlayMode())?300:0;
+  return win-rail-dock;
+}
+
+let toastTimer;
+function showToast(msg){
+  const el=$('#toast');
+  el.textContent=msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer=setTimeout(()=>el.classList.remove('show'),2600);
+}
+function esc(s){return s.replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]))}
+
+function render(){
+  const info=activeInfo();
+  $$('[data-tile]').forEach(b=>b.classList.toggle('on',b.dataset.tile===state.tile));
+  $$('[data-ctx]').forEach(b=>b.classList.toggle('on',b.dataset.ctx===state.ctx && state.tile!=='split'));
+
+  const sim=$('#sim');
+  sim.classList.toggle('half',state.tile==='half');
+  sim.classList.toggle('folded',state.folded);
+
+  $('#topHost').textContent=info.host;
+  $('#topPath').textContent=info.path;
+  $('#topLeftToggle').classList.toggle('on',!state.folded);
+  $('#topRightToggle').classList.toggle('on',state.drawerOpen);
+  $('#topNoteDot').hidden=!hasPageNote();
+
+  $$('.rItem').forEach(r=>{
+    const t=r.dataset.tab;
+    const on=!state.archiveOpen && ((state.tile==='split'&&t==='split')||(state.tile!=='split'&&t===state.ctx));
+    r.classList.toggle('on',on);
+  });
+  $('#footArchive').classList.toggle('on',state.archiveOpen);
+
+  const showWatch=!state.archiveOpen && state.tile!=='split' && state.ctx==='cli';
+  $('#watchStrip').hidden=!showWatch;
+
+  const m=$('#layoutMetric'), px=simPagePx(), ov=isOverlayMode();
+  m.className='metricPill';
+  if(!state.drawerOpen){m.textContent=`CLOSED · ${px}px`}
+  else if(state.drawerMax){m.classList.add('max');m.textContent=`MAX · ${px}px`}
+  else if(ov){m.classList.add('overlay');m.textContent=state.tile==='split'?'OVERLAY · <560/pane':`OVERLAY · ${px}px`}
+  else{m.classList.add('dock');m.textContent=state.tile==='split'?`DOCK · ${Math.round(px/2)}/pane`:`DOCK · ${px}px`}
+
+  renderCenter();
+
+  const d=$('#drawer');
+  d.classList.toggle('closed',!state.drawerOpen);
+  d.classList.toggle('overlay',ov);
+  d.classList.toggle('maximized',state.drawerOpen && state.drawerMax);
+  $('#dMax').classList.toggle('on',state.drawerMax);
+  $('#dTarget').textContent = state.drawerFace==='read' ? 'Reading List (.md)'
+    : state.drawerFace==='saved' ? 'Saved Bookmarks'
+    : state.drawerFace==='agent' ? `~/Projects/omarchy-shell · ${info.host}`
+    : info.short;
+  $('#dModeTag').textContent=state.drawerMax?'MAX':ov?'OVERLAY':'DOCK';
+
+  const faces=[['about','About'],['note','Note'],['read','Read'],['saved','Saved'],['agent','Agent']];
+  $('#dTabs').innerHTML=faces.map(([id,lbl])=>`<button class="dTab${id===state.drawerFace?' on':''}" data-face="${id}" type="button">${lbl}</button>`).join('');
+  renderDrawerBody(info);
+}
+
+function renderCenter(){
+  const p=$('#page');
+  if(state.archiveOpen){
+    const sc=state.archiveScope;
+    const scopes=[['visited','Visited'],['reading','Reading list'],['saved','Saved'],['notes','Notes']];
+    let rows='';
+    if(sc==='visited') rows=VISITED.map(i=>`<button class="archRow" data-open-ctx="${i.ctx}" type="button"><div style="flex:1;min-width:0"><div class="clip" style="font-weight:550">${i.title}</div><div class="archMeta">${i.host}</div></div><span class="pathChip">${i.when}</span></button>`).join('');
+    else if(sc==='reading') rows=READING.map(i=>`<button class="archRow" data-open-ctx="${i.ctx}" type="button"><div style="flex:1;min-width:0"><div class="clip" style="font-weight:550">${i.unread?'● ':''}${i.title}</div><div class="archMeta">${i.host} · ${i.words}</div></div><span class="pathChip">.md</span></button>`).join('');
+    else if(sc==='saved') rows=SAVED.map(i=>`<button class="archRow" data-open-ctx="${i.ctx}" type="button"><div style="flex:1;min-width:0"><div class="clip" style="font-weight:550">${i.title}</div><div class="archMeta">${i.host}</div></div><span class="pathChip">${i.path}</span></button>`).join('');
+    else{
+      const nl=[{k:'github.com/omarchy/shell/pull/482',t:'PR #482 · hotplug note',ctx:'pr'},{k:'doc.qt.io/qt-6/qscreen.html',t:'QScreen Class note',ctx:'cli'},{k:'ws:shell',t:'Workspace: shell scratchpad',ctx:'pr'}];
+      rows=nl.map(n=>`<button class="archRow" data-open-note="${n.k}" data-open-ctx="${n.ctx}" type="button"><div style="flex:1;min-width:0"><div class="clip" style="font-weight:550">${n.t}</div><div class="archMeta clip">${(state.notes[n.k]||'').split('\n')[0]}</div></div><span class="pathChip">.md</span></button>`).join('');
+    }
+    p.innerHTML=`<div class="archiveView"><div class="archTop"><strong style="font-size:13px">Archive <span class="mono mut" style="font-weight:400;font-size:10.5px">Ctrl+H</span></strong><div class="archScopes">${scopes.map(([id,lbl])=>`<button class="scopeBtn${sc===id?' on':''}" data-scope="${id}" type="button">${lbl}</button>`).join('')}</div><button class="miniCtl" id="closeArchive" type="button">Back</button></div><div class="archList">${rows}</div></div>`;
+    return;
+  }
+  if(state.tile==='split'){
+    p.innerHTML=`<div class="splitGrid"><div class="pane${state.pane===1?' focused':''}" data-pane="1"><div class="paneHead"><span>github.com · PR #482</span><span>${state.pane===1?'FOCUSED':'click'}</span></div><div class="paneBody"><strong>Keep workspace names on hotplug</strong><div>Keys display slots by <code>model + serialNumber</code>. Click either pane to watch the single top origin bar &amp; right panel rebind cleanly.</div></div></div><div class="pane${state.pane===2?' focused':''}" data-pane="2"><div class="paneHead"><span>doc.qt.io · QScreen</span><span>${state.pane===2?'FOCUSED':'click'}</span></div><div class="paneBody"><strong>QScreen::serialNumber</strong><div>Returns display serial reported by Wayland / EDID. Click Pane 2 to rebind <code>Note</code> &amp; <code>About</code> to <code>doc.qt.io</code>.</div></div></div></div>`;
+    return;
+  }
+  if(state.ctx==='reader'){
+    p.innerHTML=`<article class="readerArt"><div class="pageKicker"><span class="statusBadge">Reader · GPUI</span><span>omarchy.org/wayland-scaling</span></div><h2>Wayland fractional scaling without blurry buffers</h2><p>Rendering browser chrome natively in GPUI while receiving fractional-scaled CEF frames avoids double resampling on 14" HiDPI displays.</p><h3>1. Buffer ownership</h3><p>Copy once during the paint callback into an image owned by the helper so GPUI never races CEF frame recycling.</p><blockquote>Switch to the About tab — Reader Mode automatically turns About into a live TOC Outline.</blockquote><h3>2. Zero-jump chrome</h3><p>Keeping ◧ at top-left and ◨• at top-right ensures folding either sidebar never shifts the reading column vertically.</p></article>`;
+    return;
+  }
+  if(state.ctx==='cli'){
+    p.innerHTML=`<div class="pageCard"><div class="pageKicker"><span class="statusBadge" style="color:var(--c-warn);background:var(--c-warn-surf)">Supervised · Read grant</span><span>doc.qt.io/qt-6/qscreen.html</span></div><h2>QScreen Class · Qt 6.8</h2><p>External client <code>Codex (T3)</code> has a 10-minute read-only loan on this tab. Safety controls stay in the trusted strip above — the right panel never auto-opens or steals focus.</p><div class="diffBox"><div class="diffHead"><span>QScreen::serialNumber : const QString</span><span>read-only</span></div><div class="diffLine">Distinguishes two monitors with identical model names.</div><div class="diffLine add">→ notes/ stays owner-only (never readable by omasium read)</div></div></div>`;
+    return;
+  }
+  p.innerHTML=`<div class="pageCard"><div class="pageKicker"><span class="statusBadge">Open</span><span>omarchy/shell · PR #482 · Main</span></div><h2>Keep workspace names on hotplug</h2><p>Click <strong>◧</strong> (top-left) twice without moving your mouse — zero button jump, zero vertical page shift. Click <strong>◨•</strong> (top-right) to toggle the right panel right from the right side.</p><div class="diffBox"><div class="diffHead"><span>shell/services/Workspaces.qml</span><span>+6 −1</span></div><div class="diffLine del">- return names[screen.name][slot]</div><div class="diffLine add">+ const key = monitorKey(screen)</div><div class="diffLine add">+ return names[key]?.[slot] ?? String(slot)</div></div><button class="quoteAction" id="quoteBtn" type="button"><svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 5v14M5 12h14"/></svg>Add quote to Page Note</button></div>`;
+}
+
+function renderDrawerBody(info){
+  const b=$('#dBody'), f=state.drawerFace;
+  if(f==='about'){
+    if(state.tile!=='split' && state.ctx==='reader'){
+      b.innerHTML=`<div class="dSec"><div class="dLabel">Reader Outline (auto)</div><button class="tocLink on" type="button">1. Buffer ownership</button><button class="tocLink" type="button">2. Zero-jump chrome</button><button class="tocLink" type="button">3. Verification gates</button></div><div class="dSec"><div class="dLabel">Local Markdown</div><div class="dVal mut">Saved as plain <code>.md</code> with YAML frontmatter.</div></div>`;
+      return;
+    }
+    if(state.tile!=='split' && state.ctx==='cli'){
+      b.innerHTML=`<div class="dSec"><div class="dLabel">CLI Watch (auto)</div><div class="dVal"><strong>Codex · T3</strong> (local)</div><div class="dVal mut">Read-only grant · 7m 40s left</div></div><div class="dSec"><div class="dLabel">Recent requests</div><div class="mono" style="font-size:10px;color:var(--c-mut);line-height:1.6">14:31 read --format markdown<br>14:30 snapshot --headings<br><span style="color:var(--c-ok)">notes/ blocked (owner-only)</span></div></div>`;
+      return;
+    }
+    const isSaved=!!state.savedPages[info.key];
+    b.innerHTML=`<div class="dSec"><div class="dLabel">Canonical URL</div><div class="dVal mono" style="font-size:10.5px">${info.key}</div></div><div class="dSec"><div class="dLabel">Profile &amp; Workspace</div><div class="dVal">Main · shell (Hyprland 2)</div></div><div class="dSec"><div class="dLabel">Saved Bookmarks</div><button class="miniCtl" id="saveBookmarkBtn" type="button">${isSaved?'★ Saved (Ctrl+D)':'☆ Save page (Ctrl+D)'}</button></div><div class="dSec"><div class="dLabel">Sharing</div><div class="dVal mut">Only you · Ctrl+Shift+S to lend</div></div>`;
+    return;
+  }
+  if(f==='note'){
+    const nKey=state.noteScope==='workspace'?'ws:shell':info.key;
+    const text=state.notes[nKey]||'';
+    const fileLabel=state.noteScope==='workspace'?'notes/ws-shell.md':`notes/${nKey.replace(/[^a-z0-9]+/gi,'-').slice(0,24)}.md`;
+    const prevHtml=text?text.split('\n').map(l=>{
+      if(l.startsWith('# ')) return `<h4 style="margin:0 0 6px">${esc(l.slice(2))}</h4>`;
+      if(l.startsWith('> ')) return `<blockquote style="margin:4px 0;padding:3px 8px;border-left:2px solid var(--c-pri);color:var(--c-mut)">${esc(l.slice(2))}</blockquote>`;
+      if(l.startsWith('- ')) return `<div style="margin:2px 0">• ${esc(l.slice(2))}</div>`;
+      return `<div style="margin:2px 0">${esc(l)}</div>`;
+    }).join(''):'<span class="mut">Empty Markdown note…</span>';
+    b.innerHTML=`<div class="noteScope"><div class="seg"><button class="segBtn${state.noteScope==='page'?' on':''}" data-nscope="page" type="button">Page</button><button class="segBtn${state.noteScope==='workspace'?' on':''}" data-nscope="workspace" type="button">Workspace</button></div><span class="privTag">● owner-only</span></div><div class="noteGrid"><textarea class="noteArea" id="noteArea" placeholder="Jot markdown notes for this ${state.noteScope}…">${esc(text)}</textarea><div class="notePreview" id="notePreview">${prevHtml}</div></div><div class="noteFoot"><span class="clip">${fileLabel}</span><button class="miniCtl" id="openEditorBtn" type="button">Open in $EDITOR</button></div>`;
+    return;
+  }
+  if(f==='read'){
+    b.innerHTML=`<div class="dVal mut" style="font-size:11px">Local <code>.md</code> Reading List. Click ⤢ (<kbd>Ctrl+Alt+E</kbd>) for full-width triage.</div><div class="dListGrid">${READING.map(i=>`<button class="dItem" data-open-ctx="${i.ctx}" type="button"><div class="dItemTitle"><span class="clip">${i.unread?'● ':''}${i.title}</span><span class="pathChip">.md</span></div><div class="dItemMeta"><span>${i.host}</span><span>·</span><span>${i.words}</span></div></button>`).join('')}</div>`;
+    return;
+  }
+  if(f==='saved'){
+    b.innerHTML=`<div class="dVal mut" style="font-size:11px">Flat searchable bookmarks (deep trees flatten to path chips).</div><div class="dListGrid">${SAVED.map(i=>`<button class="dItem" data-open-ctx="${i.ctx}" type="button"><div class="dItemTitle"><span class="clip">${i.title}</span></div><div class="dItemMeta"><span>${i.host}</span><span class="pathChip">${i.path}</span></div></button>`).join('')}</div>`;
+    return;
+  }
+
+  // Embedded Omarchy Default Agent CLI (omarchy agent --inline) — pure minimal terminal
+  const agents=['claude','codex','agy','opencode','local'];
+  const agName=agents[state.defaultAgentIdx % agents.length];
+  b.innerHTML=`
+    <div class="termShell">
+      <div class="termBox" id="termBox">
+        ${state.agentLog.map(l=>`<div class="termLine"><span class="${l.cls}">${esc(l.txt)}</span></div>`).join('')}
+      </div>
+      <form class="termPrompt" id="agentForm">
+        <span style="color:var(--c-pri);font-weight:700">❯</span>
+        <input id="agentInput" placeholder="${agName} · type command or prompt…" autocomplete="off">
+      </form>
+    </div>
+    <div class="noteFoot">
+      <span class="clip">omarchy agent --inline (${agName})</span>
+      <button class="miniCtl" id="popoutAgentBtn" type="button">Pop out ↗</button>
+    </div>`;
+}
+
+document.addEventListener('click',e=>{
+  const tile=e.target.closest('[data-tile]');
+  if(tile){stopTour();state.tile=tile.dataset.tile;state.archiveOpen=false;render();return}
+  const ctx=e.target.closest('[data-ctx]');
+  if(ctx){stopTour();if(state.tile==='split')state.tile='desktop';state.ctx=ctx.dataset.ctx;state.archiveOpen=false;render();return}
+  const tab=e.target.closest('[data-tab]');
+  if(tab){stopTour();state.archiveOpen=false;if(tab.dataset.tab==='split')state.tile='split';else{if(state.tile==='split')state.tile='desktop';state.ctx=tab.dataset.tab}render();return}
+  const face=e.target.closest('[data-face]');
+  if(face){stopTour();state.drawerFace=face.dataset.face;render();return}
+  const ns=e.target.closest('[data-nscope]');
+  if(ns){stopTour();state.noteScope=ns.dataset.nscope;render();return}
+  const qp=e.target.closest('[data-qprompt]');
+  if(qp){stopTour();sendAgentPrompt(qp.dataset.qprompt);return}
+  if(e.target.closest('#cycleAgentBtn')){stopTour();state.defaultAgentIdx++;render();showToast('Follows ~/.config/omarchy/defaults/agent (omarchy-default-agent)');return}
+  if(e.target.closest('#popoutAgentBtn')){stopTour();showToast('Popped out session (--continue) to Hyprland terminal tile');return}
+  const sc=e.target.closest('[data-scope]');
+  if(sc){stopTour();state.archiveScope=sc.dataset.scope;render();return}
+  const pane=e.target.closest('[data-pane]');
+  if(pane){stopTour();state.pane=Number(pane.dataset.pane);render();showToast(`Focused Pane ${state.pane} → top bar & right panel rebound`);return}
+  const openCtx=e.target.closest('[data-open-ctx]');
+  if(openCtx){
+    stopTour();state.archiveOpen=false;state.drawerMax=false;
+    if(state.tile==='split')state.tile='desktop';
+    state.ctx=openCtx.dataset.openCtx;
+    if(openCtx.dataset.openNote){state.drawerOpen=true;state.drawerFace='note';state.noteScope=openCtx.dataset.openNote==='ws:shell'?'workspace':'page'}
+    render();return;
+  }
+  if(e.target.closest('#topLeftToggle')){stopTour();state.folded=!state.folded;render();showToast(state.folded?'Left rail folded — ◧ stayed at exact top-left pixel':'Left rail unfolded — 0 px button jump');return}
+  if(e.target.closest('#topRightToggle')){stopTour();state.drawerOpen=!state.drawerOpen;if(!state.drawerOpen)state.drawerMax=false;render();return}
+  if(e.target.closest('#dClose')){stopTour();state.drawerOpen=false;state.drawerMax=false;render();return}
+  if(e.target.closest('#dMax')){stopTour();state.drawerMax=!state.drawerMax;render();return}
+  if(e.target.closest('#footArchive')){stopTour();state.archiveOpen=!state.archiveOpen;if(state.archiveOpen)state.drawerMax=false;render();return}
+  if(e.target.closest('#closeArchive')){stopTour();state.archiveOpen=false;render();return}
+  if(e.target.closest('#footOverview')){stopTour();showToast('Ctrl+Shift+A → Safari-style Tab Overview grid');return}
+  if(e.target.closest('#wsBtn')){stopTour();showToast('Ctrl+Shift+J → Switch workspace (Main · Studio · Ops)');return}
+  if(e.target.closest('#railNewTab')){stopTour();showToast('Ctrl+T → New tab spawned right here in shell (Main)');return}
+  if(e.target.closest('#quoteBtn')){
+    stopTour();const k=activeInfo().key;
+    state.notes[k]=(state.notes[k]?state.notes[k]+'\n':'')+'> monitorKey(screen) keeps identical docks separate';
+    render();showToast('Quoted selection → saved to canonical page note (.md)');return;
+  }
+  if(e.target.closest('#saveBookmarkBtn')){
+    stopTour();const k=activeInfo().key;state.savedPages[k]=!state.savedPages[k];render();
+    showToast(state.savedPages[k]?'Saved to Right Panel · Saved (Ctrl+D)':'Removed from Saved');return;
+  }
+  if(e.target.closest('#openEditorBtn')){stopTour();showToast('Hyprland tiled $EDITOR with notes/*.md');return}
+  if(e.target.closest('#btnTakeover')){stopTour();showToast('Human took over tab · Codex paused');return}
+  if(e.target.closest('#btnDisconn')){stopTour();showToast('Disconnected CLI grant cleanly');return}
+  if(e.target.closest('#escBtn')){stopTour();runEscape();return}
+});
+
+document.addEventListener('submit',e=>{
+  if(e.target.id==='agentForm'){
+    e.preventDefault();
+    const inp=$('#agentInput');
+    const txt=(inp?.value||'').trim();
+    if(!txt) return;
+    stopTour();
+    sendAgentPrompt(txt);
+  }
+});
+
+function sendAgentPrompt(txt){
+  state.agentLog.push({cls:'p',txt:`❯ ${txt}`});
+  if(/tab|group/i.test(txt)){
+    state.agentLog.push({cls:'cmd',txt:'$ omasium call folder.create --name "Hotplug Docs" --undoable'});
+    state.agentLog.push({cls:'ok',txt:'✓ grouped 2 tabs (Ctrl+Z / organization.undo ready)'});
+  } else {
+    state.agentLog.push({cls:'cmd',txt:'$ edit shell/services/Workspaces.qml (EDID hash fallback)'});
+    state.agentLog.push({cls:'ok',txt:'✓ patched Workspaces.qml · 2 tests passed'});
+  }
+  render();
+  const tb=$('#termBox');
+  if(tb) tb.scrollTop=tb.scrollHeight;
+}
+
+document.addEventListener('input',e=>{
+  if(e.target.id==='noteArea'){
+    const nKey=state.noteScope==='workspace'?'ws:shell':activeInfo().key;
+    state.notes[nKey]=e.target.value;
+    $('#topNoteDot').hidden=!hasPageNote();
+    const prev=$('#notePreview');
+    if(prev) prev.innerHTML=e.target.value?e.target.value.split('\n').map(l=>`<div style="margin:2px 0">${esc(l)}</div>`).join(''):'<span class="mut">Empty Markdown note…</span>';
+  }
+});
+
+function runEscape(){
+  if(state.drawerOpen && state.drawerMax){state.drawerMax=false;render();showToast('Esc → restored maximized panel back to 300px drawer');return}
+  if(state.drawerOpen && isOverlayMode()){state.drawerOpen=false;render();showToast('Esc → closed overlay panel (zero CEF reflow)');return}
+  if(state.drawerOpen){showToast('Esc → docked panel stays open; focus returned to page');return}
+  if(state.archiveOpen){state.archiveOpen=false;render();showToast('Esc → closed Archive');return}
+  showToast('Esc → passed straight to website');
+}
+
+/* 8-Step Guided Tour */
+const TOUR=[
+  {
+    title:'Vivaldi-style centered + under tabs & zero-jump top bar',
+    desc:'Ultra-clean 30 px top bar: ◧ + workspace on the left, origin in the center, ◨• alone on the right. A quiet centered + lives directly underneath your open tabs.',
+    pulse:'#railNewTab',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:false,archiveOpen:false,drawerOpen:false,drawerMax:false})}
+  },
+  {
+    title:'Zero-jump left rail collapse (◧ pinned top-left)',
+    desc:'Click ◧ to fold the left rail — ◧ stays at the exact same top-left pixel (0 px cursor travel) and the page never shifts vertically.',
+    pulse:'#topLeftToggle',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:true,archiveOpen:false,drawerOpen:false,drawerMax:false})}
+  },
+  {
+    title:'Trigger right panel from the RIGHT side (◨• top-right)',
+    desc:'Unfold the rail and click ◨• on the right side. The Option B Right Panel opens directly beneath it; its quiet dot signals PR #482 has a saved note (0 px right chrome when closed).',
+    pulse:'#topRightToggle',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'note',noteScope:'page',drawerMax:false})}
+  },
+  {
+    title:'Context-shaped About tab (Details · Outline · CLI Watch)',
+    desc:'In Reader Mode, About automatically renders the article TOC Outline (or Tab Details / CLI Watch) — zero manual sub-tabs.',
+    pulse:'#dTabs',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'reader',folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'about',drawerMax:false})}
+  },
+  {
+    title:'Owner-only Markdown Note + ⤢ Maximize (Ctrl+Alt+E)',
+    desc:'Hit ⤢ (Ctrl+Alt+E) on Note to expand the 300 px panel into a full-width Markdown scratchpad with live preview. Notes stay strictly excluded from CLI grants.',
+    pulse:'#dMax',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'note',noteScope:'workspace',drawerMax:true})}
+  },
+  {
+    title:'Embedded Omarchy Agent CLI (auto-scoped, zero mode toggles)',
+    desc:'Runs omarchy agent --inline right in the panel — automatically in ~/Projects/omarchy-shell (when linked) with live tab #482 read & undoable workspace organize.',
+    pulse:'#drawer',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'agent',drawerMax:false})}
+  },
+  {
+    title:'Read & Saved inside Right Panel + ⤢ bulk triage',
+    desc:'T3-style RightPanelTabs put Reading List (.md) and flat Saved bookmarks one click away beside your page — or maximized full-width when triaging.',
+    pulse:'#dTabs',
+    apply(){Object.assign(state,{tile:'desktop',ctx:'pr',folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'saved',drawerMax:true})}
+  },
+  {
+    title:'750 px Half-Tile · Zero-reflow Overlay & Escape stack',
+    desc:'When remaining page width drops below 720 px, the right panel overlays cleanly without reflowing CEF. Esc closes an overlay; docked Esc returns focus to the page.',
+    pulse:'#drawer',
+    apply(){Object.assign(state,{tile:'half',ctx:'pr',folded:true,archiveOpen:false,drawerOpen:true,drawerFace:'read',drawerMax:false})}
+  },
+  {
+    title:'Split 2-Pane · Top origin & single right panel follow focus',
+    desc:'Clicking Pane 2 (doc.qt.io) rebinds the top origin bar and the single right panel live. Bottom-left rail footer holds only quiet Archive & Tabs triggers.',
+    pulse:'.pane.focused',
+    apply(){Object.assign(state,{tile:'split',pane:2,folded:false,archiveOpen:false,drawerOpen:true,drawerFace:'note',noteScope:'page',drawerMax:false})}
+  }
+];
+
+let tourIdx=-1, tourTimer=null, tourPaused=false;
+function clearPulse(){$$('.pulse').forEach(el=>el.classList.remove('pulse'))}
+function applyTourStep(idx){
+  tourIdx=idx;
+  const s=TOUR[idx];
+  s.apply();render();clearPulse();
+  $('#tourHud').hidden=false;
+  $('#tourStep').textContent=`Step ${idx+1} / ${TOUR.length}`;
+  $('#tourTitle').textContent=s.title;
+  $('#tourDesc').textContent=s.desc;
+  $('#tourFill').style.width=`${((idx+1)/TOUR.length)*100}%`;
+  $('#tourPause').textContent=tourPaused?'Resume':'Pause';
+  const t=s.pulse&&$(s.pulse);
+  if(t) t.classList.add('pulse');
+}
+function scheduleNext(){
+  clearTimeout(tourTimer);
+  if(tourPaused||tourIdx<0) return;
+  tourTimer=setTimeout(()=>{
+    if(tourIdx+1<TOUR.length){applyTourStep(tourIdx+1);scheduleNext()}
+    else{
+      clearPulse();$('#tourBtn').classList.remove('playing');$('#tourBtnText').textContent='Replay Tour';
+      tourPaused=true;$('#tourPause').textContent='Replay';
+      showToast('Tour complete — click ◧ or ◨• directly to feel 0 px jump');
+    }
+  },3200);
+}
+function startTour(){tourPaused=false;$('#tourBtn').classList.add('playing');$('#tourBtnText').textContent='Stop Tour';applyTourStep(0);scheduleNext()}
+function stopTour(){
+  if(tourIdx<0&&!tourTimer) return;
+  clearTimeout(tourTimer);tourTimer=null;tourIdx=-1;tourPaused=false;clearPulse();
+  $('#tourBtn').classList.remove('playing');$('#tourBtnText').textContent='Watch Tour';$('#tourHud').hidden=true;
+}
+$('#tourBtn').addEventListener('click',()=>{if(tourIdx>=0&&!tourPaused)stopTour();else startTour()});
+$('#tourPrev').addEventListener('click',()=>{if(tourIdx>0){applyTourStep(tourIdx-1);scheduleNext()}});
+$('#tourNext').addEventListener('click',()=>{if(tourIdx>=0&&tourIdx+1<TOUR.length){applyTourStep(tourIdx+1);scheduleNext()}else stopTour()});
+$('#tourPause').addEventListener('click',()=>{
+  if(tourIdx<0||(tourIdx===TOUR.length-1&&tourPaused)){startTour();return}
+  tourPaused=!tourPaused;$('#tourPause').textContent=tourPaused?'Resume':'Pause';
+  if(!tourPaused)scheduleNext();else clearTimeout(tourTimer);
+});
+
+if(location.protocol==='file:' || new URLSearchParams(location.search).has('standalone')){
+  document.documentElement.classList.add('standalone');
+}
+render();
+if(new URLSearchParams(location.search).has('tour')){
+  setTimeout(()=>startTour(),450);
+}
+</script>
+</body>
+</html>

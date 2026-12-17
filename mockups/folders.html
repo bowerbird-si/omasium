@@ -1,0 +1,1211 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Folders, pins &amp; organization · omasium</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--bg:#282828;--deep:#1e1e1e;--floor:#161616;--raised:#3c3836;--sel:#504945;--line:#494440;--fg:#d4be98;--sub:#bdae93;--dim:#a99b87;--a:#7daea3;--green:#a9b665;--gold:#d8a657;--red:#ea6962;--orange:#e1875c;--pink:#d3869b;--cyan:#89b482;--ink:#221f1c;--shadow:#0007;--mono:"JetBrainsMono Nerd Font","JetBrains Mono","Cascadia Mono","DejaVu Sans Mono",monospace;--sans:system-ui,sans-serif;--rail:256px;--gutter:8px;--ease:cubic-bezier(0.22,1,0.36,1)}
+:root.light{color-scheme:light;--bg:#fffcf0;--deep:#f2efe4;--floor:#e5e2d8;--raised:#e6e4d9;--sel:#cecdc3;--line:#ccc9bc;--fg:#100f0f;--sub:#403e3c;--dim:#625e59;--a:#205ea6;--green:#526715;--gold:#855200;--red:#ac3029;--orange:#a24112;--pink:#953865;--cyan:#11675f;--ink:#fffcf0;--shadow:#312f293d}
+:root{--wash:color-mix(in srgb,var(--a) 14%,var(--bg));--ember:color-mix(in srgb,var(--gold) 12%,var(--bg));--mint:color-mix(in srgb,var(--green) 14%,var(--bg));--rose:color-mix(in srgb,var(--pink) 14%,var(--bg))}
+@media(prefers-reduced-motion:reduce){*{animation-duration:0ms!important;transition-duration:0ms!important}}
+body{margin:0;background:var(--floor);color:var(--fg);font:13px/1.5 var(--mono);height:100dvh;display:flex;flex-direction:column;overflow:hidden;font-variant-ligatures:none}
+h1,h2,h3,p{margin:0}button,input,a,select{font:inherit;color:inherit}button,input,select{border:0;background:none;padding:0;min-width:0}a{text-decoration:none}button,a{cursor:pointer}button{text-align:left}button:disabled{opacity:.45;cursor:default}
+button:hover,a:hover{color:var(--a)}:focus-visible{outline:2px solid var(--a);outline-offset:-2px}input:focus,textarea:focus{outline:0}
+::selection{background:var(--sel);color:var(--fg)}[hidden]{display:none!important}
+*{scrollbar-color:var(--sel) transparent;scrollbar-width:thin}
+svg{display:block;flex:none}.ico{width:15px;height:15px;vertical-align:middle;display:inline-block}
+.row,.btn,.icoBtn,.bar a,.bar button{display:flex;align-items:center;gap:8px}
+.row>*{min-width:0}.row .ico{flex:none}.grow{flex:1;min-width:0}.end{margin-left:auto}.wrap{flex-wrap:wrap}
+.clip{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.dim,small{color:var(--dim)}.sub{color:var(--sub)}.a{color:var(--a)}.green{color:var(--green)}.gold{color:var(--gold)}.red{color:var(--red)}.pink{color:var(--pink)}.orange{color:var(--orange)}
+small,.tiny{font-size:11px}.over{font-size:11px;line-height:1.5;color:var(--dim)}
+kbd{font:10.5px/1.4 var(--mono);white-space:nowrap;color:var(--sub);padding:1px 5px;border:1px solid var(--sel);border-radius:4px;background:var(--deep)}
+.btn,.icoBtn{border:1px solid var(--line);border-radius:5px;min-height:28px;justify-content:center;padding:3px 9px;font-size:11.5px;white-space:nowrap;transition:background 120ms ease,border-color 120ms ease,color 120ms ease}
+.btn:hover,.icoBtn:hover{background:var(--raised);color:var(--fg)}
+.btn.hot,.btn.hot:hover{background:var(--a);border-color:var(--a);color:var(--ink);font-weight:600}
+.btn.hot:hover{filter:brightness(1.08)}
+.icoBtn{width:27px;min-height:26px;padding:0;border-color:transparent;flex:none}
+.badge{display:inline-flex;align-items:center;gap:4px;font-size:10.5px;padding:1px 6px;border-radius:99px;border:1px solid var(--line);background:var(--bg);color:var(--sub);white-space:nowrap}
+.badge.a{border-color:color-mix(in srgb,var(--a) 45%,var(--bg));background:var(--wash);color:var(--a)}
+.badge.green{border-color:color-mix(in srgb,var(--green) 45%,var(--bg));background:var(--mint);color:var(--green)}
+.badge.gold{border-color:color-mix(in srgb,var(--gold) 45%,var(--bg));background:var(--ember);color:var(--gold)}
+.badge.pink{border-color:color-mix(in srgb,var(--pink) 45%,var(--bg));background:var(--rose);color:var(--pink)}
+
+/* Top Omarchy bar */
+.bar{background:var(--deep);color:var(--fg);height:30px;flex:none;display:grid;grid-template-columns:1fr auto 1fr;align-items:center;font-size:12px;z-index:5;position:relative;padding:0 12px;gap:8px}
+.bar>div,.bar .stat{display:flex;align-items:center;gap:12px;white-space:nowrap}.bar>div:last-child{justify-content:flex-end}.bar .ico{width:15px;height:15px}.bar .brand .ico{width:20px;height:20px}
+.bar .slots{gap:0;display:flex;height:30px}.slots a{width:26px;justify-content:center;color:var(--dim);border-bottom:2px solid transparent;padding-top:2px}
+.slots .on{background:var(--wash);color:var(--a);border-color:var(--a);font-weight:bold}.bar .stat{gap:6px}
+.bar .tails{display:flex;align-items:center;gap:10px;font-size:11px;color:var(--sub)}.bar .tails i{display:inline-block;width:5px;height:5px;border-radius:50%;background:var(--green);margin-right:5px;vertical-align:2px}
+
+/* Browser Frame */
+.stage{position:relative;min-height:0;flex:1;overflow:hidden;background:var(--floor)}
+.frame{position:absolute;inset:var(--gutter);display:flex;overflow:hidden;background:var(--bg);border:1px solid var(--a);border-radius:7px;box-shadow:0 8px 26px var(--shadow)}
+
+/* Vertical Rail — Star of this mockup */
+.rail{display:flex;flex-direction:column;flex:none;width:var(--rail);background:var(--bg);border-right:1px solid var(--line);padding:9px 8px 0;overflow:hidden;transition:width 200ms var(--ease),padding 200ms var(--ease),opacity 180ms ease}
+body.fold .rail{width:0;padding-left:0;padding-right:0;opacity:0;border-right-color:transparent;pointer-events:none}
+.railHead{padding:2px 0 9px 6px;align-items:center;gap:4px}
+.project{padding:3px 6px;margin:-3px -6px;border-radius:4px}.project:hover{background:var(--raised);color:var(--fg)}
+.project b{font-size:13.5px;display:flex;align-items:center;gap:5px}.project small{display:block;font-size:11px}
+.site{display:flex;align-items:center;gap:3px;margin-bottom:9px;font-size:12px;color:var(--sub)}
+.field{display:flex;flex:1;min-width:0;align-items:center;gap:7px;min-height:30px;padding-left:8px;border-radius:4px;background:var(--deep)}
+.origin{font-weight:500;color:var(--fg);font-size:12px}
+
+/* Optional Global Pins (Icon Tiles across workspaces) */
+.gpins{display:grid;grid-template-columns:repeat(4,1fr);gap:5px;margin-bottom:10px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.gpin{position:relative;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;height:40px;border-radius:6px;background:var(--deep);border:1px solid color-mix(in srgb,var(--line) 75%,transparent);color:var(--sub);transition:background 130ms ease,border-color 130ms ease,color 130ms ease,transform 130ms var(--ease)}
+.gpin:hover{background:var(--raised);color:var(--fg);border-color:var(--sel)}
+.gpin.active{background:var(--wash);border-color:var(--a);color:var(--a)}
+.gpin.cold{opacity:.68}
+.gpin .ico{width:15px;height:15px}
+.gpin span{font:10px/1 var(--mono);max-width:100%;overflow:hidden;text-overflow:ellipsis;padding:0 3px}
+.gpin .pdot{position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:var(--pink)}
+.gpin .adot{position:absolute;top:4px;left:4px;width:4px;height:4px;border-radius:50%;background:var(--green)}
+
+/* Scrollable Rail Lists */
+.railBody{flex:1;min-height:0;overflow:auto;padding-right:2px;display:flex;flex-direction:column}
+
+/* Rows: Pins, Folders, Folder Items, Ordinary Tabs */
+.rrow{position:relative;display:flex;align-items:center;gap:7px;width:100%;min-height:29px;padding:4px 7px;border-radius:4px;font-size:12.5px;color:var(--fg);transition:background 120ms ease,color 120ms ease,opacity 160ms ease}
+.rrow:hover{background:var(--raised)}
+.rrow.active{background:var(--raised);box-shadow:inset 2px 0 var(--a)}
+.rrow.active>.ico,.rrow.active>.no{color:var(--a)}
+.rrow.cold{color:var(--dim)}
+.rrow.cold .ico{opacity:.55}
+.rrow.cold:hover{color:var(--sub)}
+.rrow .label{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--sans)}
+.rrow .no{display:none;width:15px;text-align:center;font:11px/1 var(--mono);color:var(--a);flex:none}
+.showKeys .topItem>.no{display:block}.showKeys .topItem>.no+.ico{display:none}
+.rrow .acts{display:none;align-items:center;gap:2px;flex:none}
+.rrow:hover .acts,.rrow:focus-within .acts,.rrow.drifted .acts.alwaysDrift{display:flex}
+.rrow:hover .metaRight{display:none}
+.rrow .miniBtn{width:20px;height:20px;border-radius:3px;display:grid;place-items:center;color:var(--dim)}
+.rrow .miniBtn:hover{background:var(--bg);color:var(--a)}
+.rrow .miniBtn .ico{width:12px;height:12px}
+.metaRight{display:flex;align-items:center;gap:5px;font:10.5px/1 var(--mono);color:var(--dim);flex:none}
+.ramMicro{font:9.5px/1 var(--mono);padding:1px 4px;border-radius:3px;background:var(--deep);color:var(--dim)}
+.ramMicro.awake{color:var(--green)}
+.dot{width:5px;height:5px;border-radius:50%;flex:none}
+.dot.gold{background:var(--gold)}.dot.green{background:var(--green)}.dot.a{background:var(--a)}.dot.pink{background:var(--pink)}
+
+/* Collapsible Folder Tree with smooth grid-row height animation */
+.folder{margin:1px 0}
+.fhead{font-weight:500}
+.fhead.hasActiveCollapsed{background:color-mix(in srgb,var(--wash) 70%,transparent);box-shadow:inset 2px 0 var(--a)}
+.fhead.hasActiveCollapsed .label{color:var(--fg)}
+.chev{width:12px;height:12px;color:var(--dim);transition:transform 180ms var(--ease);flex:none}
+.folder.open>.fhead .chev{transform:rotate(90deg);color:var(--sub)}
+.fbodyWrap{display:grid;grid-template-rows:0fr;transition:grid-template-rows 200ms var(--ease)}
+.folder.open>.fbodyWrap{grid-template-rows:1fr}
+.fbody{overflow:hidden;padding-left:13px;position:relative}
+.fbody::before{content:"";position:absolute;left:11px;top:3px;bottom:5px;width:1px;background:color-mix(in srgb,var(--line) 70%,transparent)}
+.fbody .rrow{min-height:27px;padding:3px 6px 3px 8px;font-size:12px}
+.fbody .folder .fbody{padding-left:11px}
+.fbody .folder .fbody::before{left:9px}
+.luaTag{font:9.5px/1 var(--mono);padding:1px 4px;border-radius:3px;border:1px solid color-mix(in srgb,var(--a) 40%,var(--line));color:var(--a);background:var(--wash)}
+.stashTag{font:9.5px/1 var(--mono);padding:1px 4px;border-radius:3px;border:1px solid color-mix(in srgb,var(--gold) 45%,var(--line));color:var(--gold);background:var(--ember)}
+.folder.freshStash>.fhead{animation:stashGlow 700ms var(--ease)}
+@keyframes stashGlow{0%{background:var(--ember);box-shadow:inset 2px 0 var(--gold)}100%{background:transparent;box-shadow:none}}
+
+/* Pinned Split Pair row */
+.splitBadge{font:9.5px/1 var(--mono);padding:1px 4px;border-radius:3px;background:var(--wash);color:var(--a)}
+
+/* Pure quiet hairline separating persistent pins/folders from ordinary tabs */
+.railDiv{height:1px;background:var(--line);margin:9px 6px;flex:none}
+
+/* Optional 1-level opener child nesting */
+.rrow.childNested{margin-left:14px;width:calc(100% - 14px);position:relative}
+.rrow.childNested::before{content:"";position:absolute;left:-9px;top:-6px;height:20px;width:8px;border-left:1px solid var(--line);border-bottom:1px solid var(--line);border-radius:0 0 0 3px;pointer-events:none}
+.rrow.sweeping{opacity:0;transform:translateY(-10px) scale(.97);transition:opacity 180ms ease,transform 180ms var(--ease)}
+
+/* Rail footer */
+.railfoot{flex:none;display:flex;align-items:center;gap:2px;padding:8px 0;border-top:1px solid color-mix(in srgb,var(--line) 55%,transparent);margin-top:6px}
+.railfoot .icoBtn{color:var(--dim)}.railfoot .icoBtn:hover{color:var(--fg)}
+[data-key]{position:relative}.showKeys [data-key]>.ico{visibility:hidden}
+.showKeys [data-key]::after{content:attr(data-key);position:absolute;inset:0;display:grid;place-items:center;font:10.5px/1 var(--mono);color:var(--a)}
+
+/* Main Area + Controls Strip */
+.center{display:flex;flex:1;min-width:0;min-height:0;flex-direction:column}
+.peek{display:none;align-items:center;gap:8px;padding:4px 9px;font-size:12px;color:var(--sub);border-bottom:1px solid var(--line);background:var(--deep)}
+body.fold .peek{display:flex}
+
+.ctrlBar{flex:none;display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--deep);border-bottom:1px solid var(--line);font-size:11.5px;flex-wrap:wrap}
+.ctrlBar .btn{min-height:26px;padding:2px 8px;font-size:11px;gap:5px}
+.ctrlBar select{background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:3px 7px;min-height:26px;font-size:11px;color:var(--fg);cursor:pointer}
+.ctrlBar select:hover{border-color:var(--a)}
+
+.mainArea{flex:1;min-height:0;display:flex;overflow:hidden}
+.canvas{flex:1;min-width:0;overflow:auto;padding:clamp(18px,3.2vw,34px)}
+.cardWrap{max-width:740px;margin:0 auto}
+
+/* Pin-drift banner */
+.driftBar{display:flex;align-items:center;gap:10px;padding:8px 12px;margin-bottom:16px;border-radius:6px;background:var(--wash);border:1px solid color-mix(in srgb,var(--a) 45%,var(--line));font-size:12px;flex-wrap:wrap}
+.driftBar .btn{min-height:25px;padding:2px 9px;font-size:11px}
+
+/* Page card preview */
+.pageCard{border:1px solid var(--line);border-radius:7px;background:color-mix(in srgb,var(--deep) 55%,var(--bg));overflow:hidden;animation:wakeFade 180ms var(--ease)}
+@keyframes wakeFade{0%{opacity:.6;transform:translateY(3px)}100%{opacity:1;transform:none}}
+.pageCardHead{padding:14px 18px;border-bottom:1px solid var(--line);background:var(--deep);display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.pageCardHead h1{font:600 18px/1.3 var(--sans);color:var(--fg)}
+.pageCardBody{padding:18px;font:14px/1.62 var(--sans);color:var(--sub)}
+.pageCardBody p{margin:0 0 12px}
+.pageCardBody code{font:12px var(--mono);background:var(--bg);border:1px solid var(--line);padding:1px 5px;border-radius:4px;color:var(--orange)}
+.draftBox{width:100%;min-height:92px;padding:10px 12px;border-radius:5px;background:var(--bg);border:1px solid color-mix(in srgb,var(--gold) 55%,var(--line));font:13px/1.55 var(--mono);color:var(--fg);resize:vertical}
+.splitMock{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:10px}
+.splitCell{border:1px solid var(--line);border-radius:5px;padding:12px;background:var(--bg)}
+.splitCell b{font:600 12.5px var(--mono);color:var(--a);display:block;margin-bottom:5px}
+
+/* Right-hand Compact Inspector */
+.side{width:clamp(250px,23vw,305px);background:var(--bg);border-left:1px solid var(--line);flex:none;overflow:auto;display:flex;flex-direction:column}
+.side section{padding:12px 14px;border-top:1px solid var(--line);font-size:11.5px}
+.side>.row{padding:8px 12px}
+.spec{display:grid;grid-template-columns:72px 1fr;gap:5px 10px;margin-top:7px;line-height:1.5}
+.spec dt{color:var(--dim)}.spec dd{margin:0;overflow-wrap:anywhere}
+.luaBox{margin-top:8px;padding:9px 10px;border-radius:5px;background:var(--deep);border:1px solid var(--line);font:11px/1.55 var(--mono);color:var(--sub);white-space:pre-wrap}
+.luaBox .k{color:var(--a)}.luaBox .s{color:var(--green)}.luaBox .c{color:var(--dim)}
+.protList{display:flex;flex-wrap:wrap;gap:4px;margin-top:7px}
+
+/* Toast with optional Undo button */
+.toaster{position:fixed;bottom:20px;left:50%;transform:translateX(-50%);z-index:25;display:flex;align-items:center;gap:10px;padding:8px 13px;background:var(--deep);border:1px solid var(--a);border-radius:6px;box-shadow:0 10px 26px var(--shadow);font-size:12px;max-width:94vw}
+.toaster .btn{min-height:24px;padding:1px 8px;font-size:11px}
+
+/* Hover Tab Preview Popover (cached thumbnail — never wakes cold tabs) */
+.hoverCard{position:fixed;z-index:20;width:274px;background:var(--bg);border:1px solid var(--a);border-radius:7px;box-shadow:0 14px 36px var(--shadow);overflow:hidden;pointer-events:none;opacity:0;transform:translateX(-6px) scale(.985);transition:opacity 140ms ease,transform 160ms var(--ease)}
+.hoverCard.show{opacity:1;transform:translateX(0) scale(1)}
+.hoverThumb{position:relative;aspect-ratio:16/10;background:var(--deep);border-bottom:1px solid var(--line);overflow:hidden}
+.hoverThumb svg{width:100%;height:100%;display:block}
+.hoverThumb .thumbTag{position:absolute;top:7px;right:7px;font:10px/1.3 var(--mono);padding:2px 6px;border-radius:4px;background:color-mix(in srgb,var(--deep) 90%,transparent);border:1px solid var(--line);color:var(--sub)}
+.hoverThumb .thumbTag.awake{color:var(--green);border-color:color-mix(in srgb,var(--green) 45%,var(--line))}
+.hoverMeta{padding:9px 11px 10px}
+.hoverMeta b{display:block;font:600 12.5px/1.35 var(--sans);color:var(--fg);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hoverMeta .hurl{font:10.5px/1.4 var(--mono);color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;margin-top:2px}
+.hoverMeta .hfoot{display:flex;align-items:center;gap:6px;margin-top:7px;flex-wrap:wrap}
+
+/* Safari-style Zoom-Out Tab Overview Grid */
+.frame{transition:transform 220ms var(--ease),opacity 200ms ease,filter 200ms ease}
+body.overviewOpen .frame{transform:scale(.96);opacity:.22;filter:blur(1.5px);pointer-events:none}
+.ovLayer{position:fixed;inset:30px 0 0 0;z-index:18;display:flex;flex-direction:column;background:color-mix(in srgb,var(--floor) 86%,transparent);backdrop-filter:blur(8px);opacity:0;transform:scale(1.045);pointer-events:none;transition:opacity 200ms ease,transform 220ms var(--ease)}
+body.overviewOpen .ovLayer{opacity:1;transform:scale(1);pointer-events:auto}
+.ovHead{flex:none;display:flex;align-items:center;gap:10px;padding:12px 20px;border-bottom:1px solid var(--line);background:color-mix(in srgb,var(--deep) 92%,transparent);flex-wrap:wrap}
+.ovSearch{display:flex;align-items:center;gap:8px;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:5px 10px;min-width:220px;flex:0 1 300px}
+.ovSearch:focus-within{border-color:var(--a)}
+.ovSearch input{width:100%;font-size:12px}
+.ovSeg{display:inline-flex;background:var(--bg);border:1px solid var(--line);border-radius:5px;padding:2px;gap:2px}
+.ovSeg button{padding:3px 9px;border-radius:3px;font-size:11px;color:var(--sub);min-height:24px}
+.ovSeg button:hover{color:var(--fg);background:var(--raised)}
+.ovSeg button.on{background:var(--wash);color:var(--a);font-weight:600}
+.ovScroll{flex:1;min-height:0;overflow:auto;padding:20px 24px 36px}
+.ovSec{max-width:1280px;margin:0 auto 24px}
+.ovSecHead{display:flex;align-items:center;gap:8px;margin-bottom:10px;font:11px/1.4 var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.04em}
+.ovGrid{display:grid;grid-template-columns:repeat(auto-fill,minmax(224px,1fr));gap:14px}
+.tile{display:flex;flex-direction:column;border-radius:7px;background:var(--bg);border:1.5px solid var(--line);overflow:hidden;cursor:pointer;box-shadow:0 6px 18px var(--shadow);transition:transform 150ms var(--ease),border-color 140ms ease,box-shadow 150ms ease}
+.tile:hover,.tile.sel{transform:translateY(-2px);border-color:var(--a);box-shadow:0 10px 24px var(--shadow),0 0 0 1px color-mix(in srgb,var(--a) 35%,transparent)}
+.tile.activeTile{border-color:var(--a)}
+.tile.coldTile .tileThumb{opacity:.82}
+.tileHead{display:flex;align-items:center;gap:7px;padding:7px 9px;background:var(--deep);border-bottom:1px solid var(--line);font-size:12px}
+.tileHead .tTitle{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-family:var(--sans);font-weight:500;color:var(--fg)}
+.tileHead .tClose{width:20px;height:20px;border-radius:4px;display:grid;place-items:center;color:var(--dim);opacity:0;transition:opacity 120ms ease,background 120ms ease}
+.tile:hover .tClose,.tile.sel .tClose{opacity:1}
+.tileHead .tClose:hover{background:var(--raised);color:var(--red)}
+.tileThumb{position:relative;aspect-ratio:16/10;background:var(--deep);overflow:hidden}
+.tileThumb svg{width:100%;height:100%;display:block}
+.tileFoot{display:flex;align-items:center;gap:6px;padding:6px 9px;font:10.5px/1.3 var(--mono);color:var(--dim);border-top:1px solid color-mix(in srgb,var(--line) 65%,transparent);background:var(--bg)}
+.tileFoot .thost{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+@media(max-width:1050px){.side{display:none}.bar .tails,.hideMd{display:none!important}}
+@media(max-width:680px){:root{--rail:228px}.splitMock{grid-template-columns:1fr}.bar .date,.bar .stat{display:none}.ovGrid{grid-template-columns:repeat(auto-fill,minmax(175px,1fr))}}
+</style>
+</head>
+<body data-screen="folders">
+
+<header class="bar">
+<div>
+<a href="index.html" title="omasium · All screens" aria-label="All screens" class="brand a"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 19 11 4h3l8 15h-5l-5-9-5 9ZM9 19l3-5 3 5Z"/></svg></a>
+<nav class="slots" aria-label="Hyprland workspaces"><a href="workspaces.html?slot=1">1</a><a href="workspaces.html?slot=2" class="on">2</a><a href="workspaces.html?slot=3">3</a><a href="workspaces.html?slot=4">4</a><a href="workspaces.html?slot=5">5</a></nav>
+<div class="tails"><span>14%  8.2G</span><span><i></i>rz</span><span><i></i>pi</span></div>
+</div>
+<time><span class="date">Wed 16 Dec &nbsp;</span>15:40</time>
+<div>
+<span class="stat"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h18v12H2zM22 10v4M5 9v6m3-6v6m3-6v6m3-6v6"/></svg> 84%</span>
+<button data-do="theme" title="Toggle day / night · D" aria-label="Toggle day or night theme"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M17 12a5 5 0 1 1-10 0 5 5 0 1 1 10 0ZM12 1v2m0 18v2M1 12h2m18 0h2M4 4l1.5 1.5m13 13L20 20M4 20l1.5-1.5m13-13L20 4"/></svg></button>
+</div>
+</header>
+
+<div class="stage">
+<main class="frame">
+
+<!-- VERTICAL RAIL WITH GLOBAL PINS, PINNED FOLDERS, SPLIT PAIR & ORDINARY TABS -->
+<aside class="rail" aria-label="Browser rail">
+<div class="row railHead" id="railHead">
+<div class="grow project"><b>shell <svg class="ico" style="width:12px;height:12px;color:var(--dim)" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m6 9 6 6 6-6"/></svg></b><small>@ruttydm · Main</small></div>
+<button type="button" class="icoBtn" data-do="newFolder" title="New pinned folder"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h7l2 2h11v11H2zM12 11v5m-2.5-2.5h5"/></svg></button>
+<a class="icoBtn" href="palette.html" title="New tab · Ctrl+T" data-key="T"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></a>
+</div>
+
+<div class="site">
+<div class="field">
+<svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 10h14v11H5zM8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+<span class="grow clip origin" id="railOrigin">github.com</span>
+<a class="icoBtn" href="palette.html" title="Command palette · Ctrl+K" data-key="K"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 0 1 15 0ZM16 16l5 5"/></svg></a>
+</div>
+</div>
+
+<!-- Optional Global Pins (max 4-6 icon tiles) -->
+<div class="gpins" id="gpins" aria-label="Global pins"></div>
+
+<!-- Scrollable Pinned Folders + Divider + Ordinary Tabs -->
+<div class="railBody" id="railBody"></div>
+
+<div class="railfoot">
+<button type="button" class="icoBtn" data-do="toggleOverview" title="Tab overview (tiled zoom-out) · Ctrl+Shift+A" aria-label="Tab overview" data-key="⇧A"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg></button>
+<a class="icoBtn" href="reader.html" title="Reader &amp; Reading list · Ctrl+Shift+L" data-key="⇧L"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h14v17l-7-4-7 4V4z"/></svg></a>
+<a class="icoBtn" href="history.html" title="Memory · Ctrl+H" data-key="H"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 11a10 10 0 1 1 2 7M2 5v6h6M12 6v6l4 2"/></svg></a>
+<a class="icoBtn" href="split.html" title="Split tabs &amp; multi-window"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/></svg></a>
+<button type="button" class="icoBtn end" data-do="rail" title="Hide rail · Ctrl+Shift+B" data-key="⇧B"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
+</div>
+</aside>
+
+<!-- CENTER WORKSPACE -->
+<div class="center">
+<div class="peek">
+<button type="button" class="icoBtn" data-do="rail" title="Show rail · Ctrl+Shift+B"><svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M3 4h18v16H3zM9 4v16"/></svg></button>
+<span class="grow clip origin" id="peekOrigin">github.com</span>
+</div>
+
+<div class="ctrlBar" role="toolbar" aria-label="Organization controls">
+<button type="button" class="btn hot" data-do="toggleOverview" title="Zoom out into tiled Tab Overview · O / Ctrl+Shift+A"><svg class="ico" style="width:13px;height:13px" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg> Tab overview <kbd>O</kbd></button>
+<button type="button" class="btn" id="hoverToggle" data-do="toggleHover">Hover previews: On</button>
+<button type="button" class="btn" id="tidyTopBtn" data-do="tidy" title="Command palette action: Stash open tabs → dated folder (no permanent rail button) · T">&gt; Stash open tabs</button>
+<button type="button" class="btn" data-do="hibernateFolders" title="Hibernate all loaded folder tabs back to 0 MiB">Hibernate folders</button>
+<button type="button" class="btn" data-do="resetAllPins" title="Reset drifted pins back to their saved home URLs">Reset pins</button>
+<button type="button" class="btn" id="gpinToggle" data-do="toggleGpins">Global pins: On</button>
+<button type="button" class="btn" id="nestToggle" data-do="toggleNest">Opener nest: Off</button>
+
+<label class="row" style="gap:5px;margin-left:2px" title="Auto cleanup is off by default and configurable per workspace">
+<span class="dim tiny">Auto cleanup:</span>
+<select id="cleanupMode" aria-label="Automatic cleanup policy">
+<option value="off" selected>Off (default)</option>
+<option value="stash_to_folder">Stash → folder (12h)</option>
+<option value="archive">Archive (24h)</option>
+</select>
+</label>
+
+<span class="badge green end hideMd" id="ramSummary"></span>
+</div>
+
+<div class="mainArea">
+<div class="canvas" id="canvas"></div>
+
+<aside class="side" aria-label="Item and policy details">
+<div class="row">
+<svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M2 6h7l2 2h11v11H2z"/></svg>
+<b class="grow">Organization details</b>
+</div>
+<section id="itemDetails"></section>
+<section id="cleanupDetails"></section>
+<section>
+<div class="over">Try these rail interactions</div>
+<div class="sub tiny" style="margin-top:6px;line-height:1.65">
+• <b>Hover any tab, pin, or folder item</b> in the rail to see its cached thumbnail preview (0 MiB wake-up).<br>
+• Press <kbd>O</kbd> or click <b>Tab overview</b> to zoom out into Safari-style tiled cards with live filtering &amp; arrow nav.<br>
+• Click <b>cold (dim)</b> folder items to wake them from 0 MiB.<br>
+• Collapse a folder containing the active tab to see the left accent indicator.<br>
+• Hold <kbd>Ctrl</kbd> to see top-level <kbd>1–9</kbd> numbering.
+</div>
+</section>
+</aside>
+</div>
+</div>
+
+</main>
+</div>
+
+<!-- Hover Tab Preview Card -->
+<div class="hoverCard" id="hoverCard" aria-hidden="true">
+<div class="hoverThumb" id="hoverThumb"></div>
+<div class="hoverMeta">
+<b id="hoverTitle"></b>
+<div class="hurl" id="hoverUrl"></div>
+<div class="hfoot" id="hoverFoot"></div>
+</div>
+</div>
+
+<!-- Safari-style Zoom-Out Tab Overview Grid -->
+<section class="ovLayer" id="ovLayer" role="dialog" aria-modal="true" aria-label="Tab overview" aria-hidden="true">
+<div class="ovHead">
+<div class="row" style="gap:7px">
+<svg class="ico a" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+<b>Tab overview</b>
+<span class="dim tiny">shell · Main</span>
+</div>
+<div class="ovSearch">
+<svg class="ico dim" style="width:14px;height:14px" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="11" cy="11" r="7"/><path d="m16.5 16.5 4.5 4.5"/></svg>
+<input id="ovQuery" placeholder="Filter tiled tabs, folders, hosts…" autocomplete="off" spellcheck="false" aria-label="Filter tiled tabs">
+</div>
+<div class="ovSeg" role="group" aria-label="Filter tiles">
+<button type="button" class="on" data-ovfilter="all">All</button>
+<button type="button" data-ovfilter="open">Open tabs</button>
+<button type="button" data-ovfilter="pinned">Pins &amp; folders</button>
+<button type="button" data-ovfilter="awake">Awake only</button>
+</div>
+<span class="badge green end hideMd" id="ovRamPill">Cached thumbnails · 0 cold tabs woken</span>
+<button type="button" class="btn" data-do="toggleOverview">Done <kbd>Esc</kbd></button>
+</div>
+<div class="ovScroll" id="ovScroll"></div>
+</section>
+
+<div role="status" id="toast" class="toaster" hidden>
+<span id="toastMsg"></span>
+<button type="button" class="btn hot" id="toastUndo" hidden data-do="undoStash">Undo <kbd>Ctrl Z</kbd></button>
+</div>
+
+<script>
+const $=s=>document.querySelector(s), $$=s=>Array.from(document.querySelectorAll(s));
+const root=document.documentElement, query=new URLSearchParams(location.search);
+const light=()=>root.classList.contains('light');
+root.classList.toggle('light',query.get('theme')==='light');
+const ctx={workspace:query.get('workspace')==='shell',connected:query.has('connected')};
+const dest=path=>{
+ const extra=[];
+ if(!path.startsWith('index.html')){
+  if(ctx.workspace&&!path.includes('workspace='))extra.push('workspace=shell');
+  if(ctx.connected&&!/[?&]connected\b/.test(path))extra.push('connected');
+ }
+ if(light())extra.push('theme=light');
+ return extra.length?path+(path.includes('?')?'&':'?')+extra.join('&'):path
+};
+function syncLinks(){$$('a[href]').forEach(a=>{a.dataset.path??=a.getAttribute('href');a.setAttribute('href',dest(a.dataset.path))})}
+syncLinks();
+
+let toastClock;
+function toast(msg, allowUndo=false){
+ $('#toastMsg').textContent = msg;
+ $('#toastUndo').hidden = !allowUndo;
+ $('#toast').hidden = false;
+ clearTimeout(toastClock);
+ toastClock = setTimeout(() => $('#toast').hidden = true, allowUndo ? 5500 : 2800);
+}
+
+// Inline icons
+const ICO = {
+ mail: '<path d="M3 5h18v14H3zM3 7l9 6 9-6"/>',
+ cal: '<path d="M3 6h18v14H3zM8 3v4m8-4v4M3 10h18"/>',
+ t3: '<path d="M2 6h8M6 6v13m8-13h7l-5 6q6-1 5 4t-7 1"/>',
+ linear: '<path d="M4 16 8 20M4 11l9 9M6 6l12 12M11 4l9 9"/>',
+ pin: '<path d="M9 4h6l-1 6 3 3H7l3-3-1-6zM12 13v7"/>',
+ folder: '<path d="M2 6h7l2 2h11v11H2z"/>',
+ chev: '<path d="m9 6 6 6-6 6"/>',
+ split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+ doc: '<path d="M5 3h9l5 5v13H5zM14 3v5h5"/>',
+ globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c-4 3.5-4 14.5 0 18 4-3.5 4-14.5 0-18Z"/>',
+ pr: '<path d="M6 7a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5Zm0 10V7m0 14a2.5 2.5 0 1 0 0-5 2.5 2.5 0 1 0 0 5ZM18 16V9q0-3.5-3.5-3.5H12"/>',
+ reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8m0-5v5h5"/>',
+ snow: '<path d="M12 3v18M4.5 7.5l15 9m0-9-15 9"/>',
+ audio: '<path d="M3 10h4l5-4v12l-5-4H3zM16 9q3 3 0 6"/>',
+ refresh: '<path d="M20 11a8 8 0 1 0 2 5M20 5v6h-6"/>',
+ tidy: '<path d="M3 6h18M6 12h12M9 18h6"/>'
+};
+const svg = (name, cls='ico') => `<svg class="${cls}" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICO[name]||ICO.globe}</svg>`;
+
+// Rich interactive model
+const state = {
+ showGlobalPins: true,
+ hoverPreviews: true,
+ overviewOpen: false,
+ ovFilter: 'all',
+ ovQuery: '',
+ ovSelectedIdx: 0,
+ nestOpener: false,
+ cleanupMode: 'off',
+ activeId: 'pin-queue',
+ lastStashed: null,
+ prSyncCount: 0,
+
+ globalPins: [
+  { id:'gp-mail', title:'Mail', icon:'mail', host:'mail.proton.me', homeUrl:'https://mail.proton.me/u/0/inbox', curUrl:'https://mail.proton.me/u/0/inbox', profile:'Main', awake:true, ramMb:58, desc:'Bound to your Main profile across every workspace.' },
+  { id:'gp-cal', title:'Cal', icon:'cal', host:'calendar.proton.me', homeUrl:'https://calendar.proton.me', curUrl:'https://calendar.proton.me', profile:'Main', awake:false, ramMb:0, desc:'Cold Global Pin (0 MiB until clicked). Bound to Main.' },
+  { id:'gp-t3', title:'T3', icon:'t3', host:'t3.local', homeUrl:'http://t3.local/projects/omasium', curUrl:'http://t3.local/projects/omasium', profile:'Main', awake:true, ramMb:46, desc:'Local T3 Code session dashboard. Bound to Main.' },
+  { id:'gp-lin', title:'Linear', icon:'linear', host:'linear.app', homeUrl:'https://linear.app/ginger', curUrl:'https://linear.app/ginger/team/GIN', profile:'Studio', awake:false, ramMb:0, desc:'Explicitly bound to your Studio profile — clicking it from shell never mixes cookies with Main.' }
+ ],
+
+ topPins: [
+  {
+   id:'pin-queue', title:'Review queue', icon:'pin',
+   homeHost:'github.com', homeUrl:'https://github.com/pulls/review-requested',
+   curTitle:'PR #482 · Keep workspace names', curHost:'github.com', curUrl:'https://github.com/omarchy/shell/pull/482',
+   profile:'Main', awake:true, ramMb:64, drifted:true,
+   desc:'You started at your pinned Review queue and navigated into PR #482. Switching tabs preserves PR #482; clicking Reset pin returns to the queue.'
+  },
+  {
+   id:'pin-split', title:'#482 | QScreen', icon:'split', kind:'split',
+   homeHost:'github.com · doc.qt.io', homeUrl:'https://github.com/omarchy/shell/pull/482',
+   curHost:'github.com · doc.qt.io', curUrl:'https://github.com/omarchy/shell/pull/482 + https://doc.qt.io/qt-6/qscreen.html',
+   profile:'Main', awake:false, ramMb:0, drifted:false,
+   desc:'A pinned 2-pane Split Pair occupying 1 rail slot. Both panes wake and freeze together and restore as an atomic pair.'
+  }
+ ],
+
+ folders: [
+  {
+   id:'fld-infra', title:'Infra', open:true, kind:'pinned',
+   items:[
+    { id:'it-stage', title:'Staging preview', icon:'globe', host:'stage.shell.dev', homeUrl:'https://stage.shell.dev', curUrl:'https://stage.shell.dev/preview/482', profile:'Main', awake:true, ramMb:52, drifted:true, desc:'Navigated from staging root to preview #482. Resetting the folder returns every item to its home URL.' },
+    { id:'it-graf', title:'Grafana · metrics', icon:'doc', host:'metrics.rz.ts.net', homeUrl:'https://metrics.rz.ts.net/d/asahi', curUrl:'https://metrics.rz.ts.net/d/asahi', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Cold pinned folder item — 0 MiB Chromium RAM until clicked.' }
+   ],
+   subfolders:[
+    {
+     id:'fld-prod', title:'Production', open:false, kind:'pinned',
+     items:[
+      { id:'it-stat', title:'Status page', icon:'globe', host:'status.bowerbird.si', homeUrl:'https://status.bowerbird.si', curUrl:'https://status.bowerbird.si', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Level-2 nested folder item (maximum depth 2 keeps the 256 px rail crisp).' },
+      { id:'it-logs', title:'Deploy log · rz', icon:'doc', host:'ci.rz.ts.net', homeUrl:'https://ci.rz.ts.net/runs/latest', curUrl:'https://ci.rz.ts.net/runs/latest', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Cold nested folder item — wakes on click, hibernates when folder collapses.' }
+     ]
+    }
+   ]
+  },
+  {
+   id:'fld-docs', title:'Docs & specs', open:false, kind:'pinned',
+   items:[
+    { id:'it-dmabuf', title:'Wayland DMA-BUF', icon:'doc', host:'wayland.freedesktop.org', homeUrl:'https://wayland.freedesktop.org/notes/dmabuf', curUrl:'https://wayland.freedesktop.org/notes/dmabuf', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Collapse this folder while reading this tab to see the subtle accent indicator stay on the collapsed folder row.' },
+    { id:'it-qscr', title:'Qt 6 · QScreen', icon:'doc', host:'doc.qt.io', homeUrl:'https://doc.qt.io/qt-6/qscreen.html', curUrl:'https://doc.qt.io/qt-6/qscreen.html', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Technical reference kept cold inside Docs & specs.' },
+    { id:'it-cef', title:'CEF 158 OSR docs', icon:'doc', host:'cef-builds.spotifycdn.com', homeUrl:'https://cef-builds.spotifycdn.com/docs/158.0', curUrl:'https://cef-builds.spotifycdn.com/docs/158.0', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Windowless render handler specification.' },
+    { id:'it-asahi', title:'Asahi 16 KiB Notes', icon:'doc', host:'asahilinux.org', homeUrl:'https://asahilinux.org/docs/sw/broken-software/', curUrl:'https://asahilinux.org/docs/sw/broken-software/', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'16 KiB alignment and ELF notes.' }
+   ],
+   subfolders:[]
+  },
+  {
+   id:'fld-prs', title:'Open PRs · gh', open:false, kind:'dynamic',
+   items:[
+    { id:'pr-1', title:'#1 · Phase 2.1 HiDPI scale', icon:'pr', host:'github.com', homeUrl:'https://github.com/bowerbird-si/omasium/pull/1', curUrl:'https://github.com/bowerbird-si/omasium/pull/1', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Synced automatically by a 15-line user Lua script calling `folder.sync_items` — zero hardcoded GitHub OAuth in Omasium.' },
+    { id:'pr-3', title:'#3 · GPU DMA-BUF ownership', icon:'pr', host:'github.com', homeUrl:'https://github.com/bowerbird-si/omasium/pull/3', curUrl:'https://github.com/bowerbird-si/omasium/pull/3', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Dynamic Live Folder item populated from `gh pr list --json`.' },
+    { id:'pr-4', title:'#4 · Popup & IME focus rules', icon:'pr', host:'github.com', homeUrl:'https://github.com/bowerbird-si/omasium/pull/4', curUrl:'https://github.com/bowerbird-si/omasium/pull/4', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Dynamic Live Folder item populated from `gh pr list --json`.' }
+   ],
+   subfolders:[]
+  }
+ ],
+
+ ordinaryTabs: [
+  { id:'tab-dma', title:'Zero-Copy DMA-BUF blog', icon:'globe', host:'lwn.net', curUrl:'https://lwn.net/Articles/dmabuf-wayland', profile:'Main', awake:true, ramMb:48, opener:null, desc:'Ordinary open tab. Unpinned, eligible for manual Quick Stash (Tidy) when not active.' },
+  { id:'tab-child1', title:'vkExternalMemoryDmaBuf', icon:'doc', host:'registry.khronos.org', curUrl:'https://registry.khronos.org/vulkan/specs/dmabuf', profile:'Main', awake:false, ramMb:0, opener:'tab-dma', desc:'Opened from "Zero-Copy DMA-BUF blog" (`opener_tab_id`). Closing this tab returns focus to its parent tab. Toggle "Opener nest" above to see 1-level visual nesting.' },
+  { id:'tab-draft', title:'Draft: Release notes', icon:'doc', host:'github.com', curUrl:'https://github.com/bowerbird-si/omasium/releases/new', profile:'Main', awake:true, ramMb:56, draft:true, opener:null, draftText:'Omasium Phase 2 progress:\n- Verified single-plane DMA-BUF import on Asahi M1 Pro\n- Native GPUI Reader Mode + local .md Reading List\n', desc:'Has an unsaved form draft — automatically protected from Tidy / Quick Stash and opt-in auto-cleanup.' },
+  { id:'tab-audio', title:'Ambient synth · radio', icon:'audio', host:'soma.fm', curUrl:'https://somafm.com/dronezone', profile:'Main', awake:true, ramMb:42, audio:true, opener:null, desc:'Actively playing audio — automatically protected from Tidy / Quick Stash and hibernation.' },
+  { id:'tab-sand', title:'Chromium Linux sandbox', icon:'doc', host:'chromium.googlesource.com', curUrl:'https://chromium.googlesource.com/chromium/src/+/HEAD/sandbox/linux/README.md', profile:'Main', awake:false, ramMb:0, opener:null, desc:'Hibernated ordinary tab (0 MiB). Eligible for Quick Stash.' },
+  { id:'tab-ime', title:'Wayland text-input-v3', icon:'doc', host:'wayland.app', curUrl:'https://wayland.app/protocols/text-input-unstable-v3', profile:'Main', awake:false, ramMb:0, opener:null, desc:'Hibernated ordinary tab (0 MiB). Eligible for Quick Stash.' }
+ ]
+};
+
+function allItems(){
+ const list = [...state.globalPins, ...state.topPins, ...state.ordinaryTabs];
+ for(const f of state.folders){
+  list.push(...f.items);
+  for(const sf of f.subfolders) list.push(...sf.items);
+ }
+ return list;
+}
+
+function findItem(id){ return allItems().find(x => x.id === id) || state.topPins[0]; }
+
+function folderContains(f, id){
+ if(f.items.some(i => i.id === id)) return true;
+ return (f.subfolders || []).some(sf => folderContains(sf, id));
+}
+
+function folderCount(f){
+ return f.items.length + (f.subfolders || []).reduce((n, sf) => n + folderCount(sf), 0);
+}
+
+function folderAwakeCount(f){
+ const direct = f.items.filter(i => i.awake).length;
+ return direct + (f.subfolders || []).reduce((n, sf) => n + folderAwakeCount(sf), 0);
+}
+
+function eligibleTidyTabs(){
+ return state.ordinaryTabs.filter(t => !t.draft && !t.audio && t.id !== state.activeId);
+}
+
+function renderGlobalPins(){
+ const box = $('#gpins');
+ box.hidden = !state.showGlobalPins;
+ if(!state.showGlobalPins) return;
+ box.innerHTML = state.globalPins.map(g => `
+  <button type="button" class="gpin ${state.activeId===g.id?'active':''} ${!g.awake?'cold':''}" data-select="${g.id}" title="${g.title} · ${g.host} · ${g.profile} profile (${g.awake?g.ramMb+' MiB':'0 MiB cold'})">
+   ${g.awake ? '<i class="adot" aria-hidden="true"></i>' : ''}
+   ${g.profile !== 'Main' ? '<i class="pdot" title="Studio profile"></i>' : ''}
+   ${svg(g.icon)}
+   <span>${g.title}</span>
+  </button>
+ `).join('');
+}
+
+function renderFolderHtml(f, isSub=false, topNumRef){
+ const hasActive = folderContains(f, state.activeId);
+ const activeCollapsed = !f.open && hasActive;
+ const count = folderCount(f);
+ const awakeN = folderAwakeCount(f);
+ const numHtml = (!isSub && topNumRef) ? `<span class="no">${topNumRef.n++}</span>` : '';
+ const kindBadge = f.kind === 'dynamic'
+  ? '<span class="luaTag">lua</span>'
+  : f.kind === 'stashed'
+  ? '<span class="stashTag">stash</span>'
+  : '';
+ const extraAct = f.kind === 'dynamic'
+  ? `<button type="button" class="miniBtn" data-syncfolder="${f.id}" title="Sync via Lua / CLI">${svg('refresh')}</button>`
+  : `<button type="button" class="miniBtn" data-resetfolder="${f.id}" title="Reset folder pins home">${svg('reset')}</button>`;
+
+ return `
+  <div class="folder ${f.open?'open':''} ${f.fresh?'freshStash':''}" data-folder="${f.id}">
+   <div class="rrow fhead ${!isSub?'topItem':''} ${activeCollapsed?'hasActiveCollapsed':''}" role="button" tabindex="0" data-togglefolder="${f.id}" aria-expanded="${f.open}">
+    ${numHtml}
+    ${svg('chev','chev')}
+    ${svg('folder')}
+    <span class="label">${f.title}</span>
+    ${kindBadge}
+    <span class="metaRight">
+     ${awakeN > 0 ? `<i class="dot green" title="${awakeN} awake"></i>` : ''}
+     <span>${count}</span>
+    </span>
+    <span class="acts">
+     ${extraAct}
+     <button type="button" class="miniBtn" data-hibfolder="${f.id}" title="Hibernate folder (0 MiB)">${svg('snow')}</button>
+    </span>
+   </div>
+   <div class="fbodyWrap"><div class="fbody">
+    ${f.items.map(it => `
+     <div class="rrow ${state.activeId===it.id?'active':''} ${!it.awake?'cold':''} ${it.drifted?'drifted':''}" role="button" tabindex="0" data-select="${it.id}" title="${it.title} · ${it.host} (${it.awake?it.ramMb+' MiB':'cold · 0 MiB'})">
+      ${svg(it.icon)}
+      <span class="label">${it.title}</span>
+      <span class="metaRight">${it.awake ? `<span class="ramMicro awake">${it.ramMb}M</span>` : `<span class="ramMicro">0M</span>`}</span>
+      <span class="acts ${it.drifted?'alwaysDrift':''}">
+       ${it.drifted ? `<button type="button" class="miniBtn" data-resetitem="${it.id}" title="Reset pin to home URL">${svg('reset')}</button>` : ''}
+      </span>
+     </div>
+    `).join('')}
+    ${(f.subfolders || []).map(sf => renderFolderHtml(sf, true, null)).join('')}
+   </div></div>
+  </div>
+ `;
+}
+
+function renderRail(){
+ renderGlobalPins();
+ const topNum = { n: 1 };
+ let html = '';
+
+ // Top-level Pins & Pinned Split Pair
+ for(const p of state.topPins){
+  const displayTitle = p.drifted ? p.curTitle : p.title;
+  html += `
+   <div class="rrow topItem ${state.activeId===p.id?'active':''} ${!p.awake?'cold':''} ${p.drifted?'drifted':''}" role="button" tabindex="0" data-select="${p.id}" title="${displayTitle}${p.drifted?' (Pinned home: '+p.homeUrl+')':''}">
+    <span class="no">${topNum.n++}</span>
+    ${svg(p.icon)}
+    <span class="label">${displayTitle}</span>
+    ${p.kind === 'split' ? '<span class="splitBadge">2-pane</span>' : ''}
+    ${!p.drifted && p.kind !== 'split' ? `<span class="metaRight"><span class="ramMicro ${p.awake?'awake':''}">${p.awake?p.ramMb+'M':'0M'}</span></span>` : ''}
+    <span class="acts ${p.drifted?'alwaysDrift':''}">
+     ${p.drifted ? `<button type="button" class="miniBtn" data-resetitem="${p.id}" title="Reset pin back to ${p.title}">${svg('reset')}</button>` : ''}
+    </span>
+   </div>
+  `;
+ }
+
+ // Pinned & Stashed Folders
+ for(const f of state.folders){
+  html += renderFolderHtml(f, false, topNum);
+ }
+
+ // Quiet hairline divider (no permanent Tidy button in the rail)
+ html += `<div class="railDiv" role="separator"></div>`;
+
+ // Ordinary open tabs
+ for(const t of state.ordinaryTabs){
+  const nested = state.nestOpener && t.opener && state.ordinaryTabs.some(p => p.id === t.opener);
+  html += `
+   <div class="rrow topItem ${state.activeId===t.id?'active':''} ${!t.awake?'cold':''} ${nested?'childNested':''}" data-tabid="${t.id}" role="button" tabindex="0" data-select="${t.id}" title="${t.title} · ${t.host}${t.draft?' · Unsaved draft (protected)':''}${t.audio?' · Playing audio (protected)':''}">
+    <span class="no">${topNum.n <= 9 ? topNum.n++ : '·'}</span>
+    ${svg(t.icon)}
+    <span class="label">${t.title}</span>
+    <span class="metaRight">
+     ${t.draft ? '<i class="dot gold" title="Unsaved draft · protected"></i>' : ''}
+     ${t.audio ? '<i class="dot green" title="Playing audio · protected"></i>' : ''}
+     <span class="ramMicro ${t.awake?'awake':''}">${t.awake?t.ramMb+'M':'0M'}</span>
+    </span>
+   </div>
+  `;
+ }
+
+ $('#railBody').innerHTML = html;
+}
+
+function renderMain(){
+ const it = findItem(state.activeId);
+ const host = it.curHost || it.homeHost || it.host;
+ $('#railOrigin').textContent = host;
+ $('#peekOrigin').innerHTML = '<span class="dim">https://</span>' + host;
+
+ const all = allItems();
+ const awake = all.filter(x => x.awake);
+ const coldN = all.length - awake.length;
+ const totalMb = awake.reduce((s, x) => s + x.ramMb, 0);
+ $('#ramSummary').textContent = `${all.length} items · ${awake.length} awake (${totalMb} MiB) · ${coldN} cold (0 MiB)`;
+ $('#gpinToggle').textContent = state.showGlobalPins ? 'Global pins: On' : 'Global pins: Off';
+ $('#nestToggle').textContent = state.nestOpener ? 'Opener nest: On' : 'Opener nest: Off';
+ $('#tidyTopBtn').disabled = eligibleTidyTabs().length === 0;
+
+ const driftBanner = it.drifted ? `
+  <div class="driftBar">
+   <span class="a">${svg('pin')}</span>
+   <span class="grow">Navigated away from pinned home <code>${it.homeUrl}</code></span>
+   <button type="button" class="btn hot" data-resetitem="${it.id}">Reset pin</button>
+  </div>
+ ` : '';
+
+ let extraBody = '';
+ if(it.draft){
+  extraBody = `
+   <p><span class="badge gold">Protected · Unsaved draft</span> Typing here marks this tab dirty in <code>omasium-core</code>; <strong>Tidy</strong> and opt-in auto-cleanup will never sweep or discard it.</p>
+   <textarea class="draftBox" id="draftInput" aria-label="Unsaved release notes draft">${it.draftText}</textarea>
+  `;
+ } else if(it.audio){
+  extraBody = `<p><span class="badge green">Protected · Playing audio</span> Active media tabs stay awake and are exempt from Quick Stash and automatic cleanup.</p>`;
+ } else if(it.kind === 'split'){
+  extraBody = `
+   <div class="splitMock">
+    <div class="splitCell"><b>Left · github.com</b><span class="tiny sub">PR #482 · Keep workspace names on hotplug</span></div>
+    <div class="splitCell"><b>Right · doc.qt.io</b><span class="tiny sub">QScreen Class · serialNumber</span></div>
+   </div>
+  `;
+ }
+
+ $('#canvas').innerHTML = `
+  <div class="cardWrap">
+   ${driftBanner}
+   <article class="pageCard">
+    <div class="pageCardHead">
+     ${svg(it.icon)}
+     <h1 class="grow">${it.drifted ? (it.curTitle || it.title) : it.title}</h1>
+     <span class="badge ${it.profile==='Studio'?'pink':'a'}">${it.profile}</span>
+     <span class="badge ${it.awake?'green':''}">${it.awake ? 'Awake · '+it.ramMb+' MiB' : 'Cold · 0 MiB'}</span>
+    </div>
+    <div class="pageCardBody">
+     <p><code>${it.curUrl}</code></p>
+     <p>${it.desc}</p>
+     ${extraBody}
+    </div>
+   </article>
+  </div>
+ `;
+ const di = $('#draftInput');
+ if(di) di.oninput = () => { it.draftText = di.value; };
+
+ // Right inspector: selected item + live cleanup config preview
+ $('#itemDetails').innerHTML = `
+  <div class="over">Selected rail item</div>
+  <dl class="spec">
+   <dt>Title</dt><dd>${it.title}</dd>
+   <dt>Profile</dt><dd><span class="${it.profile==='Studio'?'pink':'a'}">${it.profile}</span></dd>
+   <dt>Memory</dt><dd class="${it.awake?'green':'dim'}">${it.awake ? 'Awake · '+it.ramMb+' MiB' : 'Cold · 0 MiB (lazy)'}</dd>
+   ${it.homeUrl ? `<dt>Home URL</dt><dd class="tiny">${it.homeUrl}</dd>` : ''}
+   <dt>Protected</dt><dd>${it.draft?'Unsaved draft':it.audio?'Playing audio':it.homeUrl?'Pinned / Folder':'None (eligible for Tidy)'}</dd>
+  </dl>
+ `;
+
+ const luaMode = state.cleanupMode;
+ const luaAfter = luaMode === 'stash_to_folder' ? '12h' : '24h';
+ $('#cleanupDetails').innerHTML = `
+  <div class="over">Cleanup policy · config.lua</div>
+  <div class="protList">
+   <span class="badge">active</span><span class="badge">pinned</span><span class="badge gold">drafts</span><span class="badge green">audio</span><span class="badge a">splits</span>
+  </div>
+  <div class="luaBox"><span class="c">-- Default is strictly off</span>
+<span class="k">cleanup</span> = {
+  <span class="k">mode</span> = <span class="s">"${luaMode}"</span>,${luaMode !== 'off' ? `\n  <span class="k">after</span> = <span class="s">"${luaAfter}"</span>,` : ''}
+  <span class="k">protect</span> = { <span class="s">"pinned"</span>, <span class="s">"drafts"</span>, <span class="s">"audio"</span> }
+}</div>
+ `;
+}
+
+function render(){ renderRail(); renderMain(); }
+
+function wakeAndSelect(id){
+ const it = findItem(id);
+ const wasCold = !it.awake;
+ state.activeId = id;
+ if(wasCold){
+  it.awake = true;
+  it.ramMb = it.kind === 'split' ? 96 : 48 + (id.length * 3 % 28);
+ }
+ render();
+ if(wasCold) toast(`Woke "${it.title}" from 0 MiB → ${it.ramMb} MiB`);
+}
+
+function resetItem(id){
+ const it = findItem(id);
+ if(!it.drifted) return;
+ it.curUrl = it.homeUrl;
+ it.drifted = false;
+ render();
+ toast(`Reset "${it.title}" back to home URL`);
+}
+
+function hibernateFolder(fid){
+ const walk = f => {
+  let count = 0;
+  for(const i of f.items){ if(i.awake && i.id !== state.activeId){ i.awake = false; i.ramMb = 0; count++; } }
+  for(const sf of (f.subfolders || [])) count += walk(sf);
+  return count;
+ };
+ const findF = list => {
+  for(const f of list){
+   if(f.id === fid) return f;
+   const sub = findF(f.subfolders || []);
+   if(sub) return sub;
+  }
+ };
+ const f = findF(state.folders);
+ if(!f) return;
+ const n = walk(f);
+ f.open = false;
+ render();
+ toast(n ? `Hibernated ${n} tab${n===1?'':'s'} in "${f.title}" → 0 MiB` : `Collapsed "${f.title}" (already 0 MiB)`);
+}
+
+const actions = {
+ theme(){ root.classList.toggle('light'); syncLinks(); },
+ rail(){ document.body.classList.toggle('fold'); },
+ toggleGpins(){ state.showGlobalPins = !state.showGlobalPins; render(); },
+ toggleNest(){ state.nestOpener = !state.nestOpener; render(); toast(state.nestOpener ? 'Showing 1-level opener_tab_id child nesting' : 'Flat ordinary tabs (smart parent focus still active)'); },
+ newFolder(){
+  const n = state.folders.length + 1;
+  state.folders.unshift({
+   id: 'fld-new-' + n, title: 'Research ' + n, open: true, kind: 'pinned', fresh: true,
+   items: [{ id: 'it-new-' + n, title: 'New pinned note', icon: 'doc', host: 'omasium://start', homeUrl: 'omasium://start', curUrl: 'omasium://start', profile: 'Main', awake: false, ramMb: 0, drifted: false, desc: 'Freshly created folder item (0 MiB cold).' }],
+   subfolders: []
+  });
+  render();
+  toast(`Created folder "Research ${n}"`);
+ },
+ hibernateFolders(){
+  let n = 0;
+  const walk = f => {
+   for(const i of f.items){ if(i.awake && i.id !== state.activeId){ i.awake = false; i.ramMb = 0; n++; } }
+   for(const sf of (f.subfolders || [])) walk(sf);
+  };
+  state.folders.forEach(walk);
+  render();
+  toast(n ? `Hibernated ${n} background folder tab${n===1?'':'s'} → 0 MiB` : 'All background folder items are already 0 MiB');
+ },
+ resetAllPins(){
+  let n = 0;
+  for(const it of allItems()){ if(it.drifted){ it.curUrl = it.homeUrl; it.drifted = false; n++; } }
+  render();
+  toast(n ? `Reset ${n} drifted pin${n===1?'':'s'} to saved home URL` : 'All pins are already at their home URL');
+ },
+ tidy(){
+  const eligible = eligibleTidyTabs();
+  if(!eligible.length){ toast('No eligible ordinary tabs (active, drafts & audio are protected)'); return; }
+  const ids = new Set(eligible.map(t => t.id));
+  // Quick sweep animation on eligible rows before moving into dated collapsed folder
+  eligible.forEach(t => $(`[data-tabid="${t.id}"]`)?.classList.add('sweeping'));
+  setTimeout(() => {
+   state.lastStashed = { tabs: eligible.map(t => ({...t})), folderId: 'fld-stash-' + Date.now() };
+   state.ordinaryTabs = state.ordinaryTabs.filter(t => !ids.has(t.id));
+   const savedMb = eligible.reduce((s, t) => s + t.ramMb, 0);
+   state.folders.push({
+    id: state.lastStashed.folderId,
+    title: 'Stashed · 16 Dec',
+    open: false,
+    kind: 'stashed',
+    fresh: true,
+    items: eligible.map(t => ({
+     ...t, homeUrl: t.curUrl, awake: false, ramMb: 0, drifted: false,
+     desc: 'Stashed by Quick Stash (Tidy) and hibernated to 0 MiB. Click to wake anytime.'
+    })),
+    subfolders: []
+   });
+   render();
+   toast(`Stashed ${eligible.length} tabs → "Stashed · 16 Dec" (${savedMb} MiB freed · drafts & audio kept)`, true);
+  }, 170);
+ },
+ undoStash(){
+  if(!state.lastStashed) return;
+  const { tabs, folderId } = state.lastStashed;
+  state.folders = state.folders.filter(f => f.id !== folderId);
+  state.ordinaryTabs.push(...tabs);
+  state.lastStashed = null;
+  render();
+  toast(`Restored ${tabs.length} stashed tabs back to open list`);
+ },
+ toggleHover(){
+  state.hoverPreviews = !state.hoverPreviews;
+  if(!state.hoverPreviews) hideHoverPreview();
+  $('#hoverToggle').textContent = state.hoverPreviews ? 'Hover previews: On' : 'Hover previews: Off';
+  toast(state.hoverPreviews ? 'Rail hover previews enabled (cached thumbnails)' : 'Rail hover previews disabled');
+ },
+ toggleOverview(){
+  state.overviewOpen = !state.overviewOpen;
+  hideHoverPreview();
+  document.body.classList.toggle('overviewOpen', state.overviewOpen);
+  $('#ovLayer').setAttribute('aria-hidden', String(!state.overviewOpen));
+  if(state.overviewOpen){
+   state.ovSelectedIdx = 0;
+   renderOverview();
+   setTimeout(() => $('#ovQuery')?.focus(), 40);
+  }
+ }
+};
+
+// Lightweight cached-thumbnail SVG generator (represents ~30 KiB GPUI cached bitmaps, 0 Chromium wake)
+function thumbSvg(it){
+ const id = it.id;
+ if(it.kind === 'split'){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="var(--deep)"/>
+   <rect x="6" y="6" width="121" height="150" rx="4" fill="#11161d" stroke="var(--a)" stroke-width="1"/>
+   <rect x="133" y="6" width="121" height="150" rx="4" fill="#151d23" stroke="var(--line)" stroke-width="1"/>
+   <rect x="14" y="18" width="76" height="7" rx="2" fill="#e6edf3" opacity=".85"/>
+   <rect x="14" y="34" width="102" height="12" rx="2" fill="#3c1b22"/>
+   <rect x="14" y="50" width="102" height="12" rx="2" fill="#123328"/>
+   <rect x="14" y="66" width="102" height="12" rx="2" fill="#123328"/>
+   <rect x="14" y="90" width="90" height="6" rx="2" fill="#8b949e" opacity=".5"/>
+   <rect x="14" y="102" width="72" height="6" rx="2" fill="#8b949e" opacity=".4"/>
+   <rect x="142" y="18" width="64" height="7" rx="2" fill="#53d690" opacity=".9"/>
+   <rect x="142" y="34" width="100" height="6" rx="2" fill="#dce5eb" opacity=".55"/>
+   <rect x="142" y="46" width="84" height="6" rx="2" fill="#dce5eb" opacity=".4"/>
+   <rect x="142" y="64" width="100" height="28" rx="3" fill="#1d272d" stroke="#31404a"/>
+   <rect x="142" y="102" width="70" height="6" rx="2" fill="#53d690" opacity=".75"/>
+   <rect x="142" y="114" width="96" height="6" rx="2" fill="#dce5eb" opacity=".35"/>
+  </svg>`;
+ }
+ if(id === 'pin-queue' || id.startsWith('pr-')){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="#0d1117"/>
+   <rect width="260" height="26" fill="#010409"/>
+   <circle cx="16" cy="13" r="5" fill="#e6edf3" opacity=".85"/>
+   <rect x="28" y="10" width="66" height="6" rx="2" fill="#8b949e" opacity=".6"/>
+   <rect x="16" y="38" width="146" height="9" rx="2" fill="#e6edf3" opacity=".9"/>
+   <rect x="16" y="53" width="38" height="12" rx="6" fill="#238636"/>
+   <rect x="62" y="56" width="110" height="6" rx="2" fill="#8b949e" opacity=".55"/>
+   <rect x="16" y="74" width="228" height="74" rx="4" fill="#151b23" stroke="#30363d"/>
+   <rect x="24" y="84" width="170" height="10" rx="2" fill="#3c1b22"/>
+   <rect x="24" y="98" width="196" height="10" rx="2" fill="#123328"/>
+   <rect x="24" y="112" width="182" height="10" rx="2" fill="#123328"/>
+   <rect x="24" y="128" width="130" height="6" rx="2" fill="#58a6ff" opacity=".6"/>
+  </svg>`;
+ }
+ if(id === 'it-graf'){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="#141619"/>
+   <rect x="12" y="14" width="112" height="62" rx="4" fill="#1d2026" stroke="#2c323b"/>
+   <rect x="134" y="14" width="114" height="62" rx="4" fill="#1d2026" stroke="#2c323b"/>
+   <polyline points="20,62 42,50 64,55 86,34 114,42" fill="none" stroke="var(--green)" stroke-width="2.2"/>
+   <polyline points="142,60 164,46 186,52 208,28 240,36" fill="none" stroke="var(--a)" stroke-width="2.2"/>
+   <rect x="12" y="86" width="236" height="62" rx="4" fill="#1d2026" stroke="#2c323b"/>
+   <polyline points="20,136 58,124 94,130 132,108 172,118 210,102 238,110" fill="none" stroke="var(--gold)" stroke-width="2.2"/>
+  </svg>`;
+ }
+ if(it.draft){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="var(--deep)"/>
+   <rect x="18" y="16" width="120" height="9" rx="2" fill="var(--fg)" opacity=".88"/>
+   <rect x="18" y="34" width="224" height="108" rx="5" fill="var(--bg)" stroke="var(--gold)" stroke-width="1.4"/>
+   <rect x="28" y="48" width="144" height="6" rx="2" fill="var(--fg)" opacity=".75"/>
+   <rect x="28" y="62" width="190" height="6" rx="2" fill="var(--sub)" opacity=".6"/>
+   <rect x="28" y="76" width="168" height="6" rx="2" fill="var(--sub)" opacity=".6"/>
+   <rect x="28" y="96" width="54" height="16" rx="4" fill="var(--gold)" opacity=".28"/>
+  </svg>`;
+ }
+ if(it.audio){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="#181b1a"/>
+   <rect x="24" y="24" width="90" height="8" rx="2" fill="var(--green)" opacity=".9"/>
+   <rect x="24" y="38" width="140" height="6" rx="2" fill="var(--dim)" opacity=".6"/>
+   <g fill="var(--green)" opacity=".85">
+    <rect x="26" y="88" width="9" height="40" rx="3"/><rect x="42" y="70" width="9" height="58" rx="3"/>
+    <rect x="58" y="96" width="9" height="32" rx="3"/><rect x="74" y="60" width="9" height="68" rx="3"/>
+    <rect x="90" y="78" width="9" height="50" rx="3"/><rect x="106" y="66" width="9" height="62" rx="3"/>
+    <rect x="122" y="92" width="9" height="36" rx="3"/><rect x="138" y="72" width="9" height="56" rx="3"/>
+    <rect x="154" y="84" width="9" height="44" rx="3"/><rect x="170" y="64" width="9" height="64" rx="3"/>
+    <rect x="186" y="90" width="9" height="38" rx="3"/><rect x="202" y="76" width="9" height="52" rx="3"/>
+    <rect x="218" y="98" width="9" height="30" rx="3"/>
+   </g>
+  </svg>`;
+ }
+ if(it.profile === 'Studio'){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="#1b1723"/>
+   <rect x="14" y="14" width="72" height="134" rx="4" fill="#251f30" stroke="#3b304f"/>
+   <rect x="94" y="14" width="72" height="134" rx="4" fill="#251f30" stroke="#3b304f"/>
+   <rect x="174" y="14" width="72" height="134" rx="4" fill="#251f30" stroke="#3b304f"/>
+   <rect x="22" y="26" width="56" height="22" rx="3" fill="var(--pink)" opacity=".32"/>
+   <rect x="22" y="56" width="56" height="22" rx="3" fill="#3b304f"/>
+   <rect x="102" y="26" width="56" height="28" rx="3" fill="var(--a)" opacity=".32"/>
+   <rect x="182" y="26" width="56" height="22" rx="3" fill="var(--green)" opacity=".28"/>
+  </svg>`;
+ }
+ if(id === 'it-dmabuf' || id === 'tab-dma'){
+  return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+   <rect width="260" height="162" fill="var(--bg)"/>
+   <rect x="26" y="18" width="160" height="10" rx="2" fill="var(--fg)" opacity=".9"/>
+   <rect x="26" y="34" width="204" height="6" rx="2" fill="var(--sub)" opacity=".55"/>
+   <rect x="26" y="46" width="186" height="6" rx="2" fill="var(--sub)" opacity=".45"/>
+   <rect x="26" y="64" width="60" height="34" rx="4" fill="var(--deep)" stroke="var(--line)"/>
+   <rect x="100" y="64" width="60" height="34" rx="4" fill="var(--wash)" stroke="var(--a)"/>
+   <rect x="174" y="64" width="60" height="34" rx="4" fill="var(--mint)" stroke="var(--green)"/>
+   <path d="M88 81h10M162 81h10" stroke="var(--a)" stroke-width="1.8"/>
+   <rect x="26" y="112" width="208" height="32" rx="4" fill="var(--deep)" stroke="var(--line)"/>
+   <rect x="34" y="122" width="136" height="5" rx="2" fill="var(--orange)" opacity=".75"/>
+   <rect x="34" y="132" width="102" height="5" rx="2" fill="var(--a)" opacity=".65"/>
+  </svg>`;
+ }
+ // Clean document / app thumbnail
+ return `<svg viewBox="0 0 260 162" xmlns="http://www.w3.org/2000/svg">
+  <rect width="260" height="162" fill="var(--deep)"/>
+  <rect x="14" y="14" width="54" height="134" rx="4" fill="var(--bg)" stroke="var(--line)"/>
+  <rect x="22" y="24" width="38" height="5" rx="2" fill="var(--a)" opacity=".75"/>
+  <rect x="22" y="36" width="32" height="4" rx="2" fill="var(--dim)" opacity=".5"/>
+  <rect x="22" y="46" width="36" height="4" rx="2" fill="var(--dim)" opacity=".5"/>
+  <rect x="22" y="56" width="28" height="4" rx="2" fill="var(--dim)" opacity=".5"/>
+  <rect x="78" y="18" width="130" height="10" rx="2" fill="var(--fg)" opacity=".88"/>
+  <rect x="78" y="36" width="166" height="6" rx="2" fill="var(--sub)" opacity=".55"/>
+  <rect x="78" y="48" width="152" height="6" rx="2" fill="var(--sub)" opacity=".45"/>
+  <rect x="78" y="66" width="166" height="42" rx="4" fill="var(--bg)" stroke="var(--line)"/>
+  <rect x="88" y="78" width="114" height="5" rx="2" fill="var(--green)" opacity=".7"/>
+  <rect x="88" y="90" width="90" height="5" rx="2" fill="var(--a)" opacity=".6"/>
+  <rect x="78" y="118" width="144" height="6" rx="2" fill="var(--sub)" opacity=".45"/>
+  <rect x="78" y="130" width="118" height="6" rx="2" fill="var(--sub)" opacity=".35"/>
+ </svg>`;
+}
+
+// Hover Preview Popover (220ms intent delay on rail entry, 0ms instant glide between tabs)
+let hoverTimer = null, hoverOpen = false;
+function showHoverPreview(id, targetEl){
+ if(!state.hoverPreviews || state.overviewOpen) return;
+ const it = findItem(id);
+ if(!it) return;
+ const card = $('#hoverCard');
+ const railRect = $('.rail').getBoundingClientRect();
+ const r = targetEl.getBoundingClientRect();
+ const title = it.drifted ? (it.curTitle || it.title) : it.title;
+ $('#hoverThumb').innerHTML = thumbSvg(it) + `<span class="thumbTag ${it.awake?'awake':''}">${it.awake ? 'Awake · '+it.ramMb+'M' : 'Cold · 0M cached'}</span>`;
+ $('#hoverTitle').textContent = title;
+ $('#hoverUrl').textContent = it.curUrl;
+ $('#hoverFoot').innerHTML = `
+  <span class="badge ${it.profile==='Studio'?'pink':'a'}">${it.profile}</span>
+  ${it.draft ? '<span class="badge gold">Unsaved draft</span>' : ''}
+  ${it.audio ? '<span class="badge green">♫ Audio</span>' : ''}
+  ${it.drifted ? '<span class="badge">Home: '+it.title+'</span>' : ''}
+  ${it.kind==='split' ? '<span class="badge a">2-pane split</span>' : ''}
+ `;
+ const top = Math.max(38, Math.min(r.top - 14, innerHeight - 252));
+ const left = Math.min(railRect.right + 10, innerWidth - 284);
+ card.style.top = top + 'px';
+ card.style.left = left + 'px';
+ card.classList.add('show');
+ hoverOpen = true;
+}
+function hideHoverPreview(){
+ clearTimeout(hoverTimer); hoverTimer = null; hoverOpen = false;
+ $('#hoverCard').classList.remove('show');
+}
+$('.rail').addEventListener('pointerover', e => {
+ if(!state.hoverPreviews || state.overviewOpen) return;
+ const row = e.target.closest('[data-select]');
+ if(!row) return;
+ clearTimeout(hoverTimer);
+ const id = row.dataset.select;
+ if(hoverOpen) showHoverPreview(id, row);
+ else hoverTimer = setTimeout(() => showHoverPreview(id, row), 210);
+});
+$('.rail').addEventListener('pointerleave', hideHoverPreview);
+
+// Safari-style Zoom-Out Tab Overview Grid
+function overviewEntries(){
+ const rows = [];
+ if(state.showGlobalPins) state.globalPins.forEach(g => rows.push({ item:g, group:'pinned', tag:'Global pin', closable:false }));
+ state.topPins.forEach(p => rows.push({ item:p, group:'pinned', tag:p.kind==='split'?'Pinned split':'Pin', closable:false }));
+ const walkF = (f, prefix='') => {
+  const path = prefix ? prefix + ' / ' + f.title : f.title;
+  f.items.forEach(i => rows.push({ item:i, group:'pinned', tag:path, closable:false }));
+  (f.subfolders || []).forEach(sf => walkF(sf, path));
+ };
+ state.folders.forEach(f => walkF(f));
+ state.ordinaryTabs.forEach(t => rows.push({ item:t, group:'open', tag:'Open tab', closable:true }));
+ const q = state.ovQuery.toLowerCase().trim();
+ return rows.filter(r => {
+  if(state.ovFilter === 'open' && r.group !== 'open') return false;
+  if(state.ovFilter === 'pinned' && r.group !== 'pinned') return false;
+  if(state.ovFilter === 'awake' && !r.item.awake) return false;
+  if(!q) return true;
+  const hay = (r.item.title + ' ' + (r.item.curTitle||'') + ' ' + r.item.curUrl + ' ' + r.tag + ' ' + r.item.profile).toLowerCase();
+  return hay.includes(q);
+ });
+}
+
+function renderOverview(){
+ const entries = overviewEntries();
+ if(state.ovSelectedIdx >= entries.length) state.ovSelectedIdx = Math.max(0, entries.length - 1);
+ const openRows = entries.filter(e => e.group === 'open');
+ const pinRows = entries.filter(e => e.group === 'pinned');
+ const renderCard = (r, flatIdx) => {
+  const it = r.item;
+  const title = it.drifted ? (it.curTitle || it.title) : it.title;
+  const host = it.curHost || it.homeHost || it.host;
+  return `
+   <div class="tile ${state.activeId===it.id?'activeTile':''} ${!it.awake?'coldTile':''} ${flatIdx===state.ovSelectedIdx?'sel':''}" data-ovopen="${it.id}" data-ovidx="${flatIdx}" tabindex="0" role="button">
+    <div class="tileHead">
+     ${svg(it.icon)}
+     <span class="tTitle">${title}</span>
+     ${r.closable ? `<button type="button" class="tClose" data-ovclose="${it.id}" title="Close tab" aria-label="Close ${title}">×</button>` : ''}
+    </div>
+    <div class="tileThumb">${thumbSvg(it)}</div>
+    <div class="tileFoot">
+     <span class="thost">${host}</span>
+     <span class="badge ${it.profile==='Studio'?'pink':''}" style="padding:0 5px">${it.profile==='Studio'?'Studio':r.tag}</span>
+     ${it.draft ? '<i class="dot gold" title="Unsaved draft"></i>' : ''}
+     ${it.audio ? '<i class="dot green" title="Playing audio"></i>' : ''}
+     <span class="ramMicro ${it.awake?'awake':''}">${it.awake?it.ramMb+'M':'0M'}</span>
+    </div>
+   </div>
+  `;
+ };
+
+ let idx = 0, html = '';
+ if(openRows.length){
+  html += `<div class="ovSec"><div class="ovSecHead"><span>Open tabs · ${openRows.length}</span></div><div class="ovGrid">${openRows.map(r => renderCard(r, idx++)).join('')}</div></div>`;
+ }
+ if(pinRows.length){
+  html += `<div class="ovSec"><div class="ovSecHead"><span>Pins &amp; folders · ${pinRows.length}</span></div><div class="ovGrid">${pinRows.map(r => renderCard(r, idx++)).join('')}</div></div>`;
+ }
+ if(!entries.length){
+  html = `<div class="ovSec"><div class="pageCard" style="padding:22px;text-align:center">No tiled tabs match "${state.ovQuery}".</div></div>`;
+ }
+ $('#ovScroll').innerHTML = html;
+ $$('[data-ovfilter]').forEach(b => b.classList.toggle('on', b.dataset.ovfilter === state.ovFilter));
+ const coldShown = entries.filter(e => !e.item.awake).length;
+ $('#ovRamPill').textContent = `${entries.length} tiles · ${coldShown} cold cached (0 woken)`;
+}
+
+$('#ovQuery').oninput = e => { state.ovQuery = e.target.value; state.ovSelectedIdx = 0; renderOverview(); };
+
+$('#cleanupMode').onchange = e => {
+ state.cleanupMode = e.target.value;
+ renderMain();
+ toast(state.cleanupMode === 'off' ? 'Auto cleanup off (manual Tidy only)' : `Opt-in auto cleanup set to ${state.cleanupMode}`);
+};
+
+// Delegated interactions
+document.addEventListener('click', e => {
+ const rs = e.target.closest('[data-resetitem]');
+ if(rs){ e.stopPropagation(); resetItem(rs.dataset.resetitem); return; }
+ const rf = e.target.closest('[data-resetfolder]');
+ if(rf){
+  e.stopPropagation();
+  const f = state.folders.find(x => x.id === rf.dataset.resetfolder);
+  if(f){
+   let n = 0;
+   f.items.forEach(i => { if(i.drifted){ i.curUrl = i.homeUrl; i.drifted = false; n++; } });
+   render(); toast(n ? `Reset ${n} pin${n===1?'':'s'} in "${f.title}"` : `"${f.title}" pins already at home URL`);
+  }
+  return;
+ }
+ const sf = e.target.closest('[data-syncfolder]');
+ if(sf){
+  e.stopPropagation();
+  const f = state.folders.find(x => x.id === sf.dataset.syncfolder);
+  if(f){
+   state.prSyncCount++;
+   if(!f.items.some(i => i.id === 'pr-5')){
+    f.items.unshift({ id:'pr-5', title:'#5 · Folder tree keyboard nav', icon:'pr', host:'github.com', homeUrl:'https://github.com/bowerbird-si/omasium/pull/5', curUrl:'https://github.com/bowerbird-si/omasium/pull/5', profile:'Main', awake:false, ramMb:0, drifted:false, desc:'Fresh PR pulled via `omasium call folder.sync_items`.' });
+   }
+   f.open = true;
+   render(); toast('Synced Open PRs via Lua script (`folder.sync_items`)');
+  }
+  return;
+ }
+ const hf = e.target.closest('[data-hibfolder]');
+ if(hf){ e.stopPropagation(); hibernateFolder(hf.dataset.hibfolder); return; }
+ const tf = e.target.closest('[data-togglefolder]');
+ if(tf){
+  const findAndToggle = list => {
+   for(const f of list){
+    if(f.id === tf.dataset.togglefolder){ f.open = !f.open; f.fresh = false; return true; }
+    if(findAndToggle(f.subfolders || [])) return true;
+   }
+   return false;
+  };
+  findAndToggle(state.folders);
+  render(); return;
+ }
+ const sel = e.target.closest('[data-select]');
+ if(sel){ hideHoverPreview(); wakeAndSelect(sel.dataset.select); return; }
+ const ovf = e.target.closest('[data-ovfilter]');
+ if(ovf){ state.ovFilter = ovf.dataset.ovfilter; state.ovSelectedIdx = 0; renderOverview(); return; }
+ const ovc = e.target.closest('[data-ovclose]');
+ if(ovc){
+  e.stopPropagation();
+  const id = ovc.dataset.ovclose;
+  const tab = state.ordinaryTabs.find(t => t.id === id);
+  state.ordinaryTabs = state.ordinaryTabs.filter(t => t.id !== id);
+  if(state.activeId === id) state.activeId = state.topPins[0].id;
+  render(); renderOverview();
+  if(tab) toast(`Closed "${tab.title}"`);
+  return;
+ }
+ const ovo = e.target.closest('[data-ovopen]');
+ if(ovo){
+  const id = ovo.dataset.ovopen;
+  actions.toggleOverview();
+  wakeAndSelect(id);
+  return;
+ }
+ const act = e.target.closest('[data-do]');
+ if(act && actions[act.dataset.do]){ actions[act.dataset.do](act); }
+});
+
+// Keyboard shortcuts + Hold Ctrl 180ms top-level numbering + Overview grid navigation
+let hold; const clearKeys = () => { clearTimeout(hold); hold = 0; root.classList.remove('showKeys'); };
+document.addEventListener('keydown', e => {
+ if(e.key === 'Control' && !hold && !e.altKey && !e.metaKey && !state.overviewOpen) hold = setTimeout(() => root.classList.add('showKeys'), 180);
+ else if(e.key !== 'Shift' && e.key !== 'Control') clearKeys();
+ if(e.isComposing || e.metaKey || e.defaultPrevented) return;
+ const editing = e.target.matches('input,textarea,select');
+ const k = e.key.toLowerCase(), c = e.ctrlKey, a = e.altKey, s = e.shiftKey;
+ if(c && s && !a && k === 'a'){ e.preventDefault(); actions.toggleOverview(); return; }
+ if(state.overviewOpen){
+  if(k === 'escape'){ e.preventDefault(); actions.toggleOverview(); return; }
+  const tiles = $$('.tile[data-ovopen]');
+  if(tiles.length && ['arrowright','arrowleft','arrowdown','arrowup'].includes(k) && (e.target !== $('#ovQuery') || k === 'arrowdown' || k === 'arrowup')){
+   e.preventDefault();
+   const delta = k === 'arrowright' ? 1 : k === 'arrowleft' ? -1 : k === 'arrowdown' ? 4 : -4;
+   state.ovSelectedIdx = (state.ovSelectedIdx + delta + tiles.length) % tiles.length;
+   renderOverview();
+   $$('.tile[data-ovopen]')[state.ovSelectedIdx]?.scrollIntoView({block:'nearest'});
+   return;
+  }
+  if(k === 'enter' && tiles[state.ovSelectedIdx]){
+   e.preventDefault();
+   const id = tiles[state.ovSelectedIdx].dataset.ovopen;
+   actions.toggleOverview();
+   wakeAndSelect(id);
+   return;
+  }
+  if(!editing && !c && !a && k === 'd'){ actions.theme(); return; }
+  return;
+ }
+ if(c && !a && !s && k === 'z' && !editing && state.lastStashed){ e.preventDefault(); actions.undoStash(); return; }
+ if(editing) return;
+ if(!c && !a && k === 'd'){ actions.theme(); return; }
+ if(!c && !a && k === 'o'){ actions.toggleOverview(); return; }
+ if(!c && !a && k === 't'){ actions.tidy(); return; }
+ if(c && s && k === 'b'){ e.preventDefault(); actions.rail(); return; }
+ if(k === 'escape'){ location.href = dest('main.html'); }
+});
+document.addEventListener('keyup', e => { if(!e.ctrlKey) clearKeys(); });
+window.addEventListener('blur', clearKeys);
+
+render();
+if(query.has('overview')) actions.toggleOverview();
+</script>
+</body></html>
