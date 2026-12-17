@@ -3,6 +3,9 @@ members = [
     "crates/omasium",
     "crates/omasium-engine",
     "crates/omasium-core",
+    "crates/omasium-protocol",
+    "crates/omasium-broker",
+    "crates/omasium-store",
 ]
 resolver = "3"
 

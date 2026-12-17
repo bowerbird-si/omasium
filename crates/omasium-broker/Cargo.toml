@@ -1,0 +1,20 @@
+[package]
+name = "omasium-broker"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+getrandom = "0.3"
+hex = "0.4"
+libc = "0.2"
+omasium-core = { path = "../omasium-core" }
+omasium-engine = { path = "../omasium-engine" }
+omasium-protocol = { path = "../omasium-protocol" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"
