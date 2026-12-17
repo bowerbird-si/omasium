@@ -15,6 +15,10 @@ pub const DEFAULT_SLOT_COUNT: usize = 3;
 /// Hard upper bound on slots in one pool to cap GPU memory and fd usage.
 pub const MAX_SLOT_COUNT: usize = 4;
 
+/// Distinct pool generation namespace for accelerated popup surfaces so
+/// `PoolDestroy` and `SlotReleased` never collide with main-page generations.
+pub const POPUP_POOL_GEN_OFFSET: u64 = 1 << 48;
+
 /// Invalid DRM format modifier (`DRM_FORMAT_MOD_INVALID`). Never infer linear
 /// storage from an invalid or missing modifier.
 pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;

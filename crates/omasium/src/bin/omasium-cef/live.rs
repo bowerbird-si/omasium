@@ -1,6 +1,6 @@
 //! One windowless browser. CEF owns the main thread and blocks in its native
 //! pump. The socket reader only posts UI tasks, including the final close.
-use std::io::{self, Write};
+use std::io::{self, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
@@ -17,8 +17,8 @@ use omasium::frame_protocol::{ConsumerMessage, GeometryRevision};
 use omasium::geometry::LogicalRect;
 use omasium::pointer::CursorKind;
 use omasium::{
-    Control, Event, Input, PageLayout, Route, ScaleMode, Update, is_incomplete_bgra, pixel_bytes,
-    receive, send,
+    Control, DEFAULT_FRAME_RATE, Event, FRAME_RATE_ENV, Input, MAX_FRAME_RATE, PageLayout, Route,
+    ScaleMode, Update, is_incomplete_bgra, pixel_bytes, receive, send,
 };
 
 #[cfg(target_os = "linux")]
@@ -186,10 +186,10 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: i32,
-            _target_url: Option<&CefString>,
+            target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
@@ -200,8 +200,20 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            // Keep target=_blank / window.open distinct from CEF popup widgets;
-            // new browser windows are a later browsing feature.
+            // Keep target=_blank / window.open distinct from CEF popup widgets
+            // on local fixture pages; on web pages navigate the active tab when
+            // the target is a validated http(s) URL so links remain usable.
+            if let (Some(browser), Some(target_url)) = (browser, target_url)
+                && let Some(main_frame) = browser.main_frame()
+            {
+                let current_url = CefString::from(&main_frame.url()).to_string();
+                let target = target_url.to_string();
+                if matches!(Route::resolve_navigable(&current_url), Some(Route::Web(_)))
+                    && matches!(Route::resolve_navigable(&target), Some(Route::Web(_)))
+                {
+                    main_frame.load_url(Some(&target.as_str().into()));
+                }
+            }
             1
         }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
@@ -249,8 +261,19 @@ wrap_request_handler! {
     impl RequestHandler {
         fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             request: Option<&mut Request>, _gesture: i32, _redirect: i32) -> i32 {
-            i32::from(!frame.is_some_and(|f| f.is_main() != 0)
-                || request.as_deref().and_then(pages::route).is_none())
+            let Some(frame) = frame else { return 1; };
+            let Some(request) = request else { return 1; };
+            let url = CefString::from(&request.url()).to_string();
+            let allowed = if frame.is_main() != 0 {
+                Route::resolve_navigable(&url).is_some()
+            } else {
+                matches!(Route::resolve_navigable(&url), Some(Route::Web(_)))
+                    || url == "about:blank"
+                    || url.starts_with("blob:https://")
+                    || url.starts_with("blob:http://")
+                    || url.starts_with("data:")
+            };
+            i32::from(!allowed)
         }
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>,
             _status: TerminationStatus, code: i32, _error: Option<&CefString>) {
@@ -291,12 +314,14 @@ wrap_load_handler! {
                 host.set_zoom_level(zoom_level);
             }
             self.state.reset_document_state();
+            let resolved = Route::resolve_navigable(&url);
+            let is_local = resolved.as_ref().is_none_or(Route::is_local);
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.accelerated {
-                accel.lock().unwrap().on_document_committed(document);
+                accel.lock().unwrap().on_document_committed(document, is_local);
             }
-            let update = Route::resolve(&url).map(Update::Committed)
-                .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
+            let update = resolved.map(Update::Committed)
+                .unwrap_or_else(|| Update::Failed("Unsupported origin".into()));
             self.state.report(update, &[]);
             self.state.a11y.on_document_committed(document);
             if self.state.a11y.is_enabled()
@@ -331,6 +356,21 @@ wrap_load_handler! {
 wrap_display_handler! {
     struct Display { state: Arc<Bridge> }
     impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            if !frame.is_some_and(|f| f.is_main() != 0) || self.state.document() == 0 {
+                return;
+            }
+            if let Some(url) = url
+                && let Some(route) = Route::resolve_navigable(&url.to_string())
+            {
+                self.state.report(Update::Address(route), &[]);
+            }
+        }
         fn on_title_change(&self, _browser: Option<&mut Browser>, title: Option<&CefString>) {
             if let Some(title) = title {
                 self.state.report(Update::Title(title.to_string()), &[]);
@@ -412,6 +452,10 @@ wrap_render_handler! {
                 let pending = popup.pending_rect.take();
                 popup.rect = pending;
                 drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.accelerated {
+                    accel.lock().unwrap().on_popup_show(true);
+                }
                 self.state.report(Update::PopupShow { popup_id: id, visible: true }, &[]);
                 if let Some(rect) = pending {
                     self.state.report(Update::PopupRect { popup_id: id, rect }, &[]);
@@ -422,6 +466,10 @@ wrap_render_handler! {
                 popup.rect = None;
                 popup.pending_rect = None;
                 drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.accelerated {
+                    accel.lock().unwrap().on_popup_show(false);
+                }
                 self.state.report(Update::PopupShow { popup_id: id, visible: false }, &[]);
             }
         }
@@ -436,6 +484,10 @@ wrap_render_handler! {
                 let id = popup.id;
                 popup.rect = Some(logical);
                 drop(popup);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &self.state.accelerated {
+                    accel.lock().unwrap().on_popup_size();
+                }
                 self.state.report(Update::PopupRect { popup_id: id, rect: logical }, &[]);
             } else {
                 popup.pending_rect = Some(logical);
@@ -539,10 +591,16 @@ wrap_render_handler! {
             if let Some(accel) = &self.state.accelerated {
                 let layout = self.state.layout();
                 let doc = self.state.document();
+                let popup_snapshot = if kind == PaintElementType::POPUP {
+                    let popup = self.state.popup.lock().unwrap();
+                    popup.visible.then_some(popup.rect).flatten().map(|r| (popup.id, r))
+                } else {
+                    None
+                };
                 accel
                     .lock()
                     .unwrap()
-                    .on_accelerated_paint(kind, info, layout, doc);
+                    .on_accelerated_paint(kind, info, layout, doc, popup_snapshot);
             }
         }
         fn on_ime_composition_range_changed(
@@ -637,6 +695,9 @@ wrap_task! {
                         host.invalidate(PaintElementType::VIEW);
                     }
                     self.state.schedule_fallback_check(self.id, *next);
+                }
+                Some(Control::SetFrameRate(fps)) => {
+                    host.set_windowless_frame_rate((*fps).clamp(1, MAX_FRAME_RATE) as i32);
                 }
                 Some(Control::SetZoom(level)) => {
                     let level = if level.is_finite() {
@@ -734,6 +795,11 @@ pub fn run() -> Result<()> {
         accelerated: accelerated_bridge,
         a11y,
     });
+    let initial_fps = std::env::var(FRAME_RATE_ENV)
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(DEFAULT_FRAME_RATE)
+        .clamp(1, MAX_FRAME_RATE);
     let mut client = LiveClient::new(state.clone());
     let mut window_info = WindowInfo::default().set_as_windowless(0);
     window_info.shared_texture_enabled = i32::from(shared_texture_enabled);
@@ -742,7 +808,7 @@ pub fn run() -> Result<()> {
         Some(&mut client),
         Some(&route.url().into()),
         Some(&BrowserSettings {
-            windowless_frame_rate: 30,
+            windowless_frame_rate: initial_fps as i32,
             ..Default::default()
         }),
         None,
@@ -771,9 +837,11 @@ pub fn run() -> Result<()> {
             .expect("spawn frame consumer reader thread")
     });
     let reader = state.clone();
+    let input_stream = state.socket.try_clone()?;
     let input = thread::spawn(move || {
+        let mut buffered = BufReader::new(input_stream);
         loop {
-            let command = receive(&reader.socket).ok();
+            let command = receive(&mut buffered).ok();
             let closing = command.is_none();
             let mut task = Dispatch::new(id, reader.clone(), command);
             if post_task(ThreadId::UI, Some(&mut task)) == 0 || closing {

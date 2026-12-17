@@ -24,12 +24,13 @@ use anyhow::{Context, Result, ensure};
 use cef::*;
 use omasium::frame_channel::FrameChannel;
 use omasium::frame_protocol::{
-    ConsumerCapabilities, ConsumerMessage, DEFAULT_SLOT_COUNT, DeviceIdentity, DocumentId,
-    FramePublication, FrameSequence, GeometryRevision, ImageLayoutContract, MAX_SLOT_COUNT,
+    ConsumerCapabilities, ConsumerMessage, DeviceIdentity, DocumentId, FramePublication,
+    FrameSequence, GeometryRevision, ImageLayoutContract, MAX_SLOT_COUNT, POPUP_POOL_GEN_OFFSET,
     PixelFormat as WirePixelFormat, PoolAllocation, PoolGeneration, PoolRebuildReason,
     ProducerMessage, ProducerSync, SessionId, SinglePlaneLayout, SlotAllocationDescriptor,
     SlotIndex, SurfaceKind,
 };
+use omasium::geometry::LogicalRect;
 use omasium::gpu::{
     BorrowedDmaBufFrame, BorrowedDmaBufPlane, CropRect, GpuDeviceIdentity, GpuError,
     GpuFrameProducer, PixelFormat as GpuPixelFormat,
@@ -66,11 +67,15 @@ pub struct AcceleratedBridge {
     active_geometry: GeometryRevision,
     committed_document: u64,
     document_loaded: bool,
+    invalidated_on_load: bool,
     commit_min_capture_counter: Option<u64>,
     last_capture_counter: Option<u64>,
     exported_pool_generation: Option<u64>,
     exported_pool_geometry: Option<GeometryRevision>,
     force_pool_rebuild: bool,
+    exported_popup_pool_generation: Option<u64>,
+    exported_popup_id: Option<u64>,
+    force_popup_pool_rebuild: bool,
     throttled: bool,
     failed_closed: bool,
     channel_closed: bool,
@@ -97,11 +102,15 @@ impl AcceleratedBridge {
             active_geometry: GeometryRevision(1),
             committed_document: 0,
             document_loaded: false,
+            invalidated_on_load: false,
             commit_min_capture_counter: None,
             last_capture_counter: None,
             exported_pool_generation: None,
             exported_pool_geometry: None,
             force_pool_rebuild: false,
+            exported_popup_pool_generation: None,
+            exported_popup_id: None,
+            force_popup_pool_rebuild: false,
             throttled: false,
             failed_closed: false,
             channel_closed: false,
@@ -161,18 +170,22 @@ impl AcceleratedBridge {
     }
 
     /// Called when the main frame commits a new document in `OnLoadStart`.
-    /// Gates accelerated publishing until the newly committed document finishes
-    /// loading so in-flight Viz frames from the previous document do not leak
-    /// under the newly committed origin.
-    pub fn on_document_committed(&mut self, document: u64) {
+    /// For local `omasium://` documents, gates publishing until load finishes
+    /// so rapid local navigations cannot leak an in-flight Viz frame across
+    /// origins. For network `http(s)://` pages, permits progressive painting as
+    /// soon as a fresh capture arrives so slow network assets never stall paint.
+    pub fn on_document_committed(&mut self, document: u64, is_local: bool) {
         gpu_trace!(
-            "committed doc={} last_counter={:?}",
+            "committed doc={} is_local={} last_counter={:?}",
             document,
+            is_local,
             self.last_capture_counter
         );
         self.committed_document = document;
-        self.document_loaded = false;
+        self.document_loaded = !is_local;
+        self.invalidated_on_load = false;
         self.commit_min_capture_counter = self.last_capture_counter;
+        self.clear_popup_pool();
     }
 
     /// Called when the main frame finishes loading (`OnLoadEnd`) or settles
@@ -183,19 +196,55 @@ impl AcceleratedBridge {
             "loaded_event doc={} committed={} already_loaded={} last_counter={:?}",
             document,
             self.committed_document,
-            self.document_loaded,
+            self.invalidated_on_load,
             self.last_capture_counter
         );
-        if document == 0 || document != self.committed_document || self.document_loaded {
+        if document == 0 || document != self.committed_document || self.invalidated_on_load {
             return;
         }
+        let was_gated = !self.document_loaded;
         self.document_loaded = true;
+        self.invalidated_on_load = true;
         if self.shared_texture_enabled()
             && !self.throttled
             && let Some(host) = browser.and_then(|b| b.host())
         {
-            self.commit_min_capture_counter = self.last_capture_counter;
+            if was_gated {
+                self.commit_min_capture_counter = self.last_capture_counter;
+            }
             host.invalidate(PaintElementType::VIEW);
+        }
+    }
+
+    /// Called when a CEF popup widget shows or hides.
+    pub fn on_popup_show(&mut self, visible: bool) {
+        if visible {
+            self.force_popup_pool_rebuild = true;
+        } else {
+            self.clear_popup_pool();
+        }
+    }
+
+    /// Called when a CEF popup widget resizes.
+    pub fn on_popup_size(&mut self) {
+        self.force_popup_pool_rebuild = true;
+    }
+
+    fn clear_popup_pool(&mut self) {
+        if let Some(pool_gen) = self.exported_popup_pool_generation.take()
+            && !self.channel_closed
+        {
+            let _ = self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::PoolDestroy {
+                    session: self.session,
+                    pool: PoolGeneration(pool_gen),
+                });
+        }
+        self.exported_popup_id = None;
+        self.force_popup_pool_rebuild = false;
+        if let Some(producer) = self.producer.as_mut() {
+            producer.release_all_popup_slots();
         }
     }
 
@@ -230,7 +279,12 @@ impl AcceleratedBridge {
         info: Option<&AcceleratedPaintInfo>,
         layout: PageLayout,
         document: u64,
+        popup: Option<(u64, LogicalRect)>,
     ) {
+        if kind == PaintElementType::POPUP {
+            self.on_accelerated_popup_paint(info, layout, document, popup);
+            return;
+        }
         if kind != PaintElementType::VIEW {
             return;
         }
@@ -441,12 +495,13 @@ impl AcceleratedBridge {
             Ok(()) => {
                 self.published_frames = self.published_frames.saturating_add(1);
                 gpu_trace!(
-                    "published doc={} geom={} pool={} slot={} seq={}",
+                    "published doc={} geom={} pool={} slot={} seq={} copy_us={}",
                     document,
                     self.active_geometry.0,
                     published.pool_generation,
                     published.slot_index,
-                    seq
+                    seq,
+                    published.copy_wait_us
                 );
             }
             Err(err) => {
@@ -457,6 +512,126 @@ impl AcceleratedBridge {
                 if err.kind() != io::ErrorKind::WouldBlock {
                     self.channel_closed = true;
                 }
+            }
+        }
+    }
+
+    fn on_accelerated_popup_paint(
+        &mut self,
+        info: Option<&AcceleratedPaintInfo>,
+        layout: PageLayout,
+        document: u64,
+        popup: Option<(u64, LogicalRect)>,
+    ) {
+        if self.failed_closed || self.channel_closed || self.throttled || document == 0 {
+            return;
+        }
+        if document != self.committed_document {
+            return;
+        }
+        let Some((popup_id, rect)) = popup else {
+            return;
+        };
+        let Some(info) = info else {
+            return;
+        };
+        if info.format != ColorType::BGRA_8888 {
+            return;
+        }
+        let coded_width = info.extra.coded_size.width.max(0) as u32;
+        let coded_height = info.extra.coded_size.height.max(0) as u32;
+        let visible_rect =
+            if info.extra.visible_rect.width > 0 && info.extra.visible_rect.height > 0 {
+                CropRect {
+                    x: info.extra.visible_rect.x.max(0) as u32,
+                    y: info.extra.visible_rect.y.max(0) as u32,
+                    width: info.extra.visible_rect.width as u32,
+                    height: info.extra.visible_rect.height as u32,
+                }
+            } else {
+                CropRect::full(coded_width, coded_height)
+            };
+        let expected = omasium::expected_pixels(rect.width, rect.height, layout.scale);
+        let matches_logical =
+            (visible_rect.width, visible_rect.height) == (rect.width as u32, rect.height as u32);
+        let matches_scaled = visible_rect.width.abs_diff(expected.0) <= 1
+            && visible_rect.height.abs_diff(expected.1) <= 1;
+        if !matches_logical && !matches_scaled {
+            return;
+        }
+
+        let borrowed = BorrowedDmaBufFrame {
+            format: GpuPixelFormat::Bgra8888,
+            coded_width,
+            coded_height,
+            visible_rect,
+            modifier: info.modifier,
+            plane_count: info.plane_count,
+            plane: BorrowedDmaBufPlane {
+                fd: info.planes[0].fd,
+                offset: info.planes[0].offset,
+                stride: info.planes[0].stride,
+                size: info.planes[0].size,
+            },
+        };
+        let Some(producer) = self.producer.as_mut() else {
+            return;
+        };
+        if self.force_popup_pool_rebuild || self.exported_popup_id != Some(popup_id) {
+            producer.force_reallocate_popup_pool();
+            self.force_popup_pool_rebuild = false;
+        }
+        let published = match producer.copy_popup_from_borrowed(&borrowed) {
+            Ok(frame) => frame,
+            Err(GpuError::PoolExhausted) => return,
+            Err(err) => {
+                gpu_trace!("popup_copy_err={err}");
+                return;
+            }
+        };
+        let popup_geom = GeometryRevision(popup_id);
+        if self.exported_popup_pool_generation != Some(published.pool_generation)
+            || self.exported_popup_id != Some(popup_id)
+        {
+            let Ok(alloc) = build_popup_pool_allocation(producer, self.session, popup_geom) else {
+                return;
+            };
+            match self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::PoolAllocate(alloc))
+            {
+                Ok(()) => {
+                    self.exported_popup_pool_generation = Some(published.pool_generation);
+                    self.exported_popup_id = Some(popup_id);
+                }
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return,
+                Err(_) => {
+                    self.channel_closed = true;
+                    return;
+                }
+            }
+        }
+        let Ok((seq, _)) =
+            producer.mark_popup_slot_in_use(published.pool_generation, published.slot_index)
+        else {
+            return;
+        };
+        let frame_msg = ProducerMessage::FrameReady(FramePublication {
+            session: self.session,
+            document: DocumentId(document),
+            geometry: popup_geom,
+            surface: SurfaceKind::Popup,
+            pool: PoolGeneration(published.pool_generation),
+            slot: SlotIndex(published.slot_index as u32),
+            sequence: FrameSequence(seq),
+            width: published.layout.width,
+            height: published.layout.height,
+            sync: ProducerSync::ProducerCompleted,
+        });
+        if let Err(err) = self.channel.send_producer_nonblocking(frame_msg) {
+            let _ = producer.release_popup_slot(published.pool_generation, published.slot_index);
+            if err.kind() != io::ErrorKind::WouldBlock {
+                self.channel_closed = true;
             }
         }
     }
@@ -475,7 +650,11 @@ impl AcceleratedBridge {
                     return;
                 }
                 if let Some(producer) = self.producer.as_mut() {
-                    let _ = producer.release_slot(pool.0, slot.0 as usize);
+                    if pool.0 > POPUP_POOL_GEN_OFFSET {
+                        let _ = producer.release_popup_slot(pool.0, slot.0 as usize);
+                    } else {
+                        let _ = producer.release_slot(pool.0, slot.0 as usize);
+                    }
                 }
             }
             ConsumerMessage::RequestFreshFrame {
@@ -484,7 +663,16 @@ impl AcceleratedBridge {
                 surface,
                 ..
             } => {
-                if session != self.session || surface != SurfaceKind::MainPage {
+                if session != self.session {
+                    return;
+                }
+                if surface == SurfaceKind::Popup {
+                    if self.shared_texture_enabled()
+                        && !self.throttled
+                        && let Some(host) = browser.and_then(|b| b.host())
+                    {
+                        host.invalidate(PaintElementType::POPUP);
+                    }
                     return;
                 }
                 if geometry > self.active_geometry {
@@ -504,7 +692,18 @@ impl AcceleratedBridge {
                 surface,
                 reason,
             } => {
-                if session != self.session || surface != SurfaceKind::MainPage {
+                if session != self.session {
+                    return;
+                }
+                if surface == SurfaceKind::Popup {
+                    self.clear_popup_pool();
+                    self.force_popup_pool_rebuild = true;
+                    if self.shared_texture_enabled()
+                        && !self.throttled
+                        && let Some(host) = browser.and_then(|b| b.host())
+                    {
+                        host.invalidate(PaintElementType::POPUP);
+                    }
                     return;
                 }
                 if geometry > self.active_geometry {
@@ -560,6 +759,7 @@ impl AcceleratedBridge {
     /// Cleanly destroys all owned/retired GPU resources and shuts down the
     /// frame channel before `cef::shutdown()`.
     pub fn shutdown(&mut self) {
+        self.clear_popup_pool();
         if let Some(pool_gen) = self.exported_pool_generation.take()
             && !self.channel_closed
         {
@@ -587,7 +787,9 @@ impl AcceleratedBridge {
             return;
         }
 
-        let slot_count = (caps.max_slots as usize).clamp(1, DEFAULT_SLOT_COUNT.min(MAX_SLOT_COUNT));
+        // Use up to MAX_SLOT_COUNT (4) owned slots when supported by the
+        // consumer so sustained 120 Hz scrolling pipelines without starvation.
+        let slot_count = (caps.max_slots as usize).clamp(1, MAX_SLOT_COUNT);
         let expected_uuid = caps.device_identity.map(|d| d.device_uuid);
 
         let needs_new_producer = match (&self.producer, expected_uuid) {
@@ -795,6 +997,40 @@ fn build_pool_allocation(
         session,
         geometry,
         surface,
+        pool: PoolGeneration(pool_gen),
+        device: Some(device),
+        slots,
+    })
+}
+
+fn build_popup_pool_allocation(
+    producer: &GpuFrameProducer,
+    session: SessionId,
+    geometry: GeometryRevision,
+) -> std::result::Result<PoolAllocation, GpuError> {
+    let (pool_gen, exported) = producer.export_active_popup_pool()?;
+    let device = to_wire_device_identity(producer.device_identity());
+    let slots = exported
+        .into_iter()
+        .map(|(desc, fd)| SlotAllocationDescriptor {
+            slot: SlotIndex(desc.slot_index as u32),
+            plane: SinglePlaneLayout {
+                width: desc.layout.width,
+                height: desc.layout.height,
+                format: WirePixelFormat::Bgra8Unorm,
+                drm_modifier: desc.layout.modifier,
+                stride: desc.layout.stride,
+                offset: desc.layout.offset,
+                size_bytes: desc.layout.allocation_size,
+                layout: ImageLayoutContract::General,
+            },
+            fd,
+        })
+        .collect();
+    Ok(PoolAllocation {
+        session,
+        geometry,
+        surface: SurfaceKind::Popup,
         pool: PoolGeneration(pool_gen),
         device: Some(device),
         slots,

@@ -3,9 +3,10 @@ use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::frame_channel::FrameChannel;
 use omasium::frame_protocol::{ConsumerCapabilities, ConsumerMessage, ProducerMessage, SessionId};
 use omasium::{
-    Control, Event, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, PageLayout, RenderMode, Route,
-    Update, pixel_bytes, receive, send,
+    Control, Event, FRAME_RATE_ENV, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, MAX_FRAME_RATE,
+    PageLayout, RenderMode, Route, Update, pixel_bytes, receive, send,
 };
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
@@ -189,8 +190,53 @@ pub struct Session {
 }
 
 pub struct SessionChannels {
-    pub control: async_channel::Receiver<Message>,
+    pub control: ControlReceiver,
     pub frames: Option<async_channel::Receiver<ProducerMessage>>,
+}
+
+struct ControlQueueState {
+    events: VecDeque<Message>,
+    latest_paint: Option<Message>,
+    closed: bool,
+}
+
+/// Event-driven receiver that preserves every control/lifecycle event in order
+/// while coalescing full-window software `Update::Paint` buffers to at most one
+/// unread frame. Prevents slow software uploads from stalling CEF's UI thread.
+pub struct ControlReceiver {
+    state: Arc<Mutex<ControlQueueState>>,
+    wake_rx: async_channel::Receiver<()>,
+}
+
+impl ControlReceiver {
+    pub async fn recv_batch(&self) -> Option<Vec<Message>> {
+        loop {
+            let batch = self.drain_now();
+            if !batch.is_empty() {
+                return Some(batch);
+            }
+            if self.state.lock().unwrap().closed {
+                return None;
+            }
+            if self.wake_rx.recv().await.is_err() {
+                let batch = self.drain_now();
+                return (!batch.is_empty()).then_some(batch);
+            }
+        }
+    }
+
+    fn drain_now(&self) -> Vec<Message> {
+        let mut guard = self.state.lock().unwrap();
+        let mut out =
+            Vec::with_capacity(guard.events.len() + usize::from(guard.latest_paint.is_some()));
+        while let Some(msg) = guard.events.pop_front() {
+            out.push(msg);
+        }
+        if let Some(paint) = guard.latest_paint.take() {
+            out.push(paint);
+        }
+        out
+    }
 }
 
 pub struct Message {
@@ -216,9 +262,14 @@ impl Session {
         layout: PageLayout,
         mode: RenderMode,
         session_id: SessionId,
+        target_fps: u32,
         capabilities: Option<ConsumerCapabilities>,
     ) -> io::Result<(Self, SessionChannels)> {
         let (mut command, home) = launch("--live")?;
+        command.env(
+            FRAME_RATE_ENV,
+            target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
+        );
         let (socket, peer) = UnixStream::pair()?;
         let mut reader = BufReader::new(socket.try_clone()?);
         send(&socket, &(route, layout))?;
@@ -236,7 +287,7 @@ impl Session {
                 host_frame.send_consumer(&ConsumerMessage::Capabilities(caps))?;
             }
             let frame_reader = host_frame.try_clone()?;
-            let (ftx, frx) = async_channel::bounded(4);
+            let (ftx, frx) = async_channel::bounded(8);
             thread::Builder::new()
                 .name("omasium-frame".into())
                 .spawn(move || {
@@ -261,22 +312,47 @@ impl Session {
             child,
             _profile: home,
         };
-        // At most one unread frame. Backpressure must not build a queue of
-        // full-window allocations while GPUI is busy or closing.
-        let (tx, rx) = async_channel::bounded(1);
+        // Retain at most one unread full-window software paint while queuing
+        // non-paint lifecycle/input events without stalling CEF's UI thread.
+        let queue_state = Arc::new(Mutex::new(ControlQueueState {
+            events: VecDeque::new(),
+            latest_paint: None,
+            closed: false,
+        }));
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let writer_state = Arc::clone(&queue_state);
         thread::Builder::new()
             .name("omasium-paint".into())
             .spawn(move || {
                 while let Ok(message) = read_message(&mut reader) {
-                    if tx.send_blocking(message).is_err() {
-                        break;
+                    {
+                        let mut guard = writer_state.lock().unwrap();
+                        if matches!(message.event.kind, Update::Paint { .. }) {
+                            guard.latest_paint = Some(message);
+                        } else {
+                            if matches!(
+                                message.event.kind,
+                                Update::Committed(_)
+                                    | Update::Failed(_)
+                                    | Update::RendererExited(_)
+                            ) {
+                                guard.latest_paint = None;
+                            }
+                            guard.events.push_back(message);
+                        }
                     }
+                    let _ = wake_tx.try_send(());
                 }
+                writer_state.lock().unwrap().closed = true;
+                let _ = wake_tx.try_send(());
             })?;
         Ok((
             session,
             SessionChannels {
-                control: rx,
+                control: ControlReceiver {
+                    state: queue_state,
+                    wake_rx,
+                },
                 frames: frame_rx,
             },
         ))

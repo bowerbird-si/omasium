@@ -19,6 +19,7 @@ use pointer::{CursorKind, PointerAction};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::time::Duration;
 
 pub use text_input::{
     CompositionRangeSnapshot, EditCommand, ImeCommand, KeyInput, SelectionSnapshot, TextDrag,
@@ -45,29 +46,257 @@ pub const FRAME_SOCKET_FD_ENV: &str = "OMASIUM_FRAME_SOCKET_FD";
 /// private frame channel.
 pub const FRAME_SESSION_ID_ENV: &str = "OMASIUM_FRAME_SESSION_ID";
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Environment variable passing the initial target frame rate (Hz) to the CEF
+/// helper process so off-screen rendering matches the active display refresh.
+pub const FRAME_RATE_ENV: &str = "OMASIUM_FRAME_RATE";
+
+/// Fallback off-screen frame rate when display refresh cadence is unavailable.
+pub const DEFAULT_FRAME_RATE: u32 = 60;
+
+/// Upper bound on requested off-screen frame rate (Hz).
+pub const MAX_FRAME_RATE: u32 = 240;
+
+/// Derive a clamped target CEF frame rate (30..=240 Hz) from a display refresh
+/// interval, falling back to [`DEFAULT_FRAME_RATE`] when unknown.
+pub fn frame_rate_from_interval(interval: Option<Duration>) -> u32 {
+    let Some(interval) = interval else {
+        return DEFAULT_FRAME_RATE;
+    };
+    let secs = interval.as_secs_f64();
+    if !secs.is_finite() || secs <= 0.0 {
+        return DEFAULT_FRAME_RATE;
+    }
+    let hz = (1.0 / secs).round();
+    if !hz.is_finite() {
+        return DEFAULT_FRAME_RATE;
+    }
+    (hz as u32).clamp(30, MAX_FRAME_RATE)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {
     Journal,
     Draft,
     Geometry,
     Controls,
+    Web(String),
 }
 
 impl Route {
-    pub fn url(self) -> &'static str {
+    pub fn url(&self) -> &str {
         match self {
             Self::Journal => "omasium://journal/",
             Self::Draft => "omasium://draft/",
             Self::Geometry => "omasium://geometry/",
             Self::Controls => "omasium://controls/",
+            Self::Web(url) => url.as_str(),
         }
     }
 
+    pub fn is_local(&self) -> bool {
+        !matches!(self, Self::Web(_))
+    }
+
+    /// Resolve only the compiled local `omasium://` fixture documents.
     pub fn resolve(url: &str) -> Option<Self> {
         [Self::Journal, Self::Draft, Self::Geometry, Self::Controls]
             .into_iter()
             .find(|r| r.url() == url)
     }
+
+    /// Resolve any navigable main-frame URL: compiled local `omasium://`
+    /// fixtures or validated `http://` / `https://` web URLs.
+    pub fn resolve_navigable(url: &str) -> Option<Self> {
+        if let Some(local) = Self::resolve(url) {
+            return Some(local);
+        }
+        if is_valid_http_url(url) {
+            return Some(Self::Web(url.to_owned()));
+        }
+        None
+    }
+
+    /// Parse user address bar or CLI input into a navigable [`Route`]:
+    /// - compiled `omasium://` local pages (with or without trailing `/`)
+    /// - explicit `http://` / `https://` URLs
+    /// - bare hostnames / domains (`google.com`, `localhost:3000`)
+    /// - search queries (`google`, `rust browser`) via Google search
+    ///
+    /// Rejects empty strings, control characters, unknown `omasium://` paths,
+    /// and non-HTTP schemes (`file://`, `javascript:`, `data:`, etc.).
+    pub fn from_address_input(input: &str) -> Option<Self> {
+        let trimmed = input.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        for local in [Self::Journal, Self::Draft, Self::Geometry, Self::Controls] {
+            let url = local.url();
+            if trimmed == url || url.strip_suffix('/') == Some(trimmed) {
+                return Some(local);
+            }
+        }
+        if let Some(scheme) = extract_explicit_scheme(trimmed) {
+            let lower = scheme.to_ascii_lowercase();
+            if lower == "http" || lower == "https" {
+                let rest = &trimmed[scheme.len()..];
+                let normalized = format!("{lower}{rest}");
+                return is_valid_http_url(&normalized).then_some(Self::Web(normalized));
+            }
+            return None;
+        }
+        if !trimmed.chars().any(char::is_whitespace) {
+            if is_local_host_candidate(trimmed) {
+                let candidate = format!("http://{trimmed}");
+                if is_valid_http_url(&candidate) {
+                    return Some(Self::Web(candidate));
+                }
+            }
+            if looks_like_domain(trimmed) {
+                let candidate = format!("https://{trimmed}");
+                if is_valid_http_url(&candidate) {
+                    return Some(Self::Web(candidate));
+                }
+            }
+        }
+        Some(Self::Web(format!(
+            "https://www.google.com/search?q={}",
+            percent_encode_query(trimmed)
+        )))
+    }
+}
+
+fn extract_explicit_scheme(input: &str) -> Option<&str> {
+    let colon = input.find(':')?;
+    if colon == 0 {
+        return None;
+    }
+    let prefix = &input[..colon];
+    let after = &input[colon + 1..];
+    let valid_scheme = prefix.as_bytes()[0].is_ascii_alphabetic()
+        && prefix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    if !valid_scheme {
+        return None;
+    }
+    // Distinguish `host:port` (e.g. `localhost:3000`, `example.com:8080/x`) from
+    // `scheme:` (`https://...`, `file:///...`, `javascript:...`, `data:...`).
+    if !after.starts_with("//") {
+        let port_end = after.find(['/', '?', '#']).unwrap_or(after.len());
+        let port_part = &after[..port_end];
+        if !port_part.is_empty() && port_part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+    }
+    Some(prefix)
+}
+
+fn is_valid_http_url(url: &str) -> bool {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return false;
+    }
+    let rest = if let Some(r) = url.strip_prefix("https://") {
+        r
+    } else if let Some(r) = url.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return false;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return false;
+    }
+    if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        if ipv6.is_empty() {
+            return false;
+        }
+        return tail.is_empty()
+            || tail
+                .strip_prefix(':')
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match host_port.rsplit_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+    {
+        return false;
+    }
+    if let Some(port) = port
+        && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
+            || port.parse::<u16>().is_err())
+    {
+        return false;
+    }
+    true
+}
+
+fn is_local_host_candidate(input: &str) -> bool {
+    let authority_end = input.find(['/', '?', '#']).unwrap_or(input.len());
+    let authority = &input[..authority_end];
+    let lower = authority.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.starts_with("localhost:")
+        || lower == "127.0.0.1"
+        || lower.starts_with("127.0.0.1:")
+        || lower == "[::1]"
+        || lower.starts_with("[::1]:")
+}
+
+fn looks_like_domain(input: &str) -> bool {
+    let authority_end = input.find(['/', '?', '#']).unwrap_or(input.len());
+    let authority = &input[..authority_end];
+    let host = authority
+        .rsplit_once(':')
+        .map(|(h, _)| h)
+        .unwrap_or(authority);
+    let Some((left, right)) = host.rsplit_once('.') else {
+        return false;
+    };
+    !left.is_empty()
+        && !right.is_empty()
+        && !host.starts_with('.')
+        && !host.contains("..")
+        && (right.bytes().all(|b| b.is_ascii_alphabetic())
+            || host.split('.').all(|part| part.parse::<u8>().is_ok()))
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    for &byte in input.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
+    }
+    out
 }
 
 /// Measured GPUI page bounds in logical window coordinates (DIPs).
@@ -433,6 +662,7 @@ pub enum Control {
     Forward,
     Reload,
     Resize(PageLayout),
+    SetFrameRate(u32),
     SetZoom(f64),
     Focus(bool),
     Input {
@@ -469,6 +699,7 @@ pub struct Event {
 #[derive(Serialize, Deserialize)]
 pub enum Update {
     Committed(Route),
+    Address(Route),
     Title(String),
     Loading {
         busy: bool,
@@ -517,6 +748,7 @@ impl fmt::Debug for Update {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Committed(route) => f.debug_tuple("Committed").field(route).finish(),
+            Self::Address(route) => f.debug_tuple("Address").field(route).finish(),
             Self::Title(title) => f.debug_tuple("Title").field(title).finish(),
             Self::Loading {
                 busy,
@@ -607,15 +839,18 @@ pub fn pixel_bytes(width: u32, height: u32) -> io::Result<usize> {
 const HEADER_LIMIT: usize = 2 * 1024 * 1024;
 
 pub fn send(mut out: impl Write, value: &impl Serialize) -> io::Result<()> {
-    let bytes = serde_json::to_vec(value)?;
-    if bytes.len() > HEADER_LIMIT {
+    let mut frame = Vec::with_capacity(128);
+    frame.extend_from_slice(&[0u8; 4]);
+    serde_json::to_writer(&mut frame, value)?;
+    let payload_len = frame.len() - 4;
+    if payload_len > HEADER_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "oversized message",
         ));
     }
-    out.write_all(&(bytes.len() as u32).to_le_bytes())?;
-    out.write_all(&bytes)
+    frame[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    out.write_all(&frame)
 }
 
 pub fn receive<T: DeserializeOwned>(mut input: impl Read) -> io::Result<T> {
@@ -804,5 +1039,72 @@ mod tests {
         let level = zoom_level_for_factor(1.25);
         assert!((zoom_factor_for_level(level) - 1.25).abs() < 1e-6);
         assert_eq!(zoom_level_for_factor(1.0), 0.0);
+    }
+
+    #[test]
+    fn address_input_parses_local_web_domains_and_search_while_blocking_unsafe_schemes() {
+        assert_eq!(
+            Route::from_address_input("omasium://journal"),
+            Some(Route::Journal)
+        );
+        assert_eq!(
+            Route::from_address_input("https://google.com/search?q=test"),
+            Some(Route::Web("https://google.com/search?q=test".into()))
+        );
+        assert_eq!(
+            Route::from_address_input("google.com"),
+            Some(Route::Web("https://google.com".into()))
+        );
+        assert_eq!(
+            Route::from_address_input("localhost:3000/app"),
+            Some(Route::Web("http://localhost:3000/app".into()))
+        );
+        assert_eq!(
+            Route::from_address_input("google"),
+            Some(Route::Web("https://www.google.com/search?q=google".into()))
+        );
+        assert_eq!(
+            Route::from_address_input("rust smooth scroll"),
+            Some(Route::Web(
+                "https://www.google.com/search?q=rust+smooth+scroll".into()
+            ))
+        );
+        for blocked in [
+            "",
+            "   ",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "omasium://unknown/",
+            "omasium://journal/../",
+            "https://",
+        ] {
+            assert_eq!(
+                Route::from_address_input(blocked),
+                None,
+                "expected {blocked:?} to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_rate_derives_from_refresh_interval_and_clamps() {
+        assert_eq!(frame_rate_from_interval(None), 60);
+        assert_eq!(
+            frame_rate_from_interval(Some(Duration::from_micros(8_333))),
+            120
+        );
+        assert_eq!(
+            frame_rate_from_interval(Some(Duration::from_micros(16_667))),
+            60
+        );
+        assert_eq!(
+            frame_rate_from_interval(Some(Duration::from_micros(1_000))),
+            240
+        );
+        assert_eq!(
+            frame_rate_from_interval(Some(Duration::from_millis(100))),
+            30
+        );
     }
 }

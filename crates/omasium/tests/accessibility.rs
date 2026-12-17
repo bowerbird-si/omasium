@@ -299,7 +299,8 @@ mod cef_live {
                     self.a11y.clear();
                     self.renderer_exits.push(code);
                 }
-                Update::Loading { .. }
+                Update::Address(_)
+                | Update::Loading { .. }
                 | Update::Paint { .. }
                 | Update::Failed(_)
                 | Update::Cursor(_)

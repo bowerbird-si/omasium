@@ -1,6 +1,6 @@
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/Cargo.toml b/gpui_renderer_wgpu-0.3.0/Cargo.toml
 --- a/gpui_renderer_wgpu-0.3.0/Cargo.toml	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/Cargo.toml	2026-12-16 11:14:09.437046502 +0100
++++ b/gpui_renderer_wgpu-0.3.0/Cargo.toml	2026-12-17 11:02:55.578549086 +0100
 @@ -43,11 +43,6 @@
  path = "src/gpui_renderer_wgpu.rs"
  doctest = false
@@ -30,7 +30,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  features = [
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-16 11:30:24.452397724 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-17 11:02:55.579261625 +0100
 @@ -0,0 +1,1501 @@
 +//! External GPU surface registry and single-plane DMA-BUF / synthetic GPU
 +//! texture support for GPUI's wgpu renderer.
@@ -1535,7 +1535,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
 +}
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/gpui_renderer_wgpu.rs b/gpui_renderer_wgpu-0.3.0/src/gpui_renderer_wgpu.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/gpui_renderer_wgpu.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/gpui_renderer_wgpu.rs	2026-12-16 11:14:36.908821388 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/gpui_renderer_wgpu.rs	2026-12-17 11:02:55.579261625 +0100
 @@ -1,9 +1,11 @@
  mod cosmic_text_system;
 +mod external_surface;
@@ -1550,7 +1550,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  pub use wgpu_context::*;
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2026-12-16 11:14:36.926821882 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2026-12-17 11:15:34.094575430 +0100
 @@ -13,7 +13,7 @@
      time::Duration,
  };
@@ -1614,6 +1614,24 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      pub fn before_frame(&self) {
          self.state.lock().backend.flush_uploads();
      }
+@@ -182,7 +203,7 @@
+                             };
+                             done
+                         };
+-                        let mut delay_ms = 16u64;
++                        let mut delay_ms = 2u64;
+                         loop {
+                             if target_done.load(Ordering::Acquire) {
+                                 break;
+@@ -208,7 +229,7 @@
+                                     }
+                                     if let Some(newer_done) = state.pending.take() {
+                                         target_done = newer_done;
+-                                        delay_ms = 16;
++                                        delay_ms = 2;
+                                     } else {
+                                         delay_ms = (delay_ms * 2).min(250);
+                                     }
 @@ -234,6 +255,9 @@
      /// replays a paint from before the image was dropped, so callers must skip
      /// those sprites rather than assume the texture exists.
@@ -1632,7 +1650,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
          self.state.lock().clear(|textures| {
              textures.device = context.device.clone();
              textures.queue = context.queue.clone();
-@@ -277,10 +302,26 @@
+@@ -277,10 +302,31 @@
          key: AtlasKey,
          build: &mut dyn FnMut() -> Result<Option<(Size<DevicePixels>, Cow<'a, [u8]>)>>,
      ) -> Result<Option<AtlasTile>> {
@@ -1651,7 +1669,12 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
 +            if was_external {
 +                #[cfg(not(target_family = "wasm"))]
 +                if needs_poll {
-+                    self.schedule_reclaim_poll();
++                    let device = Arc::clone(&self.state.lock().backend.device);
++                    match device.poll(wgpu::PollType::Poll) {
++                        Ok(wgpu::PollStatus::QueueEmpty) => {}
++                        Ok(_) => self.schedule_reclaim_poll(),
++                        Err(error) => log::debug!("wgpu external surface remove poll skipped: {error}"),
++                    }
 +                }
 +                return;
 +            }
@@ -1659,7 +1682,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
          #[cfg(not(target_family = "wasm"))]
          let reclaim_targets = {
              let mut lock = self.state.lock();
-@@ -333,6 +374,9 @@
+@@ -333,6 +379,9 @@
      }
  
      fn texture_bytes(&self, texture_id: AtlasTextureId) -> usize {
@@ -1671,7 +1694,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-16 11:29:53.476273300 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-17 11:02:55.579261625 +0100
 @@ -181,10 +181,12 @@
          ))
      }
@@ -1725,7 +1748,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
              display,
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-16 11:30:24.518397980 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-17 11:15:34.061575349 +0100
 @@ -211,7 +211,7 @@
      bind_group: wgpu::BindGroup,
  }
@@ -1779,16 +1802,19 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      fn new(
          context: &WgpuContext,
          atlas: Arc<WgpuAtlas>,
-@@ -1424,6 +1454,8 @@
+@@ -1424,6 +1454,11 @@
          // rely on.
          debug_assert_eq!(instance_bindings.quads.first_instance, 0);
  
++        // Drain any completed previous-frame GPU callbacks non-blockingly so
++        // external GPU surface slots recycle immediately at high refresh rates.
++        let _ = self.resources().device.poll(wgpu::PollType::Poll);
 +        let external_guard = self.atlas.external_surfaces().begin_frame(scene);
 +        let acquire_cb = external_guard.encode_acquire_barriers(&self.resources().device);
          let mut encoder =
              self.resources()
                  .device
-@@ -1569,9 +1601,15 @@
+@@ -1569,9 +1604,15 @@
              }
          }
  

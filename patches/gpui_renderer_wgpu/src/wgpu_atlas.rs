@@ -203,7 +203,7 @@ impl WgpuAtlas {
                             };
                             done
                         };
-                        let mut delay_ms = 16u64;
+                        let mut delay_ms = 2u64;
                         loop {
                             if target_done.load(Ordering::Acquire) {
                                 break;
@@ -229,7 +229,7 @@ impl WgpuAtlas {
                                     }
                                     if let Some(newer_done) = state.pending.take() {
                                         target_done = newer_done;
-                                        delay_ms = 16;
+                                        delay_ms = 2;
                                     } else {
                                         delay_ms = (delay_ms * 2).min(250);
                                     }
@@ -317,7 +317,12 @@ impl PlatformAtlas for WgpuAtlas {
             if was_external {
                 #[cfg(not(target_family = "wasm"))]
                 if needs_poll {
-                    self.schedule_reclaim_poll();
+                    let device = Arc::clone(&self.state.lock().backend.device);
+                    match device.poll(wgpu::PollType::Poll) {
+                        Ok(wgpu::PollStatus::QueueEmpty) => {}
+                        Ok(_) => self.schedule_reclaim_poll(),
+                        Err(error) => log::debug!("wgpu external surface remove poll skipped: {error}"),
+                    }
                 }
                 return;
             }

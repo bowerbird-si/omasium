@@ -55,7 +55,7 @@ impl LiveHarness {
         let root = home.path();
         let (socket, peer) = UnixStream::pair().unwrap();
         let mut reader = BufReader::new(socket.try_clone().unwrap());
-        send(&socket, &(route, geometry)).unwrap();
+        send(&socket, &(route.clone(), geometry)).unwrap();
 
         let child = Command::new(Path::new(HELPER))
             .env("HOME", root)
@@ -222,7 +222,8 @@ impl LiveHarness {
                     self.last_popup_rect = Some(rect);
                 }
             }
-            Update::Loading { .. }
+            Update::Address(_)
+            | Update::Loading { .. }
             | Update::Selection(_)
             | Update::CompositionRange(_)
             | Update::TextInputState(_)

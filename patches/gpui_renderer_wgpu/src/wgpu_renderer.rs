@@ -1454,6 +1454,9 @@ impl WgpuRendererCore {
         // rely on.
         debug_assert_eq!(instance_bindings.quads.first_instance, 0);
 
+        // Drain any completed previous-frame GPU callbacks non-blockingly so
+        // external GPU surface slots recycle immediately at high refresh rates.
+        let _ = self.resources().device.poll(wgpu::PollType::Poll);
         let external_guard = self.atlas.external_surfaces().begin_frame(scene);
         let acquire_cb = external_guard.encode_acquire_barriers(&self.resources().device);
         let mut encoder =

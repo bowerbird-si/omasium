@@ -265,7 +265,7 @@ mod cef_live {
                 .unwrap();
             let reader = BufReader::new(socket.try_clone().unwrap());
             let viewport = PageLayout::from_view(1, 800, 600, 1.0);
-            send(&socket, &(route, viewport)).unwrap();
+            send(&socket, &(route.clone(), viewport)).unwrap();
 
             let mut cmd = Command::new(Path::new(HELPER));
             cmd.env("HOME", root)
