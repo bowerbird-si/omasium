@@ -16,9 +16,10 @@ use crate::network::{
 };
 use crate::trace::{TraceBundle, TraceRecorder};
 use crate::waiter::{ArmedWait, WaitOptions, wait_for_url};
+use mlua::chunk::ChunkMode;
 use mlua::{
-    ChunkMode, Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, ObjectLike, RegistryKey,
-    StdLib, Table, UserData, UserDataMethods, Value, VmState,
+    Function, HookTriggers, Lua, LuaOptions, LuaSerdeExt, ObjectLike, RegistryKey, StdLib, Table,
+    UserData, UserDataMethods, Value, VmState,
 };
 use omasium_extract::{ExtractMode, ExtractOptions, HeaderFormat, extract_html};
 use omasium_protocol::{ActionId, ActionRequest, TargetRef};
@@ -493,7 +494,8 @@ pub fn run_lua_workflow(
             }
             Ok(VmState::Continue)
         },
-    );
+    )
+    .map_err(|e| map_lua_error(&e, &core))?;
 
     let prepared_source = desugar_lua54_goto_method(source);
     let chunk_name = format!("@{}", config.script_name);
@@ -714,7 +716,7 @@ fn install_omasium_api(lua: &Lua, core: Rc<RuntimeCore>) -> mlua::Result<()> {
         )?,
     )?;
     meta.set("__metatable", false)?;
-    proxy.set_metatable(Some(meta));
+    proxy.set_metatable(Some(meta))?;
     lua.globals().set("omasium", proxy)?;
     Ok(())
 }

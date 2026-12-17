@@ -10,7 +10,8 @@
 //! - Exposes a read-only `omasium` global table (`host`, `config_dir`, `version`).
 
 use crate::diagnostics::{ConfigDiagnostic, DiagnosticKind};
-use mlua::{ChunkMode, HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState};
+use mlua::chunk::ChunkMode;
+use mlua::{HookTriggers, Lua, LuaOptions, RegistryKey, StdLib, Table, Value, VmState};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -252,7 +253,8 @@ pub fn evaluate_lua_config(
             }
             Ok(VmState::Continue)
         },
-    );
+    )
+    .map_err(|err| map_lua_error(&err, source_path))?;
 
     let chunk_name = source_path
         .map(|p| format!("@{}", p.display()))
@@ -327,7 +329,7 @@ fn install_omasium_global(lua: &Lua, ctx: &SandboxContext) -> mlua::Result<()> {
         )?,
     )?;
     meta.set("__metatable", false)?;
-    proxy.set_metatable(Some(meta));
+    proxy.set_metatable(Some(meta))?;
 
     lua.globals().set("omasium", proxy)?;
     Ok(())
