@@ -1,8 +1,13 @@
 //! Private one-tab transport between the two executables. Each new helper gets
 //! a fresh socket, so a document number is meaningful only on that socket.
 pub mod diagnostics;
+pub mod frame_channel;
+pub mod frame_protocol;
 #[cfg(target_os = "linux")]
 pub mod gpu;
+pub mod gpu_surface;
+pub mod slot_pool;
+pub mod surface_check;
 pub mod text_input;
 
 pub mod geometry;
@@ -18,6 +23,26 @@ pub use text_input::{
     CompositionRangeSnapshot, EditCommand, ImeCommand, KeyInput, SelectionSnapshot, TextDrag,
     TextInputModeState,
 };
+
+/// Explicit presentation mode for a browser view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RenderMode {
+    /// Software BGRA `RenderImage` path (selectable for diagnosis and safe
+    /// fallback when explicitly chosen).
+    #[default]
+    Software,
+    /// Accelerated single-plane DMA-BUF GPU surface path over the private
+    /// `SCM_RIGHTS` frame channel. Never silently masks failure with CPU pixels.
+    Accelerated,
+}
+
+/// Environment variable passing an inherited `SOCK_SEQPACKET` frame channel fd
+/// from the GPUI process to the helper process in accelerated mode.
+pub const FRAME_SOCKET_FD_ENV: &str = "OMASIUM_FRAME_SOCKET_FD";
+
+/// Environment variable passing the consumer's session identifier for the
+/// private frame channel.
+pub const FRAME_SESSION_ID_ENV: &str = "OMASIUM_FRAME_SESSION_ID";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Route {

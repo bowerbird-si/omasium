@@ -501,12 +501,15 @@ impl VulkanContext {
         preferred: u64,
         width: u32,
         height: u32,
+        allowed_modifiers: Option<&[u64]>,
     ) -> Result<u64, GpuError> {
         let usage = vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC;
         let req =
             vk::ExternalMemoryFeatureFlags::EXPORTABLE | vk::ExternalMemoryFeatureFlags::IMPORTABLE;
+        let is_allowed =
+            |modifier: u64| allowed_modifiers.is_none_or(|list| list.contains(&modifier));
 
         // Try preferred source modifier first (keeps native GPU tiling/compression),
         // then common single-plane tiled/linear modifiers, then any verified
@@ -518,15 +521,17 @@ impl VulkanContext {
             DRM_FORMAT_MOD_LINEAR,
         ];
         for candidate in candidates {
-            if self
-                .verify_single_plane_modifier(candidate, usage, req, width, height)
-                .is_ok()
+            if is_allowed(candidate)
+                && self
+                    .verify_single_plane_modifier(candidate, usage, req, width, height)
+                    .is_ok()
             {
                 return Ok(candidate);
             }
         }
         for entry in self.query_single_plane_modifiers() {
-            if entry.export_and_import_owned
+            if is_allowed(entry.modifier)
+                && entry.export_and_import_owned
                 && width <= entry.max_width
                 && height <= entry.max_height
             {
@@ -535,7 +540,11 @@ impl VulkanContext {
         }
         Err(GpuError::UnsupportedModifier {
             modifier: preferred,
-            reason: "no exportable+importable single-plane BGRA8888 modifier available".into(),
+            reason: if allowed_modifiers.is_some() {
+                "no single-plane BGRA8888 modifier supported by both producer and consumer".into()
+            } else {
+                "no exportable+importable single-plane BGRA8888 modifier available".into()
+            },
         })
     }
 
@@ -861,6 +870,7 @@ pub struct GpuFrameProducer {
     slot_capacity: usize,
     pool: SlotPool<OwnedGpuSlot>,
     active_extent: Option<(u32, u32)>,
+    allowed_modifiers: Option<Vec<u64>>,
     command_pool: vk::CommandPool,
     command_buffer: vk::CommandBuffer,
     copy_fence: vk::Fence,
@@ -875,12 +885,27 @@ pub struct GpuFrameProducer {
 
 impl GpuFrameProducer {
     pub fn new(slot_capacity: usize) -> Result<Self, GpuError> {
+        Self::new_for_device(slot_capacity, None)
+    }
+
+    pub fn new_for_device(
+        slot_capacity: usize,
+        expected_device_uuid: Option<[u8; 16]>,
+    ) -> Result<Self, GpuError> {
         if slot_capacity == 0 {
             return Err(GpuError::InvalidLayout(
                 "slot_capacity must be at least 1".into(),
             ));
         }
-        let ctx = VulkanContext::new_hardware(None)?;
+        let ctx = VulkanContext::new_hardware(expected_device_uuid)?;
+        if let Some(expected_uuid) = expected_device_uuid
+            && ctx.identity().device_uuid != expected_uuid
+        {
+            return Err(GpuError::DeviceMismatch {
+                expected_uuid,
+                actual_uuid: ctx.identity().device_uuid,
+            });
+        }
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.queue_family_index)
             .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
@@ -940,6 +965,7 @@ impl GpuFrameProducer {
             slot_capacity,
             pool: SlotPool::new(0, Vec::new()),
             active_extent: None,
+            allowed_modifiers: None,
             command_pool,
             command_buffer,
             copy_fence,
@@ -950,6 +976,50 @@ impl GpuFrameProducer {
             live_retired_slot_images: 0,
             ctx,
         })
+    }
+
+    pub fn set_allowed_modifiers(&mut self, modifiers: Vec<u64>) {
+        self.allowed_modifiers = Some(modifiers);
+    }
+
+    pub fn pool_generation(&self) -> u64 {
+        self.pool.generation()
+    }
+
+    /// Force a fresh pool generation to be allocated on the next frame copy
+    /// (e.g. after consumer device loss, geometry revision change, or import failure).
+    pub fn force_reallocate_pool(&mut self) {
+        self.active_extent = None;
+    }
+
+    /// Duplicate all active owned slot DMA-BUF descriptors once at pool
+    /// allocation time for `SCM_RIGHTS` transfer over the private frame channel.
+    pub fn export_active_pool(
+        &self,
+    ) -> Result<(u64, Vec<(OwnedSlotDescriptor, OwnedFd)>), GpuError> {
+        let generation = self.pool.generation();
+        if generation == 0 || self.pool.capacity() == 0 {
+            return Err(GpuError::InvalidLayout("no active GPU slot pool".into()));
+        }
+        let uuid = self.ctx.identity().device_uuid;
+        let mut exported = Vec::with_capacity(self.pool.capacity());
+        for idx in 0..self.pool.capacity() {
+            let slot = self.pool.resource(idx).ok_or(GpuError::InvalidSlot {
+                generation,
+                slot_index: idx,
+            })?;
+            let fd = dmabuf::dup_fd_cloexec(slot.dmabuf_fd.as_raw_fd())?;
+            exported.push((
+                OwnedSlotDescriptor {
+                    pool_generation: generation,
+                    slot_index: idx,
+                    layout: slot.layout,
+                    device_uuid: uuid,
+                },
+                fd,
+            ));
+        }
+        Ok((generation, exported))
     }
 
     pub fn device_identity(&self) -> &GpuDeviceIdentity {
@@ -1011,9 +1081,12 @@ impl GpuFrameProducer {
             return Ok(());
         }
 
-        let owned_modifier = self
-            .ctx
-            .choose_owned_modifier(preferred_modifier, width, height)?;
+        let owned_modifier = self.ctx.choose_owned_modifier(
+            preferred_modifier,
+            width,
+            height,
+            self.allowed_modifiers.as_deref(),
+        )?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC;
@@ -1426,6 +1499,26 @@ impl GpuFrameProducer {
             dmabuf_fd,
             ready_sync_fd,
         })
+    }
+
+    /// Transition a specific `Ready` slot to `InUse` for steady-state cross-process
+    /// IPC publication without duplicating its already-transferred DMA-BUF fd.
+    /// The slot remains protected from producer overwrite until `release_slot` is called.
+    pub fn mark_slot_in_use(
+        &mut self,
+        generation: u64,
+        slot_index: usize,
+    ) -> Result<(u64, Option<OwnedFd>), GpuError> {
+        let sequence = self.pool.acquire_slot(generation, slot_index)?;
+        let slot = self
+            .pool
+            .resource_mut(slot_index)
+            .ok_or(GpuError::InvalidSlot {
+                generation,
+                slot_index,
+            })?;
+        let ready_sync_fd = slot.ready_sync_fd.take();
+        Ok((sequence, ready_sync_fd))
     }
 
     /// Release an `InUse` slot back to the pool (`InUse -> Released -> Free`),
@@ -1914,7 +2007,8 @@ impl SyntheticSourceGenerator {
         preferred_modifier: u64,
     ) -> Result<Self, GpuError> {
         let ctx = VulkanContext::new_hardware(None)?;
-        let modifier = ctx.choose_owned_modifier(preferred_modifier, coded_width, coded_height)?;
+        let modifier =
+            ctx.choose_owned_modifier(preferred_modifier, coded_width, coded_height, None)?;
         let usage = vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC;

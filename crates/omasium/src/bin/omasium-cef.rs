@@ -1,5 +1,8 @@
 //! The package probe doubles as CEF's Linux subprocess executable. Keep the
 //! window out of this process so a loader or initialization failure is visible.
+#[cfg(target_os = "linux")]
+#[path = "omasium-cef/accelerated.rs"]
+mod accelerated;
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
 #[path = "omasium-cef/frames.rs"]

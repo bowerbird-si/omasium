@@ -103,6 +103,10 @@ Prove the two sides independently. First draw a synthetic GPU checkerboard under
 
 **Exit test.** A busy page cannot delay closing the window or focusing the address field. Steady-state accelerated scrolling performs zero full-frame CPU transfers. If this requires a second renderer or a broad GPUI fork, review the embedding choice before adding more graphics code.
 
+#### GPU presentation verification · 2026-12-17
+
+`omasium --check-surface` verifies synthetic GPU checkerboard rendering, overlay draw order, clipping, GPU-completion-gated release and `cpu_upload_bytes=0` through GPUI’s patched `gpui_renderer_wgpu` `ExternalSurfaceRegistry`. `omasium --accelerated` wires Phase 2.3’s `GpuFrameProducer` and CEF `OnAcceleratedPaint` into the private `SOCK_SEQPACKET` + `SCM_RIGHTS` `FrameChannel` using Phase 2.2’s `PageLayout` revision as the geometry epoch. See [Phase 2.4 results](phase-2-4-results.md) for hardware measurements, fail-closed checks and remaining API limits.
+
 ### 2.5 Compose overlays and route pointer input
 
 Use this paint order, then hit-test from the top down.

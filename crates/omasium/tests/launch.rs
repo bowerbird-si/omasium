@@ -54,3 +54,17 @@ fn missing_display_exits_instead_of_opening_an_invisible_window() {
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("Wayland"));
 }
+
+#[test]
+fn check_surface_verifies_synthetic_checkerboard_without_display() {
+    let output = without_display().arg("--check-surface").output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let report: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(report["checkerboard"], "pass");
+    assert_eq!(report["overlay_order"], "pass");
+    assert_eq!(report["clipping"], "pass");
+    assert_eq!(report["zero_cpu_upload"], "pass");
+    assert_eq!(report["gpu_completion_release"], "pass");
+    assert_eq!(report["cpu_upload_bytes"], 0);
+}

@@ -1,0 +1,1501 @@
+//! External GPU surface registry and single-plane DMA-BUF / synthetic GPU
+//! texture support for GPUI's wgpu renderer.
+//!
+//! All Vulkan handles, DMA-BUF file descriptors, and `unsafe` HAL imports stay
+//! inside this module so application views only interact with opaque handles.
+
+use std::collections::HashMap;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use anyhow::{Context as _, Result};
+use gpui::{
+    AtlasTextureId, AtlasTextureKind, AtlasTile, Bounds, DevicePixels, ImageId, Point, Scene, Size,
+    TileId,
+};
+use parking_lot::Mutex;
+
+use crate::{WgpuAtlas, WgpuContext, WgpuTextureInfo};
+
+/// Reserved high bit in `AtlasTextureId::index` distinguishing external GPU
+/// surfaces from CPU-uploaded atlas pages.
+const EXTERNAL_TEXTURE_FLAG: u32 = 1 << 31;
+
+/// Invalid DRM format modifier (`DRM_FORMAT_MOD_INVALID`).
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+
+/// Linear DRM format modifier (`DRM_FORMAT_MOD_LINEAR`).
+pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
+
+/// Returns true if `id` refers to an external GPU surface rather than a packed
+/// CPU atlas texture.
+#[inline]
+pub(crate) fn is_external_texture_id(id: AtlasTextureId) -> bool {
+    id.kind == AtlasTextureKind::Polychrome && (id.index & EXTERNAL_TEXTURE_FLAG) != 0
+}
+
+#[inline]
+fn external_texture_id(slot_id: u32) -> AtlasTextureId {
+    AtlasTextureId {
+        index: EXTERNAL_TEXTURE_FLAG | (slot_id & !EXTERNAL_TEXTURE_FLAG),
+        kind: AtlasTextureKind::Polychrome,
+    }
+}
+
+/// Reason an external GPU surface binding was released.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SurfaceReleaseReason {
+    /// GPUI stopped referencing the binding and every GPU submission that
+    /// sampled it has completed.
+    GpuCompleted,
+    /// The renderer's GPU device was lost and recreated.
+    DeviceLost,
+    /// The registry or binding was torn down explicitly.
+    Destroyed,
+}
+
+/// Expected Vulkan image layout of an imported external DMA-BUF between frames.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalImageLayout {
+    /// Image stays in `VK_IMAGE_LAYOUT_GENERAL` outside the GPUI render pass.
+    /// The renderer transitions `GENERAL -> SHADER_READ_ONLY_OPTIMAL` before
+    /// sampling and `SHADER_READ_ONLY_OPTIMAL -> GENERAL` after the render pass.
+    General,
+    /// Image is already in `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL`; the
+    /// renderer emits a read-cache invalidation barrier before sampling.
+    ShaderReadOnlyOptimal,
+}
+
+/// Vulkan physical device identity used to reject cross-GPU DMA-BUF imports.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VulkanDeviceIdentity {
+    pub vendor_id: u32,
+    pub device_id: u32,
+    pub device_uuid: [u8; 16],
+    pub driver_uuid: [u8; 16],
+}
+
+/// Single-plane `VK_FORMAT_B8G8R8A8_UNORM` DRM format modifier capability on
+/// GPUI's actual wgpu device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DrmModifierCapability {
+    pub modifier: u64,
+    pub plane_count: u32,
+    pub sampled_importable: bool,
+    pub max_width: u32,
+    pub max_height: u32,
+}
+
+/// Honest GPU surface capability report queried from GPUI's actual renderer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuSurfaceCapabilities {
+    pub device_name: String,
+    pub driver_name: String,
+    pub driver_info: String,
+    pub backend: String,
+    pub is_software_emulated: bool,
+    pub max_texture_dimension_2d: u32,
+    pub device_identity: Option<VulkanDeviceIdentity>,
+    pub has_external_memory_fd: bool,
+    pub has_external_memory_dma_buf: bool,
+    pub has_drm_format_modifier: bool,
+    pub has_external_semaphore_fd: bool,
+    pub supported_bgra8_modifiers: Vec<DrmModifierCapability>,
+    pub missing_guarantees: Vec<String>,
+}
+
+impl GpuSurfaceCapabilities {
+    /// Returns true if single-plane BGRA8888 DMA-BUF import is supported on a
+    /// non-software GPU device.
+    pub fn supports_dmabuf_import(&self) -> bool {
+        !self.is_software_emulated
+            && self.has_external_memory_fd
+            && self.has_external_memory_dma_buf
+            && self.has_drm_format_modifier
+            && self
+                .supported_bgra8_modifiers
+                .iter()
+                .any(|m| m.plane_count == 1 && m.sampled_importable)
+    }
+
+    pub fn supports_modifier(&self, modifier: u64) -> Option<DrmModifierCapability> {
+        self.supported_bgra8_modifiers
+            .iter()
+            .copied()
+            .find(|m| m.modifier == modifier && m.plane_count == 1 && m.sampled_importable)
+    }
+}
+
+/// Descriptor for importing one Omasium-owned single-plane BGRA8888 DMA-BUF
+/// onto GPUI's existing Vulkan/wgpu device.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct SinglePlaneDmabufImport {
+    pub fd: OwnedFd,
+    pub width: u32,
+    pub height: u32,
+    pub drm_modifier: u64,
+    pub stride: u64,
+    pub offset: u64,
+    pub size_bytes: u64,
+    pub layout: ExternalImageLayout,
+    pub expected_device_uuid: Option<[u8; 16]>,
+}
+
+/// Explicit failure reasons for external GPU texture import.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SurfaceImportError {
+    SoftwareAdapterUnsupported(String),
+    NonVulkanBackend(String),
+    MissingExtension(&'static str),
+    DeviceMismatch {
+        expected: [u8; 16],
+        actual: [u8; 16],
+    },
+    InvalidModifier(u64),
+    UnsupportedModifier(u64),
+    InvalidDimensions {
+        width: u32,
+        height: u32,
+        max_dimension: u32,
+    },
+    InvalidPlaneLayout(String),
+    VulkanImportFailed(String),
+}
+
+impl std::fmt::Display for SurfaceImportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SoftwareAdapterUnsupported(name) => {
+                write!(f, "software adapter ({name}) cannot import hardware DMA-BUF")
+            }
+            Self::NonVulkanBackend(backend) => {
+                write!(f, "backend {backend} does not support Linux DMA-BUF import")
+            }
+            Self::MissingExtension(ext) => write!(f, "missing Vulkan extension {ext}"),
+            Self::DeviceMismatch { .. } => {
+                write!(f, "producer GPU device UUID does not match GPUI device")
+            }
+            Self::InvalidModifier(modifier) => {
+                write!(f, "rejected invalid/unknown DRM modifier {modifier:#x}")
+            }
+            Self::UnsupportedModifier(modifier) => {
+                write!(
+                    f,
+                    "single-plane BGRA8888 DMA-BUF import unsupported for modifier {modifier:#x}"
+                )
+            }
+            Self::InvalidDimensions {
+                width,
+                height,
+                max_dimension,
+            } => write!(
+                f,
+                "invalid surface dimensions {width}x{height} (max {max_dimension})"
+            ),
+            Self::InvalidPlaneLayout(msg) => write!(f, "invalid plane layout: {msg}"),
+            Self::VulkanImportFailed(msg) => write!(f, "Vulkan DMA-BUF import failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SurfaceImportError {}
+
+/// An owned GPU texture allocated or imported on GPUI's wgpu device.
+///
+/// Kept alive by `Arc` across all in-flight GPU command submissions so Vulkan
+/// memory is never destroyed while still referenced by the GPU.
+pub struct ImportedGpuTexture {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    width: u32,
+    height: u32,
+    device_generation: u64,
+    external_layout: Option<ExternalImageLayout>,
+}
+
+impl ImportedGpuTexture {
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn device_generation(&self) -> u64 {
+        self.device_generation
+    }
+
+    pub fn external_layout(&self) -> Option<ExternalImageLayout> {
+        self.external_layout
+    }
+}
+
+/// Diagnostic counters proving zero CPU uploads and tracking GPU completions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExternalSurfaceCounters {
+    pub cpu_upload_bytes: u64,
+    pub frames_submitted: u64,
+    pub gpu_completions: u64,
+    pub active_bindings: usize,
+    pub device_generation: u64,
+}
+
+type ReleaseCallback = Box<dyn FnOnce(SurfaceReleaseReason) + Send>;
+type DeviceLostCallback = Box<dyn Fn(u64) + Send + Sync>;
+
+struct BindingEntry {
+    texture_id: AtlasTextureId,
+    texture_generation: u64,
+    texture: Arc<ImportedGpuTexture>,
+    gpui_retained: bool,
+    in_flight_gpu: u32,
+    on_released: Option<ReleaseCallback>,
+}
+
+struct RegistryState {
+    adapter: Option<wgpu::Adapter>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    device_generation: u64,
+    next_slot_id: u32,
+    next_texture_generation: u64,
+    bindings_by_image: HashMap<ImageId, BindingEntry>,
+    image_by_texture: HashMap<AtlasTextureId, ImageId>,
+    device_lost_listeners: Vec<DeviceLostCallback>,
+}
+
+/// Process-local active surface registry for the live GPUI window renderer.
+static ACTIVE_REGISTRY: Mutex<Option<Arc<ExternalSurfaceRegistry>>> = Mutex::new(None);
+
+pub(crate) fn register_active_surface_registry(registry: Arc<ExternalSurfaceRegistry>) {
+    *ACTIVE_REGISTRY.lock() = Some(registry);
+}
+
+/// Returns the active GPUI window renderer's external surface registry, if a
+/// `WgpuRenderer` has been created.
+pub fn active_surface_registry() -> Option<Arc<ExternalSurfaceRegistry>> {
+    ACTIVE_REGISTRY.lock().clone()
+}
+
+/// Thread-safe registry attached to a `WgpuAtlas` / `WgpuRendererCore`.
+pub struct ExternalSurfaceRegistry {
+    state: Mutex<RegistryState>,
+    cpu_upload_bytes: AtomicU64,
+    frames_submitted: AtomicU64,
+    gpu_completions: AtomicU64,
+}
+
+impl ExternalSurfaceRegistry {
+    pub(crate) fn new(
+        adapter: Option<wgpu::Adapter>,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+    ) -> Self {
+        Self {
+            state: Mutex::new(RegistryState {
+                adapter,
+                device,
+                queue,
+                device_generation: 1,
+                next_slot_id: 1,
+                next_texture_generation: 1,
+                bindings_by_image: HashMap::new(),
+                image_by_texture: HashMap::new(),
+                device_lost_listeners: Vec::new(),
+            }),
+            cpu_upload_bytes: AtomicU64::new(0),
+            frames_submitted: AtomicU64::new(0),
+            gpu_completions: AtomicU64::new(0),
+        }
+    }
+
+    pub fn device_generation(&self) -> u64 {
+        self.state.lock().device_generation
+    }
+
+    pub fn counters(&self) -> ExternalSurfaceCounters {
+        let state = self.state.lock();
+        ExternalSurfaceCounters {
+            cpu_upload_bytes: self.cpu_upload_bytes.load(Ordering::Relaxed),
+            frames_submitted: self.frames_submitted.load(Ordering::Relaxed),
+            gpu_completions: self.gpu_completions.load(Ordering::Relaxed),
+            active_bindings: state.bindings_by_image.len(),
+            device_generation: state.device_generation,
+        }
+    }
+
+    /// Registers a listener invoked whenever GPUI recovers from device loss
+    /// and switches to a new `wgpu::Device`.
+    pub fn on_device_lost(&self, listener: impl Fn(u64) + Send + Sync + 'static) {
+        self.state
+            .lock()
+            .device_lost_listeners
+            .push(Box::new(listener));
+    }
+
+    /// Queries real Vulkan / wgpu DMA-BUF import capabilities on GPUI's device.
+    pub fn capabilities(&self) -> GpuSurfaceCapabilities {
+        let (adapter, device) = {
+            let state = self.state.lock();
+            (state.adapter.clone(), Arc::clone(&state.device))
+        };
+        query_capabilities(adapter.as_ref(), &device)
+    }
+
+    /// Allocates a synthetic checkerboard texture rendered purely on GPUI's GPU
+    /// via a fullscreen WGSL render pass (zero CPU pixel buffer, zero upload).
+    pub fn create_synthetic_checkerboard(
+        &self,
+        width: u32,
+        height: u32,
+        tile_px: u32,
+        color_a_rgba: [f32; 4],
+        color_b_rgba: [f32; 4],
+    ) -> Result<Arc<ImportedGpuTexture>> {
+        let (device, queue, device_generation) = {
+            let state = self.state.lock();
+            (
+                Arc::clone(&state.device),
+                Arc::clone(&state.queue),
+                state.device_generation,
+            )
+        };
+        let max_dim = device.limits().max_texture_dimension_2d;
+        anyhow::ensure!(
+            width > 0 && height > 0 && width <= max_dim && height <= max_dim,
+            "invalid synthetic checkerboard size {width}x{height} (max {max_dim})"
+        );
+        let tile_px = tile_px.max(1);
+
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omasium_synthetic_checkerboard"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        render_checkerboard_on_gpu(
+            &device,
+            &queue,
+            &view,
+            tile_px,
+            color_a_rgba,
+            color_b_rgba,
+        );
+
+        Ok(Arc::new(ImportedGpuTexture {
+            texture,
+            view,
+            width,
+            height,
+            device_generation,
+            external_layout: None,
+        }))
+    }
+
+    /// Imports an Omasium-owned single-plane BGRA8888 DMA-BUF onto GPUI's
+    /// existing Vulkan/wgpu device. Always closes `import.fd` on validation
+    /// or import failure.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn import_single_plane_dmabuf(
+        &self,
+        import: SinglePlaneDmabufImport,
+    ) -> std::result::Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
+        let (adapter, device, device_generation) = {
+            let state = self.state.lock();
+            (
+                state.adapter.clone(),
+                Arc::clone(&state.device),
+                state.device_generation,
+            )
+        };
+        import_dmabuf_on_device(adapter.as_ref(), &device, device_generation, import)
+    }
+
+    /// Binds an opaque `ImageId` token (allocated by a 1x1 `RenderImage`) to an
+    /// owned GPU texture. `on_released` fires only after BOTH GPUI removes the
+    /// token from its scene cache AND every GPU submission sampling it finishes.
+    pub fn bind_surface(
+        &self,
+        image_id: ImageId,
+        texture: Arc<ImportedGpuTexture>,
+        on_released: Option<ReleaseCallback>,
+    ) -> Result<()> {
+        let mut state = self.state.lock();
+        anyhow::ensure!(
+            texture.device_generation == state.device_generation,
+            "cannot bind GPU texture from retired device generation {} on active generation {}",
+            texture.device_generation,
+            state.device_generation
+        );
+        if let Some(old) = state.bindings_by_image.remove(&image_id) {
+            state.image_by_texture.remove(&old.texture_id);
+            if let Some(cb) = old.on_released {
+                drop(state);
+                cb(SurfaceReleaseReason::Destroyed);
+                state = self.state.lock();
+            }
+        }
+        let slot_id = state.next_slot_id;
+        state.next_slot_id = state.next_slot_id.wrapping_add(1).max(1);
+        let texture_generation = state.next_texture_generation;
+        state.next_texture_generation = state.next_texture_generation.wrapping_add(1).max(1);
+        let texture_id = external_texture_id(slot_id);
+
+        state.image_by_texture.insert(texture_id, image_id);
+        state.bindings_by_image.insert(
+            image_id,
+            BindingEntry {
+                texture_id,
+                texture_generation,
+                texture,
+                gpui_retained: true,
+                in_flight_gpu: 0,
+                on_released,
+            },
+        );
+        Ok(())
+    }
+
+    /// Explicitly marks an external surface binding as no longer retained by
+    /// the caller (used when tearing down without a GPUI `Window::drop_image`).
+    pub fn release_surface(&self, image_id: ImageId) -> bool {
+        let callback = {
+            let mut state = self.state.lock();
+            let Some(entry) = state.bindings_by_image.get_mut(&image_id) else {
+                return false;
+            };
+            entry.gpui_retained = false;
+            if entry.in_flight_gpu == 0 {
+                let removed = state.bindings_by_image.remove(&image_id).unwrap();
+                state.image_by_texture.remove(&removed.texture_id);
+                removed.on_released
+            } else {
+                None
+            }
+        };
+        if let Some(cb) = callback {
+            cb(SurfaceReleaseReason::GpuCompleted);
+        }
+        true
+    }
+
+    /// Polls the underlying wgpu device so completed `on_submitted_work_done`
+    /// callbacks run promptly.
+    pub fn poll_device(&self, wait: bool) {
+        let device = Arc::clone(&self.state.lock().device);
+        let poll_type = if wait {
+            wgpu::PollType::wait_indefinitely()
+        } else {
+            wgpu::PollType::Poll
+        };
+        let _ = device.poll(poll_type);
+    }
+
+    pub(crate) fn lookup_tile(&self, image_id: ImageId) -> Option<AtlasTile> {
+        let state = self.state.lock();
+        let entry = state.bindings_by_image.get(&image_id)?;
+        Some(AtlasTile {
+            texture_id: entry.texture_id,
+            tile_id: TileId(0),
+            padding: 0,
+            bounds: Bounds {
+                origin: Point {
+                    x: DevicePixels(0),
+                    y: DevicePixels(0),
+                },
+                size: Size {
+                    width: DevicePixels(entry.texture.width as i32),
+                    height: DevicePixels(entry.texture.height as i32),
+                },
+            },
+        })
+    }
+
+    pub(crate) fn get_texture_info(&self, id: AtlasTextureId) -> Option<WgpuTextureInfo> {
+        let state = self.state.lock();
+        let image_id = state.image_by_texture.get(&id)?;
+        let entry = state.bindings_by_image.get(image_id)?;
+        Some(WgpuTextureInfo {
+            view: entry.texture.view.clone(),
+            generation: entry.texture_generation,
+        })
+    }
+
+    /// Called from `WgpuAtlas::remove` once GPUI's `WindowImageAtlasCache`
+    /// confirms the image is no longer in `rendered_frame` or `next_frame`.
+    /// Returns `(was_external, needs_reclaim_poll)`.
+    pub(crate) fn mark_gpui_removed(&self, image_id: ImageId) -> (bool, bool) {
+        let (was_external, needs_poll, callback) = {
+            let mut state = self.state.lock();
+            let Some(entry) = state.bindings_by_image.get_mut(&image_id) else {
+                return (false, false);
+            };
+            entry.gpui_retained = false;
+            if entry.in_flight_gpu == 0 {
+                let removed = state.bindings_by_image.remove(&image_id).unwrap();
+                state.image_by_texture.remove(&removed.texture_id);
+                (true, false, removed.on_released)
+            } else {
+                (true, true, None)
+            }
+        };
+        if let Some(cb) = callback {
+            cb(SurfaceReleaseReason::GpuCompleted);
+        }
+        (was_external, needs_poll)
+    }
+
+    pub(crate) fn handle_device_lost(&self, context: &WgpuContext) {
+        let (new_generation, callbacks, listeners_notify) = {
+            let mut state = self.state.lock();
+            state.adapter = Some(context.adapter.clone());
+            state.device = Arc::clone(&context.device);
+            state.queue = Arc::clone(&context.queue);
+            state.device_generation = state.device_generation.wrapping_add(1);
+            let new_generation = state.device_generation;
+            let callbacks: Vec<ReleaseCallback> = state
+                .bindings_by_image
+                .drain()
+                .filter_map(|(_, entry)| entry.on_released)
+                .collect();
+            state.image_by_texture.clear();
+            (new_generation, callbacks, !state.device_lost_listeners.is_empty())
+        };
+        for cb in callbacks {
+            cb(SurfaceReleaseReason::DeviceLost);
+        }
+        if listeners_notify {
+            let state = self.state.lock();
+            for listener in &state.device_lost_listeners {
+                listener(new_generation);
+            }
+        }
+    }
+
+    /// Simulates a device loss generation bump in tests without needing a real
+    /// Vulkan `VK_ERROR_DEVICE_LOST`.
+    pub fn simulate_device_lost_for_test(&self) -> u64 {
+        let (new_generation, callbacks) = {
+            let mut state = self.state.lock();
+            state.device_generation = state.device_generation.wrapping_add(1);
+            let new_generation = state.device_generation;
+            let callbacks: Vec<ReleaseCallback> = state
+                .bindings_by_image
+                .drain()
+                .filter_map(|(_, entry)| entry.on_released)
+                .collect();
+            state.image_by_texture.clear();
+            (new_generation, callbacks)
+        };
+        for cb in callbacks {
+            cb(SurfaceReleaseReason::DeviceLost);
+        }
+        let state = self.state.lock();
+        for listener in &state.device_lost_listeners {
+            listener(new_generation);
+        }
+        new_generation
+    }
+
+    /// Captures all external GPU surfaces referenced by `scene` before encoding
+    /// the frame, incrementing `in_flight_gpu` and retaining `Arc<ImportedGpuTexture>`
+    /// until the GPU finishes executing this submission.
+    pub(crate) fn begin_frame(self: &Arc<Self>, scene: &Scene) -> FrameExternalGuard {
+        let mut texture_ids = Vec::new();
+        for batch in scene.batches() {
+            if let gpui::PrimitiveBatch::PolychromeSprites { texture_id, .. } = batch
+                && is_external_texture_id(texture_id)
+                && !texture_ids.contains(&texture_id)
+            {
+                texture_ids.push(texture_id);
+            }
+        }
+        if texture_ids.is_empty() {
+            return FrameExternalGuard {
+                registry: Arc::clone(self),
+                entries: Vec::new(),
+            };
+        }
+
+        let mut entries = Vec::with_capacity(texture_ids.len());
+        let mut state = self.state.lock();
+        for texture_id in texture_ids {
+            let Some(&image_id) = state.image_by_texture.get(&texture_id) else {
+                continue;
+            };
+            let Some(entry) = state.bindings_by_image.get_mut(&image_id) else {
+                continue;
+            };
+            entry.in_flight_gpu = entry.in_flight_gpu.saturating_add(1);
+            entries.push((image_id, Arc::clone(&entry.texture)));
+        }
+        FrameExternalGuard {
+            registry: Arc::clone(self),
+            entries,
+        }
+    }
+
+    fn complete_frame(&self, entries: Vec<(ImageId, Arc<ImportedGpuTexture>)>) {
+        self.gpu_completions.fetch_add(1, Ordering::Relaxed);
+        let mut callbacks = Vec::new();
+        {
+            let mut state = self.state.lock();
+            for (image_id, _texture_keepalive) in entries {
+                if let Some(entry) = state.bindings_by_image.get_mut(&image_id) {
+                    entry.in_flight_gpu = entry.in_flight_gpu.saturating_sub(1);
+                    if entry.in_flight_gpu == 0 && !entry.gpui_retained {
+                        let removed = state.bindings_by_image.remove(&image_id).unwrap();
+                        state.image_by_texture.remove(&removed.texture_id);
+                        if let Some(cb) = removed.on_released {
+                            callbacks.push(cb);
+                        }
+                    }
+                }
+            }
+        }
+        for cb in callbacks {
+            cb(SurfaceReleaseReason::GpuCompleted);
+        }
+    }
+}
+
+/// Keeps external GPU textures alive and tracks in-flight GPU completion for
+/// one submitted GPUI render frame.
+pub(crate) struct FrameExternalGuard {
+    registry: Arc<ExternalSurfaceRegistry>,
+    entries: Vec<(ImageId, Arc<ImportedGpuTexture>)>,
+}
+
+impl FrameExternalGuard {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn encode_acquire_barriers(
+        &self,
+        device: &wgpu::Device,
+    ) -> Option<wgpu::CommandBuffer> {
+        let external: Vec<&ImportedGpuTexture> = self
+            .entries
+            .iter()
+            .map(|(_, t)| t.as_ref())
+            .filter(|t| t.external_layout.is_some())
+            .collect();
+        if external.is_empty() {
+            return None;
+        }
+        encode_vulkan_barrier_buffer(device, &external, true)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub(crate) fn encode_acquire_barriers(
+        &self,
+        _device: &wgpu::Device,
+    ) -> Option<wgpu::CommandBuffer> {
+        None
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn encode_release_barriers(
+        &self,
+        device: &wgpu::Device,
+    ) -> Option<wgpu::CommandBuffer> {
+        let external: Vec<&ImportedGpuTexture> = self
+            .entries
+            .iter()
+            .map(|(_, t)| t.as_ref())
+            .filter(|t| t.external_layout == Some(ExternalImageLayout::General))
+            .collect();
+        if external.is_empty() {
+            return None;
+        }
+        encode_vulkan_barrier_buffer(device, &external, false)
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    pub(crate) fn encode_release_barriers(
+        &self,
+        _device: &wgpu::Device,
+    ) -> Option<wgpu::CommandBuffer> {
+        None
+    }
+
+    pub(crate) fn attach_completion(mut self, queue: &wgpu::Queue, atlas: &WgpuAtlas) {
+        if self.entries.is_empty() {
+            return;
+        }
+        self.registry
+            .frames_submitted
+            .fetch_add(1, Ordering::Relaxed);
+        let registry = Arc::clone(&self.registry);
+        let entries = std::mem::take(&mut self.entries);
+        queue.on_submitted_work_done(move || {
+            registry.complete_frame(entries);
+        });
+        #[cfg(not(target_family = "wasm"))]
+        atlas.schedule_reclaim_poll();
+    }
+}
+
+impl Drop for FrameExternalGuard {
+    fn drop(&mut self) {
+        // If `render_frame` exited early before `queue.submit`, decrement
+        // `in_flight_gpu` so slots are never stranded.
+        if !self.entries.is_empty() {
+            let entries = std::mem::take(&mut self.entries);
+            self.registry.complete_frame(entries);
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct CheckerUniform {
+    color_a: [f32; 4],
+    color_b: [f32; 4],
+    tile_px: f32,
+    _pad: [f32; 3],
+}
+
+const CHECKERBOARD_WGSL: &str = r#"
+struct Params {
+    color_a: vec4<f32>,
+    color_b: vec4<f32>,
+    tile_px: f32,
+};
+
+@group(0) @binding(0) var<uniform> params: Params;
+
+@vertex
+fn vs_main(@builtin(vertex_index) idx: u32) -> @builtin(position) vec4<f32> {
+    var pos = array<vec2<f32>, 3>(
+        vec2<f32>(-1.0, -1.0),
+        vec2<f32>( 3.0, -1.0),
+        vec2<f32>(-1.0,  3.0),
+    );
+    return vec4<f32>(pos[idx], 0.0, 1.0);
+}
+
+@fragment
+fn fs_main(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let cx = u32(floor(pos.x / params.tile_px));
+    let cy = u32(floor(pos.y / params.tile_px));
+    if (((cx + cy) & 1u) == 0u) {
+        return params.color_a;
+    }
+    return params.color_b;
+}
+"#;
+
+fn render_checkerboard_on_gpu(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    target_view: &wgpu::TextureView,
+    tile_px: u32,
+    color_a_rgba: [f32; 4],
+    color_b_rgba: [f32; 4],
+) {
+    let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("omasium_checkerboard_shader"),
+        source: wgpu::ShaderSource::Wgsl(CHECKERBOARD_WGSL.into()),
+    });
+    let uniform = CheckerUniform {
+        color_a: color_a_rgba,
+        color_b: color_b_rgba,
+        tile_px: tile_px as f32,
+        _pad: [0.0; 3],
+    };
+    let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("omasium_checkerboard_params"),
+        size: std::mem::size_of::<CheckerUniform>() as u64,
+        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&uniform_buffer, 0, bytemuck::bytes_of(&uniform));
+
+    let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("omasium_checkerboard_bgl"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: std::num::NonZeroU64::new(
+                    std::mem::size_of::<CheckerUniform>() as u64,
+                ),
+            },
+            count: None,
+        }],
+    });
+    let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("omasium_checkerboard_bg"),
+        layout: &bind_group_layout,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: uniform_buffer.as_entire_binding(),
+        }],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("omasium_checkerboard_pl"),
+        bind_group_layouts: &[Some(&bind_group_layout)],
+        immediate_size: 0,
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("omasium_checkerboard_pipeline"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("omasium_checkerboard_encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("omasium_checkerboard_pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target_view,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+                depth_slice: None,
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    queue.submit(std::iter::once(encoder.finish()));
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn encode_vulkan_barrier_buffer(
+    device: &wgpu::Device,
+    textures: &[&ImportedGpuTexture],
+    acquire: bool,
+) -> Option<wgpu::CommandBuffer> {
+    use ash::vk;
+
+    unsafe {
+        let hal_device = device.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let raw_device = hal_device.raw_device();
+        let mut barriers = Vec::with_capacity(textures.len());
+        for tex in textures {
+            let Some(hal_tex) = tex.texture.as_hal::<wgpu::hal::api::Vulkan>() else {
+                continue;
+            };
+            let (old_layout, new_layout, src_access, dst_access) = match (acquire, tex.external_layout)
+            {
+                (true, Some(ExternalImageLayout::General)) => (
+                    vk::ImageLayout::GENERAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ),
+                (true, Some(ExternalImageLayout::ShaderReadOnlyOptimal)) => (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::empty(),
+                    vk::AccessFlags::SHADER_READ,
+                ),
+                (false, Some(ExternalImageLayout::General)) => (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::GENERAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::empty(),
+                ),
+                _ => continue,
+            };
+            barriers.push(
+                vk::ImageMemoryBarrier::default()
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .old_layout(old_layout)
+                    .new_layout(new_layout)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(hal_tex.raw_handle())
+                    .subresource_range(vk::ImageSubresourceRange {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        base_mip_level: 0,
+                        level_count: 1,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    }),
+            );
+        }
+        if barriers.is_empty() {
+            return None;
+        }
+        let (src_stage, dst_stage) = if acquire {
+            (
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+            )
+        } else {
+            (
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            )
+        };
+        // Use a dedicated CommandEncoder solely for raw HAL barrier recording so
+        // wgpu's encoder never mixes raw HAL commands with high-level passes.
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some(if acquire {
+                "omasium_external_acquire"
+            } else {
+                "omasium_external_release"
+            }),
+        });
+        let mut recorded = false;
+        encoder.as_hal_mut::<wgpu::hal::api::Vulkan, _, _>(|hal_encoder| {
+            if let Some(hal_encoder) = hal_encoder {
+                raw_device.cmd_pipeline_barrier(
+                    hal_encoder.raw_handle(),
+                    src_stage,
+                    dst_stage,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &barriers,
+                );
+                recorded = true;
+            }
+        });
+        recorded.then(|| encoder.finish())
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn query_capabilities(
+    adapter: Option<&wgpu::Adapter>,
+    device: &wgpu::Device,
+) -> GpuSurfaceCapabilities {
+    use ash::{ext, khr, vk};
+
+    let (device_name, driver_name, driver_info, backend, is_software_emulated) = adapter
+        .map(|a| {
+            let info = a.get_info();
+            (
+                info.name,
+                info.driver,
+                info.driver_info,
+                format!("{:?}", info.backend),
+                info.device_type == wgpu::DeviceType::Cpu,
+            )
+        })
+        .unwrap_or_else(|| {
+            (
+                "Unknown".to_string(),
+                String::new(),
+                String::new(),
+                "Unknown".to_string(),
+                true,
+            )
+        });
+    let max_texture_dimension_2d = device.limits().max_texture_dimension_2d;
+
+    let mut caps = GpuSurfaceCapabilities {
+        device_name,
+        driver_name,
+        driver_info,
+        backend,
+        is_software_emulated,
+        max_texture_dimension_2d,
+        device_identity: None,
+        has_external_memory_fd: false,
+        has_external_memory_dma_buf: false,
+        has_drm_format_modifier: false,
+        has_external_semaphore_fd: false,
+        supported_bgra8_modifiers: Vec::new(),
+        missing_guarantees: Vec::new(),
+    };
+
+    if caps.is_software_emulated {
+        caps.missing_guarantees.push(format!(
+            "GPUI selected software adapter ({}); hardware DMA-BUF acceleration unavailable",
+            caps.device_name
+        ));
+    }
+
+    unsafe {
+        let Some(hal_device) = device.as_hal::<wgpu::hal::api::Vulkan>() else {
+            caps.missing_guarantees.push(format!(
+                "GPUI renderer backend is {} instead of Vulkan",
+                caps.backend
+            ));
+            return caps;
+        };
+
+        let enabled = hal_device.enabled_device_extensions();
+        caps.has_external_memory_fd = enabled.contains(&khr::external_memory_fd::NAME);
+        caps.has_external_memory_dma_buf = enabled.contains(&ext::external_memory_dma_buf::NAME);
+        caps.has_drm_format_modifier = enabled.contains(&ext::image_drm_format_modifier::NAME);
+        caps.has_external_semaphore_fd = enabled.contains(&khr::external_semaphore_fd::NAME);
+
+        if !caps.has_external_memory_fd {
+            caps.missing_guarantees
+                .push("VK_KHR_external_memory_fd not enabled on GPUI Vulkan device".into());
+        }
+        if !caps.has_external_memory_dma_buf {
+            caps.missing_guarantees
+                .push("VK_EXT_external_memory_dma_buf not enabled on GPUI Vulkan device".into());
+        }
+        if !caps.has_drm_format_modifier {
+            caps.missing_guarantees
+                .push("VK_EXT_image_drm_format_modifier not enabled on GPUI Vulkan device".into());
+        }
+        if !caps.has_external_semaphore_fd {
+            caps.missing_guarantees.push(
+                "VK_KHR_external_semaphore_fd is not enabled by pinned wgpu-hal 31.0.1; GPU-side sync_file semaphore wait is unavailable (consumer waits off-UI-thread via poll or requires ProducerCompleted)"
+                    .into(),
+            );
+        }
+
+        let raw_instance = hal_device.shared_instance().raw_instance();
+        let phys = hal_device.raw_physical_device();
+
+        let mut id_props = vk::PhysicalDeviceIDProperties::default();
+        let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut id_props);
+        raw_instance.get_physical_device_properties2(phys, &mut props2);
+        caps.device_identity = Some(VulkanDeviceIdentity {
+            vendor_id: props2.properties.vendor_id,
+            device_id: props2.properties.device_id,
+            device_uuid: id_props.device_uuid,
+            driver_uuid: id_props.driver_uuid,
+        });
+
+        if caps.has_drm_format_modifier && caps.has_external_memory_dma_buf {
+            let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default();
+            let mut fmt_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+            raw_instance.get_physical_device_format_properties2(
+                phys,
+                vk::Format::B8G8R8A8_UNORM,
+                &mut fmt_props,
+            );
+            let count = mod_list.drm_format_modifier_count as usize;
+            if count > 0 {
+                let mut mods = vec![vk::DrmFormatModifierPropertiesEXT::default(); count];
+                let mut mod_list = vk::DrmFormatModifierPropertiesListEXT::default()
+                    .drm_format_modifier_properties(&mut mods);
+                let mut fmt_props = vk::FormatProperties2::default().push_next(&mut mod_list);
+                raw_instance.get_physical_device_format_properties2(
+                    phys,
+                    vk::Format::B8G8R8A8_UNORM,
+                    &mut fmt_props,
+                );
+                for prop in mods {
+                    if prop.drm_format_modifier_plane_count != 1 {
+                        continue;
+                    }
+                    if !prop
+                        .drm_format_modifier_tiling_features
+                        .contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    {
+                        continue;
+                    }
+                    let mut ext_info = vk::PhysicalDeviceExternalImageFormatInfo::default()
+                        .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+                    let mut mod_info = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+                        .drm_format_modifier(prop.drm_format_modifier)
+                        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+                    let image_info = vk::PhysicalDeviceImageFormatInfo2::default()
+                        .format(vk::Format::B8G8R8A8_UNORM)
+                        .ty(vk::ImageType::TYPE_2D)
+                        .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+                        .usage(vk::ImageUsageFlags::SAMPLED)
+                        .push_next(&mut ext_info)
+                        .push_next(&mut mod_info);
+                    let mut ext_props = vk::ExternalImageFormatProperties::default();
+                    let (ok, max_extent) = {
+                        let mut image_props =
+                            vk::ImageFormatProperties2::default().push_next(&mut ext_props);
+                        let ok = raw_instance
+                            .get_physical_device_image_format_properties2(
+                                phys,
+                                &image_info,
+                                &mut image_props,
+                            )
+                            .is_ok();
+                        (ok, image_props.image_format_properties.max_extent)
+                    };
+                    let importable = ok
+                        && ext_props
+                            .external_memory_properties
+                            .external_memory_features
+                            .contains(vk::ExternalMemoryFeatureFlags::IMPORTABLE);
+                    caps.supported_bgra8_modifiers.push(DrmModifierCapability {
+                        modifier: prop.drm_format_modifier,
+                        plane_count: prop.drm_format_modifier_plane_count,
+                        sampled_importable: importable,
+                        max_width: max_extent.width,
+                        max_height: max_extent.height,
+                    });
+                }
+            }
+        }
+    }
+
+    caps
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+fn query_capabilities(
+    _adapter: Option<&wgpu::Adapter>,
+    device: &wgpu::Device,
+) -> GpuSurfaceCapabilities {
+    GpuSurfaceCapabilities {
+        device_name: "Unsupported OS".into(),
+        driver_name: String::new(),
+        driver_info: String::new(),
+        backend: "NonLinux".into(),
+        is_software_emulated: true,
+        max_texture_dimension_2d: device.limits().max_texture_dimension_2d,
+        device_identity: None,
+        has_external_memory_fd: false,
+        has_external_memory_dma_buf: false,
+        has_drm_format_modifier: false,
+        has_external_semaphore_fd: false,
+        supported_bgra8_modifiers: Vec::new(),
+        missing_guarantees: vec!["DMA-BUF external surfaces are Linux-only".into()],
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn import_dmabuf_on_device(
+    adapter: Option<&wgpu::Adapter>,
+    device: &wgpu::Device,
+    device_generation: u64,
+    import: SinglePlaneDmabufImport,
+) -> std::result::Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
+    let caps = query_capabilities(adapter, device);
+    if caps.is_software_emulated {
+        return Err(SurfaceImportError::SoftwareAdapterUnsupported(
+            caps.device_name,
+        ));
+    }
+    if caps.device_identity.is_none() {
+        return Err(SurfaceImportError::NonVulkanBackend(caps.backend));
+    }
+    if !caps.has_external_memory_fd {
+        return Err(SurfaceImportError::MissingExtension(
+            "VK_KHR_external_memory_fd",
+        ));
+    }
+    if !caps.has_external_memory_dma_buf {
+        return Err(SurfaceImportError::MissingExtension(
+            "VK_EXT_external_memory_dma_buf",
+        ));
+    }
+    if !caps.has_drm_format_modifier {
+        return Err(SurfaceImportError::MissingExtension(
+            "VK_EXT_image_drm_format_modifier",
+        ));
+    }
+    if let (Some(expected), Some(actual)) = (
+        import.expected_device_uuid,
+        caps.device_identity.map(|id| id.device_uuid),
+    ) && expected != actual
+    {
+        return Err(SurfaceImportError::DeviceMismatch { expected, actual });
+    }
+    if import.drm_modifier == DRM_FORMAT_MOD_INVALID {
+        return Err(SurfaceImportError::InvalidModifier(import.drm_modifier));
+    }
+    let Some(mod_cap) = caps.supports_modifier(import.drm_modifier) else {
+        return Err(SurfaceImportError::UnsupportedModifier(import.drm_modifier));
+    };
+    let max_dim = caps
+        .max_texture_dimension_2d
+        .min(mod_cap.max_width)
+        .min(mod_cap.max_height);
+    if import.width == 0 || import.height == 0 || import.width > max_dim || import.height > max_dim {
+        return Err(SurfaceImportError::InvalidDimensions {
+            width: import.width,
+            height: import.height,
+            max_dimension: max_dim,
+        });
+    }
+    let min_row_bytes = u64::from(import.width) * 4;
+    if import.stride == 0 || (import.drm_modifier == DRM_FORMAT_MOD_LINEAR && import.stride < min_row_bytes) {
+        return Err(SurfaceImportError::InvalidPlaneLayout(format!(
+            "stride {} smaller than minimum row bytes {}",
+            import.stride, min_row_bytes
+        )));
+    }
+    let required_bytes = import
+        .stride
+        .checked_mul(u64::from(import.height))
+        .and_then(|bytes| bytes.checked_add(import.offset))
+        .ok_or_else(|| SurfaceImportError::InvalidPlaneLayout("plane byte range overflow".into()))?;
+    if import.size_bytes > 0 && import.size_bytes < required_bytes {
+        return Err(SurfaceImportError::InvalidPlaneLayout(format!(
+            "reported size {} < required {} (offset {} + stride {} * height {})",
+            import.size_bytes, required_bytes, import.offset, import.stride, import.height
+        )));
+    }
+
+    let extent = wgpu::Extent3d {
+        width: import.width,
+        height: import.height,
+        depth_or_array_layers: 1,
+    };
+    let hal_desc = wgpu::hal::TextureDescriptor {
+        label: Some("omasium_dmabuf_surface"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUses::RESOURCE,
+        memory_flags: wgpu::hal::MemoryFlags::empty(),
+        view_formats: vec![],
+        texture_binding_view_dimension: None,
+    };
+    let wgpu_desc = wgpu::TextureDescriptor {
+        label: Some("omasium_dmabuf_surface"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Bgra8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    };
+
+    // SAFETY:
+    // - Extensions, physical device identity, DRM format modifier, single-plane
+    //   SAMPLED + IMPORTABLE support, and plane bounds were validated above.
+    // - `texture_from_dmabuf_fd` takes ownership of `import.fd` on success and
+    //   closes it on failure.
+    // - `create_texture_from_hal` marks `cleared = true` and `initial_state =
+    //   TextureUses::RESOURCE` so wgpu never clears or discards imported pixels;
+    //   `record_vulkan_barriers` transitions/invalidates around each pass.
+    let texture = unsafe {
+        let hal_device = device
+            .as_hal::<wgpu::hal::api::Vulkan>()
+            .ok_or_else(|| SurfaceImportError::NonVulkanBackend(caps.backend.clone()))?;
+        let hal_texture = hal_device
+            .texture_from_dmabuf_fd(
+                import.fd,
+                &hal_desc,
+                import.drm_modifier,
+                import.stride,
+                import.offset,
+            )
+            .map_err(|err| SurfaceImportError::VulkanImportFailed(err.to_string()))?;
+        device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+            hal_texture,
+            &wgpu_desc,
+            wgpu::TextureUses::RESOURCE,
+            true,
+        )
+    };
+    let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+    Ok(Arc::new(ImportedGpuTexture {
+        texture,
+        view,
+        width: import.width,
+        height: import.height,
+        device_generation,
+        external_layout: Some(import.layout),
+    }))
+}
+
+/// Offscreen renderer wrapping GPUI's real `WgpuContext`, `WgpuAtlas`, and
+/// `WgpuRendererCore` for deterministic verification (tests and `--check-surface`).
+#[cfg(not(target_family = "wasm"))]
+pub struct OffscreenSurfaceRenderer {
+    context: WgpuContext,
+    core: crate::wgpu_renderer::WgpuRendererCore,
+    target_format: wgpu::TextureFormat,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl OffscreenSurfaceRenderer {
+    pub fn new() -> Result<Self> {
+        let (context, target_format) = WgpuContext::new_headless_for_surface_check()?;
+        let atlas = Arc::new(WgpuAtlas::from_context(&context));
+        let core = crate::wgpu_renderer::WgpuRendererCore::new_for_offscreen(
+            &context,
+            atlas,
+            target_format,
+        );
+        Ok(Self {
+            context,
+            core,
+            target_format,
+        })
+    }
+
+    pub fn atlas(&self) -> &Arc<WgpuAtlas> {
+        self.core.atlas()
+    }
+
+    pub fn external_surfaces(&self) -> &Arc<ExternalSurfaceRegistry> {
+        self.core.atlas().external_surfaces()
+    }
+
+    pub fn capabilities(&self) -> GpuSurfaceCapabilities {
+        self.external_surfaces().capabilities()
+    }
+
+    /// Renders `scene` into an offscreen target of `width x height` and reads
+    /// back RGBA8 pixels (row-major, top-to-bottom). Only for verification runs.
+    pub fn render_scene_rgba(&mut self, scene: &Scene, width: u32, height: u32) -> Result<Vec<u8>> {
+        let texture = self.context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omasium_offscreen_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = Size {
+            width: DevicePixels(width as i32),
+            height: DevicePixels(height as i32),
+        };
+        self.core
+            .render_frame_for_offscreen(scene, &view, size, wgpu::Color::TRANSPARENT)?;
+
+        let bytes_per_row = (width * 4).div_ceil(256) * 256;
+        let readback = self.context.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("omasium_offscreen_readback"),
+            size: u64::from(bytes_per_row) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder =
+            self.context
+                .device
+                .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("omasium_offscreen_copy"),
+                });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(bytes_per_row),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.context.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = self.context.device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv()
+            .context("readback channel closed")?
+            .context("failed to map offscreen readback buffer")?;
+
+        let mapped = slice
+            .get_mapped_range()
+            .context("failed to get mapped readback range")?;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        let is_bgra = self.target_format == wgpu::TextureFormat::Bgra8Unorm;
+        for row in 0..height as usize {
+            let start = row * bytes_per_row as usize;
+            let row_slice = &mapped[start..start + (width as usize * 4)];
+            if is_bgra {
+                for px in row_slice.chunks_exact(4) {
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+                }
+            } else {
+                rgba.extend_from_slice(row_slice);
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        Ok(rgba)
+    }
+
+    /// Renders `scene` into an offscreen target and submits without blocking
+    /// for completion, returning immediately so tests can verify deferred
+    /// release until GPU completion.
+    pub fn render_scene_async(&mut self, scene: &Scene, width: u32, height: u32) -> Result<()> {
+        let texture = self.context.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("omasium_offscreen_async_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.target_format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+            texture_binding_view_dimension: None,
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let size = Size {
+            width: DevicePixels(width as i32),
+            height: DevicePixels(height as i32),
+        };
+        self.core
+            .render_frame_for_offscreen(scene, &view, size, wgpu::Color::TRANSPARENT)
+    }
+}
