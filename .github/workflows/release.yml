@@ -97,6 +97,8 @@ jobs:
 
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -124,13 +126,47 @@ jobs:
             --target-dir "target/release" \
             --output-dir "dist"
 
-      - name: Generate SPDX Software Bill of Materials (SBOM)
-        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
-        with:
-          path: .
-          format: spdx-json
-          output-file: dist/omasium-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.spdx.json
-          upload-artifact: false
+      - name: Generate deterministic SPDX 2.3 SBOM from Cargo metadata
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_ARCH: ${{ matrix.arch }}
+        run: |
+          python3 - <<'PY'
+          import datetime, json, os, pathlib, subprocess
+
+          version = os.environ["RELEASE_VERSION"]
+          arch = os.environ["RELEASE_ARCH"]
+          meta = json.loads(subprocess.check_output(["cargo", "metadata", "--format-version", "1", "--locked", "--all-features"], text=True))
+          created = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+          packages = []
+          for p in sorted(meta["packages"], key=lambda x: (x["name"], x["version"])):
+              spdx_id = f"SPDXRef-Package-{p['name']}-{p['version']}".replace("_", "-").replace("+", "-")
+              packages.append({
+                  "name": p["name"],
+                  "SPDXID": spdx_id,
+                  "versionInfo": p["version"],
+                  "downloadLocation": p.get("source") or "NOASSERTION",
+                  "filesAnalyzed": False,
+                  "licenseConcluded": p.get("license") or "NOASSERTION",
+                  "licenseDeclared": p.get("license") or "NOASSERTION",
+                  "copyrightText": "NOASSERTION",
+              })
+          doc = {
+              "spdxVersion": "SPDX-2.3",
+              "dataLicense": "CC0-1.0",
+              "SPDXID": "SPDXRef-DOCUMENT",
+              "name": f"omasium-{version}-linux-{arch}",
+              "documentNamespace": f"https://github.com/bowerbird-si/omasium/releases/tag/v{version}#linux-{arch}",
+              "creationInfo": {
+                  "created": created,
+                  "creators": ["Tool: omasium-release-sbom-generator"],
+              },
+              "packages": packages,
+          }
+          out = pathlib.Path(f"dist/omasium-{version}-linux-{arch}.spdx.json")
+          out.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+          print(f"Wrote SPDX 2.3 SBOM ({len(packages)} packages): {out}")
+          PY
 
       - name: Attest build provenance (Sigstore / SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -209,29 +245,42 @@ jobs:
         with:
           subject-path: release-assets/SHA256SUMS.txt
 
-      - name: Create GitHub Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
-        with:
-          name: Omasium ${{ steps.finalize.outputs.tag }}
-          prerelease: ${{ steps.finalize.outputs.prerelease }}
-          generate_release_notes: true
-          files: |
-            release-assets/omasium-${{ steps.finalize.outputs.version }}-linux-*.tar.zst
-            release-assets/omasium-${{ steps.finalize.outputs.version }}-linux-*.tar.gz
-            release-assets/omasium-${{ steps.finalize.outputs.version }}-linux-*.spdx.json
-            release-assets/omasium-${{ steps.finalize.outputs.version }}-linux-*.manifest.json
-            release-assets/PKGBUILD
+      - name: Publish GitHub Release via gh CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.finalize.outputs.tag }}
+          VERSION: ${{ steps.finalize.outputs.version }}
+          PRERELEASE: ${{ steps.finalize.outputs.prerelease }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          v = os.environ["VERSION"]
+          notes = (
+              "## Verification\n\n"
+              "Verify download integrity and Sigstore/SLSA build provenance before installing:\n\n"
+              "```bash\n"
+              "sha256sum -c SHA256SUMS.txt\n"
+              f"gh attestation verify omasium-{v}-linux-*.tar.zst --repo bowerbird-si/omasium\n"
+              "```\n\n"
+              "## Install (Arch Linux / Omarchy)\n\n"
+              "Download the attached `PKGBUILD` (pre-populated with this release's `x86_64` and `aarch64` SHA-256 sums) "
+              "and run `makepkg -si`, or extract the self-contained `.tar.zst` archive and run `./bin/omasium`.\n"
+          )
+          pathlib.Path("release-notes.md").write_text(notes, encoding="utf-8")
+          PY
+
+          EXTRA_ARGS=(--generate-notes)
+          if [[ "$PRERELEASE" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+
+          gh release create "$TAG" \
+            --title "Omasium $TAG" \
+            --notes-file release-notes.md \
+            "${EXTRA_ARGS[@]}" \
+            release-assets/omasium-"${VERSION}"-linux-*.tar.zst \
+            release-assets/omasium-"${VERSION}"-linux-*.tar.gz \
+            release-assets/omasium-"${VERSION}"-linux-*.spdx.json \
+            release-assets/omasium-"${VERSION}"-linux-*.manifest.json \
+            release-assets/PKGBUILD \
             release-assets/SHA256SUMS.txt
-          body: |
-            ## Verification
-
-            Verify download integrity and Sigstore/SLSA build provenance before installing:
-
-            ```bash
-            sha256sum -c SHA256SUMS.txt
-            gh attestation verify omasium-${{ steps.finalize.outputs.version }}-linux-*.tar.zst --repo bowerbird-si/omasium
-            ```
-
-            ## Install (Arch Linux / Omarchy)
-
-            Download the attached `PKGBUILD` (pre-populated with this release's `x86_64` and `aarch64` SHA-256 sums) and run `makepkg -si`, or extract the self-contained `.tar.zst` archive and run `./bin/omasium`.
