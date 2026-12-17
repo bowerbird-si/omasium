@@ -82,6 +82,7 @@ pub struct AcceleratedBridge {
     accelerated_paints: u64,
     published_frames: u64,
     skipped_sequence: u64,
+    consecutive_oom_paints: u32,
 }
 
 impl AcceleratedBridge {
@@ -117,6 +118,7 @@ impl AcceleratedBridge {
             accelerated_paints: 0,
             published_frames: 0,
             skipped_sequence: 0,
+            consecutive_oom_paints: 0,
         };
 
         let caps = match recv_initial_capabilities(&bridge.channel, HANDSHAKE_TIMEOUT) {
@@ -249,10 +251,26 @@ impl AcceleratedBridge {
     }
 
     /// Called on `Control::Resize(layout)` in lockstep with GPUI's monotonic
-    /// `GeometryRevision` bump.
+    /// `GeometryRevision` bump. Immediately releases idle producer slots and
+    /// signals `PoolDestroy` so GPUI drops stale DMA-BUF imports before the
+    /// resized pool allocates.
     pub fn on_resize(&mut self, revision: GeometryRevision) {
         self.active_geometry = revision;
         self.force_pool_rebuild = true;
+        if let Some(pool_gen) = self.exported_pool_generation.take()
+            && !self.channel_closed
+        {
+            let _ = self
+                .channel
+                .send_producer_nonblocking(ProducerMessage::PoolDestroy {
+                    session: self.session,
+                    pool: PoolGeneration(pool_gen),
+                });
+        }
+        self.exported_pool_geometry = None;
+        if let Some(producer) = self.producer.as_mut() {
+            producer.retire_idle_slots();
+        }
     }
 
     /// Called if Chromium invokes software `OnPaint` for the main view while
@@ -280,16 +298,16 @@ impl AcceleratedBridge {
         layout: PageLayout,
         document: u64,
         popup: Option<(u64, LogicalRect)>,
-    ) {
+    ) -> bool {
         if kind == PaintElementType::POPUP {
             self.on_accelerated_popup_paint(info, layout, document, popup);
-            return;
+            return false;
         }
         if kind != PaintElementType::VIEW {
-            return;
+            return false;
         }
         if self.failed_closed || self.channel_closed || self.throttled {
-            return;
+            return false;
         }
         if let Some(info) = info
             && info.extra.has_capture_counter != 0
@@ -304,14 +322,14 @@ impl AcceleratedBridge {
                 self.document_loaded,
                 self.last_capture_counter
             );
-            return;
+            return false;
         }
         let Some(info) = info else {
             self.fail_closed(
                 "OnAcceleratedPaint delivered null AcceleratedPaintInfo".into(),
                 vec!["Null AcceleratedPaintInfo from CEF".into()],
             );
-            return;
+            return false;
         };
 
         // Track CEF's capture counter to drop a duplicate pre-load frame.
@@ -322,7 +340,7 @@ impl AcceleratedBridge {
             let counter = info.extra.capture_counter;
             if let Some(min_counter) = self.commit_min_capture_counter {
                 if counter == min_counter {
-                    return;
+                    return false;
                 }
                 self.commit_min_capture_counter = None;
             }
@@ -338,7 +356,7 @@ impl AcceleratedBridge {
                 ),
                 vec!["Only single-plane BGRA_8888 accelerated frames are supported".into()],
             );
-            return;
+            return false;
         }
 
         let coded_width = info.extra.coded_size.width.max(0) as u32;
@@ -357,7 +375,7 @@ impl AcceleratedBridge {
 
         if !extent_matches_layout(visible_rect.width, visible_rect.height, layout) {
             // Drop stale-size frame from before a resize without failing closed.
-            return;
+            return false;
         }
 
         let borrowed = BorrowedDmaBufFrame {
@@ -376,7 +394,7 @@ impl AcceleratedBridge {
         };
 
         let Some(producer) = self.producer.as_mut() else {
-            return;
+            return false;
         };
 
         // Ensure a fresh pool generation whenever geometry advanced or consumer
@@ -387,7 +405,10 @@ impl AcceleratedBridge {
         }
 
         let published = match producer.copy_from_borrowed(&borrowed) {
-            Ok(frame) => frame,
+            Ok(frame) => {
+                self.consecutive_oom_paints = 0;
+                frame
+            }
             Err(GpuError::PoolExhausted) => {
                 let pool_gen = producer.pool_generation();
                 self.skipped_sequence = self.skipped_sequence.saturating_add(1);
@@ -410,7 +431,37 @@ impl AcceleratedBridge {
                         },
                     );
                 }
-                return;
+                return false;
+            }
+            Err(GpuError::Vulkan { op, code })
+                if (code == -2 || code == -1) && self.consecutive_oom_paints < 8 =>
+            {
+                // Transient VK_ERROR_OUT_OF_DEVICE_MEMORY (-2) /
+                // VK_ERROR_OUT_OF_HOST_MEMORY (-1) during a resize race while
+                // GPUI is still releasing the old retained surface: ask GPUI to
+                // release retained memory and retry on the next paint instead
+                // of permanently failing closed on the first hiccup.
+                self.consecutive_oom_paints += 1;
+                self.force_pool_rebuild = true;
+                self.skipped_sequence = self.skipped_sequence.saturating_add(1);
+                let pool_gen = producer.pool_generation();
+                gpu_trace!(
+                    "transient_oom attempt={} op={op} code={code} doc={} geom={}",
+                    self.consecutive_oom_paints,
+                    document,
+                    self.active_geometry.0
+                );
+                let _ =
+                    self.channel
+                        .send_producer_nonblocking(ProducerMessage::ProducerCongested {
+                            session: self.session,
+                            document: DocumentId(document),
+                            geometry: self.active_geometry,
+                            surface: SurfaceKind::MainPage,
+                            pool: PoolGeneration(pool_gen),
+                            skipped_sequence: FrameSequence(self.skipped_sequence),
+                        });
+                return true;
             }
             Err(err) => {
                 gpu_trace!("copy_err={err}");
@@ -418,7 +469,7 @@ impl AcceleratedBridge {
                     format!("GPU producer failed closed inside OnAcceleratedPaint: {err}"),
                     vec![err.to_string()],
                 );
-                return;
+                return false;
             }
         };
 
@@ -438,7 +489,7 @@ impl AcceleratedBridge {
                         format!("Failed to export owned GPU slot pool: {err}"),
                         vec![err.to_string()],
                     );
-                    return;
+                    return false;
                 }
             };
             match self
@@ -452,11 +503,11 @@ impl AcceleratedBridge {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                     // Leave exported_pool_generation unset so the next paint retries
                     // without stalling CEF's UI thread.
-                    return;
+                    return false;
                 }
                 Err(_) => {
                     self.channel_closed = true;
-                    return;
+                    return false;
                 }
             }
         }
@@ -471,7 +522,7 @@ impl AcceleratedBridge {
                         format!("Failed to transition owned GPU slot to InUse: {err}"),
                         vec![err.to_string()],
                     );
-                    return;
+                    return false;
                 }
             };
 
@@ -514,6 +565,7 @@ impl AcceleratedBridge {
                 }
             }
         }
+        false
     }
 
     fn on_accelerated_popup_paint(

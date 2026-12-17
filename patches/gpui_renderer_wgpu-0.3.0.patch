@@ -30,8 +30,8 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  features = [
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-17 12:07:13.890096735 +0100
-@@ -0,0 +1,1504 @@
++++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-17 12:20:11.588313914 +0100
+@@ -0,0 +1,1521 @@
 +//! External GPU surface registry and single-plane DMA-BUF / synthetic GPU
 +//! texture support for GPUI's wgpu renderer.
 +//!
@@ -592,6 +592,23 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
 +            cb(SurfaceReleaseReason::GpuCompleted);
 +        }
 +        (was_external, needs_poll)
++    }
++
++    /// Drops all imported GPU surface bindings prior to device-loss recovery so
++    /// old DMA-BUF allocations are freed before creating the replacement device.
++    pub(crate) fn release_all_for_recovery(&self) {
++        let callbacks: Vec<ReleaseCallback> = {
++            let mut state = self.state.lock();
++            state.image_by_texture.clear();
++            state
++                .bindings_by_image
++                .drain()
++                .filter_map(|(_, entry)| entry.on_released)
++                .collect()
++        };
++        for cb in callbacks {
++            cb(SurfaceReleaseReason::DeviceLost);
++        }
 +    }
 +
 +    pub(crate) fn handle_device_lost(&self, context: &WgpuContext) {
@@ -1697,7 +1714,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-17 12:07:13.821094540 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-17 12:10:06.187783291 +0100
 @@ -9,6 +9,14 @@
  use std::sync::atomic::{AtomicBool, Ordering};
  use wgpu::TextureFormat;
@@ -1926,7 +1943,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      pub fn device_lost(&self) -> bool {
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-17 12:07:13.851095494 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-17 12:20:12.606322054 +0100
 @@ -211,7 +211,7 @@
      bind_group: wgpu::BindGroup,
  }
@@ -2027,3 +2044,17 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
          Ok(())
      }
  
+@@ -2217,8 +2261,12 @@
+         let surface = if needs_new_context {
+             log::warn!("GPU device lost, recreating context...");
+ 
+-            // Drop old resources to release Arc<Device>/Arc<Queue> and GPU resources
++            // Drop old resources (including atlas textures and imported
++            // DMA-BUF surfaces) before recreating the Vulkan device so peak
++            // unified GPU memory does not starve device creation.
+             self.state = RendererState::Released;
++            self.atlas.clear();
++            self.atlas.external_surfaces().release_all_for_recovery();
+             *gpu_context.borrow_mut() = None;
+ 
+             // Wait briefly for the GPU driver to stabilize, then try to

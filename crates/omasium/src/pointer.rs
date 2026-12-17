@@ -1,6 +1,9 @@
 //! Top-down pointer routing, overlay no-click-through suppression, popup
 //! invalidation and drag/selection capture state machine.
 
+use std::collections::VecDeque;
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
 
 use crate::geometry::{LogicalRect, PageGeometry, PopupPlacement};
@@ -609,6 +612,535 @@ impl PointerRouter {
     }
 }
 
+/// Touchpad finger-lift detection window (Wayland `gpui_platform_linux` does
+/// not forward `wl_pointer::Event::AxisStop`, so ~3 missed 125 Hz trackpad
+/// intervals cleanly detect lift without false-triggering mid-scroll).
+pub const FINGER_LIFT_TIMEOUT: Duration = Duration::from_millis(26);
+const VELOCITY_WINDOW: Duration = Duration::from_millis(75);
+const MAX_SAMPLE_GAP: Duration = Duration::from_millis(55);
+const BOOST_WINDOW: Duration = Duration::from_millis(320);
+const BOOST_FACTOR: f32 = 0.45;
+const MIN_FLING_SPEED: f32 = 110.0;
+const MAX_FLING_SPEED: f32 = 9500.0;
+const STOP_SPEED: f32 = 14.0;
+const FRICTION_TAU: f32 = 0.34;
+const AXIS_LOCK_RATIO: f32 = 0.14;
+
+#[derive(Clone, Copy, Debug)]
+struct ScrollSample {
+    at: Instant,
+    dx: f32,
+    dy: f32,
+}
+
+/// Output wheel event emitted by [`KineticScroller`] with window coordinates
+/// and modifier flags ready to route through [`PointerRouter::on_wheel`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KineticWheelEvent {
+    pub window_x: f32,
+    pub window_y: f32,
+    pub modifiers: u32,
+    pub wheel: WheelInput,
+}
+
+/// Scheduling hint returned by [`KineticScroller`] for the display-paced timer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KineticNext {
+    /// Neither finger tracking nor momentum coasting is active.
+    Idle,
+    /// Sleep for at most this duration before calling [`KineticScroller::tick`].
+    Wait(Duration),
+}
+
+/// Synthesizes coherent finger scroll phases (`Began -> Changed -> Ended`) and
+/// display-refresh-paced kinetic scroll inertia (`momentum: Began -> Changed -> Ended`)
+/// for continuous pixel touchpad input on platforms (such as Wayland) whose
+/// compositor does not generate momentum events.
+#[derive(Debug, Default)]
+pub struct KineticScroller {
+    samples: VecDeque<ScrollSample>,
+    finger_active: bool,
+    last_finger_at: Option<Instant>,
+    momentum_active: bool,
+    momentum_started: bool,
+    last_tick_at: Option<Instant>,
+    vx: f32,
+    vy: f32,
+    carryover: Option<(Instant, f32, f32)>,
+    last_pos: (f32, f32),
+    last_modifiers: u32,
+}
+
+impl KineticScroller {
+    pub fn is_active(&self) -> bool {
+        self.finger_active || self.momentum_active
+    }
+
+    pub fn is_coasting(&self) -> bool {
+        self.momentum_active
+    }
+
+    /// Processes a continuous pixel touchpad scroll event (`ScrollDelta::Pixels`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn on_pixel_scroll(
+        &mut self,
+        now: Instant,
+        window_x: f32,
+        window_y: f32,
+        dx: f32,
+        dy: f32,
+        incoming_phase: GesturePhase,
+        modifiers: u32,
+    ) -> (Vec<KineticWheelEvent>, KineticNext) {
+        let dx = if dx.is_finite() { dx } else { 0.0 };
+        let dy = if dy.is_finite() { dy } else { 0.0 };
+        let zoom_modifier = modifiers & (FLAG_CONTROL | FLAG_COMMAND) != 0;
+        let mut events = Vec::new();
+
+        // Touching the touchpad during momentum coasting immediately hands
+        // control back to the user and cancels Blink's previous momentum latch.
+        if self.momentum_active {
+            if self.momentum_started {
+                events.push(self.make_event(
+                    self.last_pos.0,
+                    self.last_pos.1,
+                    self.last_modifiers,
+                    0.0,
+                    0.0,
+                    GesturePhase::None,
+                    GesturePhase::Cancelled,
+                ));
+            }
+            if !zoom_modifier {
+                self.carryover = Some((now, self.vx, self.vy));
+            } else {
+                self.carryover = None;
+            }
+            self.momentum_active = false;
+            self.momentum_started = false;
+            self.last_tick_at = None;
+            self.vx = 0.0;
+            self.vy = 0.0;
+        }
+
+        // Ctrl/Cmd + wheel zooms rather than scrolling — never coast a zoom.
+        if zoom_modifier {
+            if self.finger_active {
+                self.finger_active = false;
+                self.last_finger_at = None;
+                events.push(self.make_event(
+                    self.last_pos.0,
+                    self.last_pos.1,
+                    self.last_modifiers,
+                    0.0,
+                    0.0,
+                    GesturePhase::Ended,
+                    GesturePhase::None,
+                ));
+            }
+            self.samples.clear();
+            self.carryover = None;
+            if dx != 0.0 || dy != 0.0 {
+                events.push(self.make_event(
+                    window_x,
+                    window_y,
+                    modifiers,
+                    dx,
+                    dy,
+                    GesturePhase::None,
+                    GesturePhase::None,
+                ));
+            }
+            return (events, KineticNext::Idle);
+        }
+
+        if dx == 0.0
+            && dy == 0.0
+            && !matches!(
+                incoming_phase,
+                GesturePhase::Ended | GesturePhase::Cancelled
+            )
+        {
+            return (
+                events,
+                if self.finger_active {
+                    KineticNext::Wait(FINGER_LIFT_TIMEOUT)
+                } else {
+                    KineticNext::Idle
+                },
+            );
+        }
+
+        self.last_pos = (window_x, window_y);
+        self.last_modifiers = modifiers;
+        self.last_finger_at = Some(now);
+
+        match incoming_phase {
+            GesturePhase::Ended | GesturePhase::Cancelled => {
+                if dx != 0.0 || dy != 0.0 {
+                    self.push_sample(now, dx, dy);
+                    let phase = if !self.finger_active {
+                        self.finger_active = true;
+                        GesturePhase::Began
+                    } else {
+                        GesturePhase::Changed
+                    };
+                    events.push(self.make_event(
+                        window_x,
+                        window_y,
+                        modifiers,
+                        dx,
+                        dy,
+                        phase,
+                        GesturePhase::None,
+                    ));
+                }
+                if self.finger_active {
+                    self.finger_active = false;
+                    self.last_finger_at = None;
+                    events.push(self.make_event(
+                        window_x,
+                        window_y,
+                        modifiers,
+                        0.0,
+                        0.0,
+                        incoming_phase,
+                        GesturePhase::None,
+                    ));
+                }
+                if incoming_phase == GesturePhase::Ended {
+                    self.try_launch_momentum(now);
+                    if self.momentum_active {
+                        self.last_tick_at = Some(now);
+                        return (events, KineticNext::Wait(Duration::ZERO));
+                    }
+                } else {
+                    self.samples.clear();
+                    self.carryover = None;
+                }
+                (events, KineticNext::Idle)
+            }
+            GesturePhase::Began | GesturePhase::Changed | GesturePhase::None => {
+                self.push_sample(now, dx, dy);
+                let phase = if !self.finger_active {
+                    self.finger_active = true;
+                    GesturePhase::Began
+                } else {
+                    GesturePhase::Changed
+                };
+                events.push(self.make_event(
+                    window_x,
+                    window_y,
+                    modifiers,
+                    dx,
+                    dy,
+                    phase,
+                    GesturePhase::None,
+                ));
+                (events, KineticNext::Wait(FINGER_LIFT_TIMEOUT))
+            }
+        }
+    }
+
+    /// Advances finger-lift detection or one display-paced momentum frame.
+    pub fn tick(
+        &mut self,
+        now: Instant,
+        frame_interval: Duration,
+    ) -> (Vec<KineticWheelEvent>, KineticNext) {
+        let mut events = Vec::new();
+        let frame_interval =
+            frame_interval.clamp(Duration::from_millis(4), Duration::from_millis(33));
+
+        if self.finger_active {
+            if let Some(last) = self.last_finger_at {
+                let elapsed = now.saturating_duration_since(last);
+                if elapsed < FINGER_LIFT_TIMEOUT {
+                    return (events, KineticNext::Wait(FINGER_LIFT_TIMEOUT - elapsed));
+                }
+            }
+            self.finger_active = false;
+            self.last_finger_at = None;
+            events.push(self.make_event(
+                self.last_pos.0,
+                self.last_pos.1,
+                self.last_modifiers,
+                0.0,
+                0.0,
+                GesturePhase::Ended,
+                GesturePhase::None,
+            ));
+            self.try_launch_momentum(now);
+            if !self.momentum_active {
+                return (events, KineticNext::Idle);
+            }
+            self.last_tick_at = Some(now);
+            let initial_dt = frame_interval.as_secs_f32().clamp(0.004, 0.016);
+            self.step_momentum(initial_dt, &mut events);
+            let next = if self.momentum_active {
+                KineticNext::Wait(frame_interval)
+            } else {
+                KineticNext::Idle
+            };
+            return (events, next);
+        }
+
+        if self.momentum_active {
+            let dt = self
+                .last_tick_at
+                .map(|prev| now.saturating_duration_since(prev).as_secs_f32())
+                .unwrap_or_else(|| frame_interval.as_secs_f32())
+                .clamp(0.001, 0.033);
+            self.last_tick_at = Some(now);
+            self.step_momentum(dt, &mut events);
+            let next = if self.momentum_active {
+                KineticNext::Wait(frame_interval)
+            } else {
+                KineticNext::Idle
+            };
+            return (events, next);
+        }
+
+        (events, KineticNext::Idle)
+    }
+
+    /// Immediately cancels any active finger gesture or kinetic coast and
+    /// returns the closing `Cancelled` wheel event(s) for Blink.
+    pub fn cancel(&mut self) -> Vec<KineticWheelEvent> {
+        let mut events = Vec::new();
+        self.samples.clear();
+        self.carryover = None;
+        self.last_finger_at = None;
+        self.last_tick_at = None;
+        if self.finger_active {
+            self.finger_active = false;
+            events.push(self.make_event(
+                self.last_pos.0,
+                self.last_pos.1,
+                self.last_modifiers,
+                0.0,
+                0.0,
+                GesturePhase::Cancelled,
+                GesturePhase::None,
+            ));
+        }
+        if self.momentum_active {
+            let was_started = self.momentum_started;
+            self.momentum_active = false;
+            self.momentum_started = false;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            if was_started {
+                events.push(self.make_event(
+                    self.last_pos.0,
+                    self.last_pos.1,
+                    self.last_modifiers,
+                    0.0,
+                    0.0,
+                    GesturePhase::None,
+                    GesturePhase::Cancelled,
+                ));
+            }
+        }
+        events
+    }
+
+    /// Silently clears all state (e.g. after document commit or close).
+    pub fn reset(&mut self) {
+        self.samples.clear();
+        self.finger_active = false;
+        self.last_finger_at = None;
+        self.momentum_active = false;
+        self.momentum_started = false;
+        self.last_tick_at = None;
+        self.vx = 0.0;
+        self.vy = 0.0;
+        self.carryover = None;
+    }
+
+    fn push_sample(&mut self, now: Instant, dx: f32, dy: f32) {
+        if let Some(last) = self.samples.back()
+            && now.saturating_duration_since(last.at) > MAX_SAMPLE_GAP
+        {
+            self.samples.clear();
+        }
+        self.samples.push_back(ScrollSample { at: now, dx, dy });
+        while let Some(front) = self.samples.front() {
+            if now.saturating_duration_since(front.at) > VELOCITY_WINDOW && self.samples.len() > 2 {
+                self.samples.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn try_launch_momentum(&mut self, now: Instant) {
+        let (vx, vy) = self.estimate_velocity(now);
+        self.samples.clear();
+        if vx == 0.0 && vy == 0.0 {
+            self.momentum_active = false;
+            self.momentum_started = false;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            return;
+        }
+        self.vx = vx;
+        self.vy = vy;
+        self.momentum_active = true;
+        self.momentum_started = false;
+    }
+
+    fn estimate_velocity(&mut self, now: Instant) -> (f32, f32) {
+        let Some(newest) = self.samples.back().copied() else {
+            return (0.0, 0.0);
+        };
+        if now.saturating_duration_since(newest.at) > Duration::from_millis(60) {
+            self.carryover = None;
+            return (0.0, 0.0);
+        }
+
+        let n = self.samples.len();
+        let (mut vx, mut vy) = if n == 1 {
+            if newest.dx.hypot(newest.dy) < 16.0 {
+                return (0.0, 0.0);
+            }
+            (newest.dx / 0.016, newest.dy / 0.016)
+        } else {
+            let oldest = self.samples[0];
+            let span = newest.at.saturating_duration_since(oldest.at).as_secs_f32();
+            let avg_step = (span / (n - 1) as f32).clamp(0.004, 0.025);
+            let total_dt = (span + avg_step).max(0.016);
+            let (sum_x, sum_y) = self
+                .samples
+                .iter()
+                .fold((0.0f32, 0.0f32), |(ax, ay), s| (ax + s.dx, ay + s.dy));
+            let avg_vx = sum_x / total_dt;
+            let avg_vy = sum_y / total_dt;
+
+            if n >= 4 {
+                let s1 = self.samples[n - 2];
+                let s2 = self.samples[n - 1];
+                let tail_dt =
+                    (s2.at.saturating_duration_since(s1.at).as_secs_f32() + avg_step).max(0.012);
+                let tail_vx = (s1.dx + s2.dx) / tail_dt;
+                let tail_vy = (s1.dy + s2.dy) / tail_dt;
+                let avg_speed = avg_vx.hypot(avg_vy);
+                let tail_speed = tail_vx.hypot(tail_vy);
+                // If fingers clearly decelerated right before lifting, honor the
+                // braking stop instead of shooting forward at earlier speed.
+                if tail_speed < avg_speed * 0.45 {
+                    (tail_vx, tail_vy)
+                } else {
+                    (0.6 * avg_vx + 0.4 * tail_vx, 0.6 * avg_vy + 0.4 * tail_vy)
+                }
+            } else {
+                (avg_vx, avg_vy)
+            }
+        };
+
+        // Consecutive rapid flicks in the same direction carry over partial
+        // momentum (matching macOS/Chrome/Firefox long-page scrolling).
+        if let Some((at, prev_vx, prev_vy)) = self.carryover.take()
+            && now.saturating_duration_since(at) <= BOOST_WINDOW
+            && vx * prev_vx + vy * prev_vy > 0.0
+        {
+            if vx * prev_vx > 0.0 {
+                vx += prev_vx * BOOST_FACTOR;
+            }
+            if vy * prev_vy > 0.0 {
+                vy += prev_vy * BOOST_FACTOR;
+            }
+        }
+
+        // Prevent subtle diagonal drift on predominantly vertical or horizontal flicks.
+        if vx.abs() < vy.abs() * AXIS_LOCK_RATIO {
+            vx = 0.0;
+        } else if vy.abs() < vx.abs() * AXIS_LOCK_RATIO {
+            vy = 0.0;
+        }
+
+        let speed = vx.hypot(vy);
+        if !speed.is_finite() || speed < MIN_FLING_SPEED {
+            return (0.0, 0.0);
+        }
+        if speed > MAX_FLING_SPEED {
+            let scale = MAX_FLING_SPEED / speed;
+            vx *= scale;
+            vy *= scale;
+        }
+        (vx, vy)
+    }
+
+    fn step_momentum(&mut self, dt: f32, events: &mut Vec<KineticWheelEvent>) {
+        let decay = (-dt / FRICTION_TAU).exp();
+        let displacement_scale = FRICTION_TAU * (1.0 - decay);
+        let dx = self.vx * displacement_scale;
+        let dy = self.vy * displacement_scale;
+        self.vx *= decay;
+        self.vy *= decay;
+
+        let momentum = if !self.momentum_started {
+            self.momentum_started = true;
+            GesturePhase::Began
+        } else {
+            GesturePhase::Changed
+        };
+        events.push(self.make_event(
+            self.last_pos.0,
+            self.last_pos.1,
+            self.last_modifiers,
+            dx,
+            dy,
+            GesturePhase::None,
+            momentum,
+        ));
+
+        if self.vx.hypot(self.vy) < STOP_SPEED {
+            self.momentum_active = false;
+            self.momentum_started = false;
+            self.last_tick_at = None;
+            self.vx = 0.0;
+            self.vy = 0.0;
+            events.push(self.make_event(
+                self.last_pos.0,
+                self.last_pos.1,
+                self.last_modifiers,
+                0.0,
+                0.0,
+                GesturePhase::None,
+                GesturePhase::Ended,
+            ));
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_event(
+        &self,
+        window_x: f32,
+        window_y: f32,
+        modifiers: u32,
+        dx: f32,
+        dy: f32,
+        phase: GesturePhase,
+        momentum: GesturePhase,
+    ) -> KineticWheelEvent {
+        KineticWheelEvent {
+            window_x,
+            window_y,
+            modifiers,
+            wheel: WheelInput {
+                dx,
+                dy,
+                ticks_x: dx / 120.0,
+                ticks_y: dy / 120.0,
+                units: ScrollUnits::PrecisePixel,
+                phase,
+                momentum,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,5 +1398,132 @@ mod tests {
         assert!(tracker.on_show(2, true));
         assert!(tracker.on_rect(2, LogicalRect::new(10, 20, 100, 80)));
         assert!(tracker.accepts_paint(2, LogicalRect::new(10, 20, 100, 80)));
+    }
+
+    #[test]
+    fn kinetic_scroller_launches_smooth_120hz_coast_after_finger_flick_and_stops_cleanly() {
+        let mut scroller = KineticScroller::default();
+        let t0 = Instant::now();
+        let frame = Duration::from_micros(8333);
+
+        // Simulate a 5-sample 125 Hz downward flick (dy = -16 px / 8 ms => -2000 px/s).
+        for i in 0..5u64 {
+            let t = t0 + Duration::from_millis(i * 8);
+            let (ev, next) =
+                scroller.on_pixel_scroll(t, 400.0, 300.0, 0.5, -16.0, GesturePhase::Changed, 0);
+            assert_eq!(ev.len(), 1);
+            assert_eq!(
+                ev[0].wheel.phase,
+                if i == 0 {
+                    GesturePhase::Began
+                } else {
+                    GesturePhase::Changed
+                }
+            );
+            assert_eq!(ev[0].wheel.momentum, GesturePhase::None);
+            assert_eq!(next, KineticNext::Wait(FINGER_LIFT_TIMEOUT));
+        }
+
+        // Before lift timeout expires, tick asks to wait the remaining duration.
+        let (early, next) = scroller.tick(t0 + Duration::from_millis(42), frame);
+        assert!(early.is_empty());
+        assert!(matches!(next, KineticNext::Wait(_)));
+
+        // Once lift timeout elapses (32 + 28 = 60 ms), finger phase closes and
+        // momentum begins with zero sideways drift (axis-locked).
+        let mut now = t0 + Duration::from_millis(60);
+        let (launch, mut next) = scroller.tick(now, frame);
+        assert_eq!(launch.len(), 2);
+        assert_eq!(launch[0].wheel.phase, GesturePhase::Ended);
+        assert_eq!(launch[0].wheel.momentum, GesturePhase::None);
+        assert_eq!(launch[1].wheel.phase, GesturePhase::None);
+        assert_eq!(launch[1].wheel.momentum, GesturePhase::Began);
+        assert_eq!(launch[1].wheel.dx, 0.0);
+        assert!(launch[1].wheel.dy < -8.0);
+        assert!(scroller.is_coasting());
+
+        let mut coast_total_y = launch[1].wheel.dy;
+        let mut coast_frames = 1usize;
+        let mut saw_ended = false;
+        while let KineticNext::Wait(wait) = next {
+            now += wait;
+            let (ev, n) = scroller.tick(now, frame);
+            next = n;
+            for item in ev {
+                assert_eq!(item.wheel.phase, GesturePhase::None);
+                coast_total_y += item.wheel.dy;
+                if item.wheel.momentum == GesturePhase::Ended {
+                    saw_ended = true;
+                } else {
+                    coast_frames += 1;
+                }
+            }
+            assert!(coast_frames < 500, "coast must converge cleanly");
+        }
+        assert!(saw_ended, "momentum must terminate with Ended");
+        assert!(!scroller.is_active());
+        // Total travel ~ v0 * tau = -2000 * 0.34 = -680 px.
+        assert!(
+            coast_total_y < -450.0 && coast_total_y > -900.0,
+            "unexpected coast distance: {coast_total_y}"
+        );
+    }
+
+    #[test]
+    fn kinetic_scroller_honors_braking_ctrl_zoom_and_instant_cancellation() {
+        let mut scroller = KineticScroller::default();
+        let t0 = Instant::now();
+        let frame = Duration::from_micros(8333);
+
+        // Fast start followed by clear finger braking right before lift -> no fling.
+        for (i, dy) in [-24.0f32, -20.0, -8.0, -1.0, -0.4].into_iter().enumerate() {
+            let _ = scroller.on_pixel_scroll(
+                t0 + Duration::from_millis(i as u64 * 8),
+                300.0,
+                300.0,
+                0.0,
+                dy,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        let (ev, next) = scroller.tick(t0 + Duration::from_millis(65), frame);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].wheel.phase, GesturePhase::Ended);
+        assert_eq!(next, KineticNext::Idle);
+        assert!(!scroller.is_coasting());
+
+        // Ctrl+wheel zoom never starts inertia.
+        let (ev, next) = scroller.on_pixel_scroll(
+            t0 + Duration::from_millis(200),
+            300.0,
+            300.0,
+            0.0,
+            -30.0,
+            GesturePhase::Changed,
+            FLAG_CONTROL,
+        );
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].wheel.phase, GesturePhase::None);
+        assert_eq!(next, KineticNext::Idle);
+
+        // Flick, start coasting, then cancel immediately on click/key.
+        for i in 0..4u64 {
+            let _ = scroller.on_pixel_scroll(
+                t0 + Duration::from_millis(300 + i * 8),
+                300.0,
+                300.0,
+                0.0,
+                -18.0,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        let _ = scroller.tick(t0 + Duration::from_millis(360), frame);
+        assert!(scroller.is_coasting());
+        let cancelled = scroller.cancel();
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].wheel.momentum, GesturePhase::Cancelled);
+        assert!(!scroller.is_active());
     }
 }
