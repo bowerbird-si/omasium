@@ -1,5 +1,6 @@
 mod adapter;
 mod engine;
+mod page_input;
 mod theme;
 mod web;
 use omasium::diagnostics::{
@@ -7,6 +8,7 @@ use omasium::diagnostics::{
     cef_to_vk_format_name, evaluate_case, format_summary, parse_modifier, skipped_case,
 };
 use omasium::{Control, Route};
+use page_input::PageInput;
 use web::Live;
 
 use gpui::{
@@ -67,6 +69,7 @@ struct Shell {
     page: Page,
     focus: FocusHandle,
     address: Entity<InputState>,
+    page_input: Entity<PageInput>,
     invalid: bool,
     engine: Option<String>,
     live: Option<Live>,
@@ -76,6 +79,7 @@ impl Shell {
     fn new(page: Page, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
         let address = cx.new(|cx| {
             let mut field = InputState::new(window, cx).default_value(page.address());
             field.set_accessibility(
@@ -98,10 +102,15 @@ impl Shell {
                         }
                     }
                     InputEvent::Change => this.invalid = false,
-                    InputEvent::Focus => this.send(Control::Focus(false)),
+                    InputEvent::Focus => {
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
                     InputEvent::Blur => {
                         this.restore_address(window, cx);
-                        this.send(Control::Focus(window.is_window_active()));
+                        this.page_input.update(cx, |p, cx| {
+                            let _ = p.resume_from_address(window, cx);
+                        });
                     }
                 }
                 cx.notify();
@@ -110,9 +119,9 @@ impl Shell {
         .detach();
 
         cx.observe_window_activation(window, |this, window, cx| {
-            this.send(Control::Focus(
-                window.is_window_active() && !this.editing(window, cx),
-            ));
+            let active = window.is_window_active();
+            this.page_input
+                .update(cx, |p, cx| p.set_window_active(active, cx));
         })
         .detach();
         cx.on_app_quit(|this, _| {
@@ -125,6 +134,7 @@ impl Shell {
             page,
             focus,
             address,
+            page_input,
             invalid: false,
             engine: None,
             live: None,
@@ -156,14 +166,16 @@ impl Shell {
                 self.page = page;
                 self.start_browser(route, window, cx);
             }
+            self.restore_address(window, cx);
+            self.focus_page(window, cx);
         } else {
-            self.close_browser(window);
+            self.close_browser(window, cx);
             self.page = page;
             window.set_window_title("omasium");
             self.load_details(cx);
+            self.restore_address(window, cx);
+            self.focus.focus(window, cx);
         }
-        self.restore_address(window, cx);
-        self.focus.focus(window, cx);
         cx.notify();
     }
 
@@ -179,6 +191,8 @@ impl Shell {
     }
 
     fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_address(cx));
         self.address.update(cx, |input, cx| {
             input.focus(window, cx);
             input.select_all(window, cx);
@@ -186,8 +200,21 @@ impl Shell {
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.is_some() && !self.editing(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.restore_address(window, cx);
-        self.focus.focus(window, cx);
+        if self.live.is_some() {
+            let restored = self
+                .page_input
+                .update(cx, |p, cx| p.resume_from_address(window, cx));
+            if !restored {
+                self.focus.focus(window, cx);
+            }
+        } else {
+            self.focus.focus(window, cx);
+        }
         cx.notify();
     }
 
@@ -612,6 +639,7 @@ fn main() {
             KeyBinding::new("ctrl-q", Close, None),
             KeyBinding::new("ctrl-w", Close, None),
         ]);
+        page_input::bind_page_keys(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

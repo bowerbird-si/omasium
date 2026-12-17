@@ -7,6 +7,7 @@ use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use std::{env, io};
@@ -155,8 +156,20 @@ pub fn run_frame_case(request: &FrameCaseRequest) -> io::Result<(CefObservation,
     Ok((observation, engine_banner))
 }
 
+#[derive(Clone)]
+pub struct SessionSender(Arc<Mutex<UnixStream>>);
+
+impl SessionSender {
+    pub fn send(&self, command: &Control) {
+        let socket = self.0.lock().unwrap();
+        if send(&*socket, command).is_err() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 pub struct Session {
-    socket: UnixStream,
+    socket: Arc<Mutex<UnixStream>>,
     child: Child,
     _profile: tempfile::TempDir,
 }
@@ -187,7 +200,7 @@ impl Session {
         send(&socket, &(route, viewport))?;
         let child = command.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
         let session = Self {
-            socket,
+            socket: Arc::new(Mutex::new(socket)),
             child,
             _profile: home,
         };
@@ -206,10 +219,12 @@ impl Session {
         Ok((session, rx))
     }
 
+    pub fn sender(&self) -> SessionSender {
+        SessionSender(self.socket.clone())
+    }
+
     pub fn send(&self, command: &Control) {
-        if send(&self.socket, command).is_err() {
-            let _ = self.socket.shutdown(Shutdown::Both);
-        }
+        self.sender().send(command);
     }
 }
 
@@ -217,7 +232,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         // EOF asks the helper to close on its UI thread, even mid-navigation.
         // Interrupt a pending frame write before waiting for that thread.
-        let _ = self.socket.shutdown(Shutdown::Both);
+        if let Ok(socket) = self.socket.lock() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             match self.child.try_wait() {

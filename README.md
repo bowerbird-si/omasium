@@ -70,6 +70,12 @@ After building both executables, run `scripts/live-smoke` on Linux with Python 3
 
 The [Phase 1 record](docs/implementation.md#phase-1-verification) explains the sandbox observations and timing method. Logs, screenshots and a JSON report are saved under `target/live-smoke/`. The runner needs procfs access to its child processes and a kernel supporting pidfds and unprivileged user namespaces.
 
+## Test text input
+
+After a CEF build, run `scripts/input-smoke` with Python 3.11+, Sway, swaymsg, wtype, wl-clipboard, dbus-daemon, Fcitx5 and its Mozc add-on. The test starts its own Wayland display, session bus and input method in a temporary home. It uses only the local draft and the private clipboard.
+
+The test covers single insertion, address focus and return, Ctrl+Space, Japanese cancellation and conversion, scale changes, cut and paste, and emoji deletion. [The input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard) describes the manual checks and current limits.
+
 ## Check the build
 
 ```sh

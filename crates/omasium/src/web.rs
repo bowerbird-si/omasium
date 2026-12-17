@@ -1,15 +1,20 @@
 //! Browser-owned navigation and one software surface. The page never paints
 //! above the viewport or receives keystrokes while the address is being edited.
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    Context, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, Pixels, Point,
-    RenderImage, Role, Task, Window, canvas, div, prelude::*, px, rgb,
+    Context, KeyDownEvent, KeyUpEvent, Modifiers, MouseButton, Pixels, Point, RenderImage, Role,
+    Task, Window, canvas, div, prelude::*, px, rgb,
 };
 use gpui_base::input::Input as Address;
 use omasium::{Control, Input, Pointer, Route, Update, Viewport};
 
+use super::page_input::{
+    self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
+    PageUndo,
+};
 use super::{Back, Close, Forward, Page, Reload, Shell, Theme, engine};
 
 const BAR: f32 = 42.;
@@ -67,7 +72,16 @@ impl Shell {
         }
     }
 
-    pub(super) fn close_browser(&mut self, window: &mut Window) {
+    pub(super) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.live.as_ref().is_some_and(|l| l.error.is_none()) {
+            self.page_input.update(cx, |p, cx| p.focus_page(window, cx));
+        } else {
+            self.focus.focus(window, cx);
+        }
+    }
+
+    pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_input.update(cx, |p, _| p.detach_sink());
         if let Some(mut live) = self.live.take() {
             live.set_image(None, window);
         }
@@ -79,7 +93,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_browser(window);
+        self.close_browser(window, cx);
         let mut live = Live {
             session: None,
             listener: None,
@@ -95,6 +109,10 @@ impl Shell {
         };
         match engine::Session::start(route, live.viewport) {
             Ok((session, rx)) => {
+                let sender = session.sender();
+                self.page_input.update(cx, |p, _| {
+                    p.attach_sink(Rc::new(move |cmd| sender.send(&cmd)));
+                });
                 live.session = Some(session);
                 live.listener = Some(cx.spawn_in(window, async move |this, cx| {
                     while let Ok(message) = rx.recv().await {
@@ -108,11 +126,17 @@ impl Shell {
                         }
                     }
                     let _ = this.update_in(cx, |shell, window, cx| {
+                        shell
+                            .page_input
+                            .update(cx, |p, cx| p.on_document_invalidated(window, cx));
                         if let Some(live) = &mut shell.live {
                             live.session.take();
                             live.fail("Browser engine disconnected".into(), window);
-                            cx.notify();
                         }
+                        if !shell.editing(window, cx) {
+                            shell.focus.focus(window, cx);
+                        }
+                        cx.notify();
                     });
                 }));
             }
@@ -145,13 +169,29 @@ impl Shell {
                     route.url()
                 );
                 window.set_window_title("omasium");
+                self.page_input.update(cx, |p, cx| {
+                    p.on_document_committed(event.document, window, cx)
+                });
                 if !self.editing(window, cx) {
                     self.restore_address(window, cx);
+                    self.focus_page(window, cx);
                 }
             }
-            Update::Failed(reason) => live.fail(reason, window),
+            Update::Failed(reason) => {
+                live.fail(reason, window);
+                self.page_input
+                    .update(cx, |p, cx| p.on_document_invalidated(window, cx));
+                if !self.editing(window, cx) {
+                    self.focus.focus(window, cx);
+                }
+            }
             Update::RendererExited(code) => {
-                live.fail(format!("Page renderer exited ({code})"), window)
+                live.fail(format!("Page renderer exited ({code})"), window);
+                self.page_input
+                    .update(cx, |p, cx| p.on_document_invalidated(window, cx));
+                if !self.editing(window, cx) {
+                    self.focus.focus(window, cx);
+                }
             }
             Update::Loading {
                 busy,
@@ -195,6 +235,26 @@ impl Shell {
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
                     window,
                 );
+                self.page_input.update(cx, |p, _| p.set_ready(true));
+            }
+            Update::Selection(snapshot) => {
+                self.page_input.update(cx, |p, cx| {
+                    p.on_selection_changed(event.document, snapshot, window, cx)
+                });
+            }
+            Update::CompositionRange(snapshot) => {
+                self.page_input.update(cx, |p, cx| {
+                    p.on_composition_range_changed(event.document, snapshot, window, cx)
+                });
+            }
+            Update::TextInputState(mode) => {
+                self.page_input.update(cx, |p, cx| {
+                    p.on_text_input_mode_changed(event.document, mode, window, cx)
+                });
+            }
+            Update::ClipboardText(text) => {
+                self.page_input
+                    .update(cx, |p, cx| p.on_clipboard_text(event.document, text, cx));
             }
         }
         cx.notify();
@@ -216,7 +276,7 @@ impl Shell {
             self.send(command);
         }
         self.restore_address(window, cx);
-        self.focus.focus(window, cx);
+        self.focus_page(window, cx);
         cx.notify();
     }
 
@@ -231,46 +291,26 @@ impl Shell {
 
     fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.editing(window, cx) {
-            self.focus.focus(window, cx);
+            self.focus_page(window, cx);
         } else {
-            self.input(Input::Key {
-                key: "tab".into(),
-                text: String::new(),
-                down: true,
-                modifiers: flags(Modifiers {
-                    shift: reverse,
-                    ..Default::default()
-                }),
-            });
+            self.page_input
+                .update(cx, |p, _| p.handle_tab(reverse, window));
         }
     }
 
-    fn key(&self, key: &Keystroke, down: bool, window: &Window) {
-        if !self.focus.is_focused(window) {
-            return;
-        }
-        let text = match key.key.as_str() {
-            "enter" => "\r".into(),
-            "space" => " ".into(),
-            _ => key
-                .key_char
-                .clone()
-                .filter(|s| !s.chars().any(char::is_control))
-                .unwrap_or_default(),
-        };
-        self.input(Input::Key {
-            key: key.key.clone(),
-            text,
-            down,
-            modifiers: flags(key.modifiers),
-        });
-    }
-
-    fn pointer(&self, pos: Point<Pixels>, modifiers: Modifiers, pressed: bool, action: Pointer) {
+    fn pointer(
+        &self,
+        pos: Point<Pixels>,
+        modifiers: Modifiers,
+        pressed: bool,
+        action: Pointer,
+        cx: &Context<Self>,
+    ) {
+        let (x, y) = self.page_input.read(cx).view_point(pos);
         self.input(Input::Pointer {
-            x: f32::from(pos.x) as i32,
-            y: (f32::from(pos.y) - BAR) as i32,
-            modifiers: flags(modifiers) | (u32::from(pressed) << 4),
+            x,
+            y,
+            modifiers: page_input::gpui_pointer_modifiers(modifiers, pressed),
             action,
         });
     }
@@ -278,17 +318,51 @@ impl Shell {
     fn page_surface(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let live = self.live.as_ref().unwrap();
         let image = live.image.clone();
+        let page_input = self.page_input.clone();
+        let page_focus = page_input.read(cx).focus_handle();
         div()
             .id("web-view")
+            .track_focus(&page_focus)
+            .key_context(PAGE_KEY_CONTEXT)
             .flex_1()
             .min_h_0()
             .w_full()
             .overflow_hidden()
+            .on_action(cx.listener(|this, _: &PageCopy, window, cx| {
+                this.page_input.update(cx, |p, _| p.copy(window));
+            }))
+            .on_action(cx.listener(|this, _: &PageCut, window, cx| {
+                this.page_input.update(cx, |p, _| p.cut(window));
+            }))
+            .on_action(cx.listener(|this, _: &PagePaste, window, cx| {
+                this.page_input
+                    .update(cx, |p, cx| p.paste_from_clipboard(false, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PagePastePlain, window, cx| {
+                this.page_input
+                    .update(cx, |p, cx| p.paste_from_clipboard(true, window, cx));
+            }))
+            .on_action(cx.listener(|this, _: &PageSelectAll, window, cx| {
+                this.page_input.update(cx, |p, _| p.select_all(window));
+            }))
+            .on_action(cx.listener(|this, _: &PageUndo, window, cx| {
+                this.page_input.update(cx, |p, _| p.undo(window));
+            }))
+            .on_action(cx.listener(|this, _: &PageRedo, window, cx| {
+                this.page_input.update(cx, |p, _| p.redo(window));
+            }))
+            .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                this.page_input
+                    .update(cx, |p, cx| p.handle_key_down(e, window, cx));
+            }))
+            .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| {
+                this.page_input
+                    .update(cx, |p, _| p.handle_key_up(e, window));
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
-                    this.focus.focus(window, cx);
-                    this.send(Control::Focus(true));
+                    this.focus_page(window, cx);
                     this.pointer(
                         event.position,
                         event.modifiers,
@@ -297,12 +371,13 @@ impl Shell {
                             up: false,
                             count: event.click_count as i32,
                         },
+                        cx,
                     );
                 }),
             )
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, event: &gpui::MouseUpEvent, _, _| {
+                cx.listener(|this, event: &gpui::MouseUpEvent, _, cx| {
                     this.pointer(
                         event.position,
                         event.modifiers,
@@ -311,28 +386,31 @@ impl Shell {
                             up: true,
                             count: event.click_count as i32,
                         },
+                        cx,
                     );
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, _| {
+            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                 this.pointer(
                     event.position,
                     event.modifiers,
                     event.dragging(),
                     Pointer::Move,
+                    cx,
                 );
             }))
-            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
                     this.pointer(
                         Point::default(),
                         Modifiers::default(),
                         false,
                         Pointer::Leave,
+                        cx,
                     );
                 }
             }))
-            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, _| {
+            .on_scroll(cx.listener(|this, event: &gpui::ScrollEvent, _, cx| {
                 let delta = event.delta.pixel_delta(px(40.));
                 this.pointer(
                     event.position,
@@ -342,12 +420,14 @@ impl Shell {
                         dx: f32::from(delta.x).round() as i32,
                         dy: f32::from(delta.y).round() as i32,
                     },
+                    cx,
                 );
             }))
             .child(
                 canvas(
                     |_, _, _| (),
-                    move |bounds, _, window, _| {
+                    move |bounds, _, window, cx| {
+                        page_input::register_input_handler(&page_input, bounds, window, cx);
                         if let Some(image) = image {
                             let _ = window.paint_image(
                                 bounds,
@@ -376,6 +456,7 @@ impl Shell {
         {
             live.viewport = size;
             live.set_image(None, window);
+            self.page_input.update(cx, |p, _| p.set_ready(false));
             self.send(Control::Resize(size));
         }
         let live = self.live.as_ref().unwrap();
@@ -489,16 +570,6 @@ impl Shell {
                 this.navigate(Control::Reload, window, cx)
             }))
             .on_action(|_: &Close, window, _| window.remove_window())
-            .on_key_down(
-                cx.listener(|this, e: &KeyDownEvent, window, _| {
-                    this.key(&e.keystroke, true, window)
-                }),
-            )
-            .on_key_up(
-                cx.listener(|this, e: &KeyUpEvent, window, _| {
-                    this.key(&e.keystroke, false, window)
-                }),
-            )
             .child(bar)
             .when(self.invalid && size.width <= 660, |root| {
                 root.child(
@@ -540,11 +611,4 @@ impl Shell {
                 }
             })
     }
-}
-
-// Chromium event flags. The window executable has no libcef dependency.
-fn flags(modifiers: Modifiers) -> u32 {
-    (u32::from(modifiers.shift) << 1)
-        | (u32::from(modifiers.control) << 2)
-        | (u32::from(modifiers.alt) << 3)
 }

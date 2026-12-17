@@ -120,6 +120,16 @@ The address editor, browser overlay, page and popup need one explicit focus owne
 
 **Exit test.** Use a real Wayland input method to compose Japanese text, cancel once and commit once. Edit an accented word and an emoji, switch to the address editor mid-composition, reopen the page and move across scales. The text appears once in the right field and the candidate list follows the caret.
 
+#### Input verification · 2026-12-16
+
+The GPUI page now owns a text handler. It sends key transitions separately from text, keeps a local UTF-16 selection and composition cache, and tags edits with the current document. Entering the address editor finishes the page composition. A navigation or renderer exit invalidates the previous focus target. Ctrl+Space stays available to the input method.
+
+Run [the isolated input test](../scripts/input-smoke) on a [CEF build](../README.md#test-text-input). On the M1 Pro, a private Sway compositor and Fcitx5 with Mozc exercised cancellation, Japanese conversion and clipboard edits through the actual window. The virtual output changed from 1× to 1.25× to 2× and back with a fixed 960 × 640 logical window. Asking CEF to repaint on a scale change prevents input from staying suspended when the backing size remains unchanged. This test measures editability. Use the [frame diagnostic](#21-make-frame-production-observable) to measure source resolution.
+
+Two checks were manual. The candidate list appeared beneath the active heading at all three scales. Clicking the address editor during composition finished the preedit in the page, and Escape returned to the draft with no address text inserted. Mozc consumed Ctrl+L during active conversion in this setup. Ctrl+L worked outside composition. Physical display moves, hardware layout switches and other input methods remain unverified.
+
+**Limits.** Copy and cut use the page selection. Both paste shortcuts insert plain text. Rich clipboard data, page-defined clipboard event payloads and external drag sources remain open. The private transport reserves 1 KiB of a 256 KiB message for metadata. Oversized text is rejected as a unit, including any JSON escaping. A rejected paste leaves the page connected. The helper-side drag commands and focus hooks still need the pointer and popup integration in 2.5.
+
 ### 2.7 Accessibility and recovery
 
 Start the accessibility proof alongside 2.2. It can run with software frames. [Windowless CEF supplies a tree](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/cef_browser.h) through [tree and location updates](https://github.com/chromiumembedded/cef/blob/89004482e7003e635a6178275ac8c294c1512103/include/cef_accessibility_handler.h). GPUI supports [synthetic accessibility children](https://github.com/zed-industries/gpui/blob/531fd5df2f7fb9c6f8406f885c5254dfa5755ba9/crates/gpui/src/elements/div.rs). The highest-risk question is how a screen reader’s action reaches the correct live DOM control.
