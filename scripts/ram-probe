@@ -1,0 +1,445 @@
+#!/usr/bin/env python3
+"""Run Phase 3 RAM Engine Early Probes (BWB-1462: B1 + E1-E5) on real CEF 158."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+BIN = ROOT / "target/debug/omasium-cef"
+DEFAULT_CEF_CACHE = Path("/home/ruttydm/Projects/omarchy-browser/target/cef/158.0.7/cef_linux_aarch64")
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def detect_cef_path() -> str | None:
+    if os.environ.get("CEF_PATH"):
+        return os.environ["CEF_PATH"]
+    if DEFAULT_CEF_CACHE.is_dir():
+        return str(DEFAULT_CEF_CACHE)
+    return None
+
+
+def systemd_run_works() -> bool:
+    if not shutil.which("systemd-run"):
+        return False
+    res = subprocess.run(
+        ["systemd-run", "--user", "--scope", "--quiet", "--", "/bin/true"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return res.returncode == 0
+
+
+def base_chromium_flags(has_wayland: bool, force_headless: bool = False) -> list[str]:
+    flags = [
+        "--disable-background-networking",
+        "--disable-component-update",
+        "--disable-sync",
+        "--no-first-run",
+    ]
+    if has_wayland and not force_headless:
+        flags += [
+            "--ozone-platform=wayland",
+            "--disable-features=WaylandFractionalScaleV1",
+        ]
+    else:
+        flags += ["--ozone-platform=headless", "--disable-gpu"]
+    return flags
+
+
+def run_probe_cmd(
+    name: str,
+    args: list[str],
+    out_dir: Path,
+    *,
+    keep_wayland: bool = True,
+    use_systemd_scope: bool = False,
+    timeout_s: int = 180,
+) -> dict:
+    json_path = out_dir / f"{name}.json"
+    stderr_path = out_dir / f"{name}.stderr.log"
+
+    with tempfile.TemporaryDirectory(prefix=f"omasium-ram-{name}-", dir="/tmp") as tmp:
+        root = Path(tmp)
+        env = os.environ.copy()
+        env["HOME"] = str(root)
+        env["TMPDIR"] = str(root)
+        env["XDG_CONFIG_HOME"] = str(root / "config")
+        env["XDG_CACHE_HOME"] = str(root / "cache")
+        env["XDG_DATA_HOME"] = str(root / "data")
+        env["XDG_STATE_HOME"] = str(root / "state")
+        env["LANGUAGE"] = "en_US"
+        env.pop("DISPLAY", None)
+        if not keep_wayland:
+            env.pop("WAYLAND_DISPLAY", None)
+            env.pop("WAYLAND_SOCKET", None)
+
+        scope_unit = None
+        if use_systemd_scope:
+            scope_unit = f"omasium-ram-{os.getpid()}-{name.replace('_', '-')}.scope"
+            cmd = [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                f"--unit={scope_unit}",
+                "-p",
+                "MemoryAccounting=yes",
+                "--",
+                "env",
+                "-u",
+                "DBUS_SESSION_BUS_ADDRESS",
+                str(BIN),
+                *args,
+            ]
+        else:
+            cmd = [str(BIN), *args]
+
+        print(f"[{name}] running ...", flush=True)
+        t0 = time.monotonic()
+        res = subprocess.run(
+            cmd,
+            cwd=ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout_s,
+            text=True,
+        )
+        wall_ms = round((time.monotonic() - t0) * 1000)
+        stderr_path.write_text(res.stderr)
+        parsed = None
+        if res.stdout.strip():
+            try:
+                parsed = json.loads(res.stdout)
+                json_path.write_text(json.dumps(parsed, indent=2) + "\n")
+            except json.JSONDecodeError:
+                (out_dir / f"{name}.stdout.raw").write_text(res.stdout)
+
+        ok = res.returncode == 0 and parsed is not None
+        print(
+            f"[{name}] {'PASS' if ok else 'FAIL'} (exit={res.returncode}, {wall_ms} ms)",
+            flush=True,
+        )
+        if not ok:
+            tail = "\n".join(res.stderr.splitlines()[-15:])
+            print(f"--- {name} stderr tail ---\n{tail}", file=sys.stderr)
+        return {
+            "name": name,
+            "ok": ok,
+            "exit_code": res.returncode,
+            "wall_ms": wall_ms,
+            "scope_unit": scope_unit,
+            "args": args,
+            "json_file": str(json_path) if parsed is not None else None,
+            "result": parsed,
+        }
+
+
+def collect_host_metadata() -> dict:
+    meminfo = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            toks = v.split()
+            if toks and toks[0].isdigit():
+                meminfo[k.strip()] = int(toks[0])
+
+    zram_alg = None
+    alg_path = Path("/sys/block/zram0/comp_algorithm")
+    if alg_path.exists():
+        zram_alg = alg_path.read_text().strip()
+
+    git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+        git_rev += "-dirty"
+
+    cef_version = subprocess.check_output([str(BIN), "--version"], cwd=ROOT, text=True).strip()
+
+    return {
+        "utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "git_revision": git_rev,
+        "lock_sha256": sha256(ROOT / "Cargo.lock"),
+        "cef_version": cef_version,
+        "arch": platform.machine(),
+        "kernel": platform.release(),
+        "page_size_bytes": os.sysconf("SC_PAGE_SIZE"),
+        "wayland_display": os.environ.get("WAYLAND_DISPLAY"),
+        "desktop": os.environ.get("XDG_CURRENT_DESKTOP"),
+        "mem_total_kib": meminfo.get("MemTotal"),
+        "mem_available_kib": meminfo.get("MemAvailable"),
+        "swap_total_kib": meminfo.get("SwapTotal"),
+        "zram0_comp_algorithm": zram_alg,
+        "systemd_run_user_scope": systemd_run_works(),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "cases",
+        nargs="*",
+        default=["all"],
+        help="Subset to run: all, b1, e1, e2, e3, e4, e5",
+    )
+    parser.add_argument("--no-build", action="store_true", help="Skip cargo build")
+    parser.add_argument("--out", type=Path, default=None, help="Output directory for JSON logs")
+    parser.add_argument("--settle-ms", type=int, default=2500, help="Settle window per stage (ms)")
+    parser.add_argument("--width", type=int, default=1280)
+    parser.add_argument("--height", type=int, default=800)
+    parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--jobs", type=int, default=1, help="cargo build -j N (default 1 for 16 GiB RAM)")
+    args = parser.parse_args()
+
+    if not args.no_build:
+        env = os.environ.copy()
+        cef_path = detect_cef_path()
+        if cef_path:
+            env["CEF_PATH"] = cef_path
+            print(f"[build] using CEF_PATH={cef_path}", flush=True)
+        cmd = [
+            "cargo",
+            "build",
+            "--locked",
+            "--features",
+            "cef",
+            "--bin",
+            "omasium-cef",
+            "-j",
+            str(args.jobs),
+        ]
+        print(f"[build] {' '.join(cmd)}", flush=True)
+        subprocess.run(cmd, cwd=ROOT, env=env, check=True)
+
+    if not BIN.exists():
+        print(f"missing binary {BIN}; run without --no-build", file=sys.stderr)
+        return 1
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = args.out or (ROOT / "target/ram-probe" / stamp)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    has_wayland = bool(os.environ.get("WAYLAND_DISPLAY"))
+    has_systemd = systemd_run_works()
+    selected = set(args.cases)
+    run_all = "all" in selected
+
+    common = [
+        "--json",
+        f"--width={args.width}",
+        f"--height={args.height}",
+        f"--scale={args.scale}",
+        f"--settle-ms={args.settle_ms}",
+    ]
+    wl_flags = base_chromium_flags(has_wayland, force_headless=False)
+    hl_flags = base_chromium_flags(has_wayland, force_headless=True)
+
+    runs = []
+
+    if run_all or "b1" in selected:
+        runs.append(
+            run_probe_cmd(
+                "b1_distinct",
+                ["--probe-ram", "b1", *common, "--origin-mode=distinct", "--tabs=1,5,20", *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+        runs.append(
+            run_probe_cmd(
+                "b1_mixed",
+                ["--probe-ram", "b1", *common, "--origin-mode=mixed", "--tabs=1,5,20", *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+
+    if run_all or "e1" in selected:
+        runs.append(
+            run_probe_cmd(
+                "e1_lifecycle",
+                ["--probe-ram", "e1", *common, *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+            )
+        )
+
+    if run_all or "e2" in selected:
+        runs.append(
+            run_probe_cmd(
+                "e2_pressure",
+                ["--probe-ram", "e2", *common, *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+            )
+        )
+
+    if run_all or "e3" in selected:
+        runs.append(
+            run_probe_cmd(
+                "e3_default",
+                ["--probe-ram", "e3", *common, "--variant=default", *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+        runs.append(
+            run_probe_cmd(
+                "e3_threshold6",
+                [
+                    "--probe-ram",
+                    "e3",
+                    *common,
+                    "--variant=threshold6",
+                    *wl_flags,
+                    "--enable-features=ProcessPerSiteUpToMainFrameThreshold:ProcessPerSiteMainFrameThreshold/6",
+                ],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+        runs.append(
+            run_probe_cmd(
+                "e3_no_spare",
+                [
+                    "--probe-ram",
+                    "e3",
+                    *common,
+                    "--variant=no_spare",
+                    "--disable-background-networking",
+                    "--disable-component-update",
+                    "--disable-sync",
+                    "--no-first-run",
+                    *(
+                        [
+                            "--ozone-platform=wayland",
+                            "--disable-features=WaylandFractionalScaleV1,SpareRendererForSitePerProcess",
+                        ]
+                        if has_wayland
+                        else [
+                            "--ozone-platform=headless",
+                            "--disable-gpu",
+                            "--disable-features=SpareRendererForSitePerProcess",
+                        ]
+                    ),
+                ],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+
+    if run_all or "e4" in selected:
+        runs.append(
+            run_probe_cmd(
+                "e4_surfaces_accel",
+                ["--probe-ram", "e4", *common, "--accelerated", *wl_flags],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+                timeout_s=240,
+            )
+        )
+
+    if run_all or "e5" in selected:
+        # Solo Python-launched worker (zero other libcef.so processes mapped!) under systemd-run scope.
+        runs.append(
+            run_probe_cmd(
+                "e5_solo_default_fresh",
+                [
+                    "--probe-ram",
+                    "e5-worker",
+                    *common,
+                    "--worker-label=solo_default_fresh",
+                    "--hide-after-ms=2000",
+                    *wl_flags,
+                ],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+            )
+        )
+        runs.append(
+            run_probe_cmd(
+                "e5_solo_default_warm",
+                [
+                    "--probe-ram",
+                    "e5-worker",
+                    *common,
+                    "--worker-label=solo_default_warm",
+                    "--hide-after-ms=2000",
+                    *wl_flags,
+                ],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=has_systemd,
+            )
+        )
+        runs.append(
+            run_probe_cmd(
+                "e5_solo_headless_software",
+                [
+                    "--probe-ram",
+                    "e5-worker",
+                    *common,
+                    "--worker-label=solo_headless_software",
+                    "--hide-after-ms=2000",
+                    *hl_flags,
+                ],
+                out_dir,
+                keep_wayland=False,
+                use_systemd_scope=has_systemd,
+            )
+        )
+        # Also test `omasium-cef --probe-ram e5 --json` self-orchestrated command end-to-end.
+        runs.append(
+            run_probe_cmd(
+                "e5_coordinator",
+                ["--probe-ram", "e5", *common],
+                out_dir,
+                keep_wayland=has_wayland,
+                use_systemd_scope=False,
+                timeout_s=300,
+            )
+        )
+
+    summary = {
+        "host": collect_host_metadata(),
+        "runs": runs,
+    }
+    summary_path = out_dir / "summary.json"
+    summary_path.write_text(json.dumps(summary, indent=2) + "\n")
+    print(f"\nSummary written to {summary_path}")
+    failed = [r["name"] for r in runs if not r["ok"]]
+    if failed:
+        print(f"FAILED probes: {', '.join(failed)}", file=sys.stderr)
+        return 1
+    print(f"All {len(runs)} probe runs PASSED.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
