@@ -87,6 +87,21 @@ After a CEF build, run `scripts/input-smoke` with Python 3.11+, Sway, swaymsg, w
 
 The test covers single insertion, address and overlay focus, keyboard palette navigation, Ctrl+Space, Japanese cancellation and conversion, scale changes, cut and paste, and emoji deletion. [The input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard) describes the manual checks and current limits.
 
+## Record a demo video
+
+Run `scripts/record-demo` (requires `wf-recorder`, `ffmpeg`, `sway`, and `wtype`) to capture an X-ready 1080p 60 fps H.264 (`yuv420p`, `+faststart`) MP4 under `target/demos/`:
+
+```sh
+# Automated 120 Hz Wikipedia inertia scroll + GPU Inspector + omnibox showcase
+scripts/record-demo
+
+# Automated inertia scroll showcase on any URL
+scripts/record-demo https://en.wikipedia.org/wiki/Linux
+
+# Interactive capture of the live Omasium window on Hyprland (Ctrl+C or close window to finish)
+scripts/record-demo --live https://en.wikipedia.org/wiki/Rust_(programming_language)
+```
+
 ## Check the build
 
 ```sh
