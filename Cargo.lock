@@ -4213,6 +4213,7 @@ dependencies = [
  "omasium-core",
  "omasium-engine",
  "omasium-protocol",
+ "omasium-shield",
  "omasium-store",
  "serde",
  "serde_json",

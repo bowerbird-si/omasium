@@ -14,7 +14,7 @@ use std::sync::Arc;
 use omasium::Route;
 use omasium_core::{
     BrowserConfig, BrowserState, CoreError, MruCycleState, OpenTabOptions, Pin, PinId, ProfileId,
-    RailEntry, SplitPane, SystemClock, Tab, TabId, UlidGenerator, WindowId,
+    RailEntry, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextSpec, CreateViewSpec, DocumentId, Engine,
@@ -22,9 +22,13 @@ use omasium_engine::{
     RendererExitReason, TabLifecycleOp, ViewId, WebLifecycleState,
 };
 use omasium_store::{
-    BookmarkRecord, DownloadRecord, NoteMetaRecord, ReadingItemRecord, Store, VisitedHistoryRecord,
+    BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, ReadingItemRecord,
+    ShieldMode as StoreShieldMode, ShieldOverrideRecord, Store, VisitedHistoryRecord,
 };
 
+use super::host_protocol::{
+    HelperExtensionEvent, HostCommand, ShieldBlockedEntry, ShieldMode as WireShieldMode,
+};
 use super::origin::{canonical_url, host_from_url, tab_display_label};
 
 /// Maximum entries retained in the per-window `Ctrl+Shift+T` recently-closed tab stack.
@@ -604,6 +608,55 @@ pub fn open_default_store() -> Option<Store> {
     Store::open_in_memory("local").ok()
 }
 
+/// Maximum recent blocked entries kept per view in [`ShellController`].
+#[allow(dead_code)]
+const MAX_VIEW_SHIELD_LOG: usize = 256;
+
+/// Live per-view Shield status mirrored from `omasium-cef` for the `About` tab
+/// and the top-bar lowered-shield indicator (`docs/shield.md` §3).
+#[allow(dead_code)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewShieldSnapshot {
+    pub host: String,
+    pub mode: WireShieldMode,
+    pub blocked_count: u64,
+    pub show_lowered_indicator: bool,
+    pub recent_blocks: Vec<ShieldBlockedEntry>,
+}
+
+/// Live download transfer snapshot tracked across `OnBeforeDownload` / `OnDownloadUpdated`.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LiveDownloadItem {
+    pub download_id: u32,
+    pub view_id: ViewId,
+    pub store_id: Option<Ulid>,
+    pub url: String,
+    pub original_url: String,
+    pub filename: String,
+    pub full_path: String,
+    pub mime_type: String,
+    pub received_bytes: i64,
+    pub total_bytes: i64,
+    pub percent_complete: i32,
+    pub current_speed: i64,
+    pub state: DownloadState,
+    pub is_private: bool,
+    pub origin_xattr_written: bool,
+    pub started_at_ms: i64,
+}
+
+/// Live per-view audio & media capture status driving the rail speaker glyph and
+/// folded-rail Audio Pill (`docs/downloads-media.md` §2).
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewAudioState {
+    pub audible: bool,
+    pub muted: bool,
+    pub has_video_access: bool,
+    pub has_audio_access: bool,
+}
+
 /// Single-source-of-truth multi-tab window controller backed by `omasium-core`,
 /// `omasium-engine`, and `omasium-store`.
 pub struct ShellController {
@@ -614,6 +667,12 @@ pub struct ShellController {
     store: Option<Store>,
     persist_session: bool,
     ulids: UlidGenerator,
+    #[allow(dead_code)]
+    shield_views: BTreeMap<ViewId, ViewShieldSnapshot>,
+    #[allow(dead_code)]
+    live_downloads: BTreeMap<u32, LiveDownloadItem>,
+    #[allow(dead_code)]
+    view_audio: BTreeMap<ViewId, ViewAudioState>,
 }
 
 impl ShellController {
@@ -645,6 +704,9 @@ impl ShellController {
             store,
             persist_session: true,
             ulids: UlidGenerator::default(),
+            shield_views: BTreeMap::new(),
+            live_downloads: BTreeMap::new(),
+            view_audio: BTreeMap::new(),
         };
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
@@ -694,6 +756,9 @@ impl ShellController {
                     store,
                     persist_session: true,
                     ulids: UlidGenerator::default(),
+                    shield_views: BTreeMap::new(),
+                    live_downloads: BTreeMap::new(),
+                    view_audio: BTreeMap::new(),
                 };
                 let default_pid = ctrl.state.default_profile_id();
                 ctrl.ensure_profile_persisted(default_pid);
@@ -1464,6 +1529,459 @@ impl ShellController {
             .and_then(|s| s.list_downloads().ok())
             .unwrap_or_default()
     }
+
+    // -------------------------------------------------------------------------
+    // Phase 5.2B Additive Shield, Downloads & Media Controls (`BWB-1662`/`1502`)
+    // -------------------------------------------------------------------------
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn view_shield_status(&self, view_id: ViewId) -> Option<&ViewShieldSnapshot> {
+        self.shield_views.get(&view_id)
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn view_audio_state(&self, view_id: ViewId) -> ViewAudioState {
+        self.view_audio.get(&view_id).copied().unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn audible_views(&self) -> Vec<(ViewId, ViewAudioState)> {
+        self.view_audio
+            .iter()
+            .filter(|(_, st)| st.audible)
+            .map(|(&vid, &st)| (vid, st))
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn live_downloads(&self) -> Vec<&LiveDownloadItem> {
+        self.live_downloads.values().collect()
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn persisted_shield_override(&self, host: &str) -> Option<ShieldOverrideRecord> {
+        let normalized = host.trim().to_ascii_lowercase();
+        self.store
+            .as_ref()
+            .and_then(|s| s.get_shield_override(&normalized).ok().flatten())
+    }
+
+    /// Persist a per-host Shield posture override in SQLite (`shield_overrides`)
+    /// and construct the [`HostCommand::SetHostShieldMode`] IPC frame for `omasium-cef`.
+    #[allow(dead_code)]
+    pub fn set_host_shield_mode(&mut self, host: &str, mode: WireShieldMode) -> HostCommand {
+        let normalized = host.trim().to_ascii_lowercase();
+        if !normalized.is_empty() {
+            let now_ms = self.state.now_wall_ms();
+            if let Some(store) = &mut self.store {
+                let existing = store.get_shield_override(&normalized).ok().flatten();
+                let (id, allowed_hosts) = match existing {
+                    Some(prev) => (prev.id, prev.allowed_hosts),
+                    None => (self.ulids.generate(now_ms), Vec::new()),
+                };
+                let rec = ShieldOverrideRecord {
+                    id,
+                    host: normalized.clone(),
+                    mode: wire_to_store_shield_mode(mode),
+                    allowed_hosts,
+                    hlc_ts: store.next_hlc(now_ms),
+                    deleted_at: None,
+                };
+                let _ = store.upsert_shield_override(&rec);
+            }
+        }
+        HostCommand::SetHostShieldMode {
+            host: normalized,
+            mode,
+        }
+    }
+
+    /// Persist a per-site allowlist entry in SQLite (`shield_overrides.allowed_hosts_json`)
+    /// and construct the [`HostCommand::AllowShieldHost`] IPC frame for `omasium-cef`.
+    #[allow(dead_code)]
+    pub fn allow_shield_host(&mut self, blocked_host: &str, on_site: &str) -> HostCommand {
+        let blocked = blocked_host.trim().to_ascii_lowercase();
+        let site = on_site.trim().to_ascii_lowercase();
+        if !blocked.is_empty() && !site.is_empty() {
+            let now_ms = self.state.now_wall_ms();
+            if let Some(store) = &mut self.store {
+                let existing = store.get_shield_override(&site).ok().flatten();
+                let (id, mode, mut allowed_hosts) = match existing {
+                    Some(prev) => (prev.id, prev.mode, prev.allowed_hosts),
+                    None => (
+                        self.ulids.generate(now_ms),
+                        StoreShieldMode::Standard,
+                        Vec::new(),
+                    ),
+                };
+                if !allowed_hosts.iter().any(|h| h == &blocked) {
+                    allowed_hosts.push(blocked.clone());
+                }
+                let rec = ShieldOverrideRecord {
+                    id,
+                    host: site.clone(),
+                    mode,
+                    allowed_hosts,
+                    hlc_ts: store.next_hlc(now_ms),
+                    deleted_at: None,
+                };
+                let _ = store.upsert_shield_override(&rec);
+            }
+        }
+        HostCommand::AllowShieldHost {
+            host: blocked,
+            on_site: site,
+        }
+    }
+
+    /// Build a [`HostCommand::ZapSelector`] command for the active web tab.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn zap_selector_active(&self, selector: &str) -> Option<HostCommand> {
+        let tab = self.active_tab()?;
+        let view_id = tab.view_id?;
+        let host = host_from_url(&tab.current_url);
+        if host.is_empty() || selector.trim().is_empty() {
+            return None;
+        }
+        Some(HostCommand::ZapSelector {
+            view_id: view_id.raw(),
+            host,
+            selector: selector.trim().to_owned(),
+        })
+    }
+
+    /// Build a [`HostCommand::QueryShieldLog`] command for the active web tab.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn query_shield_log_active(&self) -> Option<HostCommand> {
+        let view_id = self.active_view_id()?;
+        Some(HostCommand::QueryShieldLog {
+            view_id: view_id.raw(),
+        })
+    }
+
+    /// Update tracked mute state for `view_id` and return [`HostCommand::SetTabMuted`].
+    #[allow(dead_code)]
+    pub fn set_view_muted(&mut self, view_id: ViewId, muted: bool) -> HostCommand {
+        self.view_audio.entry(view_id).or_default().muted = muted;
+        HostCommand::SetTabMuted {
+            view_id: view_id.raw(),
+            muted,
+        }
+    }
+
+    /// Toggle mute on the active tab (`Alt+Shift+M`) and return [`HostCommand::SetTabMuted`].
+    #[allow(dead_code)]
+    pub fn toggle_active_tab_mute(&mut self) -> Option<HostCommand> {
+        let view_id = self.active_view_id()?;
+        let next = !self.view_audio_state(view_id).muted;
+        Some(self.set_view_muted(view_id, next))
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn pause_download(&self, download_id: u32) -> HostCommand {
+        HostCommand::PauseDownload { download_id }
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn resume_download(&self, download_id: u32) -> HostCommand {
+        HostCommand::ResumeDownload { download_id }
+    }
+
+    #[allow(dead_code)]
+    #[must_use]
+    pub const fn cancel_download(&self, download_id: u32) -> HostCommand {
+        HostCommand::CancelDownload { download_id }
+    }
+
+    /// Ingest a live typed [`HelperExtensionEvent`] from `omasium-cef`, updating
+    /// Shield view status, `BrowserState` RAM-protection locks (`MediaActivityChanged`
+    /// and `DownloadStateChanged`), and SQLite download archive (strictly excluding
+    /// Private-window downloads per `docs/downloads-media.md` §1.2).
+    #[allow(dead_code)]
+    pub fn on_helper_extension_event(&mut self, event: HelperExtensionEvent) {
+        match event {
+            HelperExtensionEvent::ShieldBlocked {
+                view_id,
+                entry,
+                blocked_count,
+            } => {
+                let vid = ViewId::new(view_id);
+                let snap = self.shield_views.entry(vid).or_default();
+                snap.blocked_count = blocked_count;
+                if snap.recent_blocks.len() >= MAX_VIEW_SHIELD_LOG {
+                    snap.recent_blocks.remove(0);
+                }
+                snap.recent_blocks.push(entry);
+            }
+            HelperExtensionEvent::ShieldStatsUpdated {
+                view_id,
+                host,
+                mode,
+                blocked_count,
+                show_lowered_indicator,
+            } => {
+                let vid = ViewId::new(view_id);
+                let snap = self.shield_views.entry(vid).or_default();
+                if snap.host != host || blocked_count == 0 {
+                    snap.recent_blocks.clear();
+                }
+                snap.host = host;
+                snap.mode = mode;
+                snap.blocked_count = blocked_count;
+                snap.show_lowered_indicator = show_lowered_indicator;
+            }
+            HelperExtensionEvent::ShieldLogSnapshot {
+                view_id,
+                host,
+                mode,
+                blocked_count,
+                show_lowered_indicator,
+                entries,
+            } => {
+                let vid = ViewId::new(view_id);
+                self.shield_views.insert(
+                    vid,
+                    ViewShieldSnapshot {
+                        host,
+                        mode,
+                        blocked_count,
+                        show_lowered_indicator,
+                        recent_blocks: entries,
+                    },
+                );
+            }
+            HelperExtensionEvent::ShieldCustomRuleApplied { .. } => {}
+            HelperExtensionEvent::DownloadStarted {
+                download_id,
+                view_id,
+                url,
+                original_url,
+                suggested_name,
+                full_path,
+                mime_type,
+                total_bytes,
+                is_private,
+            } => {
+                let vid = ViewId::new(view_id);
+                let tab_private = self.state.tab_by_view(vid).is_some_and(|t| t.is_private);
+                let effective_private = is_private || tab_private;
+                let now_ms = self.state.now_wall_ms();
+                let store_id = (!effective_private).then(|| self.ulids.generate(now_ms));
+                let item = LiveDownloadItem {
+                    download_id,
+                    view_id: vid,
+                    store_id,
+                    url,
+                    original_url,
+                    filename: suggested_name,
+                    full_path,
+                    mime_type,
+                    received_bytes: 0,
+                    total_bytes,
+                    percent_complete: 0,
+                    current_speed: 0,
+                    state: DownloadState::InProgress,
+                    is_private: effective_private,
+                    origin_xattr_written: false,
+                    started_at_ms: now_ms as i64,
+                };
+                self.live_downloads.insert(download_id, item);
+                self.persist_download_if_ordinary(download_id, None);
+                self.engine.push_event(EngineEvent::DownloadStateChanged {
+                    view_id: vid,
+                    download_id: u64::from(download_id),
+                    active: true,
+                });
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            HelperExtensionEvent::DownloadProgress {
+                download_id,
+                view_id,
+                full_path,
+                received_bytes,
+                total_bytes,
+                percent_complete,
+                current_speed,
+                is_paused,
+                is_private,
+            } => {
+                let vid = ViewId::new(view_id);
+                if let Some(item) = self.live_downloads.get_mut(&download_id) {
+                    if !full_path.is_empty() {
+                        item.full_path = full_path;
+                    }
+                    item.received_bytes = received_bytes;
+                    item.total_bytes = total_bytes;
+                    item.percent_complete = percent_complete;
+                    item.current_speed = current_speed;
+                    item.is_private |= is_private;
+                    item.state = if is_paused {
+                        DownloadState::Paused
+                    } else {
+                        DownloadState::InProgress
+                    };
+                }
+                self.persist_download_if_ordinary(download_id, None);
+                self.engine.push_event(EngineEvent::DownloadStateChanged {
+                    view_id: vid,
+                    download_id: u64::from(download_id),
+                    active: true,
+                });
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            HelperExtensionEvent::DownloadCompleted {
+                download_id,
+                view_id,
+                url,
+                full_path,
+                mime_type,
+                received_bytes,
+                total_bytes,
+                is_private,
+                origin_xattr_written,
+            } => {
+                let vid = ViewId::new(view_id);
+                let now_ms = self.state.now_wall_ms();
+                if let Some(item) = self.live_downloads.get_mut(&download_id) {
+                    if !url.is_empty() {
+                        item.url = url;
+                    }
+                    if !full_path.is_empty() {
+                        item.full_path = full_path;
+                    }
+                    if !mime_type.is_empty() {
+                        item.mime_type = mime_type;
+                    }
+                    item.received_bytes = received_bytes;
+                    item.total_bytes = total_bytes;
+                    item.percent_complete = 100;
+                    item.current_speed = 0;
+                    item.state = DownloadState::Completed;
+                    item.is_private |= is_private;
+                    item.origin_xattr_written = origin_xattr_written;
+                }
+                self.persist_download_if_ordinary(download_id, Some(now_ms as i64));
+                self.engine.push_event(EngineEvent::DownloadStateChanged {
+                    view_id: vid,
+                    download_id: u64::from(download_id),
+                    active: false,
+                });
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            HelperExtensionEvent::DownloadCancelled {
+                download_id,
+                view_id,
+                full_path,
+                interrupted,
+                is_private,
+                ..
+            } => {
+                let vid = ViewId::new(view_id);
+                let now_ms = self.state.now_wall_ms();
+                if let Some(item) = self.live_downloads.get_mut(&download_id) {
+                    if !full_path.is_empty() {
+                        item.full_path = full_path;
+                    }
+                    item.current_speed = 0;
+                    item.is_private |= is_private;
+                    item.state = if interrupted {
+                        DownloadState::Failed
+                    } else {
+                        DownloadState::Cancelled
+                    };
+                }
+                self.persist_download_if_ordinary(download_id, Some(now_ms as i64));
+                self.engine.push_event(EngineEvent::DownloadStateChanged {
+                    view_id: vid,
+                    download_id: u64::from(download_id),
+                    active: false,
+                });
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            HelperExtensionEvent::AudioStateChanged {
+                view_id,
+                audible,
+                muted,
+                has_video_access,
+                has_audio_access,
+            } => {
+                let vid = ViewId::new(view_id);
+                self.view_audio.insert(
+                    vid,
+                    ViewAudioState {
+                        audible,
+                        muted,
+                        has_video_access,
+                        has_audio_access,
+                    },
+                );
+                self.engine.push_event(EngineEvent::MediaActivityChanged {
+                    view_id: vid,
+                    audible,
+                    webrtc_active: has_video_access || has_audio_access,
+                    pip_active: false,
+                });
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
+    fn persist_download_if_ordinary(&mut self, download_id: u32, completed_at_ms: Option<i64>) {
+        let Some(item) = self.live_downloads.get(&download_id).cloned() else {
+            return;
+        };
+        if item.is_private {
+            return;
+        }
+        let Some(store_id) = item.store_id else {
+            return;
+        };
+        let profile_id = self
+            .state
+            .tab_by_view(item.view_id)
+            .map(|t| t.profile_id)
+            .unwrap_or_else(|| self.state.default_profile_id());
+        self.ensure_profile_persisted(profile_id);
+        let now_ms = self.state.now_wall_ms();
+        let Some(store) = &mut self.store else {
+            return;
+        };
+        let rec = DownloadRecord {
+            id: store_id,
+            profile_id,
+            url: item.url,
+            target_path: item.full_path,
+            filename: item.filename,
+            mime_type: (!item.mime_type.is_empty()).then_some(item.mime_type),
+            total_bytes: (item.total_bytes >= 0).then_some(item.total_bytes),
+            received_bytes: item.received_bytes.max(0),
+            state: item.state,
+            started_at_ms: item.started_at_ms,
+            completed_at_ms,
+            hlc_ts: store.next_hlc(now_ms),
+            deleted_at: None,
+        };
+        let _ = store.upsert_download(&rec);
+    }
+}
+
+#[allow(dead_code)]
+const fn wire_to_store_shield_mode(mode: WireShieldMode) -> StoreShieldMode {
+    match mode {
+        WireShieldMode::Off => StoreShieldMode::Off,
+        WireShieldMode::Standard => StoreShieldMode::Standard,
+        WireShieldMode::Strict => StoreShieldMode::Strict,
+    }
 }
 
 #[cfg(test)]
@@ -1640,5 +2158,117 @@ mod tests {
             EngineEffect::CreateCefView { view_id, route: Route::Journal, initially_hidden: false }
             if *view_id == new_view
         )));
+    }
+
+    #[test]
+    fn shield_downloads_private_exclusion_and_audio_state_wire_into_core_and_store() {
+        let store = Store::open_in_memory("phase52b-test").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let tab_id = ctrl.active_tab_id().unwrap();
+        let view_id = ctrl.active_view_id().unwrap();
+
+        // Persist per-host Shield override and allowlist in SQLite.
+        let mode_cmd = ctrl.set_host_shield_mode("bank.example.com", WireShieldMode::Off);
+        assert!(matches!(
+            mode_cmd,
+            HostCommand::SetHostShieldMode {
+                ref host,
+                mode: WireShieldMode::Off
+            } if host == "bank.example.com"
+        ));
+        let allow_cmd = ctrl.allow_shield_host("cdn.example.com", "bank.example.com");
+        assert!(matches!(
+            allow_cmd,
+            HostCommand::AllowShieldHost { ref host, ref on_site }
+            if host == "cdn.example.com" && on_site == "bank.example.com"
+        ));
+        let persisted = ctrl.persisted_shield_override("bank.example.com").unwrap();
+        assert_eq!(persisted.mode, StoreShieldMode::Off);
+        assert_eq!(persisted.allowed_hosts, vec!["cdn.example.com"]);
+
+        // Ordinary download persists to SQLite and holds active download lock until completion.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadStarted {
+            download_id: 10,
+            view_id: view_id.raw(),
+            url: "https://example.com/archive.tar.gz".into(),
+            original_url: "https://example.com/archive.tar.gz".into(),
+            suggested_name: "archive.tar.gz".into(),
+            full_path: "/tmp/archive.tar.gz".into(),
+            mime_type: "application/gzip".into(),
+            total_bytes: 1024,
+            is_private: false,
+        });
+        assert!(
+            ctrl.tab(tab_id)
+                .unwrap()
+                .lifecycle
+                .active_downloads
+                .contains(&10)
+        );
+        assert_eq!(ctrl.downloads().len(), 1);
+        assert_eq!(ctrl.downloads()[0].state, DownloadState::InProgress);
+
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadCompleted {
+            download_id: 10,
+            view_id: view_id.raw(),
+            url: "https://example.com/archive.tar.gz".into(),
+            full_path: "/tmp/archive.tar.gz".into(),
+            mime_type: "application/gzip".into(),
+            received_bytes: 1024,
+            total_bytes: 1024,
+            is_private: false,
+            origin_xattr_written: true,
+        });
+        assert!(
+            ctrl.tab(tab_id)
+                .unwrap()
+                .lifecycle
+                .active_downloads
+                .is_empty()
+        );
+        assert_eq!(ctrl.downloads().len(), 1);
+        assert_eq!(ctrl.downloads()[0].state, DownloadState::Completed);
+
+        // Private download MUST NEVER create a row in SQLite `downloads`.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadStarted {
+            download_id: 11,
+            view_id: view_id.raw(),
+            url: "https://private.example/secret.pdf".into(),
+            original_url: "https://private.example/secret.pdf".into(),
+            suggested_name: "secret.pdf".into(),
+            full_path: "/tmp/secret.pdf".into(),
+            mime_type: "application/pdf".into(),
+            total_bytes: 512,
+            is_private: true,
+        });
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadCompleted {
+            download_id: 11,
+            view_id: view_id.raw(),
+            url: "https://private.example/secret.pdf".into(),
+            full_path: "/tmp/secret.pdf".into(),
+            mime_type: "application/pdf".into(),
+            received_bytes: 512,
+            total_bytes: 512,
+            is_private: true,
+            origin_xattr_written: false,
+        });
+        assert_eq!(ctrl.downloads().len(), 1);
+
+        // Audible state sets BrowserState protection lock & toggles mute cleanly.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::AudioStateChanged {
+            view_id: view_id.raw(),
+            audible: true,
+            muted: false,
+            has_video_access: false,
+            has_audio_access: false,
+        });
+        assert!(ctrl.tab(tab_id).unwrap().lifecycle.audible);
+        assert_eq!(ctrl.audible_views().len(), 1);
+        let mute_cmd = ctrl.toggle_active_tab_mute().unwrap();
+        assert!(matches!(
+            mute_cmd,
+            HostCommand::SetTabMuted { view_id: v, muted: true } if v == view_id.raw()
+        ));
     }
 }

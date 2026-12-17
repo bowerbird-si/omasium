@@ -3,7 +3,9 @@
 //!
 //! Kept free of GPUI, `omasium-core`, and `cef` imports so both binaries compile
 //! against the exact same typed frames while leaving the legacy Phase 1/2
-//! single-tab `--live` handshake 100% intact for `tests/gpu_accelerated_live.rs`.
+//! single-tab `--live` handshake 100% intact for `tests/gpu_accelerated_live.rs`
+//! and keeping [`HelperMessage`] strictly backward compatible with existing
+//! exhaustive callers in `web.rs`.
 
 use omasium::{Control, Event, PageLayout, Route};
 use serde::{Deserialize, Serialize};
@@ -12,7 +14,90 @@ use serde::{Deserialize, Serialize};
 /// When unset, `omasium-cef --live` runs the legacy single-tab handshake.
 pub const MULTI_TAB_ENV: &str = "OMASIUM_MULTI_TAB";
 
+/// Environment flag opting in to typed [`HelperExtensionEvent`] frames (Shield,
+/// Downloads, Media/Audio) alongside core [`HelperMessage`] frames via [`HelperPacket`].
+#[allow(dead_code)]
+pub const EXTENDED_EVENTS_ENV: &str = "OMASIUM_EXTENDED_EVENTS";
+
+/// Optional path to `custom-filters.txt` used by the shared `omasium-shield` engine
+/// inside `omasium-cef` (defaults to `$XDG_CONFIG_HOME/omasium/shield/custom-filters.txt`).
+#[allow(dead_code)]
+pub const SHIELD_CUSTOM_FILTERS_ENV: &str = "OMASIUM_SHIELD_CUSTOM_FILTERS";
+
+/// Optional path to a pre-compiled `engine.dat` binary snapshot for `< 20 ms` cold load.
+#[allow(dead_code)]
+pub const SHIELD_SNAPSHOT_PATH_ENV: &str = "OMASIUM_SHIELD_SNAPSHOT_PATH";
+
+/// Optional path to an extra ABP/uBO filter list file loaded into the shared `Shield`.
+#[allow(dead_code)]
+pub const SHIELD_EXTRA_RULES_ENV: &str = "OMASIUM_SHIELD_EXTRA_RULES";
+
+/// Optional download destination directory (defaults to `$HOME/Downloads`).
+#[allow(dead_code)]
+pub const DOWNLOADS_DIR_ENV: &str = "OMASIUM_DOWNLOADS_DIR";
+
+/// Set to `"0"` or `"false"` to disable `user.xdg.origin.url` xattr writes on ordinary
+/// completed downloads (Private views ALWAYS suppress the xattr regardless of this flag).
+#[allow(dead_code)]
+pub const DOWNLOADS_ORIGIN_XATTR_ENV: &str = "OMASIUM_DOWNLOADS_ORIGIN_XATTR";
+
+/// Per-host or global Shield posture mirrored across IPC, SQLite, and `omasium-shield`.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShieldMode {
+    /// All Shield filtering, hygiene, scriptlets, and cosmetics are bypassed on this host.
+    Off,
+    /// Balanced default protection (`docs/shield.md` §3).
+    #[default]
+    Standard,
+    /// Heightened protection (`docs/shield.md` §3).
+    Strict,
+}
+
+#[allow(dead_code)]
+impl ShieldMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Standard => "standard",
+            Self::Strict => "strict",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" => Some(Self::Off),
+            "standard" => Some(Self::Standard),
+            "strict" => Some(Self::Strict),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
+/// Wire representation of a single blocked/surrogate/pruned entry for the `About` tab log.
+#[allow(dead_code)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShieldBlockedEntry {
+    pub host: String,
+    pub url: String,
+    pub resource_type: String,
+    pub matched_rule: Option<String>,
+    pub layer: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cname_target: Option<String>,
+}
+
 /// Commands sent from the GPUI shell host to the shared `omasium-cef` helper.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum HostCommand {
     /// Create a new windowless CEF browser view inside the shared helper.
@@ -36,9 +121,47 @@ pub enum HostCommand {
     ViewControl { view_id: u64, control: Control },
     /// Close all open views and exit the CEF message loop cleanly.
     Shutdown,
+
+    // --- Additive Phase 5.2B Shield, Downloads & Media Controls ---
+    /// Opt in/out of receiving [`HelperExtensionEvent`] frames on the control socket.
+    EnableExtendedEvents { enabled: bool },
+    /// Mark a view as Private so downloads suppress `user.xdg.origin.url` xattrs
+    /// and carry `is_private = true` (never persisted to SQLite `Archive -> Downloads`).
+    SetViewPrivacy { view_id: u64, is_private: bool },
+    /// Update the shared `omasium-shield` per-host posture (`Off | Standard | Strict`)
+    /// and reload open views currently committed to `host` (`docs/shield.md` §3).
+    SetHostShieldMode { host: String, mode: ShieldMode },
+    /// Allow `host` to load when embedded on first-party `on_site` (`docs/shield.md` §3).
+    AllowShieldHost { host: String, on_site: String },
+    /// 1-click Element Zapper: append `host##selector` to `custom-filters.txt`,
+    /// hot-swap the shared `ArcSwap<Engine>`, and hide matching elements immediately.
+    ZapSelector {
+        view_id: u64,
+        host: String,
+        selector: String,
+    },
+    /// Undo the most recent Element Zapper rule and hot-swap the shared engine.
+    UndoZapSelector { view_id: u64 },
+    /// Query the live per-view Shield status and recent blocked-request log.
+    QueryShieldLog { view_id: u64 },
+    /// Reconfigure the download destination directory and provenance xattr toggle.
+    ConfigureDownloads {
+        download_dir: String,
+        write_origin_xattr: bool,
+    },
+    /// Programmatically initiate a download through `CefBrowserHost::StartDownload`.
+    StartDownload { view_id: u64, url: String },
+    /// Pause an in-progress CEF download via `CefDownloadItemCallback::Pause`.
+    PauseDownload { download_id: u32 },
+    /// Resume a paused CEF download via `CefDownloadItemCallback::Resume`.
+    ResumeDownload { download_id: u32 },
+    /// Cancel an active/paused CEF download and remove partial `.crdownload` files cleanly.
+    CancelDownload { download_id: u32 },
+    /// Mute or unmute a live CEF view via `CefBrowserHost::SetAudioMuted`.
+    SetTabMuted { view_id: u64, muted: bool },
 }
 
-/// Events emitted by the shared `omasium-cef` helper back to the GPUI shell host.
+/// Core view lifecycle and paint events emitted by `omasium-cef` back to the GPUI shell host.
 ///
 /// When `HelperMessage::ViewEvent` carries `Update::Paint` or `Update::PopupPaint`,
 /// the exact BGRA pixel payload (`pixel_bytes(width, height)`) immediately follows
@@ -50,4 +173,232 @@ pub enum HelperMessage {
     ViewClosed { view_id: u64 },
     ViewCreateFailed { view_id: u64, reason: String },
     ViewEvent { view_id: u64, event: Event },
+}
+
+/// Typed live Shield, Downloads, and Audio/Media events emitted by `omasium-cef`
+/// whenever extended events are enabled (`EXTENDED_EVENTS_ENV` or `EnableExtendedEvents`).
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HelperExtensionEvent {
+    /// Emitted whenever Shield cancels a request, serves a `$redirect` surrogate,
+    /// injects `$csp`, prunes YouTube player JSON, or applies Layer 1 URL hygiene.
+    ShieldBlocked {
+        view_id: u64,
+        entry: ShieldBlockedEntry,
+        blocked_count: u64,
+    },
+    /// Emitted when a view's aggregate Shield posture or blocked counter changes.
+    ShieldStatsUpdated {
+        view_id: u64,
+        host: String,
+        mode: ShieldMode,
+        blocked_count: u64,
+        show_lowered_indicator: bool,
+    },
+    /// Reply to [`HostCommand::QueryShieldLog`] with the full per-view status & log.
+    ShieldLogSnapshot {
+        view_id: u64,
+        host: String,
+        mode: ShieldMode,
+        blocked_count: u64,
+        show_lowered_indicator: bool,
+        entries: Vec<ShieldBlockedEntry>,
+    },
+    /// Emitted after [`HostCommand::ZapSelector`] persists and hot-swaps a custom rule.
+    ShieldCustomRuleApplied {
+        view_id: u64,
+        host: String,
+        selector: String,
+        filter_rule: String,
+    },
+    /// Emitted from `CefDownloadHandler::OnBeforeDownload`.
+    DownloadStarted {
+        download_id: u32,
+        view_id: u64,
+        url: String,
+        original_url: String,
+        suggested_name: String,
+        full_path: String,
+        mime_type: String,
+        total_bytes: i64,
+        is_private: bool,
+    },
+    /// Emitted from `CefDownloadHandler::OnDownloadUpdated` while in progress / paused.
+    DownloadProgress {
+        download_id: u32,
+        view_id: u64,
+        full_path: String,
+        received_bytes: i64,
+        total_bytes: i64,
+        percent_complete: i32,
+        current_speed: i64,
+        is_paused: bool,
+        is_private: bool,
+    },
+    /// Emitted from `CefDownloadHandler::OnDownloadUpdated` upon completion.
+    DownloadCompleted {
+        download_id: u32,
+        view_id: u64,
+        url: String,
+        full_path: String,
+        mime_type: String,
+        received_bytes: i64,
+        total_bytes: i64,
+        is_private: bool,
+        origin_xattr_written: bool,
+    },
+    /// Emitted from `CefDownloadHandler::OnDownloadUpdated` when cancelled or interrupted.
+    DownloadCancelled {
+        download_id: u32,
+        view_id: u64,
+        full_path: String,
+        interrupted: bool,
+        partial_removed: bool,
+        is_private: bool,
+    },
+    /// Emitted on `SetTabMuted`, audible HTML5/WebAudio playback transitions, or
+    /// `DisplayHandler::OnMediaAccessChange`.
+    AudioStateChanged {
+        view_id: u64,
+        audible: bool,
+        muted: bool,
+        has_video_access: bool,
+        has_audio_access: bool,
+    },
+}
+
+/// Unified wire packet deserializing both core [`HelperMessage`] frames and
+/// [`HelperExtensionEvent`] frames with zero wire-format change to [`HelperMessage`].
+#[allow(dead_code)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HelperPacket {
+    Core(HelperMessage),
+    Extended(HelperExtensionEvent),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use omasium::{receive, send};
+
+    #[test]
+    fn helper_packet_roundtrips_core_and_extended_wire_frames() {
+        let mut buf = Vec::new();
+        send(&mut buf, &HelperMessage::ViewCreated { view_id: 9 }).unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ShieldBlocked {
+                view_id: 9,
+                entry: ShieldBlockedEntry {
+                    host: "tracker.example".into(),
+                    url: "https://tracker.example/a.js".into(),
+                    resource_type: "script".into(),
+                    matched_rule: Some("||tracker.example^".into()),
+                    layer: "network_block".into(),
+                    timestamp_ms: 1_700_000_000_000,
+                    cname_target: None,
+                },
+                blocked_count: 1,
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::DownloadCompleted {
+                download_id: 4,
+                view_id: 9,
+                url: "https://example.com/file.bin".into(),
+                full_path: "/tmp/file.bin".into(),
+                mime_type: "application/octet-stream".into(),
+                received_bytes: 2048,
+                total_bytes: 2048,
+                is_private: false,
+                origin_xattr_written: true,
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::AudioStateChanged {
+                view_id: 9,
+                audible: true,
+                muted: true,
+                has_video_access: false,
+                has_audio_access: false,
+            },
+        )
+        .unwrap();
+
+        let mut slice = buf.as_slice();
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Core(HelperMessage::ViewCreated { view_id: 9 })
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::ShieldBlocked {
+                view_id: 9,
+                blocked_count: 1,
+                ..
+            })
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::DownloadCompleted {
+                download_id: 4,
+                origin_xattr_written: true,
+                ..
+            })
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::AudioStateChanged {
+                view_id: 9,
+                audible: true,
+                muted: true,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn host_commands_serialize_cleanly() {
+        let cmds = vec![
+            HostCommand::EnableExtendedEvents { enabled: true },
+            HostCommand::SetViewPrivacy {
+                view_id: 1,
+                is_private: true,
+            },
+            HostCommand::SetHostShieldMode {
+                host: "example.com".into(),
+                mode: ShieldMode::Off,
+            },
+            HostCommand::AllowShieldHost {
+                host: "cdn.example.com".into(),
+                on_site: "app.example.com".into(),
+            },
+            HostCommand::ZapSelector {
+                view_id: 1,
+                host: "example.com".into(),
+                selector: ".banner".into(),
+            },
+            HostCommand::QueryShieldLog { view_id: 1 },
+            HostCommand::PauseDownload { download_id: 3 },
+            HostCommand::ResumeDownload { download_id: 3 },
+            HostCommand::CancelDownload { download_id: 3 },
+            HostCommand::SetTabMuted {
+                view_id: 1,
+                muted: true,
+            },
+        ];
+        let mut buf = Vec::new();
+        for cmd in &cmds {
+            send(&mut buf, cmd).unwrap();
+        }
+        let mut slice = buf.as_slice();
+        for _ in &cmds {
+            let _: HostCommand = receive(&mut slice).unwrap();
+        }
+    }
 }
