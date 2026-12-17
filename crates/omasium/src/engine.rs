@@ -1,5 +1,7 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
-use crate::shell::host_protocol::{HelperMessage, HostCommand, MULTI_TAB_ENV};
+use crate::shell::host_protocol::{
+    EXTENDED_EVENTS_ENV, HelperMessage, HelperPacket, HostCommand, MULTI_TAB_ENV,
+};
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::frame_channel::FrameChannel;
 use omasium::frame_protocol::{ConsumerCapabilities, ConsumerMessage, ProducerMessage, SessionId};
@@ -246,26 +248,26 @@ impl HostControlReceiver {
 }
 
 pub struct HostMessage {
-    pub message: HelperMessage,
+    pub packet: HelperPacket,
     pub pixels: Vec<u8>,
 }
 
 fn read_host_message(input: &mut impl Read) -> io::Result<HostMessage> {
-    let message: HelperMessage = receive(&mut *input)?;
+    let packet: HelperPacket = receive(&mut *input)?;
     let mut pixels = Vec::new();
-    if let HelperMessage::ViewEvent {
+    if let HelperPacket::Core(HelperMessage::ViewEvent {
         event:
             Event {
                 kind: Update::Paint { width, height, .. } | Update::PopupPaint { width, height, .. },
                 ..
             },
         ..
-    } = message
+    }) = packet
     {
         pixels.resize(pixel_bytes(width, height)?, 0);
         input.read_exact(&mut pixels)?;
     }
-    Ok(HostMessage { message, pixels })
+    Ok(HostMessage { packet, pixels })
 }
 
 impl HostSession {
@@ -275,10 +277,13 @@ impl HostSession {
         capabilities: Option<ConsumerCapabilities>,
     ) -> io::Result<(Self, HostChannels)> {
         let (mut command, home) = launch("--live")?;
-        command.env(MULTI_TAB_ENV, "1").env(
-            FRAME_RATE_ENV,
-            target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
-        );
+        command
+            .env(MULTI_TAB_ENV, "1")
+            .env(EXTENDED_EVENTS_ENV, "1")
+            .env(
+                FRAME_RATE_ENV,
+                target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
+            );
         let (socket, peer) = UnixStream::pair()?;
         let mut reader = BufReader::new(socket.try_clone()?);
 
@@ -335,13 +340,13 @@ impl HostSession {
                 while let Ok(host_msg) = read_host_message(&mut reader) {
                     {
                         let mut guard = writer_state.lock().unwrap();
-                        match &host_msg.message {
-                            HelperMessage::ViewEvent { view_id, event }
+                        match &host_msg.packet {
+                            HelperPacket::Core(HelperMessage::ViewEvent { view_id, event })
                                 if matches!(event.kind, Update::Paint { .. }) =>
                             {
                                 guard.latest_paints.insert(*view_id, host_msg);
                             }
-                            HelperMessage::ViewEvent { view_id, event }
+                            HelperPacket::Core(HelperMessage::ViewEvent { view_id, event })
                                 if matches!(
                                     event.kind,
                                     Update::Committed(_)
@@ -352,11 +357,11 @@ impl HostSession {
                                 guard.latest_paints.remove(view_id);
                                 guard.events.push_back(host_msg);
                             }
-                            HelperMessage::ViewClosed { view_id } => {
+                            HelperPacket::Core(HelperMessage::ViewClosed { view_id }) => {
                                 guard.latest_paints.remove(view_id);
                                 guard.events.push_back(host_msg);
                             }
-                            _ => {
+                            HelperPacket::Core(_) | HelperPacket::Extended(_) => {
                                 guard.events.push_back(host_msg);
                             }
                         }
@@ -475,5 +480,64 @@ mod tests {
         buf.push(8);
         let decoded = read_host_message(&mut buf.as_slice()).unwrap();
         assert_eq!(decoded.pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
+    }
+
+    #[test]
+    fn read_host_message_decodes_both_core_and_extended_packets_in_order() {
+        use crate::shell::host_protocol::{HelperExtensionEvent, ShieldMode};
+
+        let mut buf = Vec::new();
+        send(&mut buf, &HelperMessage::ViewCreated { view_id: 3 }).unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ShieldStatsUpdated {
+                view_id: 3,
+                host: "example.com".into(),
+                mode: ShieldMode::Off,
+                blocked_count: 0,
+                show_lowered_indicator: true,
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::AudioStateChanged {
+                view_id: 3,
+                audible: true,
+                muted: false,
+                has_video_access: false,
+                has_audio_access: false,
+            },
+        )
+        .unwrap();
+
+        let mut slice = buf.as_slice();
+        let first = read_host_message(&mut slice).unwrap();
+        assert!(matches!(
+            first.packet,
+            HelperPacket::Core(HelperMessage::ViewCreated { view_id: 3 })
+        ));
+        assert!(first.pixels.is_empty());
+
+        let second = read_host_message(&mut slice).unwrap();
+        assert!(matches!(
+            second.packet,
+            HelperPacket::Extended(HelperExtensionEvent::ShieldStatsUpdated {
+                view_id: 3,
+                show_lowered_indicator: true,
+                ..
+            })
+        ));
+
+        let third = read_host_message(&mut slice).unwrap();
+        assert!(matches!(
+            third.packet,
+            HelperPacket::Extended(HelperExtensionEvent::AudioStateChanged {
+                view_id: 3,
+                audible: true,
+                muted: false,
+                ..
+            })
+        ));
     }
 }

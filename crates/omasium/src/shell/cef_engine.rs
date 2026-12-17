@@ -8,22 +8,33 @@
 
 use std::collections::BTreeMap;
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use omasium::Route;
+use omasium_config::ReadingListConfig;
 use omasium_core::{
-    BrowserConfig, BrowserState, CoreError, MruCycleState, OpenTabOptions, Pin, PinId, ProfileId,
-    RailEntry, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId,
+    BrowserConfig, BrowserState, CoreError, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId,
+    ProfileId, RailEntry, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId,
 };
 use omasium_engine::{
-    BeforeUnloadDecision, CloseMode, ContextId, ContextSpec, CreateViewSpec, DocumentId, Engine,
-    EngineCapabilities, EngineError, EngineEvent, InputEvent, NavigationCommit, NavigationKind,
-    RendererExitReason, TabLifecycleOp, ViewId, WebLifecycleState,
+    BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
+    DocumentId, Engine, EngineCapabilities, EngineError, EngineEvent, InputEvent, NavigationCommit,
+    NavigationKind, RendererExitReason, TabLifecycleOp, ViewId, WebLifecycleState,
+};
+use omasium_extract::ExtractResult;
+use omasium_library::{
+    AddBookmarkInput, BookmarkFilter, BookmarkLibrary, BookmarkToggleOutcome, LibraryError,
+    NetscapeExportOptions, NetscapeImportOutcome, NetscapeParseOptions, ReadingDocument,
+    ReadingListEntry, ReadingListFilter, ReadingListManager, SaveReadingRequest,
+    collect_pinned_folders_from_state,
 };
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, ReadingItemRecord,
-    ShieldMode as StoreShieldMode, ShieldOverrideRecord, Store, VisitedHistoryRecord,
+    ReadingStatus, ShieldMode as StoreShieldMode, ShieldOverrideRecord, Store,
+    VisitedHistoryRecord,
 };
 
 use super::host_protocol::{
@@ -33,6 +44,10 @@ use super::origin::{canonical_url, host_from_url, tab_display_label};
 
 /// Maximum entries retained in the per-window `Ctrl+Shift+T` recently-closed tab stack.
 pub const MAX_CLOSED_TAB_STACK: usize = 32;
+
+/// Duration the transient Top Bar Download Pill lingers after completion (`docs/downloads-media.md` §1).
+#[allow(dead_code)]
+pub const DOWNLOAD_PILL_LINGER: Duration = Duration::from_secs(15);
 
 /// Built-in GPUI pages plus navigable local (`omasium://`) and web (`http(s)://`) documents.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -197,6 +212,14 @@ impl ShellEngine {
     #[must_use]
     pub fn page_for_view(&self, view_id: ViewId) -> Option<&Page> {
         self.views.get(&view_id).map(|v| &v.page)
+    }
+
+    #[must_use]
+    pub fn view_is_private(&self, view_id: ViewId) -> bool {
+        self.views
+            .get(&view_id)
+            .and_then(|entry| self.contexts.get(&entry.context_id))
+            .is_some_and(|ctx| ctx.kind == ContextKind::Private)
     }
 
     pub fn set_view_route_from_cef(&mut self, view_id: ViewId, route: Route, doc: u64) {
@@ -609,12 +632,10 @@ pub fn open_default_store() -> Option<Store> {
 }
 
 /// Maximum recent blocked entries kept per view in [`ShellController`].
-#[allow(dead_code)]
 const MAX_VIEW_SHIELD_LOG: usize = 256;
 
 /// Live per-view Shield status mirrored from `omasium-cef` for the `About` tab
 /// and the top-bar lowered-shield indicator (`docs/shield.md` §3).
-#[allow(dead_code)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ViewShieldSnapshot {
     pub host: String,
@@ -625,7 +646,6 @@ pub struct ViewShieldSnapshot {
 }
 
 /// Live download transfer snapshot tracked across `OnBeforeDownload` / `OnDownloadUpdated`.
-#[allow(dead_code)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveDownloadItem {
     pub download_id: u32,
@@ -648,7 +668,6 @@ pub struct LiveDownloadItem {
 
 /// Live per-view audio & media capture status driving the rail speaker glyph and
 /// folded-rail Audio Pill (`docs/downloads-media.md` §2).
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ViewAudioState {
     pub audible: bool,
@@ -658,7 +677,7 @@ pub struct ViewAudioState {
 }
 
 /// Single-source-of-truth multi-tab window controller backed by `omasium-core`,
-/// `omasium-engine`, and `omasium-store`.
+/// `omasium-engine`, `omasium-store`, and `omasium-library`.
 pub struct ShellController {
     state: BrowserState,
     engine: ShellEngine,
@@ -667,11 +686,12 @@ pub struct ShellController {
     store: Option<Store>,
     persist_session: bool,
     ulids: UlidGenerator,
-    #[allow(dead_code)]
+    bookmark_library: BookmarkLibrary,
+    reading_list: ReadingListManager,
     shield_views: BTreeMap<ViewId, ViewShieldSnapshot>,
-    #[allow(dead_code)]
     live_downloads: BTreeMap<u32, LiveDownloadItem>,
-    #[allow(dead_code)]
+    last_download_completed_at: Option<Instant>,
+    download_pill_dismissed: bool,
     view_audio: BTreeMap<ViewId, ViewAudioState>,
 }
 
@@ -704,12 +724,55 @@ impl ShellController {
             store,
             persist_session: true,
             ulids: UlidGenerator::default(),
+            bookmark_library: BookmarkLibrary::new(),
+            reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
             shield_views: BTreeMap::new(),
             live_downloads: BTreeMap::new(),
+            last_download_completed_at: None,
+            download_pill_dismissed: false,
             view_audio: BTreeMap::new(),
         };
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
+        (ctrl, effects)
+    }
+
+    /// Create an ephemeral Private window controller (never persists session or downloads).
+    #[allow(dead_code)]
+    pub fn new_private_with_initial_page(page: Page) -> (Self, Vec<EngineEffect>) {
+        let mut state = BrowserState::new();
+        let mut engine = ShellEngine::new();
+        let window_id = state
+            .create_private_window()
+            .expect("creating private window cannot fail");
+        let _ = state.open_tab(
+            window_id,
+            page.address(),
+            OpenTabOptions {
+                activate: true,
+                title: Some(page.default_title().to_owned()),
+                ..Default::default()
+            },
+            &mut engine,
+        );
+        let _ = state.process_engine_events(&mut engine);
+        let effects = engine.drain_effects();
+        let ctrl = Self {
+            state,
+            engine,
+            window_id,
+            closed_tabs: ClosedTabStack::default(),
+            store: None,
+            persist_session: false,
+            ulids: UlidGenerator::default(),
+            bookmark_library: BookmarkLibrary::new(),
+            reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
+            shield_views: BTreeMap::new(),
+            live_downloads: BTreeMap::new(),
+            last_download_completed_at: None,
+            download_pill_dismissed: false,
+            view_audio: BTreeMap::new(),
+        };
         (ctrl, effects)
     }
 
@@ -756,8 +819,12 @@ impl ShellController {
                     store,
                     persist_session: true,
                     ulids: UlidGenerator::default(),
+                    bookmark_library: BookmarkLibrary::new(),
+                    reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
                     shield_views: BTreeMap::new(),
                     live_downloads: BTreeMap::new(),
+                    last_download_completed_at: None,
+                    download_pill_dismissed: false,
                     view_audio: BTreeMap::new(),
                 };
                 let default_pid = ctrl.state.default_profile_id();
@@ -776,8 +843,27 @@ impl ShellController {
     }
 
     #[must_use]
+    pub fn store(&self) -> Option<&Store> {
+        self.store.as_ref()
+    }
+
+    #[must_use]
+    pub fn store_mut(&mut self) -> Option<&mut Store> {
+        self.store.as_mut()
+    }
+
+    #[must_use]
     pub const fn window_id(&self) -> WindowId {
         self.window_id
+    }
+
+    #[must_use]
+    pub fn view_is_private(&self, view_id: ViewId) -> bool {
+        self.engine.view_is_private(view_id)
+            || self
+                .state
+                .tab_by_view(view_id)
+                .is_some_and(|t| t.is_private)
     }
 
     #[cfg(test)]
@@ -1387,7 +1473,8 @@ impl ShellController {
         let _ = store.upsert_visited_history(&rec);
     }
 
-    /// Save or unsave the active tab's canonical URL in `omasium-store` bookmarks (`Ctrl+D`).
+    /// Save or unsave the active tab's canonical URL in `omasium-store` bookmarks (`Ctrl+D`),
+    /// delegating `http(s)://` URLs through `omasium-library::BookmarkLibrary`.
     pub fn toggle_bookmark_active(&mut self) -> bool {
         let Some(tab) = self.active_tab().cloned() else {
             return false;
@@ -1404,6 +1491,20 @@ impl ShellController {
         let Some(store) = &mut self.store else {
             return false;
         };
+
+        if tab.current_url.starts_with("http://") || tab.current_url.starts_with("https://") {
+            let input = AddBookmarkInput::new(
+                tab.profile_id,
+                tab.current_url.clone(),
+                tab_display_label(&tab.title, &tab.current_url),
+                now_ms as i64,
+            );
+            return matches!(
+                self.bookmark_library.toggle_bookmark(store, input),
+                Ok(BookmarkToggleOutcome::Saved(_))
+            );
+        }
+
         if let Ok(existing) = store.list_bookmarks()
             && let Some(found) = existing.into_iter().find(|b| b.canonical_url == canon)
         {
@@ -1531,22 +1632,191 @@ impl ShellController {
     }
 
     // -------------------------------------------------------------------------
-    // Phase 5.2B Additive Shield, Downloads & Media Controls (`BWB-1662`/`1502`)
+    // Phase 5.3 `omasium-library` Bookmarks & Reading List (`BWB-1523`, `BWB-1524`)
     // -------------------------------------------------------------------------
 
+    pub fn set_reading_list_config(&mut self, cfg: &ReadingListConfig) {
+        self.reading_list = ReadingListManager::from_config(cfg);
+    }
+
     #[allow(dead_code)]
+    pub fn set_reading_list_manager(&mut self, manager: ReadingListManager) {
+        self.reading_list = manager;
+    }
+
+    #[must_use]
+    pub fn reading_list_manager(&self) -> &ReadingListManager {
+        &self.reading_list
+    }
+
+    /// Save an extracted article into the local plain-text Reading List (`.md` file
+    /// with YAML frontmatter in `reading_list.dir` + SQLite `reading_list`/`reading_fts`).
+    pub fn save_to_reading_list(
+        &mut self,
+        extracted: &ExtractResult,
+        req: SaveReadingRequest,
+    ) -> Result<ReadingListEntry, LibraryError> {
+        let store = self.store.as_mut().ok_or_else(|| LibraryError::Io {
+            path: self.reading_list.dir().to_path_buf(),
+            source: std::io::Error::other("persistent store unavailable"),
+        })?;
+        self.reading_list.save_extracted(store, extracted, req)
+    }
+
+    #[must_use]
+    pub fn list_reading_list_entries(&self, filter: &ReadingListFilter) -> Vec<ReadingListEntry> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        self.reading_list
+            .list_items(store, filter)
+            .unwrap_or_default()
+    }
+
+    pub fn read_reading_document(&self, id: Ulid) -> Result<ReadingDocument, LibraryError> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or(LibraryError::ReadingItemNotFound { id })?;
+        self.reading_list.read_document(store, id)
+    }
+
+    pub fn set_reading_item_status(
+        &mut self,
+        id: Ulid,
+        status: ReadingStatus,
+    ) -> Result<ReadingListEntry, LibraryError> {
+        let now_ms = self.state.now_wall_ms();
+        let store = self
+            .store
+            .as_mut()
+            .ok_or(LibraryError::ReadingItemNotFound { id })?;
+        self.reading_list.set_status(store, id, status, now_ms)
+    }
+
+    pub fn delete_reading_item(&mut self, id: Ulid) -> Result<bool, LibraryError> {
+        let now_ms = self.state.now_wall_ms();
+        let store = self
+            .store
+            .as_mut()
+            .ok_or(LibraryError::ReadingItemNotFound { id })?;
+        self.reading_list.delete_item(store, id, now_ms)
+    }
+
+    /// 1:1 Netscape Bookmark HTML import into `omasium-store` via `BookmarkLibrary`.
+    pub fn import_bookmarks_html(
+        &mut self,
+        html: &str,
+    ) -> Result<NetscapeImportOutcome, LibraryError> {
+        let profile_id = self
+            .active_tab()
+            .map(|t| t.profile_id)
+            .unwrap_or_else(|| self.state.default_profile_id());
+        let now_ms = self.state.now_wall_ms();
+        self.ensure_profile_persisted(profile_id);
+        let store = self.store.as_mut().ok_or_else(|| LibraryError::Io {
+            path: PathBuf::from("omasium.sqlite"),
+            source: std::io::Error::other("persistent store unavailable"),
+        })?;
+        let opts = NetscapeParseOptions::new(profile_id, now_ms);
+        self.bookmark_library
+            .import_netscape_html(store, html, &opts)
+    }
+
+    pub fn import_bookmarks_html_from_path(
+        &mut self,
+        path: &Path,
+    ) -> Result<NetscapeImportOutcome, LibraryError> {
+        let html = fs::read_to_string(path).map_err(|source| LibraryError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        self.import_bookmarks_html(&html)
+    }
+
+    /// 1:1 Netscape Bookmark HTML export combining Saved Bookmarks and current window Pins/Folders.
+    pub fn export_bookmarks_html(&self) -> Result<String, LibraryError> {
+        let store = self.store.as_ref().ok_or_else(|| LibraryError::Io {
+            path: PathBuf::from("omasium.sqlite"),
+            source: std::io::Error::other("persistent store unavailable"),
+        })?;
+        let scope = self
+            .state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id)
+            .map(OrgScope::Workspace)
+            .unwrap_or(OrgScope::Window(self.window_id));
+        let (pinned_folders, top_level_pins) =
+            collect_pinned_folders_from_state(&self.state, scope);
+        let opts = NetscapeExportOptions {
+            exported_at_secs: (self.state.now_wall_ms() / 1000) as i64,
+            ..NetscapeExportOptions::default()
+        };
+        self.bookmark_library.export_netscape_html(
+            store,
+            &BookmarkFilter::default(),
+            &pinned_folders,
+            &top_level_pins,
+            &opts,
+        )
+    }
+
+    pub fn export_bookmarks_html_to_path(&self, path: &Path) -> Result<usize, LibraryError> {
+        let html = self.export_bookmarks_html()?;
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent).map_err(|source| LibraryError::Io {
+                path: parent.to_path_buf(),
+                source,
+            })?;
+        }
+        fs::write(path, html.as_bytes()).map_err(|source| LibraryError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?;
+        Ok(html.len())
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 5.2B / 5.3 Shield, Downloads & Media Controls (`BWB-1662`/`1663`/`1502`)
+    // -------------------------------------------------------------------------
+
     #[must_use]
     pub fn view_shield_status(&self, view_id: ViewId) -> Option<&ViewShieldSnapshot> {
         self.shield_views.get(&view_id)
     }
 
-    #[allow(dead_code)]
+    #[must_use]
+    pub fn active_shield_snapshot(&self) -> Option<&ViewShieldSnapshot> {
+        let vid = self.active_view_id()?;
+        self.shield_views.get(&vid)
+    }
+
+    /// True ONLY when the active tab has Shield lowered (`ShieldMode::Off`),
+    /// driving the subtle top-bar origin indicator (`docs/shield.md` §3).
+    #[must_use]
+    pub fn active_show_lowered_shield(&self) -> bool {
+        if let Some(snap) = self.active_shield_snapshot() {
+            return snap.show_lowered_indicator;
+        }
+        let Some(tab) = self.active_tab() else {
+            return false;
+        };
+        let host = host_from_url(&tab.current_url);
+        if host.is_empty() {
+            return false;
+        }
+        self.persisted_shield_override(&host)
+            .is_some_and(|ov| ov.mode == StoreShieldMode::Off)
+    }
+
     #[must_use]
     pub fn view_audio_state(&self, view_id: ViewId) -> ViewAudioState {
         self.view_audio.get(&view_id).copied().unwrap_or_default()
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub fn audible_views(&self) -> Vec<(ViewId, ViewAudioState)> {
         self.view_audio
@@ -1556,13 +1826,52 @@ impl ShellController {
             .collect()
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub fn live_downloads(&self) -> Vec<&LiveDownloadItem> {
         self.live_downloads.values().collect()
     }
 
-    #[allow(dead_code)]
+    #[must_use]
+    pub fn live_download(&self, download_id: u32) -> Option<&LiveDownloadItem> {
+        self.live_downloads.get(&download_id)
+    }
+
+    #[must_use]
+    pub fn active_download_count(&self) -> usize {
+        self.live_downloads
+            .values()
+            .filter(|d| matches!(d.state, DownloadState::InProgress | DownloadState::Paused))
+            .count()
+    }
+
+    pub fn remove_live_download(&mut self, download_id: u32) -> Option<LiveDownloadItem> {
+        self.live_downloads.remove(&download_id)
+    }
+
+    pub fn remove_download_record(&mut self, store_id: Ulid) -> bool {
+        let now_ms = self.state.now_wall_ms();
+        self.live_downloads
+            .retain(|_, item| item.store_id != Some(store_id));
+        self.store
+            .as_mut()
+            .and_then(|s| s.soft_delete_download(store_id, now_ms).ok())
+            .unwrap_or(false)
+    }
+
+    pub fn dismiss_download_pill(&mut self) {
+        self.download_pill_dismissed = true;
+    }
+
+    #[must_use]
+    pub const fn last_download_completed_at(&self) -> Option<Instant> {
+        self.last_download_completed_at
+    }
+
+    #[must_use]
+    pub const fn download_pill_dismissed(&self) -> bool {
+        self.download_pill_dismissed
+    }
+
     #[must_use]
     pub fn persisted_shield_override(&self, host: &str) -> Option<ShieldOverrideRecord> {
         let normalized = host.trim().to_ascii_lowercase();
@@ -1571,9 +1880,44 @@ impl ShellController {
             .and_then(|s| s.get_shield_override(&normalized).ok().flatten())
     }
 
+    /// Return all persisted per-host Shield overrides `(host, mode, allowed_hosts)`
+    /// stored in SQLite for startup/navigation replay to `omasium-cef`.
+    #[must_use]
+    pub fn all_persisted_shield_overrides(&self) -> Vec<(String, WireShieldMode, Vec<String>)> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let mut stmt = match store.connection().prepare(
+            "SELECT host, mode, allowed_hosts_json FROM shield_overrides
+             WHERE deleted_at IS NULL
+             ORDER BY host ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = match stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            Ok(r) => r,
+            Err(_) => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for (host, mode_raw, allowed_json) in rows.flatten() {
+            let Some(mode) = WireShieldMode::parse(&mode_raw) else {
+                continue;
+            };
+            let allowed: Vec<String> = serde_json::from_str(&allowed_json).unwrap_or_default();
+            out.push((host, mode, allowed));
+        }
+        out
+    }
+
     /// Persist a per-host Shield posture override in SQLite (`shield_overrides`)
     /// and construct the [`HostCommand::SetHostShieldMode`] IPC frame for `omasium-cef`.
-    #[allow(dead_code)]
     pub fn set_host_shield_mode(&mut self, host: &str, mode: WireShieldMode) -> HostCommand {
         let normalized = host.trim().to_ascii_lowercase();
         if !normalized.is_empty() {
@@ -1594,6 +1938,33 @@ impl ShellController {
                 };
                 let _ = store.upsert_shield_override(&rec);
             }
+            // Mirror immediately on any view currently showing this host so UI updates with 0 ms lag.
+            let matching_views: Vec<ViewId> = self
+                .state
+                .window(self.window_id)
+                .map(|w| {
+                    w.tabs
+                        .iter()
+                        .filter_map(|&tid| {
+                            let tab = self.state.tab(tid)?;
+                            let vid = tab.view_id?;
+                            let tab_host = host_from_url(&tab.current_url);
+                            (tab_host.eq_ignore_ascii_case(&normalized)
+                                || self
+                                    .shield_views
+                                    .get(&vid)
+                                    .is_some_and(|s| s.host.eq_ignore_ascii_case(&normalized)))
+                            .then_some(vid)
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            for vid in matching_views {
+                let snap = self.shield_views.entry(vid).or_default();
+                snap.host = normalized.clone();
+                snap.mode = mode;
+                snap.show_lowered_indicator = mode == WireShieldMode::Off;
+            }
         }
         HostCommand::SetHostShieldMode {
             host: normalized,
@@ -1603,7 +1974,6 @@ impl ShellController {
 
     /// Persist a per-site allowlist entry in SQLite (`shield_overrides.allowed_hosts_json`)
     /// and construct the [`HostCommand::AllowShieldHost`] IPC frame for `omasium-cef`.
-    #[allow(dead_code)]
     pub fn allow_shield_host(&mut self, blocked_host: &str, on_site: &str) -> HostCommand {
         let blocked = blocked_host.trim().to_ascii_lowercase();
         let site = on_site.trim().to_ascii_lowercase();
@@ -1640,7 +2010,6 @@ impl ShellController {
     }
 
     /// Build a [`HostCommand::ZapSelector`] command for the active web tab.
-    #[allow(dead_code)]
     #[must_use]
     pub fn zap_selector_active(&self, selector: &str) -> Option<HostCommand> {
         let tab = self.active_tab()?;
@@ -1656,8 +2025,16 @@ impl ShellController {
         })
     }
 
+    /// Build a [`HostCommand::UndoZapSelector`] command for the active web tab.
+    #[must_use]
+    pub fn undo_zap_selector_active(&self) -> Option<HostCommand> {
+        let view_id = self.active_view_id()?;
+        Some(HostCommand::UndoZapSelector {
+            view_id: view_id.raw(),
+        })
+    }
+
     /// Build a [`HostCommand::QueryShieldLog`] command for the active web tab.
-    #[allow(dead_code)]
     #[must_use]
     pub fn query_shield_log_active(&self) -> Option<HostCommand> {
         let view_id = self.active_view_id()?;
@@ -1667,7 +2044,6 @@ impl ShellController {
     }
 
     /// Update tracked mute state for `view_id` and return [`HostCommand::SetTabMuted`].
-    #[allow(dead_code)]
     pub fn set_view_muted(&mut self, view_id: ViewId, muted: bool) -> HostCommand {
         self.view_audio.entry(view_id).or_default().muted = muted;
         HostCommand::SetTabMuted {
@@ -1677,26 +2053,22 @@ impl ShellController {
     }
 
     /// Toggle mute on the active tab (`Alt+Shift+M`) and return [`HostCommand::SetTabMuted`].
-    #[allow(dead_code)]
     pub fn toggle_active_tab_mute(&mut self) -> Option<HostCommand> {
         let view_id = self.active_view_id()?;
         let next = !self.view_audio_state(view_id).muted;
         Some(self.set_view_muted(view_id, next))
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub const fn pause_download(&self, download_id: u32) -> HostCommand {
         HostCommand::PauseDownload { download_id }
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub const fn resume_download(&self, download_id: u32) -> HostCommand {
         HostCommand::ResumeDownload { download_id }
     }
 
-    #[allow(dead_code)]
     #[must_use]
     pub const fn cancel_download(&self, download_id: u32) -> HostCommand {
         HostCommand::CancelDownload { download_id }
@@ -1704,10 +2076,16 @@ impl ShellController {
 
     /// Ingest a live typed [`HelperExtensionEvent`] from `omasium-cef`, updating
     /// Shield view status, `BrowserState` RAM-protection locks (`MediaActivityChanged`
-    /// and `DownloadStateChanged`), and SQLite download archive (strictly excluding
-    /// Private-window downloads per `docs/downloads-media.md` §1.2).
-    #[allow(dead_code)]
+    /// and `DownloadStateChanged`), transient Download Pill linger timestamp, and
+    /// SQLite download archive (strictly excluding Private-window downloads per
+    /// `docs/downloads-media.md` §1.2).
     pub fn on_helper_extension_event(&mut self, event: HelperExtensionEvent) {
+        self.on_helper_extension_event_at(event, Instant::now());
+    }
+
+    /// Deterministic timestamped variant of [`Self::on_helper_extension_event`]
+    /// for unit testing the 15 s transient Download Pill linger window.
+    pub fn on_helper_extension_event_at(&mut self, event: HelperExtensionEvent, now: Instant) {
         match event {
             HelperExtensionEvent::ShieldBlocked {
                 view_id,
@@ -1772,7 +2150,7 @@ impl ShellController {
                 is_private,
             } => {
                 let vid = ViewId::new(view_id);
-                let tab_private = self.state.tab_by_view(vid).is_some_and(|t| t.is_private);
+                let tab_private = self.view_is_private(vid);
                 let effective_private = is_private || tab_private;
                 let now_ms = self.state.now_wall_ms();
                 let store_id = (!effective_private).then(|| self.ulids.generate(now_ms));
@@ -1795,6 +2173,7 @@ impl ShellController {
                     started_at_ms: now_ms as i64,
                 };
                 self.live_downloads.insert(download_id, item);
+                self.download_pill_dismissed = false;
                 self.persist_download_if_ordinary(download_id, None);
                 self.engine.push_event(EngineEvent::DownloadStateChanged {
                     view_id: vid,
@@ -1830,6 +2209,7 @@ impl ShellController {
                         DownloadState::InProgress
                     };
                 }
+                self.download_pill_dismissed = false;
                 self.persist_download_if_ordinary(download_id, None);
                 self.engine.push_event(EngineEvent::DownloadStateChanged {
                     view_id: vid,
@@ -1869,6 +2249,8 @@ impl ShellController {
                     item.is_private |= is_private;
                     item.origin_xattr_written = origin_xattr_written;
                 }
+                self.last_download_completed_at = Some(now);
+                self.download_pill_dismissed = false;
                 self.persist_download_if_ordinary(download_id, Some(now_ms as i64));
                 self.engine.push_event(EngineEvent::DownloadStateChanged {
                     view_id: vid,
@@ -1935,7 +2317,6 @@ impl ShellController {
         }
     }
 
-    #[allow(dead_code)]
     fn persist_download_if_ordinary(&mut self, download_id: u32, completed_at_ms: Option<i64>) {
         let Some(item) = self.live_downloads.get(&download_id).cloned() else {
             return;
@@ -1975,12 +2356,19 @@ impl ShellController {
     }
 }
 
-#[allow(dead_code)]
-const fn wire_to_store_shield_mode(mode: WireShieldMode) -> StoreShieldMode {
+pub const fn wire_to_store_shield_mode(mode: WireShieldMode) -> StoreShieldMode {
     match mode {
         WireShieldMode::Off => StoreShieldMode::Off,
         WireShieldMode::Standard => StoreShieldMode::Standard,
         WireShieldMode::Strict => StoreShieldMode::Strict,
+    }
+}
+
+pub const fn store_to_wire_shield_mode(mode: StoreShieldMode) -> WireShieldMode {
+    match mode {
+        StoreShieldMode::Off => WireShieldMode::Off,
+        StoreShieldMode::Standard => WireShieldMode::Standard,
+        StoreShieldMode::Strict => WireShieldMode::Strict,
     }
 }
 
@@ -2270,5 +2658,235 @@ mod tests {
             mute_cmd,
             HostCommand::SetTabMuted { view_id: v, muted: true } if v == view_id.raw()
         ));
+    }
+
+    #[test]
+    fn helper_extension_events_drive_shield_about_snapshot_private_downloads_and_archive_merge() {
+        use crate::shell::archive::{ArchiveScope, query_archive_entries};
+        use crate::shell::host_protocol::ShieldBlockedEntry;
+        use omasium_notes::NotesStore;
+
+        let dir = tempfile::tempdir().unwrap();
+        let notes = NotesStore::new(dir.path().join("notes"));
+        let store = Store::open_in_memory("phase53-shield-dl").unwrap();
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://news.example.com/front".into())),
+            Some(store),
+        );
+        let view_id = ctrl.active_view_id().unwrap();
+
+        // 1. Live Shield stats + blocked entries update About snapshot & lowered indicator.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::ShieldStatsUpdated {
+            view_id: view_id.raw(),
+            host: "news.example.com".into(),
+            mode: WireShieldMode::Standard,
+            blocked_count: 2,
+            show_lowered_indicator: false,
+        });
+        ctrl.on_helper_extension_event(HelperExtensionEvent::ShieldBlocked {
+            view_id: view_id.raw(),
+            entry: ShieldBlockedEntry {
+                host: "tracker.adnet.test".into(),
+                url: "https://tracker.adnet.test/pixel.js".into(),
+                resource_type: "script".into(),
+                matched_rule: Some("||tracker.adnet.test^".into()),
+                layer: "network".into(),
+                timestamp_ms: 1000,
+                cname_target: None,
+            },
+            blocked_count: 3,
+        });
+        let snap = ctrl.active_shield_snapshot().unwrap();
+        assert_eq!(snap.blocked_count, 3);
+        assert!(!snap.show_lowered_indicator);
+        assert!(!ctrl.active_show_lowered_shield());
+        assert_eq!(snap.recent_blocks.len(), 1);
+        assert_eq!(snap.recent_blocks[0].host, "tracker.adnet.test");
+
+        // Lowering Shield to Off immediately activates lowered-shield indicator & persists to SQLite.
+        let _ = ctrl.set_host_shield_mode("news.example.com", WireShieldMode::Off);
+        assert!(ctrl.active_show_lowered_shield());
+        let _ = ctrl.allow_shield_host("tracker.adnet.test", "news.example.com");
+        let replayed = ctrl.all_persisted_shield_overrides();
+        assert_eq!(replayed.len(), 1);
+        assert_eq!(replayed[0].0, "news.example.com");
+        assert_eq!(replayed[0].1, WireShieldMode::Off);
+        assert_eq!(replayed[0].2, vec!["tracker.adnet.test"]);
+
+        // 2. Archive Downloads scope merges live in-progress downloads with persisted SQLite rows
+        //    without duplicating entries that share `store_id`.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadStarted {
+            download_id: 77,
+            view_id: view_id.raw(),
+            url: "https://cdn.example.com/kernel.tar.xz".into(),
+            original_url: "https://cdn.example.com/kernel.tar.xz".into(),
+            suggested_name: "kernel.tar.xz".into(),
+            full_path: "/tmp/kernel.tar.xz".into(),
+            mime_type: "application/x-xz".into(),
+            total_bytes: 10_000,
+            is_private: false,
+        });
+        ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadProgress {
+            download_id: 77,
+            view_id: view_id.raw(),
+            full_path: "/tmp/kernel.tar.xz".into(),
+            received_bytes: 5_000,
+            total_bytes: 10_000,
+            percent_complete: 50,
+            current_speed: 2048,
+            is_paused: false,
+            is_private: false,
+        });
+        assert_eq!(ctrl.live_download(77).unwrap().percent_complete, 50);
+
+        let live_vec: Vec<_> = ctrl.live_downloads().into_iter().cloned().collect();
+        let merged = query_archive_entries(
+            ArchiveScope::Downloads,
+            "",
+            ctrl.store(),
+            &notes,
+            &[],
+            &[],
+            &live_vec,
+        );
+        assert_eq!(
+            merged.len(),
+            1,
+            "live + SQLite download must deduplicate cleanly"
+        );
+        assert_eq!(merged[0].live_download_id, Some(77));
+        assert!(merged[0].meta.contains("50%"));
+
+        // 3. Private window controller marks views as Private & excludes downloads from SQLite.
+        let (mut priv_ctrl, _) = ShellController::new_private_with_initial_page(Page::Web(
+            Route::Web("https://private.example.org/doc".into()),
+        ));
+        let pvid = priv_ctrl.active_view_id().unwrap();
+        assert!(priv_ctrl.view_is_private(pvid));
+        priv_ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadStarted {
+            download_id: 99,
+            view_id: pvid.raw(),
+            url: "https://private.example.org/file.bin".into(),
+            original_url: "https://private.example.org/file.bin".into(),
+            suggested_name: "file.bin".into(),
+            full_path: "/tmp/file.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            total_bytes: 4096,
+            is_private: false, // Even if helper omits flag, controller enforces view privacy!
+        });
+        assert!(priv_ctrl.live_download(99).unwrap().is_private);
+        assert!(priv_ctrl.downloads().is_empty());
+    }
+
+    #[test]
+    fn library_reading_list_markdown_frontmatter_and_netscape_html_roundtrip() {
+        use omasium_extract::{ExtractOptions, extract_html};
+
+        let dir = tempfile::tempdir().unwrap();
+        let rl_dir = dir.path().join("reading-list");
+        let store = Store::open_in_memory("phase53-library").unwrap();
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://lwn.net/Articles/999001/".into())),
+            Some(store),
+        );
+        ctrl.set_reading_list_manager(ReadingListManager::with_seed(
+            &rl_dir,
+            ReadingListConfig::default(),
+            42,
+        ));
+
+        // 1. Save extracted article via ReadingListManager -> real `.md` + YAML frontmatter + SQLite.
+        let html = "<!doctype html><html><head><title>Wayland Explicit Sync</title></head><body><article><h1>Wayland Explicit Sync</h1><p>Zero-copy DMA-BUF presentation uses explicit sync timeline fences to guarantee tear-free frames across compositors.</p></article></body></html>";
+        let extracted = extract_html(
+            html,
+            &ExtractOptions {
+                base_url: Some("https://lwn.net/Articles/999001/".into()),
+                ..ExtractOptions::default()
+            },
+        )
+        .unwrap();
+
+        // Private write without consent MUST fail with zero files written.
+        let denied = ctrl.save_to_reading_list(
+            &extracted,
+            SaveReadingRequest::private_window(
+                "https://lwn.net/Articles/999001/",
+                1_700_000_000_000,
+                false,
+            ),
+        );
+        assert!(matches!(
+            denied,
+            Err(LibraryError::PrivateWriteRequiresConsent)
+        ));
+
+        let mut req =
+            SaveReadingRequest::new("https://lwn.net/Articles/999001/", 1_700_000_000_000);
+        req.workspace_name = Some("Wayland".into());
+        req.profile_name = Some("Main".into());
+        let entry = ctrl.save_to_reading_list(&extracted, req).unwrap();
+        assert!(entry.file_path.exists(), "must write real .md file on disk");
+        let raw_md = fs::read_to_string(&entry.file_path).unwrap();
+        assert!(
+            raw_md.starts_with("---\n"),
+            "must start with YAML frontmatter"
+        );
+        assert!(raw_md.contains("title:") && raw_md.contains("Wayland Explicit Sync"));
+        assert!(raw_md.contains("workspace:") && raw_md.contains("Wayland"));
+        assert!(raw_md.contains("explicit sync timeline fences"));
+
+        // Read back + update status + delete removes BOTH file and SQLite row.
+        let doc = ctrl.read_reading_document(entry.id).unwrap();
+        assert_eq!(doc.frontmatter.title, "Wayland Explicit Sync");
+        assert_eq!(doc.frontmatter.workspace.as_deref(), Some("Wayland"));
+        assert_eq!(doc.frontmatter.profile.as_deref(), Some("Main"));
+        let archived = ctrl
+            .set_reading_item_status(entry.id, ReadingStatus::Archived)
+            .unwrap();
+        assert_eq!(archived.status, ReadingStatus::Archived);
+        assert!(ctrl.delete_reading_item(entry.id).unwrap());
+        assert!(!entry.file_path.exists());
+        assert!(
+            ctrl.list_reading_list_entries(&ReadingListFilter::default())
+                .is_empty()
+        );
+
+        // 2. Netscape Bookmark HTML 1:1 import -> export -> re-import roundtrip!
+        let sample_netscape = r#"<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<TITLE>Bookmarks</TITLE>
+<H1>Bookmarks</H1>
+<DL><p>
+    <DT><H3>dev</H3>
+    <DL><p>
+        <DT><H3>wayland</H3>
+        <DL><p>
+            <DT><A HREF="https://hyprland.org/" ADD_DATE="1700000000" TAGS="compositor,wm">Hyprland</A>
+        </DL><p>
+    </DL><p>
+    <DT><A HREF="https://rust-lang.org/" ADD_DATE="1700000010">Rust Language</A>
+</DL><p>
+"#;
+        let import1 = ctrl.import_bookmarks_html(sample_netscape).unwrap();
+        assert_eq!(import1.inserted_count, 2);
+        assert_eq!(ctrl.saved_bookmarks().len(), 2);
+
+        let exported_path = dir.path().join("exported.html");
+        let bytes = ctrl.export_bookmarks_html_to_path(&exported_path).unwrap();
+        assert!(bytes > 0);
+        let exported_html = fs::read_to_string(&exported_path).unwrap();
+        assert!(exported_html.contains("https://hyprland.org/"));
+        assert!(exported_html.contains("https://rust-lang.org/"));
+
+        // Re-import exported HTML into a completely fresh controller and verify 1:1 parity!
+        let store2 = Store::open_in_memory("phase53-library-roundtrip").unwrap();
+        let (mut ctrl2, _) = ShellController::new_with_initial_page(Page::Start, Some(store2));
+        let import2 = ctrl2
+            .import_bookmarks_html_from_path(&exported_path)
+            .unwrap();
+        assert_eq!(import2.inserted_count, 2);
+        let urls: Vec<String> = ctrl2.saved_bookmarks().into_iter().map(|b| b.url).collect();
+        assert!(urls.contains(&"https://hyprland.org/".to_owned()));
+        assert!(urls.contains(&"https://rust-lang.org/".to_owned()));
     }
 }

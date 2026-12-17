@@ -15,6 +15,7 @@ use gpui::{
     rgba,
 };
 use omasium_core::{PinId, RailEntry, TabId};
+use omasium_engine::ViewId;
 
 use crate::{Shell, Theme};
 
@@ -28,20 +29,26 @@ const INSECURE_RED: u32 = 0xea6962;
 struct PinRow {
     slot: usize,
     pin_id: PinId,
+    view_id: Option<ViewId>,
     label: String,
     is_active: bool,
     is_cold: bool,
+    audible: bool,
+    muted: bool,
 }
 
 struct TabRow {
     slot: usize,
     tab_id: TabId,
+    view_id: Option<ViewId>,
     label: String,
     glyph: &'static str,
     is_active: bool,
     crashed: bool,
     insecure: bool,
     is_cold: bool,
+    audible: bool,
+    muted: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -68,12 +75,22 @@ pub fn render_left_rail(
                     let is_active = pin.tab_id.is_some() && pin.tab_id == active_tab_id;
                     let is_cold = pin.tab_id.is_none();
                     let label = tab_display_label(&pin.title, &pin.current_url);
+                    let view_id = pin
+                        .tab_id
+                        .and_then(|tid| controller.tab(tid))
+                        .and_then(|t| t.view_id);
+                    let audio = view_id
+                        .map(|vid| controller.view_audio_state(vid))
+                        .unwrap_or_default();
                     pin_rows.push(PinRow {
                         slot,
                         pin_id,
+                        view_id,
                         label,
                         is_active,
                         is_cold,
+                        audible: audio.audible,
+                        muted: audio.muted,
                     });
                 }
             }
@@ -95,15 +112,22 @@ pub fn render_left_rail(
                         }
                     };
                     let insecure = origin.is_insecure_warning();
+                    let audio = tab
+                        .view_id
+                        .map(|vid| controller.view_audio_state(vid))
+                        .unwrap_or_default();
                     tab_rows.push(TabRow {
                         slot,
                         tab_id,
+                        view_id: tab.view_id,
                         label,
                         glyph,
                         is_active,
                         crashed: tab.crashed,
                         insecure,
                         is_cold: tab.view_id.is_none(),
+                        audible: audio.audible,
+                        muted: audio.muted,
                     });
                 }
             }
@@ -160,9 +184,12 @@ pub fn render_left_rail(
                 let PinRow {
                     slot,
                     pin_id,
+                    view_id,
                     label,
                     is_active,
                     is_cold,
+                    audible,
+                    muted,
                 } = row;
                 div()
                     .id(("rail-pin", slot))
@@ -204,6 +231,41 @@ pub fn render_left_rail(
                             .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
                             .child(label),
                     )
+                    .when_some(
+                        (audible || muted).then_some(view_id).flatten(),
+                        |row, vid| {
+                            row.child(
+                                div()
+                                    .id(("rail-pin-mute", slot))
+                                    .role(Role::Button)
+                                    .aria_label(if muted { "Unmute tab" } else { "Mute tab" })
+                                    .flex_none()
+                                    .w(px(18.))
+                                    .h(px(18.))
+                                    .rounded(px(3.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(if muted {
+                                        theme.secondary
+                                    } else {
+                                        theme.accent
+                                    }))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme.background))
+                                            .text_color(rgb(theme.foreground))
+                                    })
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_view_mute(vid, cx);
+                                    }))
+                                    .child(if muted { "🔇" } else { "🔊" }),
+                            )
+                        },
+                    )
                     .when(is_cold, |row| {
                         row.child(
                             div()
@@ -221,12 +283,15 @@ pub fn render_left_rail(
             let TabRow {
                 slot,
                 tab_id,
+                view_id,
                 label,
                 glyph,
                 is_active,
                 crashed,
                 insecure,
                 is_cold,
+                audible,
+                muted,
             } = row;
             div()
                 .id(("rail-tab", slot))
@@ -274,6 +339,37 @@ pub fn render_left_rail(
                         .truncate()
                         .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
                         .child(label),
+                )
+                .when_some(
+                    (audible || muted).then_some(view_id).flatten(),
+                    |row, vid| {
+                        row.child(
+                            div()
+                                .id(("rail-tab-mute", slot))
+                                .role(Role::Button)
+                                .aria_label(if muted { "Unmute tab" } else { "Mute tab" })
+                                .flex_none()
+                                .w(px(18.))
+                                .h(px(18.))
+                                .rounded(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(10.))
+                                .text_color(rgb(if muted { theme.secondary } else { theme.accent }))
+                                .hover(|s| {
+                                    s.bg(rgb(theme.background))
+                                        .text_color(rgb(theme.foreground))
+                                })
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.toggle_view_mute(vid, cx);
+                                }))
+                                .child(if muted { "🔇" } else { "🔊" }),
+                        )
+                    },
                 )
                 .when(is_cold, |row| {
                     row.child(

@@ -31,10 +31,11 @@ use omasium_config::{ConfigManager, PanelTab};
 use omasium_core::{PinId, RailEntry, TabId, Ulid, UlidGenerator};
 use omasium_engine::ViewId;
 use omasium_extract::ExtractMode;
+use omasium_library::{SaveReadingRequest, expand_tilde};
 use omasium_notes::{NoteAccessContext, NoteScope, NotesError, NotesStore, expand_notes_dir};
+use omasium_omarchy::MprisCommand;
 use omasium_store::{
     BookmarkRecord, NoteMetaRecord, NoteScopeKind, ReadingItemRecord, ReadingStatus, ShieldMode,
-    ShieldOverrideRecord, Store,
 };
 
 use page_input::PageInput;
@@ -45,8 +46,15 @@ use shell::agent_tab::{
 use shell::archive::{
     ArchiveAction, ArchiveEntry, ArchiveScope, forget_archive_entry, query_archive_entries,
 };
-use shell::cef_engine::{Page, ShellController, open_default_store};
+use shell::broker_bridge::{
+    BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects, dispatch_broker_action,
+};
+use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
+use shell::host_protocol::HostCommand;
 use shell::layout::{PanelPresentation, UltraNarrowSide};
+use shell::omarchy_bridge::{
+    MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
+};
 use shell::origin::{canonical_url, host_from_url, tab_display_label};
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
@@ -62,7 +70,7 @@ use shell::shortcuts::{
     EscapeAction, EscapeContext, FocusRegion, HELD_CTRL_HINT_DELAY, HeldCtrlHints,
     HeldCtrlTransition, cycle_focus_region, resolve_escape_action,
 };
-use shell::topbar::render_top_bar;
+use shell::topbar::{compute_download_pill, compute_folded_audio_pill, render_top_bar};
 use shell::views::{OverlayKind, ShellChromeState, render_mru_switcher, render_overlay};
 use theme::Theme;
 use web::{LiveHost, TabSurface};
@@ -103,6 +111,7 @@ actions!(
         TogglePaletteCommands,
         ToggleDialog,
         ToggleBookmark,
+        ToggleTabMute,
         ToggleFullscreen,
         CycleFocusForward,
         CycleFocusBackward,
@@ -141,7 +150,6 @@ pub(crate) struct Shell {
     controller: ShellController,
     config_manager: ConfigManager,
     notes_store: NotesStore,
-    aux_store: Option<Store>,
     ulids: UlidGenerator,
     render_preference: RenderPreference,
     focus: FocusHandle,
@@ -155,6 +163,7 @@ pub(crate) struct Shell {
     palette_input: Entity<InputState>,
     archive_filter: Entity<InputState>,
     saved_filter: Entity<InputState>,
+    zap_selector_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
     note_syncing_programmatically: bool,
     page_input: Entity<PageInput>,
@@ -167,6 +176,11 @@ pub(crate) struct Shell {
     held_ctrl: HeldCtrlHints,
     ctrl_hint_task: Option<Task<()>>,
     toast_task: Option<Task<()>>,
+    download_pill_task: Option<Task<()>>,
+    mpris: MprisBridge,
+    _mpris_cmd_task: Option<Task<()>>,
+    broker_server: Option<BrokerBridgeServer>,
+    _broker_task: Option<Task<()>>,
     host: Option<LiveHost>,
     views: BTreeMap<ViewId, TabSurface>,
     bound_input_view: Option<ViewId>,
@@ -219,11 +233,22 @@ impl Shell {
         let notes_store = NotesStore::from_config(&cfg.notes);
         let right_panel = RightPanelState::from_config(&cfg.panel);
 
+        // Run 4-stage external URL routing (hygiene -> OAuth guard -> rules -> reuse)
+        // enriched with Hyprland `source_app` on CLI-launched `http(s)://` URLs.
+        let initial_page = if !allow_restore
+            && let Page::Web(Route::Web(ref raw_url)) = page
+            && let Some(expl) = resolve_cli_launch_url(raw_url, &cfg, config_manager.config_dir())
+        {
+            Page::from_stored_url(decision_url(&expl.decision))
+        } else {
+            page
+        };
+
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
         let store = open_default_store();
-        let aux_store = open_default_store();
         let (mut controller, initial_effects) =
-            ShellController::new_restoring_or_default(page, store, allow_restore);
+            ShellController::new_restoring_or_default(initial_page, store, allow_restore);
+        controller.set_reading_list_config(&cfg.reading_list);
         if !allow_restore && !cfg.rail.visible {
             controller.set_rail_folded(true);
         }
@@ -265,6 +290,15 @@ impl Shell {
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Filter saved bookmarks".into())),
+            );
+            field
+        });
+
+        let zap_selector_input = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("CSS selector (.banner)…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Element Zapper CSS selector".into())),
             );
             field
         });
@@ -382,6 +416,27 @@ impl Shell {
         .detach();
 
         cx.subscribe_in(
+            &zap_selector_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::RightPanel;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        this.zap_selector_on_active(window, cx);
+                    }
+                    InputEvent::Change | InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &note_textarea,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -446,20 +501,61 @@ impl Shell {
             this.set_window_visible(visibility != gpui::WindowVisibility::Hidden);
         })
         .detach();
-        cx.on_app_quit(|this, _| {
+        cx.on_app_quit(|this, cx| {
             this.controller.save_session_snapshot();
             this.agent_tab.shutdown();
+            if let Some(broker) = this.broker_server.take() {
+                broker.shutdown();
+            }
+            let mpris_done = this.mpris.begin_shutdown();
+            let bg = cx.background_executor().clone();
             this.host.take();
             this.synthetic_surface.take();
-            async {}
+            async move {
+                await_mpris_shutdown(mpris_done, bg).await;
+            }
         })
         .detach();
+
+        let mut mpris = MprisBridge::start(cfg.media.clone(), Some(cx.background_executor()));
+        let mpris_cmd_task = mpris.take_command_rx().map(|cmd_rx| {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(cmd) = cmd_rx.recv().await {
+                    if this
+                        .update_in(cx, |shell, window, cx| {
+                            shell.handle_mpris_command(cmd, window, cx);
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        });
+
+        let mut broker_server = BrokerBridgeServer::try_start_from_env();
+        let broker_task = broker_server
+            .as_mut()
+            .and_then(BrokerBridgeServer::take_request_rx)
+            .map(|req_rx| {
+                cx.spawn_in(window, async move |this, cx| {
+                    while let Ok(envelope) = req_rx.recv().await {
+                        if this
+                            .update_in(cx, |shell, window, cx| {
+                                shell.handle_broker_request(envelope, window, cx);
+                            })
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                })
+            });
 
         let mut shell = Self {
             controller,
             config_manager,
             notes_store,
-            aux_store,
             ulids: UlidGenerator::default(),
             render_preference,
             focus,
@@ -473,6 +569,7 @@ impl Shell {
             palette_input,
             archive_filter,
             saved_filter,
+            zap_selector_input,
             note_textarea,
             note_syncing_programmatically: false,
             page_input,
@@ -485,6 +582,11 @@ impl Shell {
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
             toast_task: None,
+            download_pill_task: None,
+            mpris,
+            _mpris_cmd_task: mpris_cmd_task,
+            broker_server,
+            _broker_task: broker_task,
             host: None,
             views: BTreeMap::new(),
             bound_input_view: None,
@@ -552,30 +654,145 @@ impl Shell {
     }
 
     pub(crate) fn list_bookmarks_live(&self) -> Vec<BookmarkRecord> {
-        self.aux_store
-            .as_ref()
-            .and_then(|s| s.list_bookmarks().ok())
-            .unwrap_or_else(|| self.controller.saved_bookmarks())
+        self.controller.saved_bookmarks()
     }
 
     pub(crate) fn is_active_bookmarked_live(&self) -> bool {
-        if self.aux_store.is_none() {
-            return self.controller.is_active_bookmarked();
-        }
-        let Some(tab) = self.controller.active_tab() else {
-            return false;
-        };
-        let canon = canonical_url(&tab.current_url);
-        self.list_bookmarks_live()
-            .iter()
-            .any(|b| b.canonical_url == canon)
+        self.controller.is_active_bookmarked()
     }
 
     pub(crate) fn list_reading_items_live(&self) -> Vec<ReadingItemRecord> {
-        self.aux_store
-            .as_ref()
-            .and_then(|s| s.list_reading_items().ok())
-            .unwrap_or_else(|| self.controller.reading_items())
+        self.controller.reading_items()
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 5.3 Live Broker IPC, MPRIS & Download Pill Timers
+    // -------------------------------------------------------------------------
+
+    fn handle_broker_request(
+        &mut self,
+        envelope: BrokerRequestEnvelope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cfg = self.config_manager.config().clone();
+        let cfg_dir = self.config_manager.config_dir().to_path_buf();
+        let (resp, ui_fx) = dispatch_broker_action(
+            &envelope.caller,
+            &envelope.request,
+            &mut self.controller,
+            &mut self.right_panel,
+            Some(self.mpris.controller().as_ref()),
+            &cfg,
+            &cfg_dir,
+        );
+        self.apply_broker_ui_effects(ui_fx, window, cx);
+        let _ = envelope.reply_tx.send(resp);
+        cx.notify();
+    }
+
+    fn apply_broker_ui_effects(
+        &mut self,
+        fx: BrokerUiEffects,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !fx.engine_effects.is_empty() {
+            self.apply_engine_effects(fx.engine_effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.sync_note_editor_for_active_tab(window, cx);
+        }
+        for cmd in fx.host_commands {
+            self.send_host_command(cmd);
+        }
+        for vid in fx.sync_mpris_views {
+            self.sync_mpris_for_view(vid);
+        }
+        if fx.panel_changed && self.right_panel.open {
+            if self.right_panel.active_tab == PanelTab::Note {
+                self.sync_note_editor_for_active_tab(window, cx);
+            } else if self.right_panel.active_tab == PanelTab::Agent {
+                self.ensure_agent_started_if_active(window, cx);
+            }
+        }
+        if fx.save_session {
+            self.controller.save_session_snapshot();
+        }
+        if let Some(scope) = fx.open_archive_scope {
+            self.open_archive_at_scope(scope, window, cx);
+        }
+        if let Some(msg) = fx.toast {
+            self.show_toast(msg, window, cx);
+        }
+    }
+
+    fn handle_mpris_command(
+        &mut self,
+        cmd: MprisCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match cmd {
+            MprisCommand::Raise => {
+                window.activate_window();
+            }
+            MprisCommand::Quit => {
+                self.quit_window(window, cx);
+            }
+            MprisCommand::Play { tab_id } => {
+                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+                    let cmd = self.controller.set_view_muted(vid, false);
+                    self.send_host_command(cmd);
+                    self.sync_mpris_for_view(vid);
+                    cx.notify();
+                }
+            }
+            MprisCommand::Pause { tab_id } | MprisCommand::Stop { tab_id } => {
+                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+                    let cmd = self.controller.set_view_muted(vid, true);
+                    self.send_host_command(cmd);
+                    self.sync_mpris_for_view(vid);
+                    cx.notify();
+                }
+            }
+            MprisCommand::PlayPause { tab_id } => {
+                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+                    self.toggle_view_mute(vid, cx);
+                }
+            }
+            MprisCommand::Next { tab_id } | MprisCommand::Previous { tab_id } => {
+                self.activate_tab_by_id(tab_id, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn sync_mpris_for_view(&self, view_id: ViewId) {
+        self.mpris.sync_view(&self.controller, view_id);
+    }
+
+    pub(crate) fn remove_mpris_for_view(&self, view_id: ViewId) {
+        if let Some(tab) = self.controller.state().tab_by_view(view_id) {
+            self.mpris.remove_tab(tab.id);
+        }
+    }
+
+    pub(crate) fn clear_all_mpris(&self) {
+        self.mpris.clear_all();
+    }
+
+    pub(crate) fn schedule_download_pill_expiry(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let linger_secs = self.config_manager.config().downloads.pill_linger_secs;
+        let wait = Duration::from_secs(linger_secs) + Duration::from_millis(60);
+        self.download_pill_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |_, cx| {
+                cx.notify();
+            });
+        }));
     }
 
     // -------------------------------------------------------------------------
@@ -585,6 +802,7 @@ impl Shell {
     pub(crate) fn is_right_panel_text_focused(&self, window: &Window, cx: &App) -> bool {
         self.note_textarea.focus_handle(cx).is_focused(window)
             || self.saved_filter.focus_handle(cx).is_focused(window)
+            || self.zap_selector_input.focus_handle(cx).is_focused(window)
             || self.agent_focus.is_focused(window)
             || self.right_panel_focus.is_focused(window)
     }
@@ -841,19 +1059,55 @@ impl Shell {
             ReaderTabState::from_source(source, &self.config_manager.config().reader, false).result
         };
 
-        let reading_dir = expand_notes_dir(&self.config_manager.config().reading_list.dir);
         let now_ms = self.now_wall_ms();
+        let url = result
+            .document
+            .metadata
+            .url
+            .clone()
+            .unwrap_or_else(|| self.committed_address().to_owned());
+
+        // Use `omasium-library::ReadingListManager` for all http(s) web pages, writing
+        // a real plain-text `.md` file with YAML frontmatter + SQLite FTS5 indexing!
+        if url.starts_with("http://") || url.starts_with("https://") {
+            let mut req = if is_private {
+                SaveReadingRequest::private_window(
+                    url.clone(),
+                    now_ms as i64,
+                    explicit_private_consent,
+                )
+            } else {
+                SaveReadingRequest::new(url.clone(), now_ms as i64)
+            };
+            if !is_private {
+                req.workspace_name = Some(self.controller.workspace_chip_label());
+                req.profile_name = Some(self.controller.active_profile_name());
+            }
+            match self.controller.save_to_reading_list(&result, req) {
+                Ok(entry) => {
+                    self.show_toast(
+                        format!(
+                            "Saved to Reading List · {} ({} words)",
+                            entry.file_name, entry.word_count
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                Err(err) => {
+                    self.show_toast(format!("Reading List save failed: {err}"), window, cx);
+                }
+            }
+            return;
+        }
+
+        // Local `omasium://` fixture pages fallback (still writes clean `.md` + indexes in SQLite).
+        let reading_dir = expand_notes_dir(&self.config_manager.config().reading_list.dir);
         let date_tag = format_date_prefix(now_ms);
         let saved = save_article_to_reading_list_file(&result, &reading_dir, &date_tag);
 
         match saved {
             Ok((path, markdown)) => {
-                let url = result
-                    .document
-                    .metadata
-                    .url
-                    .clone()
-                    .unwrap_or_else(|| self.committed_address().to_owned());
                 let title = result
                     .document
                     .metadata
@@ -866,9 +1120,10 @@ impl Shell {
                     .site
                     .clone()
                     .unwrap_or_else(|| host_from_url(&url));
-                if let Some(store) = &mut self.aux_store {
+                let rec_id = self.ulids.generate(now_ms);
+                if let Some(store) = self.controller.store_mut() {
                     let rec = ReadingItemRecord {
-                        id: self.ulids.generate(now_ms),
+                        id: rec_id,
                         url: url.clone(),
                         canonical_url: canonical_url(&url),
                         title: title.clone(),
@@ -900,17 +1155,36 @@ impl Shell {
 
     pub(crate) fn open_reading_list_item(
         &mut self,
-        _id: Ulid,
+        id: Ulid,
         url: String,
         title: String,
         file_path: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let path = PathBuf::from(&file_path);
-        if path.is_file()
-            && let Ok(raw_markdown) = fs::read_to_string(&path)
-        {
+        let loaded = if let Ok(doc) = self.controller.read_reading_document(id) {
+            Some((doc.entry.file_path, doc.raw_markdown))
+        } else {
+            let direct = PathBuf::from(&file_path);
+            let candidate = if direct.is_absolute() {
+                direct
+            } else {
+                self.controller
+                    .reading_list_manager()
+                    .dir()
+                    .join(&file_path)
+            };
+            candidate
+                .is_file()
+                .then(|| {
+                    fs::read_to_string(&candidate)
+                        .ok()
+                        .map(|raw| (candidate, raw))
+                })
+                .flatten()
+        };
+
+        if let Some((path, raw_markdown)) = loaded {
             // Open saved local `.md` offline directly in Native GPUI Reader Mode (0 Chromium renderers!).
             let Some(tab_id) = self.controller.active_tab_id() else {
                 return;
@@ -963,25 +1237,76 @@ impl Shell {
         status: ReadingStatus,
         cx: &mut Context<Self>,
     ) {
-        let now_ms = self.now_wall_ms();
-        if let Some(store) = &mut self.aux_store
-            && let Ok(items) = store.list_reading_items()
-            && let Some(mut item) = items.into_iter().find(|r| r.id == id)
-        {
-            item.status = status;
-            item.hlc_ts = store.next_hlc(now_ms);
-            let body = fs::read_to_string(&item.file_path).unwrap_or_default();
-            let _ = store.upsert_reading_item(&item, &body);
-        }
+        let _ = self.controller.set_reading_item_status(id, status);
         cx.notify();
     }
 
     pub(crate) fn delete_reading_item(&mut self, id: Ulid, cx: &mut Context<Self>) {
-        let now_ms = self.now_wall_ms();
-        if let Some(store) = &mut self.aux_store {
-            let _ = store.soft_delete_reading_item(id, now_ms);
+        if self.controller.delete_reading_item(id).is_err() {
+            let now_ms = self.now_wall_ms();
+            if let Some(store) = self.controller.store_mut() {
+                let _ = store.soft_delete_reading_item(id, now_ms);
+            }
         }
         cx.notify();
+    }
+
+    fn default_bookmarks_html_path(&self) -> PathBuf {
+        if let Some(custom) = std::env::var_os("OMASIUM_BOOKMARKS_HTML")
+            && !custom.is_empty()
+        {
+            return PathBuf::from(custom);
+        }
+        expand_tilde(&self.config_manager.config().downloads.dir).join("omasium-bookmarks.html")
+    }
+
+    pub(crate) fn import_bookmarks_html_default(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.default_bookmarks_html_path();
+        match self.controller.import_bookmarks_html_from_path(&path) {
+            Ok(outcome) => {
+                self.show_toast(
+                    format!(
+                        "Imported {} bookmarks ({} updated) from {}",
+                        outcome.inserted_count,
+                        outcome.updated_count,
+                        path.display()
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(
+                    format!("Import HTML failed ({}): {err}", path.display()),
+                    window,
+                    cx,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn export_bookmarks_html_default(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = self.default_bookmarks_html_path();
+        match self.controller.export_bookmarks_html_to_path(&path) {
+            Ok(bytes) => {
+                self.show_toast(
+                    format!("Exported bookmarks ({bytes} B) to {}", path.display()),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("Export HTML failed: {err}"), window, cx);
+            }
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1089,24 +1414,147 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn set_active_shield_mode(&mut self, mode: ShieldMode, cx: &mut Context<Self>) {
+    pub(crate) fn set_active_shield_mode(
+        &mut self,
+        mode: ShieldMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let host = host_from_url(self.committed_address());
         if host.is_empty() {
             return;
         }
-        let now_ms = self.now_wall_ms();
-        if let Some(store) = &mut self.aux_store {
-            let rec = ShieldOverrideRecord {
-                id: self.ulids.generate(now_ms),
-                host: host.clone(),
-                mode,
-                allowed_hosts: Vec::new(),
-                hlc_ts: store.next_hlc(now_ms),
-                deleted_at: None,
-            };
-            let _ = store.upsert_shield_override(&rec);
+        let wire_mode = store_to_wire_shield_mode(mode);
+        let cmd = self.controller.set_host_shield_mode(&host, wire_mode);
+        self.send_host_command(cmd);
+        self.show_toast(format!("Shield for {host}: {}", mode.as_str()), window, cx);
+    }
+
+    pub(crate) fn allow_shield_host_on_active(
+        &mut self,
+        blocked_host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let site = host_from_url(self.committed_address());
+        if site.is_empty() || blocked_host.trim().is_empty() {
+            return;
         }
-        self.show_toast_bg(format!("Shield for {host}: {}", mode.as_str()), cx);
+        let cmd = self.controller.allow_shield_host(&blocked_host, &site);
+        self.send_host_command(cmd);
+        if let Some(query_cmd) = self.controller.query_shield_log_active() {
+            self.send_host_command(query_cmd);
+        }
+        self.show_toast(format!("Allowed {blocked_host} on {site}"), window, cx);
+    }
+
+    pub(crate) fn zap_selector_on_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selector = self.zap_selector_input.read(cx).value().trim().to_owned();
+        if selector.is_empty() {
+            self.show_toast("Enter a CSS selector to zap", window, cx);
+            return;
+        }
+        if let Some(cmd) = self.controller.zap_selector_active(&selector) {
+            self.send_host_command(cmd);
+            self.zap_selector_input
+                .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+            self.show_toast(format!("Zapped `{selector}`"), window, cx);
+        } else {
+            self.show_toast("Element Zapper requires an active web tab", window, cx);
+        }
+    }
+
+    pub(crate) fn undo_zap_on_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.controller.undo_zap_selector_active() {
+            self.send_host_command(cmd);
+            self.show_toast("Undid last Element Zapper rule", window, cx);
+        }
+    }
+
+    pub(crate) fn query_active_shield_log(&mut self, cx: &mut Context<Self>) {
+        if let Some(cmd) = self.controller.query_shield_log_active() {
+            self.send_host_command(cmd);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn pause_download_by_id(&mut self, download_id: u32, cx: &mut Context<Self>) {
+        let cmd = self.controller.pause_download(download_id);
+        self.send_host_command(cmd);
+        cx.notify();
+    }
+
+    pub(crate) fn resume_download_by_id(&mut self, download_id: u32, cx: &mut Context<Self>) {
+        let cmd = self.controller.resume_download(download_id);
+        self.send_host_command(cmd);
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_download_by_id(&mut self, download_id: u32, cx: &mut Context<Self>) {
+        let cmd = self.controller.cancel_download(download_id);
+        self.send_host_command(cmd);
+        cx.notify();
+    }
+
+    pub(crate) fn copy_download_path(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if path.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(path));
+        self.show_toast("Copied download path", window, cx);
+    }
+
+    pub(crate) fn dismiss_download_pill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller.dismiss_download_pill();
+        if self.chrome.overlay == Some(OverlayKind::DownloadPopover) {
+            self.dismiss_overlay(None, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_view_mute(&mut self, view_id: ViewId, cx: &mut Context<Self>) {
+        let next = !self.controller.view_audio_state(view_id).muted;
+        let cmd = self.controller.set_view_muted(view_id, next);
+        self.send_host_command(cmd);
+        self.sync_mpris_for_view(view_id);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_active_tab_mute(&mut self, cx: &mut Context<Self>) {
+        let Some(vid) = self.controller.active_view_id() else {
+            return;
+        };
+        let Some(cmd) = self.controller.toggle_active_tab_mute() else {
+            return;
+        };
+        let muted = self.controller.view_audio_state(vid).muted;
+        self.send_host_command(cmd);
+        self.sync_mpris_for_view(vid);
+        self.show_toast_bg(if muted { "Muted tab" } else { "Unmuted tab" }, cx);
+    }
+
+    pub(crate) fn toggle_overlay(
+        &mut self,
+        kind: OverlayKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_overlay(kind, window, cx);
+    }
+
+    pub(crate) fn open_archive(
+        &mut self,
+        scope: ArchiveScope,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.overlay = None;
+        self.open_archive_at_scope(scope, window, cx);
     }
 
     pub(crate) fn set_saved_tag_filter(&mut self, tag: Option<String>, cx: &mut Context<Self>) {
@@ -1116,7 +1564,7 @@ impl Shell {
 
     pub(crate) fn delete_bookmark_by_id(&mut self, id: Ulid, cx: &mut Context<Self>) {
         let now_ms = self.now_wall_ms();
-        if let Some(store) = &mut self.aux_store {
+        if let Some(store) = self.controller.store_mut() {
             let _ = store.soft_delete_bookmark(id, now_ms);
         }
         cx.notify();
@@ -1231,7 +1679,13 @@ impl Shell {
     fn index_note_in_store(&mut self, doc: &omasium_notes::NoteDocument) {
         let now_ms = self.now_wall_ms();
         let path_str = doc.path.display().to_string();
-        let Some(store) = &mut self.aux_store else {
+        let workspace_id_for_ws = self
+            .controller
+            .state()
+            .window(self.controller.window_id())
+            .and_then(|w| w.workspace_id);
+        let generated_id = self.ulids.generate(now_ms);
+        let Some(store) = self.controller.store_mut() else {
             return;
         };
         let existing_id = store
@@ -1239,7 +1693,7 @@ impl Shell {
             .ok()
             .and_then(|list| list.into_iter().find(|n| n.file_path == path_str))
             .map(|n| n.id);
-        let id = existing_id.unwrap_or_else(|| self.ulids.generate(now_ms));
+        let id = existing_id.unwrap_or(generated_id);
 
         let (scope_kind, canonical_url, pin_id, workspace_id) = match &doc.key {
             omasium_notes::NoteKey::PageUrl { canonical_url } => {
@@ -1248,15 +1702,9 @@ impl Shell {
             omasium_notes::NoteKey::Pin { pin_id } => {
                 (NoteScopeKind::Page, None, Some(*pin_id), None)
             }
-            omasium_notes::NoteKey::Workspace { .. } => (
-                NoteScopeKind::Workspace,
-                None,
-                None,
-                self.controller
-                    .state()
-                    .window(self.controller.window_id())
-                    .and_then(|w| w.workspace_id),
-            ),
+            omasium_notes::NoteKey::Workspace { .. } => {
+                (NoteScopeKind::Workspace, None, None, workspace_id_for_ws)
+            }
         };
         let title = doc
             .content
@@ -1443,9 +1891,22 @@ impl Shell {
             linked_repo,
             &self.config_manager.config().agent.fallback_dir,
         );
+        let socket_path = self
+            .broker_server
+            .as_ref()
+            .map(|srv| srv.socket_path().to_path_buf())
+            .unwrap_or_else(default_omasium_socket_path);
+        // Strictly strip the broker owner session token when the active tab is Private!
+        let session_token = (!is_private)
+            .then(|| {
+                self.broker_server
+                    .as_ref()
+                    .map(|srv| srv.owner_token().as_str().to_owned())
+            })
+            .flatten();
         AgentLaunchContext {
-            socket_path: default_omasium_socket_path(),
-            session_token: (!is_private).then(|| format!("omasium-{}", self.now_wall_ms())),
+            socket_path,
+            session_token,
             tab_id,
             workspace,
             project_dir,
@@ -1555,7 +2016,7 @@ impl Shell {
         let query = self.palette_input.read(cx).value();
         let sources = PaletteSources::collect(
             &self.controller,
-            self.aux_store.as_ref(),
+            self.controller.store(),
             &self.notes_store,
             self.config_manager.config(),
             detect_omarchy_default_agent(),
@@ -1648,6 +2109,18 @@ impl Shell {
             "tab.reload" => self.reload_active_tab(window, cx),
             "tab.back" => self.navigate_back(window, cx),
             "tab.forward" => self.navigate_forward(window, cx),
+            "media.mute" => self.toggle_active_tab_mute(cx),
+            "shield.zap" => {
+                self.open_right_panel_tab(PanelTab::About, window, cx);
+                self.zap_selector_input
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            "bookmarks.import_html" | "bookmark.import" => {
+                self.import_bookmarks_html_default(window, cx);
+            }
+            "bookmarks.export_html" | "bookmark.export" => {
+                self.export_bookmarks_html_default(window, cx);
+            }
             "config.reload" => self.reload_lua_config(window, cx),
             other => {
                 self.show_toast(
@@ -1665,6 +2138,12 @@ impl Shell {
             let cfg = self.config_manager.config().clone();
             self.right_panel.apply_config(&cfg.panel);
             self.notes_store = NotesStore::from_config(&cfg.notes);
+            self.controller.set_reading_list_config(&cfg.reading_list);
+            self.mpris.update_config(cfg.media.clone());
+            self.send_host_command(HostCommand::ConfigureDownloads {
+                download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
+                write_origin_xattr: cfg.downloads.write_origin_xattr,
+            });
             self.sync_note_editor_for_active_tab(window, cx);
             self.show_toast("Reloaded Lua configuration", window, cx);
         } else {
@@ -1706,13 +2185,20 @@ impl Shell {
         let query = self.archive_filter.read(cx).value();
         let fallback_visits = self.controller.recent_visits(60);
         let fallback_downloads = self.controller.downloads();
+        let live_downloads: Vec<_> = self
+            .controller
+            .live_downloads()
+            .into_iter()
+            .cloned()
+            .collect();
         query_archive_entries(
             self.chrome.archive_scope,
             &query,
-            self.aux_store.as_ref(),
+            self.controller.store(),
             &self.notes_store,
             &fallback_visits,
             &fallback_downloads,
+            &live_downloads,
         )
     }
 
@@ -1770,10 +2256,29 @@ impl Shell {
 
     pub(crate) fn forget_archive_item(&mut self, entry: ArchiveEntry, cx: &mut Context<Self>) {
         let now_ms = self.now_wall_ms();
-        let removed =
-            forget_archive_entry(&entry, self.aux_store.as_mut(), &self.notes_store, now_ms);
+        let mut removed = false;
+        if let Some(dl_id) = entry.live_download_id {
+            removed |= self.controller.remove_live_download(dl_id).is_some();
+        }
+        if entry.scope == ArchiveScope::Downloads
+            && let Some(store_id) = entry.id
+        {
+            removed |= self.controller.remove_download_record(store_id);
+        } else if entry.scope == ArchiveScope::ReadingList
+            && let Some(id) = entry.id
+            && self.controller.delete_reading_item(id).unwrap_or(false)
+        {
+            removed = true;
+        } else {
+            removed |= forget_archive_entry(
+                &entry,
+                self.controller.store_mut(),
+                &self.notes_store,
+                now_ms,
+            );
+        }
         if removed {
-            self.show_toast_bg(format!("Forgot \"{}\"", entry.title), cx);
+            self.show_toast_bg(format!("Removed \"{}\"", entry.title), cx);
         }
         cx.notify();
     }
@@ -1941,7 +2446,14 @@ impl Shell {
                 .overlay
                 .is_some_and(OverlayKind::is_decision_sheet),
             mru_switcher_open: self.controller.mru_cycle().is_some(),
-            workspace_dropdown_open: self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown),
+            workspace_dropdown_open: matches!(
+                self.chrome.overlay,
+                Some(
+                    OverlayKind::WorkspaceDropdown
+                        | OverlayKind::DownloadPopover
+                        | OverlayKind::MediaPopover
+                )
+            ),
             palette_open: self.chrome.overlay == Some(OverlayKind::Palette),
             archive_open: self.chrome.overlay == Some(OverlayKind::Archive),
             peek_open: self.chrome.peek_open,
@@ -2026,6 +2538,10 @@ impl Shell {
     fn quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.controller.save_session_snapshot();
         self.agent_tab.shutdown();
+        if let Some(broker) = self.broker_server.take() {
+            broker.shutdown();
+        }
+        let _ = self.mpris.begin_shutdown();
         self.shutdown_all_views(window, cx);
         self.clear_synthetic_surface(window);
         window.remove_window();
@@ -2188,6 +2704,7 @@ impl Shell {
         self.cancel_held_ctrl_hints(cx);
         self.controller.cancel_mru();
         self.reader_tabs.remove(&tab_id);
+        self.mpris.remove_tab(tab_id);
         self.suspend_page_interaction(window, cx);
         match self.controller.close_tab(tab_id) {
             Ok((next_tab, effects)) => {
@@ -2804,6 +3321,14 @@ impl Render for Shell {
         let workspace_label = self.controller.workspace_chip_label();
         let rail_open = !self.controller.rail_folded();
         let has_note = self.active_has_note();
+        let show_lowered_shield = self.controller.active_show_lowered_shield();
+        let download_linger =
+            Duration::from_secs(self.config_manager.config().downloads.pill_linger_secs);
+        let download_pill =
+            compute_download_pill(&self.controller, Instant::now(), download_linger);
+        let audio_pill = compute_folded_audio_pill(&self.controller);
+        let downloads_popover_open = self.chrome.overlay == Some(OverlayKind::DownloadPopover);
+        let media_popover_open = self.chrome.overlay == Some(OverlayKind::MediaPopover);
         let reader_active = self.is_active_tab_in_reader();
         let busy = self.active_busy();
         let palette_open = self.chrome.overlay == Some(OverlayKind::Palette);
@@ -2862,6 +3387,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.zap_selector_input,
                         &self.agent_tab,
                         &self.agent_focus,
                         &theme,
@@ -2898,6 +3424,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.zap_selector_input,
                         &self.agent_tab,
                         &self.agent_focus,
                         &theme,
@@ -3077,6 +3604,9 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &ToggleBookmark, _, cx| this.toggle_bookmark_active(cx)),
             )
+            .on_action(
+                cx.listener(|this, _: &ToggleTabMute, _, cx| this.toggle_active_tab_mute(cx)),
+            )
             .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
                 this.toggle_fullscreen(window, cx)
             }))
@@ -3129,6 +3659,11 @@ impl Render for Shell {
                     rail_open,
                     self.right_panel.open,
                     has_note,
+                    show_lowered_shield,
+                    download_pill,
+                    audio_pill,
+                    downloads_popover_open,
+                    media_popover_open,
                     reader_active,
                     editing,
                     self.invalid,
@@ -3492,6 +4027,7 @@ fn main() {
             KeyBinding::new("ctrl-shift-p", TogglePaletteCommands, Some("Browser")),
             KeyBinding::new("ctrl-shift-d", ToggleDialog, Some("Browser")),
             KeyBinding::new("ctrl-d", ToggleBookmark, Some("Browser")),
+            KeyBinding::new("alt-shift-m", ToggleTabMute, Some("Browser")),
             KeyBinding::new("f11", ToggleFullscreen, Some("Browser")),
             KeyBinding::new("ctrl-pageup", PrevTab, Some("Browser")),
             KeyBinding::new("ctrl-pagedown", NextTab, Some("Browser")),
