@@ -560,6 +560,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+Shift+J"),
     },
     ShellCommandDef {
+        id: "workspace.new",
+        title: "New workspace",
+        subtitle: "Create and switch to a new workspace",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "rail.toggle",
         title: "Toggle sidebar",
         subtitle: "Show or hide the tab sidebar",
@@ -1888,6 +1894,14 @@ mod tests {
             passkey_cmds
                 .iter()
                 .any(|c| c.action == PaletteAction::RunCommand("passkey.preview".into()))
+        );
+
+        // `> New workspace` command is discoverable via `>`.
+        let ws_cmds = build_palette_results("> New workspace", &sources);
+        assert!(
+            ws_cmds
+                .iter()
+                .any(|c| c.action == PaletteAction::RunCommand("workspace.new".into()))
         );
 
         // `@` narrows strictly to agents; unconnected has ONLY local Omarchy default agent.

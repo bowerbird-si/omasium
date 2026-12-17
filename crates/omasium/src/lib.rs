@@ -662,6 +662,7 @@ pub enum Control {
     Back,
     Forward,
     Reload,
+    StopLoad,
     Resize(PageLayout),
     SetFrameRate(u32),
     SetZoom(f64),

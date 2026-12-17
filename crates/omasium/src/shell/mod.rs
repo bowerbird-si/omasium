@@ -19,6 +19,7 @@ pub mod agent_tab;
 pub mod archive;
 pub mod broker_bridge;
 pub mod cef_engine;
+pub mod context_menu;
 pub mod host_protocol;
 pub mod icons;
 pub mod layout;

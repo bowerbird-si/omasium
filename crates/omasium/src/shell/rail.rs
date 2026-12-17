@@ -109,6 +109,18 @@ fn render_workspace_head(
         .when(dropdown_open, |el| el.bg(rgb(hover_bg)))
         .hover(move |s| s.bg(rgb(hover_bg)))
         .tooltip(keybind_tooltip("Switch workspace", Some("Ctrl ⇧ J"), theme))
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_workspace_context_menu(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
         .on_click(cx.listener(|this, _, window, cx| {
             this.toggle_overlay(OverlayKind::WorkspaceDropdown, window, cx);
         }))
@@ -398,6 +410,19 @@ pub fn render_left_rail(
                         theme.secondary
                     }))
                     .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.open_pin_context_menu(
+                                pin_id,
+                                f32::from(event.position.x),
+                                f32::from(event.position.y),
+                                window,
+                                cx,
+                            );
+                        }),
+                    )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.activate_pin(pin_id, window, cx);
                     }))
@@ -514,6 +539,19 @@ pub fn render_left_rail(
                     cx.listener(move |this, _: &MouseDownEvent, window, cx| {
                         cx.stop_propagation();
                         this.close_tab_by_id(tab_id, window, cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                        cx.stop_propagation();
+                        this.open_tab_context_menu(
+                            tab_id,
+                            f32::from(event.position.x),
+                            f32::from(event.position.y),
+                            window,
+                            cx,
+                        );
                     }),
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {

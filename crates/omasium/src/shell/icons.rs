@@ -53,6 +53,16 @@ pub enum Icon {
     Phone,
     UsbKey,
     User,
+    SplitView,
+    Undo,
+    Redo,
+    Cut,
+    Paste,
+    SelectAll,
+    Image,
+    Code,
+    Info,
+    Terminal,
 }
 
 impl Icon {
@@ -96,6 +106,16 @@ impl Icon {
         Self::Phone,
         Self::UsbKey,
         Self::User,
+        Self::SplitView,
+        Self::Undo,
+        Self::Redo,
+        Self::Cut,
+        Self::Paste,
+        Self::SelectAll,
+        Self::Image,
+        Self::Code,
+        Self::Info,
+        Self::Terminal,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -141,6 +161,16 @@ impl Icon {
             Self::Phone => "icons/phone.svg",
             Self::UsbKey => "icons/usb-key.svg",
             Self::User => "icons/user.svg",
+            Self::SplitView => "icons/split-view.svg",
+            Self::Undo => "icons/undo.svg",
+            Self::Redo => "icons/redo.svg",
+            Self::Cut => "icons/cut.svg",
+            Self::Paste => "icons/paste.svg",
+            Self::SelectAll => "icons/select-all.svg",
+            Self::Image => "icons/image.svg",
+            Self::Code => "icons/code.svg",
+            Self::Info => "icons/info.svg",
+            Self::Terminal => "icons/terminal.svg",
         }
     }
 
@@ -264,6 +294,36 @@ impl Icon {
             }
             Self::User => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.5a7 7 0 0 1 14 0"/></svg>"##
+            }
+            Self::SplitView => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="12" y1="4" x2="12" y2="20"/></svg>"##
+            }
+            Self::Undo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 7H4v5"/><path d="M4 12a8 8 0 0 1 14.5-3.5L20 10.5"/><path d="M20 14a8 8 0 0 1-11.5 5"/></svg>"##
+            }
+            Self::Redo => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M15 7h5v5"/><path d="M20 12a8 8 0 0 0-14.5-3.5L4 10.5"/><path d="M4 14a8 8 0 0 0 11.5 5"/></svg>"##
+            }
+            Self::Cut => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6.5" cy="7" r="2.5"/><circle cx="6.5" cy="17" r="2.5"/><path d="M8.6 8.6L19.5 19"/><path d="M8.6 15.4L19.5 5"/></svg>"##
+            }
+            Self::Paste => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="3" width="8" height="3.5" rx="1"/><path d="M8 4.8H6a2 2 0 0 0-2 2V19a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V6.8a2 2 0 0 0-2-2h-2"/></svg>"##
+            }
+            Self::SelectAll => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7V5a1 1 0 0 1 1-1h2M17 4h2a1 1 0 0 1 1 1v2M20 17v2a1 1 0 0 1-1 1h-2M7 20H5a1 1 0 0 1-1-1v-2"/><rect x="8" y="8" width="8" height="8" rx="1"/></svg>"##
+            }
+            Self::Image => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="4.5" width="17" height="15" rx="2"/><circle cx="8.8" cy="9.5" r="1.5"/><path d="M20.5 15.5l-4.5-4.5-6.5 6.5"/></svg>"##
+            }
+            Self::Code => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8.5 7.5L4 12l4.5 4.5"/><path d="M15.5 7.5L20 12l-4.5 4.5"/><path d="M13.5 5.5l-3 13"/></svg>"##
+            }
+            Self::Info => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 11v5"/><circle cx="12" cy="8" r="0.7" fill="#000"/></svg>"##
+            }
+            Self::Terminal => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 10l3 2.5-3 2.5"/><path d="M12.5 15h4"/></svg>"##
             }
         }
     }

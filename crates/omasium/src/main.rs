@@ -54,7 +54,8 @@ use shell::broker_bridge::{
     dispatch_broker_action_with_private_step,
 };
 use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
-use shell::host_protocol::HostCommand;
+use shell::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
+use shell::host_protocol::{ContextMenuEditAction, ContextMenuRequest, HostCommand};
 use shell::layout::{PanelPresentation, UltraNarrowSide};
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
@@ -66,8 +67,9 @@ use shell::overview::{
 };
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
-    RightPanelState, open_note_in_external_editor, page_has_note, render_right_panel,
-    resolve_active_note_key, save_note_with_privacy_guard,
+    HistorySubTab, RightPanelState, RightPanelSurface, open_note_in_external_editor,
+    open_path_with_xdg, page_has_note, render_right_panel, resolve_active_note_key,
+    reveal_path_in_folder, save_note_with_privacy_guard,
 };
 use shell::passkey_modal::{
     PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
@@ -81,7 +83,9 @@ use shell::shortcuts::{
     EscapeAction, EscapeContext, FocusRegion, HELD_CTRL_HINT_DELAY, HeldCtrlHints,
     HeldCtrlTransition, cycle_focus_region, resolve_escape_action,
 };
-use shell::topbar::{compute_download_pill, compute_folded_audio_pill, render_top_bar};
+use shell::topbar::{
+    TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
+};
 use shell::views::{OverlayKind, ShellChromeState, render_mru_switcher, render_overlay};
 use theme::Theme;
 use web::{LiveHost, TabSurface};
@@ -186,6 +190,8 @@ pub(crate) struct Shell {
     archive_filter: Entity<InputState>,
     overview_filter_input: Entity<InputState>,
     saved_filter: Entity<InputState>,
+    history_filter: Entity<InputState>,
+    new_workspace_input: Entity<InputState>,
     zap_selector_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
     note_syncing_programmatically: bool,
@@ -212,6 +218,7 @@ pub(crate) struct Shell {
     favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
     favicons_by_host: BTreeMap<String, Arc<gpui::Image>>,
     bound_input_view: Option<ViewId>,
+    last_synced_color_scheme: Option<(bool, u32)>,
     last_disconnect_error: Option<String>,
     synthetic_surface: Option<SyntheticSurfaceState>,
 }
@@ -333,6 +340,24 @@ impl Shell {
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Filter saved bookmarks".into())),
+            );
+            field
+        });
+
+        let history_filter = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Filter history & downloads…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Filter history and downloads".into())),
+            );
+            field
+        });
+
+        let new_workspace_input = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Workspace name…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("New workspace name".into())),
             );
             field
         });
@@ -479,6 +504,46 @@ impl Shell {
         .detach();
 
         cx.subscribe_in(
+            &history_filter,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::RightPanel;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &new_workspace_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.chrome.new_workspace_error = None;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if this.chrome.overlay == Some(OverlayKind::WorkspaceDropdown)
+                            && this.chrome.creating_workspace
+                        {
+                            this.submit_new_workspace(window, cx);
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &zap_selector_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -546,7 +611,7 @@ impl Shell {
                 this.suspend_page_interaction(window, cx);
                 this.cancel_held_ctrl_hints(cx);
                 this.cancel_mru_cycle();
-                this.right_panel.resize_drag = None;
+                this.finish_right_panel_resize(window, cx);
             } else if this.right_panel.open && this.right_panel.active_tab == PanelTab::Note {
                 // Reload any external `$EDITOR` edits cleanly on window focus return.
                 this.reload_active_note_if_changed_on_disk(window, cx);
@@ -557,6 +622,10 @@ impl Shell {
         .detach();
         cx.observe_window_bounds(window, |_, _, cx| cx.notify())
             .detach();
+        cx.observe_global::<Theme>(|this, cx| {
+            this.sync_color_scheme_to_host(cx);
+        })
+        .detach();
         cx.observe_window_display(window, |this, window, cx| {
             this.sync_display_frame_rate(window, cx);
         })
@@ -635,6 +704,8 @@ impl Shell {
             archive_filter,
             overview_filter_input,
             saved_filter,
+            history_filter,
+            new_workspace_input,
             zap_selector_input,
             note_textarea,
             note_syncing_programmatically: false,
@@ -661,6 +732,7 @@ impl Shell {
             favicons_by_view: BTreeMap::new(),
             favicons_by_host: BTreeMap::new(),
             bound_input_view: None,
+            last_synced_color_scheme: None,
             last_disconnect_error: None,
             synthetic_surface: None,
         };
@@ -1442,6 +1514,7 @@ impl Shell {
     pub(crate) fn is_right_panel_text_focused(&self, window: &Window, cx: &App) -> bool {
         self.note_textarea.focus_handle(cx).is_focused(window)
             || self.saved_filter.focus_handle(cx).is_focused(window)
+            || self.history_filter.focus_handle(cx).is_focused(window)
             || self.zap_selector_input.focus_handle(cx).is_focused(window)
             || self.agent_focus.is_focused(window)
             || self.right_panel_focus.is_focused(window)
@@ -1462,16 +1535,22 @@ impl Shell {
         self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_address(cx));
-        match self.right_panel.active_tab {
-            PanelTab::Note if self.right_panel.note_current_key.is_some() => {
+        match self.right_panel.active_surface {
+            RightPanelSurface::Tab(PanelTab::Note)
+                if self.right_panel.note_current_key.is_some() =>
+            {
                 self.note_textarea
                     .update(cx, |area, cx| area.focus(window, cx));
             }
-            PanelTab::Saved => {
+            RightPanelSurface::Tab(PanelTab::Saved) => {
                 self.saved_filter
                     .update(cx, |input, cx| input.focus(window, cx));
             }
-            PanelTab::Agent => {
+            RightPanelSurface::History => {
+                self.history_filter
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            RightPanelSurface::Tab(PanelTab::Agent) => {
                 self.agent_focus.focus(window, cx);
             }
             _ => {
@@ -1994,21 +2073,6 @@ impl Shell {
         self.focus_right_panel_surface(window, cx);
     }
 
-    pub(crate) fn select_right_panel_tab(
-        &mut self,
-        tab: PanelTab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.right_panel.open_tab(tab);
-        if tab == PanelTab::Note {
-            self.sync_note_editor_for_active_tab(window, cx);
-        } else if tab == PanelTab::Agent {
-            self.ensure_agent_started_if_active(window, cx);
-        }
-        self.focus_right_panel_surface(window, cx);
-    }
-
     pub(crate) fn toggle_right_panel_maximize(
         &mut self,
         window: &mut Window,
@@ -2048,7 +2112,117 @@ impl Shell {
         self.open_right_panel_tab(PanelTab::Note, window, cx);
     }
 
+    pub(crate) fn select_right_panel_surface(
+        &mut self,
+        surface: RightPanelSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_panel.select_surface(surface);
+        match surface {
+            RightPanelSurface::Tab(PanelTab::Note) => {
+                self.sync_note_editor_for_active_tab(window, cx);
+            }
+            RightPanelSurface::Tab(PanelTab::Agent) => {
+                self.ensure_agent_started_if_active(window, cx);
+            }
+            _ => {}
+        }
+        self.focus_right_panel_surface(window, cx);
+    }
+
+    pub(crate) fn open_right_panel_history(
+        &mut self,
+        sub_tab: HistorySubTab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        if self.right_panel.open
+            && self.right_panel.active_surface == RightPanelSurface::History
+            && self.right_panel.history_sub_tab == sub_tab
+        {
+            self.close_right_panel(window, cx);
+            return;
+        }
+        self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
+        self.right_panel.open_history(sub_tab);
+        self.focus_right_panel_surface(window, cx);
+    }
+
+    pub(crate) fn set_right_panel_history_sub_tab(
+        &mut self,
+        sub_tab: HistorySubTab,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_panel.history_sub_tab = sub_tab;
+        cx.notify();
+    }
+
+    pub(crate) fn finish_right_panel_resize(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.right_panel.resize_drag.take().is_some() {
+            self.flush_pending_drag_resize(window, cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn sync_color_scheme_to_host(&mut self, cx: &App) {
+        let theme = cx.global::<Theme>();
+        let next = (theme.is_dark(), theme.background & 0x00FF_FFFF);
+        if self.last_synced_color_scheme == Some(next) {
+            return;
+        }
+        if let Some(host) = &self.host {
+            host.set_color_scheme(next.0, next.1);
+            self.last_synced_color_scheme = Some(next);
+        }
+    }
+
+    pub(crate) fn open_download_file(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = open_path_with_xdg(std::path::Path::new(&path)) {
+            self.show_toast(err, window, cx);
+        }
+    }
+
+    pub(crate) fn reveal_download_folder(
+        &mut self,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(err) = reveal_path_in_folder(std::path::Path::new(&path)) {
+            self.show_toast(err, window, cx);
+        }
+    }
+
+    pub(crate) fn copy_text_with_toast(
+        &mut self,
+        text: String,
+        toast: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.show_toast(toast, window, cx);
+    }
+
     pub(crate) fn begin_right_panel_resize(&mut self, start_x: f32, cx: &mut Context<Self>) {
+        self.right_panel.resize_coalescer.reset();
         self.right_panel.resize_drag = Some((start_x, self.right_panel.width));
         cx.notify();
     }
@@ -2814,6 +2988,7 @@ impl Shell {
             "overview.toggle" => self.open_overlay(OverlayKind::TabOverview, window, cx),
             "shortcuts.guide" => self.open_overlay(OverlayKind::ShortcutGuide, window, cx),
             "workspace.switch" => self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx),
+            "workspace.new" => self.open_new_workspace_prompt(window, cx),
             "rail.toggle" => self.toggle_rail(window, cx),
             "pin.toggle" | "pin.add" => self.toggle_pin_active(cx),
             "tab.open" => self.open_new_tab(window, cx),
@@ -3098,6 +3273,404 @@ impl Shell {
         }
     }
 
+    pub(crate) fn begin_new_workspace_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.creating_workspace = true;
+        self.chrome.new_workspace_error = None;
+        self.new_workspace_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_workspace_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.creating_workspace = false;
+        self.chrome.new_workspace_error = None;
+        self.new_workspace_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_new_workspace_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.overlay != Some(OverlayKind::WorkspaceDropdown) {
+            self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx);
+        }
+        self.begin_new_workspace_input(window, cx);
+    }
+
+    pub(crate) fn submit_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self.new_workspace_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            self.chrome.new_workspace_error = Some("Enter a workspace name".into());
+            cx.notify();
+            return;
+        }
+        match self.controller.create_and_activate_workspace(&name) {
+            Ok((_, created_name, effects)) => {
+                self.chrome.creating_workspace = false;
+                self.chrome.new_workspace_error = None;
+                self.chrome.overlay = None;
+                self.chrome.workspace_dropdown_hovered = None;
+                self.new_workspace_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.suspend_page_interaction(window, cx);
+                self.apply_engine_effects(effects, window, cx);
+                self.sync_active_native_page(window, cx);
+                self.sync_note_editor_for_active_tab(window, cx);
+                self.restore_address(window, cx);
+                self.focus_page(window, cx);
+                self.show_toast(format!("Created workspace \"{created_name}\""), window, cx);
+            }
+            Err(err) => {
+                self.chrome.new_workspace_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Omarchy-Themed GPUI Context Menu (Web Pages + Browser Chrome)
+    // -------------------------------------------------------------------------
+
+    fn open_context_menu_with_target(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        target: ContextMenuTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        self.address_editing = false;
+        self.cancel_passkey_if_active();
+        let menu = ContextMenuState::new(anchor_x, anchor_y, target);
+        self.chrome.open_overlay(OverlayKind::ContextMenu);
+        self.chrome.context_menu = Some(menu);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_web_context_menu(
+        &mut self,
+        request: ContextMenuRequest,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let nav = self.active_topbar_nav_state();
+        let reader_active = self.is_active_tab_in_reader();
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::WebPage {
+                request,
+                can_go_back: nav.can_go_back,
+                can_go_forward: nav.can_go_forward,
+                is_loading: nav.is_loading,
+                reader_active,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_tab_context_menu(
+        &mut self,
+        tab_id: TabId,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.controller.tab(tab_id) else {
+            return;
+        };
+        let view_id = tab.view_id;
+        let url = tab.current_url.clone();
+        let is_pinned = tab.is_pinned();
+        let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
+        let has_other_tabs = self.controller.tab_count() > 1;
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::TabRow {
+                tab_id,
+                view_id,
+                url,
+                is_pinned,
+                is_muted,
+                has_other_tabs,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_pin_context_menu(
+        &mut self,
+        pin_id: PinId,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pin) = self.controller.pin(pin_id) else {
+            return;
+        };
+        let tab_id = pin.tab_id;
+        let url = pin.current_url.clone();
+        let view_id = tab_id
+            .and_then(|tid| self.controller.tab(tid))
+            .and_then(|t| t.view_id);
+        let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
+        let has_other_tabs = self.controller.tab_count() > 1;
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::PinnedTab {
+                pin_id,
+                tab_id,
+                view_id,
+                url,
+                is_muted,
+                has_other_tabs,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_workspace_context_menu(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::WorkspacePill,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_origin_context_menu(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let url = self.committed_address().to_owned();
+        let reader_active = self.is_active_tab_in_reader();
+        let has_clipboard_text = cx
+            .read_from_clipboard()
+            .and_then(|item| item.text())
+            .is_some_and(|t| !t.trim().is_empty());
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::OriginPill {
+                url,
+                reader_active,
+                has_clipboard_text,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn set_context_menu_hovered(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
+        if let Some(ref mut menu) = self.chrome.context_menu
+            && menu.selected != idx
+        {
+            menu.set_hovered(idx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_context_menu(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if let Some(ref mut menu) = self.chrome.context_menu {
+            menu.step_selection(reverse);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn activate_selected_context_menu_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let action = self
+            .chrome
+            .context_menu
+            .as_ref()
+            .and_then(ContextMenuState::selected_action);
+        if let Some(action) = action {
+            self.execute_context_menu_action(action, window, cx);
+        }
+    }
+
+    pub(crate) fn execute_context_menu_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_overlay(None, window, cx);
+        match action {
+            ContextMenuAction::OpenUrlNewTab(url) => {
+                self.open_page_in_new_tab(Page::from_stored_url(&url), window, cx);
+            }
+            ContextMenuAction::OpenUrlSplitView(url) => {
+                if let Ok((_, effects)) = self.controller.open_url_in_split_view(&url) {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.controller.save_session_snapshot();
+                    self.focus_page(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::CopyText { text, toast } => {
+                self.copy_text_with_toast(text, toast, window, cx);
+            }
+            ContextMenuAction::SearchWeb(query) => {
+                if let Some(page) = Page::resolve(&query) {
+                    self.open_page_in_new_tab(page, window, cx);
+                }
+            }
+            ContextMenuAction::CefEdit {
+                view_id,
+                action,
+                fallback_copy_text,
+            } => {
+                if matches!(
+                    action,
+                    ContextMenuEditAction::Copy | ContextMenuEditAction::Cut
+                ) && let Some(text) = fallback_copy_text
+                    && !text.is_empty()
+                {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                if let Some(host) = &self.host {
+                    host.context_menu_action(ViewId::new(view_id), action);
+                }
+            }
+            ContextMenuAction::Back => self.navigate_back(window, cx),
+            ContextMenuAction::Forward => self.navigate_forward(window, cx),
+            ContextMenuAction::Reload => self.reload_active_tab(window, cx),
+            ContextMenuAction::StopLoad => self.stop_active_tab(window, cx),
+            ContextMenuAction::ToggleReaderMode => self.toggle_reader_mode(window, cx),
+            ContextMenuAction::SaveToReadingList => {
+                self.save_active_to_reading_list(false, window, cx);
+            }
+            ContextMenuAction::OpenPageDetails => {
+                self.open_right_panel_tab(PanelTab::About, window, cx);
+            }
+            ContextMenuAction::TogglePinTab(tab_id) => {
+                let _ = self.controller.toggle_pin_tab(tab_id);
+                self.controller.save_session_snapshot();
+                cx.notify();
+            }
+            ContextMenuAction::UnpinById(pin_id) => {
+                let _ = self.controller.unpin_by_id(pin_id);
+                self.controller.save_session_snapshot();
+                cx.notify();
+            }
+            ContextMenuAction::OpenTabInSplitView(tab_id) => {
+                if let Ok(effects) = self.controller.open_tab_in_split_view(tab_id) {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.controller.save_session_snapshot();
+                    self.focus_page(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::DuplicateTab(tab_id) => {
+                if let Ok((_, effects)) = self.controller.duplicate_tab(tab_id) {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.controller.save_session_snapshot();
+                    self.focus_page(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::ToggleMuteView(view_id) => {
+                if view_id.raw() > 0 {
+                    self.toggle_view_mute(view_id, cx);
+                }
+            }
+            ContextMenuAction::CloseTab(tab_id) => {
+                self.close_tab_by_id(tab_id, window, cx);
+            }
+            ContextMenuAction::CloseOtherTabs(keep_tab_id) => {
+                if let Ok(effects) = self.controller.close_other_tabs(keep_tab_id) {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.controller.save_session_snapshot();
+                    self.focus_page(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::NewWorkspace => {
+                self.open_new_workspace_prompt(window, cx);
+            }
+            ContextMenuAction::OpenArchive => {
+                self.open_archive_at_scope(ArchiveScope::Visited, window, cx);
+            }
+            ContextMenuAction::OpenTabOverview => {
+                self.open_overlay(OverlayKind::TabOverview, window, cx);
+            }
+            ContextMenuAction::PasteAndGo => {
+                if let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && let Some(page) = Page::resolve(raw.trim())
+                {
+                    self.navigate_to(page, window, cx);
+                }
+            }
+            ContextMenuAction::OpenShieldSettings => {
+                self.open_right_panel_tab(PanelTab::About, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn active_topbar_nav_state(&self) -> TopbarNavState {
+        let ctrl_nav = TopbarNavState::from_controller(&self.controller);
+        if let Some(view) = self.active_view() {
+            TopbarNavState {
+                can_go_back: ctrl_nav.can_go_back || view.back_state(),
+                can_go_forward: ctrl_nav.can_go_forward || view.forward_state(),
+                is_loading: ctrl_nav.is_loading || view.busy_state(),
+            }
+        } else {
+            ctrl_nav
+        }
+    }
+
     pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: FolderId, cx: &mut Context<Self>) {
         let _ = self.controller.activate_rail_entry(RailEntry::Folder {
             folder_id,
@@ -3287,6 +3860,12 @@ impl Shell {
     /// Explicit 8-tier Escape Stack (`BWB-1515`, `docs/right-panel.md` §5).
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown)
+            && self.chrome.creating_workspace
+        {
+            self.cancel_new_workspace_input(window, cx);
+            return;
+        }
         let layout = self.chrome_layout(window);
         let focus_region = if self.is_right_panel_text_focused(window, cx) {
             FocusRegion::RightPanel
@@ -3310,6 +3889,7 @@ impl Shell {
                     OverlayKind::WorkspaceDropdown
                         | OverlayKind::DownloadPopover
                         | OverlayKind::MediaPopover
+                        | OverlayKind::ContextMenu
                 )
             ),
             palette_open: matches!(
@@ -3383,7 +3963,10 @@ impl Shell {
                 self.toggle_fullscreen(window, cx);
             }
             EscapeAction::ForwardToPage => {
-                // Tier 8: Focus is in page — send Escape straight to site; never touch docked panel!
+                // Tier 8: Focus is in page — stop active load if loading and forward Escape cleanly!
+                if self.active_busy() {
+                    self.stop_active_tab(window, cx);
+                }
                 self.cancel_page_capture();
                 self.send_active(Control::DismissPopup);
                 if self.active_view().is_some() && !self.is_active_tab_in_reader() {
@@ -3470,6 +4053,14 @@ impl Shell {
         self.sync_active_native_page(window, cx);
         self.restore_address(window, cx);
         self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn stop_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        if let Ok(effects) = self.controller.stop_load_active() {
+            self.apply_engine_effects(effects, window, cx);
+        }
         cx.notify();
     }
 
@@ -3760,6 +4351,9 @@ impl Shell {
         self.chrome.palette_new_tab_mode = false;
         self.chrome.archive_delete_confirm_id = None;
         self.chrome.workspace_dropdown_hovered = None;
+        self.chrome.creating_workspace = false;
+        self.chrome.new_workspace_error = None;
+        self.chrome.context_menu = None;
         let Some(previous) = self.chrome.overlay.take() else {
             return;
         };
@@ -4250,12 +4844,15 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_color_scheme_to_host(cx);
         let theme = cx.global::<Theme>().clone();
         let layout = self.chrome_layout(window);
         // Record settled presentation for 32 px dock/overlay hysteresis.
         self.right_panel
             .record_presentation(layout.right_panel_presentation);
-        if self.right_panel.open && self.right_panel.active_tab == PanelTab::Agent {
+        if self.right_panel.open
+            && self.right_panel.active_surface == RightPanelSurface::Tab(PanelTab::Agent)
+        {
             self.agent_tab.resize_for_pixels(
                 layout.effective_right_panel_width,
                 f32::from(window.viewport_size().height),
@@ -4275,11 +4872,14 @@ impl Render for Shell {
         let download_pill =
             compute_download_pill(&self.controller, Instant::now(), download_linger);
         let audio_pill = compute_folded_audio_pill(&self.controller);
-        let downloads_popover_open = self.chrome.overlay == Some(OverlayKind::DownloadPopover);
+        let downloads_panel_open = self.right_panel.is_history_downloads_open();
         let media_popover_open = self.chrome.overlay == Some(OverlayKind::MediaPopover);
         let reader_active = self.is_active_tab_in_reader();
-        let busy = self.active_busy();
+        let nav_state = self.active_topbar_nav_state();
         let (doc_id, a11y_nodes) = self.active_a11y_snapshot();
+        let viewport_size = window.viewport_size();
+        let viewport_w = f32::from(viewport_size.width);
+        let viewport_h = f32::from(viewport_size.height);
 
         let viewport_content = if self.chrome.overlay == Some(OverlayKind::Archive) {
             let archive_entries = self.archive_entries(cx);
@@ -4371,6 +4971,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.history_filter,
                         &self.zap_selector_input,
                         &self.agent_tab,
                         &self.agent_focus,
@@ -4411,6 +5012,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.history_filter,
                         &self.zap_selector_input,
                         &self.agent_tab,
                         &self.agent_focus,
@@ -4453,10 +5055,8 @@ impl Render for Shell {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    if this.right_panel.resize_drag.take().is_some() {
-                        cx.notify();
-                    }
+                cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_right_panel_resize(window, cx);
                 }),
             )
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
@@ -4501,6 +5101,12 @@ impl Render for Shell {
                         if let Some(item) = items.get(this.chrome.palette_selected).cloned() {
                             this.execute_palette_action(item.action, None, window, cx);
                         }
+                    }
+                    "up" | "down" if kind == OverlayKind::ContextMenu => {
+                        this.step_context_menu(key.key == "up", cx);
+                    }
+                    "enter" if kind == OverlayKind::ContextMenu => {
+                        this.activate_selected_context_menu_item(window, cx);
                     }
                     "enter" if kind == OverlayKind::Dialog => {
                         this.dismiss_overlay(None, window, cx);
@@ -4701,12 +5307,12 @@ impl Render for Shell {
                     show_lowered_shield,
                     download_pill,
                     audio_pill,
-                    downloads_popover_open,
+                    downloads_panel_open,
                     media_popover_open,
                     reader_active,
                     editing,
                     self.invalid,
-                    busy,
+                    nav_state,
                     self.chrome.overlay,
                     self.held_ctrl.is_visible(),
                     &theme,
@@ -4728,9 +5334,12 @@ impl Render for Shell {
                     &self.chrome,
                     &self.controller,
                     rail_open,
+                    viewport_w,
+                    viewport_h,
                     &palette_query,
                     &palette_items,
                     &self.palette_input,
+                    &self.new_workspace_input,
                     &committed_url,
                     doc_id,
                     a11y_nodes,

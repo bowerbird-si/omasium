@@ -19,7 +19,7 @@ use gpui::{
     Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role,
     ScrollHandle, div, point, prelude::*, px, rgb,
 };
-use gpui_base::input::InputState;
+use gpui_base::input::{Input as ChromeInput, InputState};
 use omasium::Route;
 use omasium::pointer::PointerButton;
 use omasium_core::TabId;
@@ -33,6 +33,7 @@ pub use super::overview::OverviewFilter;
 pub use super::switcher::render_mru_switcher;
 
 use super::cef_engine::ShellController;
+use super::context_menu::{ContextMenuState, render_context_menu};
 use super::icons::{Icon, icon_svg, keybind_tooltip};
 use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement};
 use super::origin::{OriginSecurity, classify_origin, host_from_url, tab_display_label};
@@ -73,6 +74,7 @@ pub enum OverlayKind {
     WorkspaceDropdown,
     DownloadPopover,
     MediaPopover,
+    ContextMenu,
 }
 
 impl OverlayKind {
@@ -109,7 +111,10 @@ pub struct ShellChromeState {
     pub overview_cols: Cell<usize>,
     pub workspace_selected: usize,
     pub workspace_dropdown_hovered: Option<usize>,
+    pub creating_workspace: bool,
+    pub new_workspace_error: Option<String>,
     pub workspace_switcher_placement: WorkspaceSwitcherPlacement,
+    pub context_menu: Option<ContextMenuState>,
     pub passthrough_ctrl_k_hosts: BTreeSet<String>,
     pub switcher_visible: bool,
     pub peek_open: bool,
@@ -137,7 +142,10 @@ impl Default for ShellChromeState {
             overview_cols: Cell::new(3),
             workspace_selected: 0,
             workspace_dropdown_hovered: None,
+            creating_workspace: false,
+            new_workspace_error: None,
             workspace_switcher_placement: WorkspaceSwitcherPlacement::from_env(),
+            context_menu: None,
             passthrough_ctrl_k_hosts: BTreeSet::new(),
             switcher_visible: false,
             peek_open: false,
@@ -165,7 +173,10 @@ impl PartialEq for ShellChromeState {
             && self.overview_selected == other.overview_selected
             && self.workspace_selected == other.workspace_selected
             && self.workspace_dropdown_hovered == other.workspace_dropdown_hovered
+            && self.creating_workspace == other.creating_workspace
+            && self.new_workspace_error == other.new_workspace_error
             && self.workspace_switcher_placement == other.workspace_switcher_placement
+            && self.context_menu == other.context_menu
             && self.passthrough_ctrl_k_hosts == other.passthrough_ctrl_k_hosts
             && self.switcher_visible == other.switcher_visible
             && self.peek_open == other.peek_open
@@ -185,6 +196,13 @@ impl ShellChromeState {
         self.overview_selected = 0;
         self.workspace_selected = 0;
         self.workspace_dropdown_hovered = None;
+        if kind != OverlayKind::WorkspaceDropdown {
+            self.creating_workspace = false;
+            self.new_workspace_error = None;
+        }
+        if kind != OverlayKind::ContextMenu {
+            self.context_menu = None;
+        }
         self.palette_last_scrolled.set(None);
         self.palette_scroll.set_offset(point(px(0.), px(0.)));
         self.archive_last_scrolled.set(None);
@@ -222,9 +240,12 @@ pub fn render_overlay(
     chrome: &ShellChromeState,
     controller: &ShellController,
     rail_open: bool,
+    viewport_w: f32,
+    viewport_h: f32,
     palette_query: &str,
     palette_items: &[PaletteItem],
     palette_input: &Entity<InputState>,
+    new_workspace_input: &Entity<InputState>,
     committed_address: &str,
     document: u64,
     a11y_nodes: usize,
@@ -232,10 +253,13 @@ pub fn render_overlay(
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
-    // Floating popovers anchor right under their trigger, keeping the live page visible!
+    // Floating popovers & context menus anchor directly inside the window, keeping the live page visible!
     if matches!(
         kind,
-        OverlayKind::WorkspaceDropdown | OverlayKind::DownloadPopover | OverlayKind::MediaPopover
+        OverlayKind::WorkspaceDropdown
+            | OverlayKind::DownloadPopover
+            | OverlayKind::MediaPopover
+            | OverlayKind::ContextMenu
     ) {
         let popover: gpui::AnyElement = match kind {
             OverlayKind::WorkspaceDropdown => render_workspace_dropdown(
@@ -243,6 +267,9 @@ pub fn render_overlay(
                 rail_open,
                 chrome.workspace_switcher_placement,
                 chrome.workspace_dropdown_hovered,
+                chrome.creating_workspace,
+                chrome.new_workspace_error.as_deref(),
+                new_workspace_input,
                 theme,
                 cx,
             )
@@ -252,6 +279,13 @@ pub fn render_overlay(
             }
             OverlayKind::MediaPopover => {
                 render_media_popover(controller, theme, cx).into_any_element()
+            }
+            OverlayKind::ContextMenu => {
+                if let Some(ref menu) = chrome.context_menu {
+                    render_context_menu(menu, viewport_w, viewport_h, theme, cx).into_any_element()
+                } else {
+                    div().into_any_element()
+                }
             }
             _ => unreachable!("matched above"),
         };
@@ -316,7 +350,8 @@ pub fn render_overlay(
         | OverlayKind::TabOverview
         | OverlayKind::WorkspaceDropdown
         | OverlayKind::DownloadPopover
-        | OverlayKind::MediaPopover => unreachable!("rendered outside modal scrim"),
+        | OverlayKind::MediaPopover
+        | OverlayKind::ContextMenu => unreachable!("rendered outside modal scrim"),
     };
 
     let top_anchored = kind == OverlayKind::Palette;
@@ -607,11 +642,15 @@ fn render_private_reading_consent_card(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_workspace_dropdown(
     controller: &ShellController,
     rail_open: bool,
     placement: WorkspaceSwitcherPlacement,
     hovered_idx: Option<usize>,
+    creating_workspace: bool,
+    new_workspace_error: Option<&str>,
+    new_workspace_input: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -655,7 +694,11 @@ fn render_workspace_dropdown(
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
-                this.dismiss_overlay(None, window, cx);
+                if this.chrome.creating_workspace {
+                    this.cancel_new_workspace_input(window, cx);
+                } else {
+                    this.dismiss_overlay(None, window, cx);
+                }
                 cx.stop_propagation();
             }
         }));
@@ -668,7 +711,9 @@ fn render_workspace_dropdown(
         WorkspaceSwitcherPlacement::RailBottom if rail_open => card.bottom(px(74.)).left(px(8.)),
         WorkspaceSwitcherPlacement::Topbar
         | WorkspaceSwitcherPlacement::RailTop
-        | WorkspaceSwitcherPlacement::RailBottom => card.top(px(TOP_BAR_HEIGHT + 4.)).left(px(34.)),
+        | WorkspaceSwitcherPlacement::RailBottom => {
+            card.top(px(TOP_BAR_HEIGHT + 4.)).left(px(116.))
+        }
     };
 
     card.child(
@@ -804,6 +849,119 @@ fn render_workspace_dropdown(
                             }),
                     )
             })),
+    )
+    .child(
+        // Inline `+ New workspace` trigger or live focused name input.
+        div()
+            .px(px(6.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(rgb(theme.hairline))
+            .map(|section| {
+                if creating_workspace {
+                    let err_msg = new_workspace_error.map(str::to_owned);
+                    section.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .h(px(26.))
+                                            .px(px(7.))
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme.background))
+                                            .border_1()
+                                            .border_color(rgb(if err_msg.is_some() {
+                                                theme.warning
+                                            } else {
+                                                theme.accent
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .child(ChromeInput::new(new_workspace_input)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("ws-create-confirm")
+                                            .role(Role::Button)
+                                            .aria_label("Create workspace")
+                                            .flex_none()
+                                            .h(px(26.))
+                                            .px(px(8.))
+                                            .rounded(px(5.))
+                                            .bg(rgb(theme.selection))
+                                            .border_1()
+                                            .border_color(rgb(theme.accent))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .text_size(px(theme.text_meta()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.accent))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.submit_new_workspace(window, cx);
+                                                }),
+                                            )
+                                            .child("Create"),
+                                    ),
+                            )
+                            .when_some(err_msg, |col, msg| {
+                                col.child(
+                                    div()
+                                        .px(px(2.))
+                                        .text_size(px(10.5))
+                                        .text_color(rgb(theme.warning))
+                                        .child(msg),
+                                )
+                            }),
+                    )
+                } else {
+                    section.child(
+                        div()
+                            .id("ws-new-workspace-btn")
+                            .role(Role::Button)
+                            .aria_label("New workspace")
+                            .w_full()
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_size(px(theme.text_ui()))
+                            .text_color(rgb(theme.accent))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.begin_new_workspace_input(window, cx);
+                                }),
+                            )
+                            .child(icon_svg(Icon::Plus, 13., theme.accent))
+                            .child(div().font_weight(FontWeight::MEDIUM).child("New workspace")),
+                    )
+                }
+            }),
     )
     .child(
         // Hover-reactive footer displaying hovered workspace's account & Hyprland display slot.
