@@ -3987,6 +3987,7 @@ dependencies = [
  "gpui-base",
  "gpui_platform",
  "image",
+ "libc",
  "notify",
  "serde",
  "serde_json",

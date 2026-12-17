@@ -263,6 +263,18 @@ wrap_render_handler! {
 
             let (dirty_regions, dirty_region_total) = capture_dirty_rects(dirty_rects);
             let corners_bgra = sample_corners_bgra(buffer, width as usize, height as usize);
+            // The DOM title and compositor queues can arrive out of order.
+            // A transparent initial surface can arrive even after frame #2.
+            // Wait for the animated fixture's opaque corners within the same
+            // deadline, retaining the actual callback count for the report.
+            if self.state.request.mode == FrameMode::Software
+                && [
+                    &corners_bgra.top_left, &corners_bgra.top_right,
+                    &corners_bgra.bottom_left, &corners_bgra.bottom_right,
+                ].iter().any(|pixel| pixel.ends_with("00"))
+            {
+                return;
+            }
             let stride = (width as u32).saturating_mul(4);
             let size = u64::from(stride).saturating_mul(height as u64);
             let duration_us = started.elapsed().as_micros().min(u128::from(u64::MAX)) as u64;

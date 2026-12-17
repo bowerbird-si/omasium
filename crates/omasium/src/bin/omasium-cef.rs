@@ -4,6 +4,9 @@
 mod fixture;
 #[path = "omasium-cef/frames.rs"]
 mod frames;
+#[cfg(target_os = "linux")]
+#[path = "omasium-cef/gpu_ownership.rs"]
+mod gpu_ownership;
 #[path = "omasium-cef/input.rs"]
 mod input;
 #[path = "omasium-cef/live.rs"]
@@ -161,7 +164,7 @@ fn main() -> Result<()> {
     ensure!(
         matches!(
             mode.as_str(),
-            "--probe" | "--fixture" | "--frames" | "--live"
+            "--probe" | "--fixture" | "--frames" | "--live" | "--verify-gpu-ownership"
         ),
         "unknown helper mode"
     );
@@ -197,6 +200,8 @@ fn main() -> Result<()> {
             "--fixture" => fixture::run(),
             "--frames" => frames::run(),
             "--live" => live::run(),
+            #[cfg(target_os = "linux")]
+            "--verify-gpu-ownership" => gpu_ownership::run(),
             _ => Ok(()),
         });
     cef::shutdown();

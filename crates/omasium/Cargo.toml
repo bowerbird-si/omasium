@@ -20,6 +20,7 @@ gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "f
 gpui-base = "=1.0.0"
 gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
 async-channel = "2"
+libc = "0.2"
 notify = "8"
 toml = { version = "1", default-features = false, features = ["parse", "std", "serde"] }
 anyhow = { version = "1", optional = true }
