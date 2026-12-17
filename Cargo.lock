@@ -4335,6 +4335,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-omarchy"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "futures-lite",
+ "notify",
+ "omasium-config",
+ "omasium-core",
+ "omasium-engine",
+ "omasium-routing",
+ "parking_lot",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.8.23",
+ "url",
+ "zbus 5.19.0",
+]
+
+[[package]]
 name = "omasium-protocol"
 version = "0.1.0"
 dependencies = [
