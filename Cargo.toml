@@ -40,8 +40,10 @@ opt-level = 3
 [profile.dev.package.adblock]
 opt-level = 3
 
-# Small isolated patch to pinned gpui_renderer_wgpu 0.3.0 adding external GPU
-# surface registration, single-plane DMA-BUF import on the existing wgpu
-# device, and GPU completion tracking. See patches/gpui_renderer_wgpu-0.3.0.patch.
+# Small isolated patches to pinned GPUI 0.3.0 crates:
+# - gpui_renderer_wgpu: external GPU surface registration & single-plane DMA-BUF import
+# - gpui_platform_linux: Wayland pointer hold gesture (zwp_pointer_gesture_hold_v1)
+#   and wl_pointer::AxisStop forwarding for instant two-finger kinetic scroll braking
 [patch.crates-io]
 gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
+gpui_platform_linux = { path = "patches/gpui_platform_linux" }

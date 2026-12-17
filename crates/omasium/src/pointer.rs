@@ -1655,4 +1655,61 @@ mod tests {
             launch[1].wheel.dy
         );
     }
+
+    #[test]
+    fn two_finger_hold_begin_immediately_halts_kinetic_coast() {
+        let t0 = Instant::now();
+        let frame = Duration::from_millis(8);
+        let mut scroller = KineticScroller::default();
+
+        // Launch a fast downward fling.
+        for (i, dy) in [-60.0f32, -110.0, -140.0, -150.0].into_iter().enumerate() {
+            let _ = scroller.on_pixel_scroll(
+                t0 + Duration::from_millis(i as u64 * 8),
+                400.0,
+                300.0,
+                0.0,
+                dy,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        // Explicit wl_pointer::AxisStop -> Ended launches momentum immediately without waiting.
+        let t_end = t0 + Duration::from_millis(32);
+        let (end_ev, next) =
+            scroller.on_pixel_scroll(t_end, 400.0, 300.0, 0.0, 0.0, GesturePhase::Ended, 0);
+        assert!(scroller.is_coasting());
+        assert_eq!(next, KineticNext::Wait(Duration::ZERO));
+        assert!(end_ev.iter().any(
+            |e| e.wheel.phase == GesturePhase::Ended && e.wheel.momentum == GesturePhase::None
+        ));
+
+        // Advance one coast frame so Blink has momentum_started = true.
+        let t_coast = t_end + Duration::from_millis(8);
+        let (coast_ev, _) = scroller.tick(t_coast, frame);
+        assert!(
+            coast_ev
+                .iter()
+                .any(|e| e.wheel.momentum == GesturePhase::Began)
+        );
+        assert!(scroller.is_coasting());
+
+        // User places two fingers stationary on the touchpad -> Wayland zwp_pointer_gesture_hold_v1::Begin
+        // arrives as (0, 0, GesturePhase::Began). Coasting must halt immediately.
+        let t_hold = t_coast + Duration::from_millis(24);
+        let (halt_ev, halt_next) =
+            scroller.on_pixel_scroll(t_hold, 400.0, 300.0, 0.0, 0.0, GesturePhase::Began, 0);
+        assert!(
+            !scroller.is_coasting(),
+            "two-finger hold must stop coasting immediately"
+        );
+        assert_eq!(halt_next, KineticNext::Idle);
+        assert_eq!(halt_ev.len(), 1);
+        assert_eq!(halt_ev[0].wheel.momentum, GesturePhase::Cancelled);
+
+        // Subsequent ticks emit zero scroll.
+        let (after_ev, after_next) = scroller.tick(t_hold + Duration::from_millis(16), frame);
+        assert!(after_ev.is_empty());
+        assert_eq!(after_next, KineticNext::Idle);
+    }
 }

@@ -1,0 +1,174 @@
+diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' /home/ruttydm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui_platform_linux-0.3.0/src/linux/wayland/client.rs patches/gpui_platform_linux/src/linux/wayland/client.rs
+--- /home/ruttydm/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/gpui_platform_linux-0.3.0/src/linux/wayland/client.rs	2006-07-24 03:21:28.000000000 +0200
++++ patches/gpui_platform_linux/src/linux/wayland/client.rs	2026-12-17 18:56:16.867992430 +0100
+@@ -45,7 +45,7 @@
+     ext_background_effect_manager_v1, ext_background_effect_surface_v1,
+ };
+ use wayland_protocols::wp::pointer_gestures::zv1::client::{
+-    zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
++    zwp_pointer_gesture_hold_v1, zwp_pointer_gesture_pinch_v1, zwp_pointer_gestures_v1,
+ };
+ use wayland_protocols::wp::primary_selection::zv1::client::zwp_primary_selection_offer_v1::{
+     self, ZwpPrimarySelectionOfferV1,
+@@ -365,6 +365,7 @@
+     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+     wl_pointer: Option<wl_pointer::WlPointer>,
+     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
++    hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
+     pinch_scale: f32,
+     wl_keyboard: Option<wl_keyboard::WlKeyboard>,
+     cursor_shape_device: Option<wp_cursor_shape_device_v1::WpCursorShapeDeviceV1>,
+@@ -402,6 +403,7 @@
+     vertical_modifier: f32,
+     horizontal_modifier: f32,
+     scroll_event_received: bool,
++    axis_stop_received: bool,
+     enter_token: Option<()>,
+     button_pressed: Option<MouseButton>,
+     mouse_focused_window: Option<WaylandWindowStatePtr>,
+@@ -1072,6 +1074,7 @@
+             wl_pointer: None,
+             wl_keyboard: None,
+             pinch_gesture: None,
++            hold_gesture: None,
+             pinch_scale: 1.0,
+             cursor_shape_device: None,
+             data_device,
+@@ -1119,6 +1122,7 @@
+             },
+             capslock: Capslock { on: false },
+             scroll_event_received: false,
++            axis_stop_received: false,
+             axis_source: AxisSource::Wheel,
+             mouse_location: None,
+             continuous_scroll_delta: None,
+@@ -2016,11 +2020,24 @@
+                     .as_ref()
+                     .map(|cursor_shape_manager| cursor_shape_manager.get_pointer(&pointer, qh, ()));
+ 
++                if let Some(pinch_gesture) = state.pinch_gesture.take() {
++                    pinch_gesture.destroy();
++                }
++                if let Some(hold_gesture) = state.hold_gesture.take() {
++                    hold_gesture.destroy();
++                }
++
+                 state.pinch_gesture = state.globals.gesture_manager.as_ref().map(
+                     |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
+                         gesture_manager.get_pinch_gesture(&pointer, qh, ())
+                     },
+                 );
++                state.hold_gesture = state.globals.gesture_manager.as_ref().and_then(
++                    |gesture_manager: &zwp_pointer_gestures_v1::ZwpPointerGesturesV1| {
++                        (gesture_manager.version() >= 3)
++                            .then(|| gesture_manager.get_hold_gesture(&pointer, qh, ()))
++                    },
++                );
+ 
+                 if let Some(wl_pointer) = &state.wl_pointer {
+                     wl_pointer.release();
+@@ -2720,18 +2737,29 @@
+                     _ => unreachable!(),
+                 }
+             }
++            wl_pointer::Event::AxisStop { .. } => {
++                state.scroll_event_received = true;
++                state.axis_stop_received = true;
++            }
+             wl_pointer::Event::Frame => {
+                 if state.scroll_event_received {
+                     state.scroll_event_received = false;
++                    let axis_stop = std::mem::take(&mut state.axis_stop_received);
+                     let continuous = state.continuous_scroll_delta.take();
+                     let discrete = state.discrete_scroll_delta.take();
+                     if let Some(continuous) = continuous {
+-                        if let Some(window) = state.mouse_focused_window.clone() {
++                        if let Some(window) = state.mouse_focused_window.clone()
++                            && let Some(position) = state.mouse_location
++                        {
+                             let input = PlatformInput::Scroll(ScrollEvent {
+-                                position: state.mouse_location.unwrap(),
++                                position,
+                                 delta: ScrollDelta::Pixels(continuous),
+                                 modifiers: state.modifiers,
+-                                touch_phase: TouchPhase::Moved,
++                                touch_phase: if axis_stop {
++                                    TouchPhase::Ended
++                                } else {
++                                    TouchPhase::Moved
++                                },
+                                 source: ScrollSource::Pointer,
+                             });
+                             drop(state);
+@@ -2739,9 +2767,10 @@
+                         }
+                     } else if let Some(discrete) = discrete
+                         && let Some(window) = state.mouse_focused_window.clone()
++                        && let Some(position) = state.mouse_location
+                     {
+                         let input = PlatformInput::Scroll(ScrollEvent {
+-                            position: state.mouse_location.unwrap(),
++                            position,
+                             delta: ScrollDelta::Lines(discrete),
+                             modifiers: state.modifiers,
+                             touch_phase: TouchPhase::Moved,
+@@ -2749,6 +2778,19 @@
+                         });
+                         drop(state);
+                         window.handle_input(input);
++                    } else if axis_stop
++                        && let Some(window) = state.mouse_focused_window.clone()
++                        && let Some(position) = state.mouse_location
++                    {
++                        let input = PlatformInput::Scroll(ScrollEvent {
++                            position,
++                            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
++                            modifiers: state.modifiers,
++                            touch_phase: TouchPhase::Ended,
++                            source: ScrollSource::Pointer,
++                        });
++                        drop(state);
++                        window.handle_input(input);
+                     }
+                 }
+             }
+@@ -2770,6 +2812,39 @@
+     }
+ }
+ 
++impl Dispatch<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1, ()> for WaylandClientStatePtr {
++    fn event(
++        this: &mut Self,
++        _: &zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1,
++        event: <zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1 as Proxy>::Event,
++        _: &(),
++        _: &Connection,
++        _: &QueueHandle<Self>,
++    ) {
++        if let zwp_pointer_gesture_hold_v1::Event::Begin { fingers, .. } = event
++            && fingers >= 1
++        {
++            let client = this.get_client();
++            let state = client.borrow();
++            let Some(window) = state.mouse_focused_window.clone() else {
++                return;
++            };
++            let Some(position) = state.mouse_location else {
++                return;
++            };
++            let input = PlatformInput::Scroll(ScrollEvent {
++                position,
++                delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
++                modifiers: state.modifiers,
++                touch_phase: TouchPhase::Started,
++                source: ScrollSource::Pointer,
++            });
++            drop(state);
++            window.handle_input(input);
++        }
++    }
++}
++
+ impl Dispatch<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1, ()>
+     for WaylandClientStatePtr
+ {
