@@ -9,6 +9,7 @@ pub mod geometry;
 pub mod gpu;
 pub mod gpu_surface;
 pub mod pointer;
+pub mod ram_telemetry;
 pub mod slot_pool;
 pub mod surface_check;
 pub mod text_input;
