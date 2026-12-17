@@ -647,6 +647,30 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
+        id: "workspace.change_icon",
+        title: "Change workspace icon",
+        subtitle: "Pick a custom icon for the current workspace",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "folder.new_tab",
+        title: "New tab folder",
+        subtitle: "Create a collapsible folder in the tab bar",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "folder.new_pinned",
+        title: "New pinned folder",
+        subtitle: "Create a persistent pinned folder at the top of the tab bar",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "folder.group_active_tab",
+        title: "Group current tab in new folder",
+        subtitle: "Create a tab folder and move the active tab into it",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "workspace.private",
         title: "Open Private workspace",
         subtitle: "Switch to an ephemeral incognito workspace (not saved)",

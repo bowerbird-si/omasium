@@ -303,7 +303,9 @@ impl Store {
                             .and_then(|gpid| state.global_pins().iter().find(|g| g.id == gpid))
                             .map(|g| g.home_url.clone())
                     });
-                let folder_id = tab_folder_map.get(&tab_id).copied();
+                let folder_id = tab
+                    .folder_id
+                    .or_else(|| tab_folder_map.get(&tab_id).copied());
                 ordered_tabs.push((tab, sort_key_for_index(idx), mru_rank, home_url, folder_id));
 
                 if let Some(pair_id) = tab.split_pair_id
@@ -365,13 +367,14 @@ impl Store {
                 .transpose()?;
             tx.execute(
                 "INSERT INTO workspaces (
-                    id, name, assigned_profile_id,
+                    id, name, icon, assigned_profile_id,
                     project_git_repo, project_t3_project, project_dev_machine,
                     desktop_display, desktop_slot, cleanup_policy_json,
                     sort_key, hlc_ts, deleted_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL)
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL)
                  ON CONFLICT(id) DO UPDATE SET
                     name = excluded.name,
+                    icon = excluded.icon,
                     assigned_profile_id = excluded.assigned_profile_id,
                     project_git_repo = excluded.project_git_repo,
                     project_t3_project = excluded.project_t3_project,
@@ -385,6 +388,7 @@ impl Store {
                 params![
                     id_str,
                     ws.name,
+                    ws.icon,
                     ws.assigned_profile_id.map(|p| p.as_ulid().to_string()),
                     ws.project_link.as_ref().and_then(|l| l.git_repo.clone()),
                     ws.project_link.as_ref().and_then(|l| l.t3_project.clone()),
@@ -729,7 +733,7 @@ impl Store {
         // Workspaces
         {
             let mut stmt = self.conn.prepare(
-                "SELECT id, name, assigned_profile_id,
+                "SELECT id, name, icon, assigned_profile_id,
                         project_git_repo, project_t3_project, project_dev_machine,
                         desktop_display, desktop_slot, cleanup_policy_json,
                         sort_key, hlc_ts
@@ -744,14 +748,16 @@ impl Store {
                     row.get::<_, Option<String>>(4)?,
                     row.get::<_, Option<String>>(5)?,
                     row.get::<_, Option<String>>(6)?,
-                    row.get::<_, Option<i64>>(7)?,
-                    row.get::<_, Option<String>>(8)?,
-                    row.get::<_, String>(9)?,
+                    row.get::<_, Option<String>>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<String>>(9)?,
                     row.get::<_, String>(10)?,
+                    row.get::<_, String>(11)?,
                 ))
             })?;
             for r in rows {
-                let (id, name, prof_id, repo, t3, dev, disp, slot, cleanup, sort_key, hlc) = r?;
+                let (id, name, icon, prof_id, repo, t3, dev, disp, slot, cleanup, sort_key, hlc) =
+                    r?;
                 let project_link = if repo.is_some() || t3.is_some() || dev.is_some() {
                     Some(ProjectLink {
                         git_repo: repo,
@@ -774,6 +780,7 @@ impl Store {
                 snap.workspaces.push(SavedWorkspace {
                     id: WorkspaceId::from_ulid(Ulid::from_str_checked(&id)?),
                     name,
+                    icon,
                     assigned_profile_id: prof_id
                         .as_deref()
                         .map(Ulid::from_str_checked)
@@ -1141,6 +1148,9 @@ impl Store {
                 ws.project_link.clone(),
                 ws.desktop_mapping.clone(),
             )?;
+            if let Some(icon) = ws.icon.clone() {
+                let _ = state.set_workspace_icon(new_ws, Some(icon));
+            }
             if let Some(cleanup) = ws.cleanup_override.clone() {
                 state.set_workspace_cleanup_override(new_ws, Some(cleanup))?;
             }
@@ -1340,6 +1350,17 @@ impl Store {
             };
             pin_id_map.insert(pin.id, new_pid);
             restored_pin_ids.insert(pin.id);
+        }
+
+        // 6b. Restore tab-group folder membership for non-pinned tabs.
+        for saved_tab in &snap.tabs {
+            if saved_tab.pin_id.is_none()
+                && let Some(old_fid) = saved_tab.folder_id
+                && let Some(&new_tid) = tab_id_map.get(&saved_tab.id)
+                && let Some(&new_fid) = folder_id_map.get(&old_fid)
+            {
+                let _ = state.move_tab_to_folder(new_tid, Some(new_fid));
+            }
         }
 
         // 7. Global Pins in exact saved order.
@@ -2181,6 +2202,87 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    // -------------------------------------------------------------------------
+    // App Preferences & Persistent Bookmark Folders (Migration v2)
+    // -------------------------------------------------------------------------
+
+    /// Read a key from `app_preferences`.
+    pub fn get_preference(&self, key: &str) -> Result<Option<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM app_preferences WHERE key = ?1")?;
+        let mut rows = stmt.query(params![key])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(row.get::<_, String>(0)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Set or clear a key in `app_preferences`.
+    pub fn set_preference(
+        &mut self,
+        key: &str,
+        value: Option<&str>,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        match value.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(val) => {
+                self.conn.execute(
+                    "INSERT INTO app_preferences (key, value, updated_at_ms)
+                     VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET
+                        value = excluded.value,
+                        updated_at_ms = excluded.updated_at_ms",
+                    params![key, val, now_ms],
+                )?;
+            }
+            None => {
+                self.conn
+                    .execute("DELETE FROM app_preferences WHERE key = ?1", params![key])?;
+            }
+        }
+        Ok(())
+    }
+
+    /// List all user-created bookmark folders stored in `bookmark_folders`.
+    pub fn list_bookmark_folders(&self) -> Result<Vec<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT path FROM bookmark_folders ORDER BY path ASC")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// Persist a bookmark folder path (preserving empty folders across restarts).
+    pub fn create_bookmark_folder(&mut self, path: &str, now_ms: i64) -> Result<(), StoreError> {
+        let clean = path.trim().trim_matches('/');
+        if clean.is_empty() {
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO bookmark_folders (path, created_at_ms)
+             VALUES (?1, ?2)
+             ON CONFLICT(path) DO NOTHING",
+            params![clean, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Remove a bookmark folder entry from `bookmark_folders`.
+    pub fn delete_bookmark_folder(&mut self, path: &str) -> Result<(), StoreError> {
+        let clean = path.trim().trim_matches('/');
+        self.conn.execute(
+            "DELETE FROM bookmark_folders WHERE path = ?1",
+            params![clean],
+        )?;
+        Ok(())
     }
 }
 

@@ -904,6 +904,8 @@ impl Shell {
             reader_outline,
             reading_items: self.list_reading_items_live(),
             bookmarks: self.list_bookmarks_live(),
+            bookmark_folders: self.controller.bookmark_folders(),
+            active_bookmark: self.controller.active_bookmark_record(),
             note_text: self.note_textarea.read(cx).value().to_string(),
             saved_query: self.saved_filter.read(cx).value().to_string(),
             history_query,

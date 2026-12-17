@@ -31,7 +31,7 @@ use omasium_store::DownloadState;
 use crate::{Shell, Theme};
 
 use super::cef_engine::ShellController;
-use super::icons::{Icon, icon_svg, keybind_tooltip};
+use super::icons::{Icon, icon_svg, keybind_tooltip, workspace_icon};
 use super::layout::{
     TOP_BAR_BUTTON_HEIGHT, TOP_BAR_BUTTON_WIDTH, TOP_BAR_GAP, TOP_BAR_HEIGHT, TOP_BAR_PADDING_X,
     WorkspaceSwitcherPlacement,
@@ -214,6 +214,7 @@ fn ctrl_hint_chip(text: &'static str, theme: &Theme) -> gpui::Div {
 pub fn render_top_bar(
     committed_url: &str,
     workspace_label: &str,
+    workspace_icon_key: Option<&str>,
     is_private_workspace: bool,
     workspace_placement: WorkspaceSwitcherPlacement,
     address_entity: &Entity<InputState>,
@@ -424,7 +425,7 @@ pub fn render_top_bar(
                         if is_private_workspace {
                             Icon::PrivateMask
                         } else {
-                            Icon::Workspace
+                            workspace_icon(workspace_icon_key)
                         },
                         13.,
                         if workspace_open || is_private_workspace {

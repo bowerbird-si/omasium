@@ -21,14 +21,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, Role,
-    SharedString, div, prelude::*, px, rgb, rgba,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, KeyDownEvent, MouseButton,
+    MouseDownEvent, Role, SharedString, div, prelude::*, px, rgb, rgba,
 };
 use gpui_base::input::{Input as FilterInput, InputState, Textarea, TextareaState};
 use omasium::geometry::{PageBounds, PageGeometry, PopupPlacement};
 use omasium::pointer::CursorKind;
 use omasium_config::{PanelConfig, PanelDockMode, PanelTab, ShieldMode as ConfigShieldMode};
-use omasium_core::PinId;
+use omasium_core::{PinId, Ulid};
 use omasium_extract::{Confidence, DocumentAst, HeadingOutlineEntry};
 use omasium_notes::{NoteAccessContext, NoteDocument, NoteKey, NoteScope, NotesError, NotesStore};
 use omasium_store::{
@@ -216,6 +216,11 @@ pub struct RightPanelState {
     pub read_status_filter: Option<ReadingStatus>,
     // Saved tab state
     pub saved_tag_filter: Option<String>,
+    pub creating_bookmark_folder: bool,
+    pub new_bookmark_folder_error: Option<String>,
+    pub collapsed_bookmark_folders: BTreeSet<String>,
+    pub editing_bookmark_folder_id: Option<Ulid>,
+    pub editing_active_bookmark_folder: bool,
 }
 
 impl Default for RightPanelState {
@@ -252,6 +257,11 @@ impl RightPanelState {
             note_status_message: None,
             read_status_filter: None,
             saved_tag_filter: None,
+            creating_bookmark_folder: false,
+            new_bookmark_folder_error: None,
+            collapsed_bookmark_folders: BTreeSet::new(),
+            editing_bookmark_folder_id: None,
+            editing_active_bookmark_folder: false,
         }
     }
 
@@ -527,12 +537,26 @@ pub fn filter_bookmarks<'a>(
         .iter()
         .filter(|bm| {
             if let Some(tag) = tag_filter {
-                let has_tag = bm
-                    .path_tags
-                    .split([',', ';', ' '])
-                    .any(|p| p.trim().trim_matches('/').eq_ignore_ascii_case(tag));
-                if !has_tag {
-                    return false;
+                if tag == "__unfiled__" {
+                    let (folder_path, _) = omasium_library::decode_path_tags(&bm.path_tags);
+                    if !folder_path.is_empty() {
+                        return false;
+                    }
+                } else {
+                    let (folder_path, _) = omasium_library::decode_path_tags(&bm.path_tags);
+                    let matches_folder = folder_path.eq_ignore_ascii_case(tag)
+                        || folder_path
+                            .to_ascii_lowercase()
+                            .strip_prefix(&tag.to_ascii_lowercase())
+                            .is_some_and(|rest| rest.starts_with('/'));
+                    let has_tag = matches_folder
+                        || bm
+                            .path_tags
+                            .split([',', ';', ' '])
+                            .any(|p| p.trim().trim_matches('/').eq_ignore_ascii_case(tag));
+                    if !has_tag {
+                        return false;
+                    }
                 }
             }
             if q.is_empty() {
@@ -595,6 +619,8 @@ pub struct RightPanelInfo {
     pub reader_outline: Option<ReaderOutlineSummary>,
     pub reading_items: Vec<ReadingItemRecord>,
     pub bookmarks: Vec<BookmarkRecord>,
+    pub bookmark_folders: Vec<String>,
+    pub active_bookmark: Option<BookmarkRecord>,
     pub note_text: String,
     pub saved_query: String,
     pub history_query: String,
@@ -673,6 +699,7 @@ pub fn render_right_panel(
     panel_focus: &FocusHandle,
     note_textarea: &Entity<TextareaState>,
     saved_filter: &Entity<InputState>,
+    bookmark_folder_input: &Entity<InputState>,
     history_filter: &Entity<InputState>,
     zap_selector_input: &Entity<InputState>,
     agent: &AgentTabController,
@@ -837,9 +864,16 @@ pub fn render_right_panel(
         RightPanelSurface::Tab(PanelTab::Read) => {
             render_read_tab(info, panel, is_maximized, theme, cx)
         }
-        RightPanelSurface::Tab(PanelTab::Saved) => {
-            render_saved_tab(shell, info, panel, is_maximized, saved_filter, theme, cx)
-        }
+        RightPanelSurface::Tab(PanelTab::Saved) => render_saved_tab(
+            shell,
+            info,
+            panel,
+            is_maximized,
+            saved_filter,
+            bookmark_folder_input,
+            theme,
+            cx,
+        ),
         RightPanelSurface::History => {
             render_activity_tab(shell, info, false, is_maximized, history_filter, theme, cx)
         }
@@ -2489,23 +2523,45 @@ fn render_read_tab(
         .into_any_element()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_saved_tab(
     shell: &Shell,
     info: RightPanelInfo,
     panel: &RightPanelState,
     is_maximized: bool,
     saved_filter: &Entity<InputState>,
+    bookmark_folder_input: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
-    let chips = extract_bookmark_path_chips(&info.bookmarks);
+    let mut all_folders_set: BTreeSet<String> = info.bookmark_folders.iter().cloned().collect();
+    for chip in extract_bookmark_path_chips(&info.bookmarks) {
+        if !chip.starts_with('#') {
+            all_folders_set.insert(chip);
+        }
+    }
+    let all_folders: Vec<String> = all_folders_set.into_iter().collect();
     let selected_tag = panel.saved_tag_filter.clone();
     let filtered: Vec<BookmarkRecord> =
         filter_bookmarks(&info.bookmarks, &info.saved_query, selected_tag.as_deref())
             .into_iter()
             .cloned()
             .collect();
+    let has_unfiled = info.bookmarks.iter().any(|bm| {
+        omasium_library::decode_path_tags(&bm.path_tags)
+            .0
+            .is_empty()
+    });
     let hover_bg = theme.hover_fill();
+    let active_bm = info.active_bookmark.clone();
+    let active_bm_folder = active_bm
+        .as_ref()
+        .map(|bm| omasium_library::decode_path_tags(&bm.path_tags).0)
+        .filter(|s| !s.is_empty());
+    let selected_folder_for_save = selected_tag
+        .as_deref()
+        .filter(|t| *t != "__unfiled__")
+        .map(str::to_owned);
 
     let toolbar = div()
         .flex_none()
@@ -2542,7 +2598,9 @@ fn render_saved_tab(
                                 .child(FilterInput::new(saved_filter)),
                         ),
                 )
-                .child(
+                .child({
+                    let save_folder = selected_folder_for_save.clone();
+                    let is_saved = info.is_bookmarked;
                     div()
                         .id("saved-toggle-current")
                         .role(Role::Button)
@@ -2550,39 +2608,241 @@ fn render_saved_tab(
                         .h(px(26.))
                         .px(px(8.))
                         .rounded(px(5.))
-                        .when(info.is_bookmarked, |b| b.bg(rgb(theme.selection)))
+                        .when(is_saved, |b| b.bg(rgb(theme.selection)))
                         .border_1()
                         .border_color(rgb(theme.hairline))
                         .flex()
                         .items_center()
                         .gap(px(5.))
                         .text_size(px(theme.text_meta()))
-                        .text_color(rgb(if info.is_bookmarked {
+                        .text_color(rgb(if is_saved {
                             theme.foreground
                         } else {
                             theme.muted
                         }))
                         .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
                         .tooltip(keybind_tooltip("Save bookmark", Some("Ctrl D"), theme))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_bookmark_active(cx);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if !is_saved && save_folder.is_some() {
+                                this.save_active_bookmark_in_folder(save_folder.as_deref(), cx);
+                            } else {
+                                this.toggle_bookmark_active(cx);
+                            }
                         }))
                         .child(icon_svg(
-                            if info.is_bookmarked {
+                            if is_saved {
                                 Icon::BookmarkFilled
                             } else {
                                 Icon::Bookmark
                             },
                             12.,
-                            if info.is_bookmarked {
+                            if is_saved { theme.accent } else { theme.muted },
+                        ))
+                        .child(if is_saved { "Saved" } else { "Save" })
+                })
+                .child(
+                    div()
+                        .id("saved-new-folder-btn")
+                        .role(Role::Button)
+                        .aria_label("New bookmark folder")
+                        .cursor_pointer()
+                        .h(px(26.))
+                        .px(px(7.))
+                        .rounded(px(5.))
+                        .when(panel.creating_bookmark_folder, |b| {
+                            b.bg(rgb(theme.selection))
+                        })
+                        .border_1()
+                        .border_color(rgb(if panel.creating_bookmark_folder {
+                            theme.accent
+                        } else {
+                            theme.hairline
+                        }))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(if panel.creating_bookmark_folder {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        }))
+                        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                        .tooltip(keybind_tooltip("New bookmark folder", None, theme))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.toggle_new_bookmark_folder_input(window, cx);
+                        }))
+                        .child(icon_svg(
+                            Icon::Folder,
+                            12.,
+                            if panel.creating_bookmark_folder {
                                 theme.accent
                             } else {
                                 theme.muted
                             },
                         ))
-                        .child(if info.is_bookmarked { "Saved" } else { "Save" }),
+                        .child(icon_svg(Icon::Plus, 10., theme.muted)),
                 ),
         )
+        .when(panel.creating_bookmark_folder, |col| {
+            let err_msg = panel.new_bookmark_folder_error.clone();
+            col.child(
+                div()
+                    .p(px(6.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.background))
+                    .border_1()
+                    .border_color(rgb(if err_msg.is_some() {
+                        theme.warning
+                    } else {
+                        theme.accent
+                    }))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.cancel_new_bookmark_folder_input(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon_svg(Icon::Folder, 13., theme.accent))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(24.))
+                                    .px(px(6.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.field))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(FilterInput::new(bookmark_folder_input)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("saved-new-folder-create")
+                                    .role(Role::Button)
+                                    .h(px(24.))
+                                    .px(px(8.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.selection))
+                                    .border_1()
+                                    .border_color(rgb(theme.accent))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.accent))
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.submit_new_bookmark_folder(window, cx);
+                                    }))
+                                    .child("Create"),
+                            ),
+                    )
+                    .when_some(err_msg, |el, msg| {
+                        el.child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.warning))
+                                .child(msg),
+                        )
+                    }),
+            )
+        })
+        .when_some(active_bm.clone(), |col, bm| {
+            let active_id = bm.id;
+            let folder_label = active_bm_folder
+                .clone()
+                .unwrap_or_else(|| "Unfiled".to_owned());
+            let picker_open = panel.editing_active_bookmark_folder;
+            let folder_choices = all_folders.clone();
+            let current_folder = active_bm_folder.clone();
+            col.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .px(px(7.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme.background))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Current page folder"),
+                            )
+                            .child(
+                                div()
+                                    .id("saved-active-folder-pill")
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(if picker_open {
+                                        theme.selection
+                                    } else {
+                                        theme.field
+                                    }))
+                                    .border_1()
+                                    .border_color(rgb(if picker_open {
+                                        theme.accent
+                                    } else {
+                                        theme.hairline
+                                    }))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.foreground))
+                                    .hover(move |s| s.border_color(rgb(theme.accent)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.right_panel.editing_active_bookmark_folder =
+                                            !this.right_panel.editing_active_bookmark_folder;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(Icon::Folder, 11., theme.accent))
+                                    .child(folder_label)
+                                    .child(icon_svg(Icon::ChevronDown, 10., theme.muted)),
+                            ),
+                    )
+                    .when(picker_open, |el| {
+                        el.child(render_bookmark_folder_picker_card(
+                            active_id,
+                            current_folder.as_deref(),
+                            &folder_choices,
+                            true,
+                            theme,
+                            cx,
+                        ))
+                    }),
+            )
+        })
         .child(
             div()
                 .flex()
@@ -2594,7 +2854,20 @@ fn render_saved_tab(
                         .font_family(theme.font_mono.clone())
                         .text_size(px(theme.text_meta()))
                         .text_color(rgb(theme.muted))
-                        .child(format!("{} saved", filtered.len())),
+                        .child(if all_folders.is_empty() {
+                            format!("{} saved", filtered.len())
+                        } else {
+                            format!(
+                                "{} saved · {} {}",
+                                filtered.len(),
+                                all_folders.len(),
+                                if all_folders.len() == 1 {
+                                    "folder"
+                                } else {
+                                    "folders"
+                                }
+                            )
+                        }),
                 )
                 .child(
                     div()
@@ -2643,14 +2916,13 @@ fn render_saved_tab(
                         ),
                 ),
         )
-        .when(!chips.is_empty(), |col| {
-            // Text-only / muted mono path chip filters (no accent borders)
+        .when(!all_folders.is_empty(), |col| {
             col.child(
                 div()
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .id("saved-chip-all")
@@ -2672,7 +2944,31 @@ fn render_saved_tab(
                             }))
                             .child("All"),
                     )
-                    .children(chips.into_iter().enumerate().map(|(i, chip)| {
+                    .when(has_unfiled, |row| {
+                        let active = selected_tag.as_deref() == Some("__unfiled__");
+                        row.child(
+                            div()
+                                .id("saved-chip-unfiled")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .when(active, |el| el.bg(rgb(theme.selection)))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(if active {
+                                    theme.foreground
+                                } else {
+                                    theme.muted
+                                }))
+                                .hover(|s| s.text_color(rgb(theme.foreground)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.set_saved_tag_filter(Some("__unfiled__".into()), cx);
+                                }))
+                                .child("Unfiled"),
+                        )
+                    })
+                    .children(all_folders.iter().enumerate().map(|(i, chip)| {
                         let active = selected_tag.as_deref() == Some(chip.as_str());
                         let chip_click = chip.clone();
                         div()
@@ -2683,6 +2979,9 @@ fn render_saved_tab(
                             .py(px(2.))
                             .rounded(px(4.))
                             .when(active, |el| el.bg(rgb(theme.selection)))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
                             .font_family(theme.font_mono.clone())
                             .text_size(px(10.5))
                             .text_color(rgb(if active {
@@ -2694,10 +2993,226 @@ fn render_saved_tab(
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_saved_tag_filter(Some(chip_click.clone()), cx);
                             }))
-                            .child(chip)
+                            .child(icon_svg(
+                                Icon::Folder,
+                                10.5,
+                                if active { theme.accent } else { theme.muted },
+                            ))
+                            .child(chip.clone())
                     })),
             )
         });
+
+    let editing_bm_id = panel.editing_bookmark_folder_id;
+    let folder_choices_for_rows = all_folders.clone();
+    let render_bookmark_row = |idx: usize,
+                               bm: BookmarkRecord,
+                               show_folder_badge: bool|
+     -> AnyElement {
+        let bm_id = bm.id;
+        let bm_url = bm.url.clone();
+        let (bm_folder, bm_extra_tags) = omasium_library::decode_path_tags(&bm.path_tags);
+        let current_folder_opt = (!bm_folder.is_empty()).then_some(bm_folder.clone());
+        let favicon = shell.favicon_for_url(&bm.url).cloned();
+        let row_group: SharedString = format!("saved-row-{idx}").into();
+        let folder_group = row_group.clone();
+        let del_group = row_group.clone();
+        let clean_url = super::archive::strip_url_scheme(&bm.canonical_url);
+        let picker_open = editing_bm_id == Some(bm_id);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(is_maximized, |card| card.w(px(340.)))
+            .child(
+                div()
+                    .id(("saved-row", idx))
+                    .group(row_group)
+                    .role(Role::Button)
+                    .when(is_maximized, |card| {
+                        card.w_full()
+                            .p(px(12.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.field))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                    })
+                    .when(!is_maximized, |row| {
+                        row.w_full().px(px(8.)).py(px(7.)).rounded(px(5.))
+                    })
+                    .cursor_pointer()
+                    .when(picker_open, |el| el.bg(rgb(theme.wash)))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.navigate_to(
+                            super::cef_engine::Page::from_stored_url(&bm_url),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(render_site_favicon(
+                                        favicon.as_ref(),
+                                        &bm.url,
+                                        16.,
+                                        theme.muted,
+                                        false,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(theme.text_ui()))
+                                            .text_color(rgb(theme.foreground))
+                                            .child(bm.title),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .id(("saved-move-folder", idx))
+                                            .role(Role::Button)
+                                            .aria_label("Move bookmark to folder")
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(!picker_open, |el| {
+                                                el.opacity(0.)
+                                                    .group_hover(folder_group, |s| s.opacity(1.))
+                                            })
+                                            .hover(|s| s.bg(rgb(theme.background)))
+                                            .tooltip(keybind_tooltip("Move to folder", None, theme))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_bookmark_folder_picker(bm_id, cx);
+                                            }))
+                                            .child(icon_svg(
+                                                Icon::Folder,
+                                                12.,
+                                                if picker_open {
+                                                    theme.accent
+                                                } else {
+                                                    theme.muted
+                                                },
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("saved-delete", idx))
+                                            .role(Role::Button)
+                                            .aria_label("Remove bookmark")
+                                            .w(px(22.))
+                                            .h(px(22.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .opacity(0.)
+                                            .group_hover(del_group, |s| s.opacity(1.))
+                                            .hover(|s| s.bg(rgb(theme.background)))
+                                            .tooltip(keybind_tooltip("Remove", None, theme))
+                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                cx.stop_propagation();
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.delete_bookmark_by_id(bm_id, cx);
+                                            }))
+                                            .child(icon_svg(Icon::Close, 12., theme.muted)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pl(px(24.))
+                            .truncate()
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .child(clean_url),
+                    )
+                    .when(
+                        (show_folder_badge && !bm_folder.is_empty()) || !bm_extra_tags.is_empty(),
+                        |card| {
+                            card.child(
+                                div()
+                                    .pl(px(24.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .when(show_folder_badge && !bm_folder.is_empty(), |row| {
+                                        row.child(
+                                            div()
+                                                .px(px(5.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(rgb(theme.wash))
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(3.))
+                                                .font_family(theme.font_mono.clone())
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.accent))
+                                                .child(icon_svg(Icon::Folder, 9.5, theme.accent))
+                                                .child(bm_folder.clone()),
+                                        )
+                                    })
+                                    .children(bm_extra_tags.into_iter().map(|tag| {
+                                        div()
+                                            .px(px(5.))
+                                            .py(px(1.))
+                                            .rounded(px(3.))
+                                            .bg(rgb(theme.wash))
+                                            .font_family(theme.font_mono.clone())
+                                            .text_size(px(10.))
+                                            .text_color(rgb(theme.muted))
+                                            .child(format!("#{tag}"))
+                                    })),
+                            )
+                        },
+                    ),
+            )
+            .when(picker_open, |col| {
+                col.child(render_bookmark_folder_picker_card(
+                    bm_id,
+                    current_folder_opt.as_deref(),
+                    &folder_choices_for_rows,
+                    false,
+                    theme,
+                    cx,
+                ))
+            })
+            .into_any_element()
+    };
+
+    let show_grouped_tree =
+        selected_tag.is_none() && info.saved_query.trim().is_empty() && !all_folders.is_empty();
 
     let list_body = div()
         .id("saved-panel-list")
@@ -2712,142 +3227,262 @@ fn render_saved_tab(
         .child(
             div()
                 .w_full()
-                .when(is_maximized, |inner| {
-                    inner.max_w(px(1100.)).flex().flex_row().flex_wrap().gap(px(12.))
+                .when(is_maximized && !show_grouped_tree, |inner| {
+                    inner
+                        .max_w(px(1100.))
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap(px(12.))
                 })
-                .when(!is_maximized, |inner| inner.flex().flex_col().gap(px(2.)))
+                .when(!is_maximized || show_grouped_tree, |inner| {
+                    inner
+                        .when(is_maximized, |m| m.max_w(px(860.)))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                })
                 .map(|el| {
-                    if filtered.is_empty() {
+                    if show_grouped_tree {
+                        let mut row_uid = 0usize;
+                        let mut grouped_sections: Vec<AnyElement> = Vec::new();
+                        for (f_idx, folder_path) in all_folders.iter().enumerate() {
+                            let collapsed =
+                                panel.collapsed_bookmark_folders.contains(folder_path);
+                            let in_folder: Vec<BookmarkRecord> = filtered
+                                .iter()
+                                .filter(|bm| {
+                                    omasium_library::decode_path_tags(&bm.path_tags).0
+                                        == *folder_path
+                                })
+                                .cloned()
+                                .collect();
+                            let count = in_folder.len();
+                            let f_toggle = folder_path.clone();
+                            let f_save = folder_path.clone();
+                            let f_del = folder_path.clone();
+                            let f_group: SharedString = format!("bm-folder-hdr-{f_idx}").into();
+                            let f_save_grp = f_group.clone();
+                            let f_del_grp = f_group.clone();
+
+                            let rows: Vec<AnyElement> = if collapsed {
+                                Vec::new()
+                            } else {
+                                in_folder
+                                    .into_iter()
+                                    .map(|bm| {
+                                        let id = row_uid;
+                                        row_uid += 1;
+                                        render_bookmark_row(id, bm, false)
+                                    })
+                                    .collect()
+                            };
+
+                            grouped_sections.push(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .id(("bm-folder-row", f_idx))
+                                            .group(f_group)
+                                            .role(Role::Button)
+                                            .aria_label(format!("Bookmark folder {folder_path}"))
+                                            .h(px(28.))
+                                            .px(px(6.))
+                                            .rounded(px(5.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_bookmark_folder_collapsed(
+                                                    f_toggle.clone(),
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(icon_svg(
+                                                if collapsed {
+                                                    Icon::ChevronRight
+                                                } else {
+                                                    Icon::ChevronDown
+                                                },
+                                                11.,
+                                                theme.muted,
+                                            ))
+                                            .child(icon_svg(
+                                                Icon::Folder,
+                                                13.,
+                                                if count > 0 {
+                                                    theme.accent
+                                                } else {
+                                                    theme.muted
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_size(px(theme.text_ui()))
+                                                    .text_color(rgb(theme.foreground))
+                                                    .child(folder_path.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("bm-folder-save-here", f_idx))
+                                                    .role(Role::Button)
+                                                    .aria_label("Save current page here")
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .rounded(px(4.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.)
+                                                    .group_hover(f_save_grp, |s| s.opacity(1.))
+                                                    .hover(|s| s.bg(rgb(theme.field)))
+                                                    .tooltip(keybind_tooltip(
+                                                        "Save current page here",
+                                                        None,
+                                                        theme,
+                                                    ))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.save_active_bookmark_in_folder(
+                                                            Some(&f_save),
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(icon_svg(Icon::Plus, 11., theme.accent)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("bm-folder-del", f_idx))
+                                                    .role(Role::Button)
+                                                    .aria_label("Remove folder")
+                                                    .w(px(20.))
+                                                    .h(px(20.))
+                                                    .rounded(px(4.))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .opacity(0.)
+                                                    .group_hover(f_del_grp, |s| s.opacity(1.))
+                                                    .hover(|s| s.bg(rgb(theme.field)))
+                                                    .tooltip(keybind_tooltip(
+                                                        "Remove folder (keeps bookmarks)",
+                                                        None,
+                                                        theme,
+                                                    ))
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation();
+                                                    })
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.delete_bookmark_folder(&f_del, cx);
+                                                    }))
+                                                    .child(icon_svg(Icon::Close, 11., theme.muted)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    .font_family(theme.font_mono.clone())
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme.muted))
+                                                    .child(count.to_string()),
+                                            ),
+                                    )
+                                    .when(!collapsed, |sec| {
+                                        sec.child(
+                                            div()
+                                                .ml(px(10.))
+                                                .pl(px(8.))
+                                                .border_l_1()
+                                                .border_color(rgb(theme.hairline))
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .map(|inner| {
+                                                    if rows.is_empty() {
+                                                        inner.child(
+                                                            div()
+                                                                .px(px(6.))
+                                                                .py(px(4.))
+                                                                .text_size(px(11.))
+                                                                .text_color(rgb(theme.muted))
+                                                                .child("Empty folder"),
+                                                        )
+                                                    } else {
+                                                        inner.children(rows)
+                                                    }
+                                                }),
+                                        )
+                                    })
+                                    .into_any_element(),
+                            );
+                        }
+
+                        let unfiled: Vec<BookmarkRecord> = filtered
+                            .iter()
+                            .filter(|bm| {
+                                omasium_library::decode_path_tags(&bm.path_tags)
+                                    .0
+                                    .is_empty()
+                            })
+                            .cloned()
+                            .collect();
+                        if !unfiled.is_empty() {
+                            let unfiled_rows: Vec<AnyElement> = unfiled
+                                .into_iter()
+                                .map(|bm| {
+                                    let id = row_uid;
+                                    row_uid += 1;
+                                    render_bookmark_row(id, bm, false)
+                                })
+                                .collect();
+                            grouped_sections.push(
+                                div()
+                                    .mt(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .px(px(6.))
+                                            .py(px(3.))
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(rgb(theme.muted))
+                                            .child("UNFILED"),
+                                    )
+                                    .children(unfiled_rows)
+                                    .into_any_element(),
+                            );
+                        }
+                        el.children(grouped_sections)
+                    } else if filtered.is_empty() {
                         el.child(
                             div()
                                 .px(px(6.))
                                 .py(px(20.))
                                 .text_size(px(theme.text_meta()))
                                 .text_color(rgb(theme.muted))
-                                .child("No matching Saved bookmarks. Press Ctrl D on any page to save."),
+                                .child(
+                                    "No matching Saved bookmarks. Press Ctrl D on any page to save.",
+                                ),
                         )
                     } else {
-                        el.children(filtered.into_iter().enumerate().map(|(idx, bm)| {
-                            let bm_id = bm.id;
-                            let bm_url = bm.url.clone();
-                            let bm_tags = bm.path_tags.clone();
-                            let favicon = shell.favicon_for_url(&bm.url).cloned();
-                            let row_group: SharedString = format!("saved-row-{idx}").into();
-                            let del_group = row_group.clone();
-                            let clean_url = super::archive::strip_url_scheme(&bm.canonical_url);
-
-                            div()
-                                .id(("saved-row", idx))
-                                .group(row_group)
-                                .role(Role::Button)
-                                .when(is_maximized, |card| {
-                                    card.w(px(340.))
-                                        .p(px(12.))
-                                        .rounded(px(6.))
-                                        .bg(rgb(theme.field))
-                                        .border_1()
-                                        .border_color(rgb(theme.hairline))
-                                })
-                                .when(!is_maximized, |row| {
-                                    row.w_full().px(px(8.)).py(px(7.)).rounded(px(5.))
-                                })
-                                .cursor_pointer()
-                                .hover(move |s| s.bg(rgb(hover_bg)))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.navigate_to(
-                                        super::cef_engine::Page::from_stored_url(&bm_url),
-                                        window,
-                                        cx,
-                                    );
-                                }))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .flex()
-                                                .items_center()
-                                                .gap(px(8.))
-                                                .child(render_site_favicon(
-                                                    favicon.as_ref(),
-                                                    &bm.url,
-                                                    16.,
-                                                    theme.muted,
-                                                    false,
-                                                ))
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .truncate()
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_size(px(theme.text_ui()))
-                                                        .text_color(rgb(theme.foreground))
-                                                        .child(bm.title),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("saved-delete", idx))
-                                                .role(Role::Button)
-                                                .aria_label("Remove bookmark")
-                                                .w(px(22.))
-                                                .h(px(22.))
-                                                .rounded(px(4.))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .opacity(0.)
-                                                .group_hover(del_group, |s| s.opacity(1.))
-                                                .hover(|s| s.bg(rgb(theme.background)))
-                                                .tooltip(keybind_tooltip("Remove", None, theme))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.delete_bookmark_by_id(bm_id, cx);
-                                                }))
-                                                .child(icon_svg(Icon::Close, 12., theme.muted)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .pl(px(24.))
-                                        .truncate()
-                                        .text_size(px(theme.text_meta()))
-                                        .text_color(rgb(theme.muted))
-                                        .child(clean_url),
-                                )
-                                .when(!bm_tags.is_empty(), |card| {
-                                    card.child(
-                                        div().pl(px(24.)).flex().flex_wrap().gap(px(4.)).children(
-                                            bm_tags
-                                                .split([',', ';', ' '])
-                                                .map(|t| t.trim().trim_matches('/').to_owned())
-                                                .filter(|t| !t.is_empty())
-                                                .map(|chip| {
-                                                    div()
-                                                        .px(px(5.))
-                                                        .py(px(1.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.wash))
-                                                        .font_family(theme.font_mono.clone())
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.muted))
-                                                        .child(chip)
-                                                }),
-                                        ),
-                                    )
-                                })
-                        }))
+                        el.children(
+                            filtered
+                                .into_iter()
+                                .enumerate()
+                                .map(|(idx, bm)| render_bookmark_row(idx, bm, true)),
+                        )
                     }
                 }),
         );
@@ -2859,6 +3494,133 @@ fn render_saved_tab(
         .flex_col()
         .child(toolbar)
         .child(list_body)
+        .into_any_element()
+}
+
+fn render_bookmark_folder_picker_card(
+    bookmark_id: Ulid,
+    current_folder: Option<&str>,
+    folders: &[String],
+    for_active_bar: bool,
+    theme: &Theme,
+    cx: &Context<Shell>,
+) -> AnyElement {
+    let hover_bg = theme.hover_fill();
+    let prefix = if for_active_bar { "active" } else { "row" };
+    let bm_key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bookmark_id.hash(&mut h);
+        prefix.hash(&mut h);
+        h.finish() as usize
+    };
+    let is_unfiled = current_folder.is_none();
+
+    div()
+        .mx(px(4.))
+        .p(px(6.))
+        .rounded(px(6.))
+        .bg(rgb(theme.field))
+        .border_1()
+        .border_color(rgb(theme.hairline))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        .child(
+            div()
+                .px(px(4.))
+                .pb(px(2.))
+                .text_size(px(10.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.muted))
+                .child("MOVE TO FOLDER"),
+        )
+        .child(
+            div()
+                .id(("bm-pick-unfiled", bm_key))
+                .role(Role::Button)
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(is_unfiled, |el| el.bg(rgb(theme.selection)))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.move_bookmark_to_folder(bookmark_id, None, cx);
+                }))
+                .child("Unfiled (root)")
+                .when(is_unfiled, |el| {
+                    el.child(icon_svg(Icon::Check, 11., theme.accent))
+                }),
+        )
+        .children(folders.iter().enumerate().map(|(i, folder)| {
+            let selected = current_folder == Some(folder.as_str());
+            let target_folder = folder.clone();
+            div()
+                .id(("bm-pick-folder", bm_key.wrapping_add(i + 1)))
+                .role(Role::Button)
+                .px(px(6.))
+                .py(px(4.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .when(selected, |el| el.bg(rgb(theme.selection)))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .font_family(theme.font_mono.clone())
+                .text_size(px(10.5))
+                .text_color(rgb(theme.foreground))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.move_bookmark_to_folder(bookmark_id, Some(&target_folder), cx);
+                }))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon_svg(Icon::Folder, 11., theme.accent))
+                        .child(div().truncate().child(folder.clone())),
+                )
+                .when(selected, |el| {
+                    el.child(icon_svg(Icon::Check, 11., theme.accent))
+                })
+        }))
+        .child(
+            div()
+                .id(("bm-pick-new-folder", bm_key))
+                .role(Role::Button)
+                .mt(px(2.))
+                .pt(px(4.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .px(px(6.))
+                .py(px(3.))
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.accent))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.right_panel.editing_bookmark_folder_id = None;
+                    this.right_panel.editing_active_bookmark_folder = false;
+                    this.open_new_bookmark_folder_input(window, cx);
+                }))
+                .child(icon_svg(Icon::Plus, 11., theme.accent))
+                .child("New folder…"),
+        )
         .into_any_element()
 }
 

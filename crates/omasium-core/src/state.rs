@@ -421,6 +421,7 @@ impl BrowserState {
             Workspace {
                 id,
                 name,
+                icon: None,
                 assigned_profile_id,
                 project_link,
                 desktop_mapping,
@@ -476,6 +477,33 @@ impl BrowserState {
             .get_mut(&workspace_id)
             .ok_or(CoreError::UnknownWorkspace(workspace_id))?;
         ws.desktop_mapping = desktop_mapping;
+        Ok(())
+    }
+
+    /// Set or clear the optional semantic icon slug on a workspace (e.g. `"code"`, `"briefcase"`).
+    pub fn set_workspace_icon(
+        &mut self,
+        workspace_id: WorkspaceId,
+        icon: Option<String>,
+    ) -> Result<(), CoreError> {
+        let normalized = icon
+            .map(|raw| raw.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        if let Some(ref slug) = normalized
+            && (slug.len() > 32
+                || !slug
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+        {
+            return Err(CoreError::InvalidName(format!(
+                "invalid workspace icon slug '{slug}'"
+            )));
+        }
+        let ws = self
+            .workspaces
+            .get_mut(&workspace_id)
+            .ok_or(CoreError::UnknownWorkspace(workspace_id))?;
+        ws.icon = normalized;
         Ok(())
     }
 
@@ -738,9 +766,27 @@ impl BrowserState {
                 entries.push(RailEntry::Pin(pin_id));
             }
         }
+        // Pinned / Stashed top-level folders live in the top pinned section.
         if let Some(folder_ids) = self.top_level_folders.get(&scope) {
             for &folder_id in folder_ids {
-                if let Some(folder) = self.folders.get(&folder_id) {
+                if let Some(folder) = self.folders.get(&folder_id)
+                    && folder.kind != FolderKind::Dynamic
+                {
+                    entries.push(RailEntry::Folder {
+                        folder_id,
+                        collapsed: folder.collapsed,
+                        contains_active: self.folder_contains_active_tab(window_id, folder_id),
+                        item_count: self.folder_total_pin_count(folder_id),
+                    });
+                }
+            }
+        }
+        // Unpinned tab-group folders (`FolderKind::Dynamic`) live in the open tabs section.
+        if let Some(folder_ids) = self.top_level_folders.get(&scope) {
+            for &folder_id in folder_ids {
+                if let Some(folder) = self.folders.get(&folder_id)
+                    && folder.kind == FolderKind::Dynamic
+                {
                     entries.push(RailEntry::Folder {
                         folder_id,
                         collapsed: folder.collapsed,
@@ -756,7 +802,7 @@ impl BrowserState {
             let Some(tab) = self.tabs.get(&tab_id) else {
                 continue;
             };
-            if tab.is_pinned() {
+            if tab.is_pinned() || tab.folder_id.is_some() {
                 continue;
             }
             if let Some(pair_id) = tab.split_pair_id {
@@ -857,6 +903,7 @@ impl BrowserState {
                 pin_id: None,
                 global_pin_id: None,
                 split_pair_id: None,
+                folder_id: None,
                 view_id: None,
                 current_document_id: None,
                 current_url: url.clone(),
@@ -904,6 +951,7 @@ impl BrowserState {
             pin_id: None,
             global_pin_id: None,
             split_pair_id: None,
+            folder_id: None,
             view_id: Some(view_id),
             current_document_id: None,
             current_url: url.clone(),
@@ -972,6 +1020,7 @@ impl BrowserState {
                 pin_id: None,
                 global_pin_id: None,
                 split_pair_id: None,
+                folder_id: None,
                 view_id: None,
                 current_document_id: None,
                 current_url: url.into(),
@@ -1194,6 +1243,13 @@ impl BrowserState {
                     expected_revision: tab.lifecycle.activity_revision,
                 },
             );
+        }
+
+        // Detach from any tab-group folder cleanly.
+        if let Some(fid) = tab.folder_id
+            && let Some(folder) = self.folders.get_mut(&fid)
+        {
+            folder.tabs.retain(|&tid| tid != tab_id);
         }
 
         // Unlink pin/global_pin -> tab returns pin to cold metadata cleanly.
@@ -1432,7 +1488,16 @@ impl BrowserState {
             .iter()
             .map(|&cid| self.folder_total_pin_count(cid))
             .sum();
-        folder.pins.len() + sub
+        folder.pins.len() + folder.tabs.len() + sub
+    }
+
+    /// List all top-level folders belonging to `scope` in rail order.
+    #[must_use]
+    pub fn top_level_folders(&self, scope: OrgScope) -> Vec<&Folder> {
+        self.top_level_folders
+            .get(&scope)
+            .map(|ids| ids.iter().filter_map(|id| self.folders.get(id)).collect())
+            .unwrap_or_default()
     }
 
     /// Whether the active focused tab of `window_id` lives inside `folder_id`
@@ -1445,6 +1510,9 @@ impl BrowserState {
         let Some(folder) = self.folders.get(&folder_id) else {
             return false;
         };
+        if folder.tabs.contains(&active_tab) {
+            return true;
+        }
         if folder
             .pins
             .iter()
@@ -1505,6 +1573,7 @@ impl BrowserState {
                 collapsed,
                 child_folders: Vec::new(),
                 pins: Vec::new(),
+                tabs: Vec::new(),
             },
         );
         if let Some(parent_id) = parent_folder_id {
@@ -1625,6 +1694,200 @@ impl BrowserState {
         Ok(())
     }
 
+    /// Move an open tab into a folder (or out to ungrouped tabs when `target_folder` is `None`).
+    ///
+    /// - Moving into a [`FolderKind::Pinned`] folder pins the tab inside that folder.
+    /// - Moving into a [`FolderKind::Dynamic`] (or [`FolderKind::Stashed`]) folder groups it as
+    ///   an open tab inside the folder (unpinning first if it was previously pinned).
+    /// - Moving out (`None`) detaches from any tab group folder (or moves a pinned tab's pin to
+    ///   top-level pins).
+    pub fn move_tab_to_folder(
+        &mut self,
+        tab_id: TabId,
+        target_folder: Option<FolderId>,
+    ) -> Result<(), CoreError> {
+        let (window_id, is_private, old_folder, existing_pin) = {
+            let tab = self
+                .tabs
+                .get(&tab_id)
+                .ok_or(CoreError::UnknownTab(tab_id))?;
+            (tab.window_id, tab.is_private, tab.folder_id, tab.pin_id)
+        };
+        if is_private {
+            return Err(CoreError::PrivacyBoundaryViolation {
+                tab_id,
+                target_window_id: window_id,
+            });
+        }
+        let scope = self.org_scope_for_window(window_id)?;
+
+        let Some(fid) = target_folder else {
+            if let Some(prev_fid) = old_folder {
+                if let Some(f) = self.folders.get_mut(&prev_fid) {
+                    f.tabs.retain(|&id| id != tab_id);
+                }
+                if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                    tab.folder_id = None;
+                }
+            }
+            if let Some(pid) = existing_pin {
+                self.move_pin(pid, None)?;
+            }
+            return Ok(());
+        };
+
+        let (folder_scope, folder_kind) = {
+            let folder = self
+                .folders
+                .get(&fid)
+                .ok_or(CoreError::UnknownFolder(fid))?;
+            (folder.scope, folder.kind)
+        };
+        if folder_scope != scope {
+            return Err(CoreError::ScopeMismatch {
+                expected: scope.to_string(),
+                actual: folder_scope.to_string(),
+            });
+        }
+
+        // Detach from any previous tab-group folder first.
+        if let Some(prev_fid) = old_folder
+            && prev_fid != fid
+            && let Some(prev) = self.folders.get_mut(&prev_fid)
+        {
+            prev.tabs.retain(|&id| id != tab_id);
+        }
+
+        if folder_kind == FolderKind::Pinned {
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.folder_id = None;
+            }
+            self.pin_tab(tab_id, Some(fid))?;
+        } else {
+            if let Some(pid) = existing_pin {
+                let _ = self.unpin(pid)?;
+            }
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.folder_id = Some(fid);
+            }
+            if let Some(folder) = self.folders.get_mut(&fid)
+                && !folder.tabs.contains(&tab_id)
+            {
+                folder.tabs.push(tab_id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Pin (`pinned = true`) or unpin (`pinned = false`) a folder and its depth-2 child folders.
+    ///
+    /// - Pinning promotes a tab-group folder to [`FolderKind::Pinned`] and pins all grouped live
+    ///   tabs inside it without reloading their views.
+    /// - Unpinning converts a [`FolderKind::Pinned`] folder to [`FolderKind::Dynamic`] and turns
+    ///   its pins back into grouped open tabs (materializing any cold pins as cold tabs so zero
+    ///   items are lost).
+    pub fn set_folder_pinned(
+        &mut self,
+        folder_id: FolderId,
+        pinned: bool,
+    ) -> Result<(), CoreError> {
+        let (scope, root_id) = {
+            let folder = self
+                .folders
+                .get(&folder_id)
+                .ok_or(CoreError::UnknownFolder(folder_id))?;
+            // Pinning/unpinning operates on the whole top-level folder tree so parent & child
+            // folders stay in the same pinned/unpinned rail section.
+            (folder.scope, folder.parent_folder_id.unwrap_or(folder_id))
+        };
+
+        let mut subtree = vec![root_id];
+        if let Some(root) = self.folders.get(&root_id) {
+            subtree.extend(root.child_folders.iter().copied());
+        }
+
+        if pinned {
+            for fid in subtree {
+                let grouped_tabs = {
+                    let Some(folder) = self.folders.get_mut(&fid) else {
+                        continue;
+                    };
+                    folder.kind = FolderKind::Pinned;
+                    std::mem::take(&mut folder.tabs)
+                };
+                for tid in grouped_tabs {
+                    if let Some(tab) = self.tabs.get_mut(&tid) {
+                        tab.folder_id = None;
+                    }
+                    if self.tabs.contains_key(&tid) {
+                        let _ = self.pin_tab(tid, Some(fid))?;
+                    }
+                }
+            }
+        } else {
+            let target_window = match scope {
+                OrgScope::Window(wid) => self.windows.contains_key(&wid).then_some(wid),
+                OrgScope::Workspace(ws_id) => self.window_order.iter().copied().find(|wid| {
+                    self.windows
+                        .get(wid)
+                        .is_some_and(|w| !w.is_private() && w.workspace_id == Some(ws_id))
+                }),
+            };
+
+            for fid in subtree {
+                let pin_ids = {
+                    let Some(folder) = self.folders.get_mut(&fid) else {
+                        continue;
+                    };
+                    folder.kind = FolderKind::Dynamic;
+                    folder.pins.clone()
+                };
+                for pid in pin_ids {
+                    let Some((live_tab, title, current_url, profile_id)) =
+                        self.pins.get(&pid).map(|p| {
+                            (
+                                p.tab_id,
+                                p.title.clone(),
+                                p.current_url.clone(),
+                                p.profile_id,
+                            )
+                        })
+                    else {
+                        continue;
+                    };
+                    let _ = self.unpin(pid)?;
+                    let grouped_tid = if let Some(tid) = live_tab
+                        && self.tabs.contains_key(&tid)
+                    {
+                        Some(tid)
+                    } else if let Some(wid) = target_window {
+                        self.restore_cold_tab(wid, current_url, title, Some(profile_id))
+                            .ok()
+                    } else {
+                        None
+                    };
+                    if let Some(tid) = grouped_tid {
+                        if let Some(tab) = self.tabs.get_mut(&tid) {
+                            tab.folder_id = Some(fid);
+                        }
+                        if let Some(folder) = self.folders.get_mut(&fid)
+                            && !folder.tabs.contains(&tid)
+                        {
+                            folder.tabs.push(tid);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Dissolve `folder_id` (and any depth-2 child folders) WITHOUT closing any live tabs:
+    /// grouped tabs become ungrouped open tabs and live pins become ordinary open tabs.
+    pub fn ungroup_folder(&mut self, folder_id: FolderId) -> Result<(), CoreError> {
+        self.delete_folder(folder_id)
+    }
+
     pub fn delete_folder(&mut self, folder_id: FolderId) -> Result<(), CoreError> {
         let (scope, parent_id) = {
             let f = self
@@ -1648,6 +1911,13 @@ impl BrowserState {
         if let Some(folder) = self.folders.remove(&folder_id) {
             for child_id in folder.child_folders {
                 self.remove_folder_tree_unchecked(child_id);
+            }
+            for tab_id in folder.tabs {
+                if let Some(tab) = self.tabs.get_mut(&tab_id)
+                    && tab.folder_id == Some(folder_id)
+                {
+                    tab.folder_id = None;
+                }
             }
             for pin_id in folder.pins {
                 if let Some(pin) = self.pins.remove(&pin_id)
@@ -1842,6 +2112,14 @@ impl BrowserState {
                 self.move_pin(pid, Some(fid))?;
             }
             return Ok(pid);
+        }
+        if let Some(old_fid) = self.tabs.get(&tab_id).and_then(|t| t.folder_id) {
+            if let Some(f) = self.folders.get_mut(&old_fid) {
+                f.tabs.retain(|&id| id != tab_id);
+            }
+            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                tab.folder_id = None;
+            }
         }
         let scope = self.org_scope_for_window(window_id)?;
         let pin_id = self.add_pin(scope, folder_id, title, current_url, profile_id)?;
@@ -2725,6 +3003,7 @@ impl BrowserState {
                                 pin_id: None,
                                 global_pin_id: None,
                                 split_pair_id: None,
+                                folder_id: None,
                                 view_id: None,
                                 current_document_id: None,
                                 current_url: entry.current_url,
@@ -3360,8 +3639,14 @@ impl BrowserState {
                 sib_tab.split_pair_id = None;
             }
         }
+        if let Some(fid) = self.tabs.get(&tab_id).and_then(|t| t.folder_id)
+            && let Some(folder) = self.folders.get_mut(&fid)
+        {
+            folder.tabs.retain(|&id| id != tab_id);
+        }
         if let Some(tab) = self.tabs.get_mut(&tab_id) {
             tab.split_pair_id = None;
+            tab.folder_id = None;
         }
 
         let was_visible = self

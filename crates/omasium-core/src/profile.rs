@@ -56,6 +56,8 @@ pub struct DesktopMapping {
 pub struct Workspace {
     pub id: WorkspaceId,
     pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub assigned_profile_id: Option<ProfileId>,
     pub project_link: Option<ProjectLink>,
     pub desktop_mapping: Option<DesktopMapping>,
