@@ -16,9 +16,10 @@ use std::time::{Duration, Instant};
 use omasium::Route;
 use omasium_config::{ReadingListConfig, WorkspaceConfig};
 use omasium_core::{
-    BrowserConfig, BrowserState, CoreError, DesktopMapping, Folder, FolderId, MruCycleState,
-    OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink, RailEntry, SplitOptions,
-    SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId, WorkspaceId,
+    AttachMode, BrowserConfig, BrowserState, ContentSlot, CoreError, DesktopMapping, Folder,
+    FolderId, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink,
+    RailEntry, SplitAxis, SplitOptions, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator,
+    WindowId, WorkspaceId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
@@ -602,6 +603,11 @@ impl ClosedTabStack {
         self.entries.pop()
     }
 
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     #[cfg(test)]
     #[must_use]
     pub fn len(&self) -> usize {
@@ -692,6 +698,16 @@ pub struct ViewAudioState {
     pub has_audio_access: bool,
 }
 
+/// Snapshot of an active 2-pane split in the current window (`ContentSlot::Split`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveSplitInfo {
+    pub primary: TabId,
+    pub secondary: TabId,
+    pub axis: SplitAxis,
+    pub ratio: f32,
+    pub focused: SplitPane,
+}
+
 /// Summary row for a switchable workspace (or the default `"Main"` window) in the
 /// Vivaldi-style workspace switcher (`mockups/workspaces.html`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -720,6 +736,7 @@ pub struct ShellController {
     state: BrowserState,
     engine: ShellEngine,
     window_id: WindowId,
+    last_non_private_window_id: Option<WindowId>,
     closed_tabs: ClosedTabStack,
     store: Option<Store>,
     persist_session: bool,
@@ -760,6 +777,7 @@ impl ShellController {
             state,
             engine,
             window_id,
+            last_non_private_window_id: Some(window_id),
             closed_tabs: ClosedTabStack::default(),
             store,
             persist_session: true,
@@ -803,6 +821,7 @@ impl ShellController {
             state,
             engine,
             window_id,
+            last_non_private_window_id: None,
             closed_tabs: ClosedTabStack::default(),
             store: None,
             persist_session: false,
@@ -859,6 +878,7 @@ impl ShellController {
                     state,
                     engine,
                     window_id: win_id,
+                    last_non_private_window_id: Some(win_id),
                     closed_tabs: ClosedTabStack::default(),
                     store,
                     persist_session: true,
@@ -1004,6 +1024,14 @@ impl ShellController {
         self.state.folder(folder_id)
     }
 
+    #[must_use]
+    pub fn split_pair(
+        &self,
+        pair_id: omasium_core::SplitPairId,
+    ) -> Option<&omasium_core::SplitPair> {
+        self.state.split_pair(pair_id)
+    }
+
     /// Synchronize configured Lua workspaces (`config.workspaces`) into `BrowserState`
     /// without duplicating any workspace already restored from the session snapshot.
     pub fn sync_configured_workspaces(&mut self, configured: &[WorkspaceConfig]) {
@@ -1052,6 +1080,7 @@ impl ShellController {
     /// for the Vivaldi-style workspace switcher dropdown and `Alt+1..9` shortcuts.
     #[must_use]
     pub fn workspace_items(&self) -> Vec<WorkspaceItem> {
+        let active_is_private = self.is_private_workspace_active();
         let active_ws_id = self
             .state
             .window(self.window_id)
@@ -1074,7 +1103,7 @@ impl ShellController {
             name: default_profile.clone(),
             profile: default_profile.clone(),
             open_tabs: default_win_tabs,
-            is_active: active_ws_id.is_none(),
+            is_active: !active_is_private && active_ws_id.is_none(),
             desktop_display: None,
             desktop_slot: None,
         }];
@@ -1097,7 +1126,7 @@ impl ShellController {
                 name: ws.name.clone(),
                 profile,
                 open_tabs,
-                is_active: active_ws_id == Some(ws.id),
+                is_active: !active_is_private && active_ws_id == Some(ws.id),
                 desktop_display: ws.desktop_mapping.as_ref().and_then(|d| d.display.clone()),
                 desktop_slot: ws.desktop_mapping.as_ref().and_then(|d| d.slot),
             });
@@ -1105,9 +1134,100 @@ impl ShellController {
         items
     }
 
+    /// True when the active window is an ephemeral Private workspace.
+    #[must_use]
+    pub fn is_private_workspace_active(&self) -> bool {
+        self.state
+            .window(self.window_id)
+            .is_some_and(|w| w.is_private())
+    }
+
+    /// Number of open tabs in the ephemeral Private workspace (0 when no private session is active).
+    #[must_use]
+    pub fn private_workspace_tab_count(&self) -> usize {
+        self.state
+            .windows()
+            .into_iter()
+            .find(|w| w.is_private())
+            .map_or(0, |w| w.tabs.len())
+    }
+
+    /// Active 2-pane split layout for the current window, if any.
+    #[must_use]
+    pub fn active_split(&self) -> Option<ActiveSplitInfo> {
+        let win = self.state.window(self.window_id)?;
+        let Some(ContentSlot::Split {
+            primary,
+            secondary,
+            axis,
+            ratio,
+            focused,
+            ..
+        }) = win.slot
+        else {
+            return None;
+        };
+        Some(ActiveSplitInfo {
+            primary,
+            secondary,
+            axis,
+            ratio,
+            focused,
+        })
+    }
+
+    /// All currently visible tab IDs in the active window (1 tab normally, 2 tabs when split).
+    #[must_use]
+    pub fn visible_tab_ids(&self) -> Vec<TabId> {
+        match self.active_split() {
+            Some(split) => vec![split.primary, split.secondary],
+            None => self.active_tab_id().into_iter().collect(),
+        }
+    }
+
+    /// True when `view_id` belongs to a currently visible tab (active tab or split sibling).
+    #[must_use]
+    pub fn is_view_visible(&self, view_id: ViewId) -> bool {
+        self.visible_tab_ids()
+            .into_iter()
+            .any(|tid| self.state.tab(tid).and_then(|t| t.view_id) == Some(view_id))
+    }
+
+    fn hide_all_visible_views_in_active_window(&mut self) {
+        let vids: Vec<ViewId> = self
+            .visible_tab_ids()
+            .into_iter()
+            .filter_map(|tid| self.state.tab(tid).and_then(|t| t.view_id))
+            .collect();
+        for vid in vids {
+            let _ = self.engine.apply_lifecycle_op(vid, TabLifecycleOp::Hide);
+            let _ = self
+                .engine
+                .apply_lifecycle_op(vid, TabLifecycleOp::SetFocus(false));
+        }
+    }
+
+    fn show_all_visible_views_in_active_window(&mut self) {
+        let active_tid = self.active_tab_id();
+        let visible_tids = self.visible_tab_ids();
+        for tid in visible_tids {
+            let has_view = self.state.tab(tid).and_then(|t| t.view_id).is_some();
+            if !has_view {
+                let _ = self.state.wake_tab(tid, &mut self.engine);
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            if let Some(vid) = self.state.tab(tid).and_then(|t| t.view_id) {
+                let _ = self.engine.apply_lifecycle_op(vid, TabLifecycleOp::Show);
+                let _ = self
+                    .engine
+                    .apply_lifecycle_op(vid, TabLifecycleOp::SetFocus(Some(tid) == active_tid));
+            }
+        }
+    }
+
     /// Switch the active workspace within this window to `index` (`0` = default `"Main"`,
     /// `1..` = configured/created named workspaces), retiring the previous workspace's
-    /// visible CEF view and activating the target workspace's active tab.
+    /// visible CEF view(s) and activating the target workspace's active tab(s).
     pub fn switch_to_workspace_index(&mut self, index: usize) -> Vec<EngineEffect> {
         let items = self.workspace_items();
         let Some(target) = items.get(index) else {
@@ -1137,16 +1257,10 @@ impl ShellController {
 
         // Preserve rail fold state across workspace switch for spatial calm.
         let was_folded = self.rail_folded();
-        if let Some(old_vid) = self.active_view_id() {
-            let _ = self
-                .engine
-                .apply_lifecycle_op(old_vid, TabLifecycleOp::Hide);
-            let _ = self
-                .engine
-                .apply_lifecycle_op(old_vid, TabLifecycleOp::SetFocus(false));
-        }
+        self.hide_all_visible_views_in_active_window();
 
         self.window_id = target_win_id;
+        self.last_non_private_window_id = Some(target_win_id);
         let _ = self.state.set_window_rail_folded(target_win_id, was_folded);
         let _ = self.state.focus_window(target_win_id, &mut self.engine);
         let _ = self.state.process_engine_events(&mut self.engine);
@@ -1166,14 +1280,233 @@ impl ShellController {
         } else if let Some(active_tid) = self.active_tab_id() {
             let _ = self.state.activate_tab(active_tid, &mut self.engine);
             let _ = self.state.process_engine_events(&mut self.engine);
-            if let Some(vid) = self.active_view_id() {
-                let _ = self.engine.apply_lifecycle_op(vid, TabLifecycleOp::Show);
-                let _ = self
-                    .engine
-                    .apply_lifecycle_op(vid, TabLifecycleOp::SetFocus(true));
-            }
+            self.show_all_visible_views_in_active_window();
         }
         self.engine.drain_effects()
+    }
+
+    /// Enter (or lazily create) the ephemeral Private workspace, optionally opening `initial_page`
+    /// inside an isolated incognito profile that writes zero history, session, or download records.
+    pub fn switch_or_create_private_workspace(
+        &mut self,
+        initial_page: Option<Page>,
+    ) -> Vec<EngineEffect> {
+        let was_private = self.is_private_workspace_active();
+        if !was_private {
+            self.last_non_private_window_id = Some(self.window_id);
+        }
+        let priv_win_id = if let Some(existing) = self
+            .state
+            .windows()
+            .into_iter()
+            .find(|w| w.is_private())
+            .map(|w| w.id)
+        {
+            existing
+        } else {
+            match self.state.create_private_window() {
+                Ok(id) => id,
+                Err(_) => return Vec::new(),
+            }
+        };
+
+        let was_folded = self.rail_folded();
+        if priv_win_id != self.window_id {
+            self.hide_all_visible_views_in_active_window();
+            self.window_id = priv_win_id;
+            let _ = self.state.set_window_rail_folded(priv_win_id, was_folded);
+            let _ = self.state.focus_window(priv_win_id, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+        }
+
+        if let Some(page) = initial_page {
+            let opener = self.active_tab_id();
+            let _ = self.state.open_tab(
+                priv_win_id,
+                page.address(),
+                OpenTabOptions {
+                    opener_tab_id: opener,
+                    activate: true,
+                    title: Some(page.default_title().to_owned()),
+                    ..Default::default()
+                },
+                &mut self.engine,
+            );
+            let _ = self.state.process_engine_events(&mut self.engine);
+        } else if self.tab_count() == 0 {
+            let _ = self.state.open_tab(
+                priv_win_id,
+                Page::Start.address(),
+                OpenTabOptions {
+                    activate: true,
+                    title: Some(Page::Start.default_title().to_owned()),
+                    ..Default::default()
+                },
+                &mut self.engine,
+            );
+            let _ = self.state.process_engine_events(&mut self.engine);
+        } else if !was_private {
+            if let Some(active_tid) = self.active_tab_id() {
+                let _ = self.state.activate_tab(active_tid, &mut self.engine);
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            self.show_all_visible_views_in_active_window();
+        }
+        self.engine.drain_effects()
+    }
+
+    /// Close every tab in the ephemeral Private workspace, purge its ephemeral private profile,
+    /// and return cleanly to the previous non-private workspace.
+    pub fn end_private_workspace(&mut self) -> (Vec<TabId>, Vec<EngineEffect>) {
+        let Some(priv_win_id) = self
+            .state
+            .windows()
+            .into_iter()
+            .find(|w| w.is_private())
+            .map(|w| w.id)
+        else {
+            return (Vec::new(), Vec::new());
+        };
+        let was_folded = self.rail_folded();
+        let closed_tabs: Vec<TabId> = self
+            .state
+            .window(priv_win_id)
+            .map(|w| w.tabs.clone())
+            .unwrap_or_default();
+        let _ = self.state.close_window(priv_win_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+
+        if self.window_id == priv_win_id {
+            let target_win_id = self
+                .last_non_private_window_id
+                .filter(|&id| self.state.window(id).is_some_and(|w| !w.is_private()))
+                .or_else(|| {
+                    self.state
+                        .windows()
+                        .into_iter()
+                        .find(|w| !w.is_private())
+                        .map(|w| w.id)
+                })
+                .unwrap_or_else(|| {
+                    self.state
+                        .create_window(None)
+                        .expect("creating fallback primary window cannot fail")
+                });
+            self.window_id = target_win_id;
+            self.last_non_private_window_id = Some(target_win_id);
+            let _ = self.state.set_window_rail_folded(target_win_id, was_folded);
+            let _ = self.state.focus_window(target_win_id, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+            if self.tab_count() == 0 {
+                let _ = self.state.open_tab(
+                    target_win_id,
+                    Page::Start.address(),
+                    OpenTabOptions {
+                        activate: true,
+                        title: Some(Page::Start.default_title().to_owned()),
+                        ..Default::default()
+                    },
+                    &mut self.engine,
+                );
+                let _ = self.state.process_engine_events(&mut self.engine);
+            } else {
+                self.show_all_visible_views_in_active_window();
+            }
+        }
+        (closed_tabs, self.engine.drain_effects())
+    }
+
+    /// Transfer an existing live non-private tab cleanly to another workspace without reloading
+    /// its backing CEF view (`omasium-core::BrowserState::attach_tab`).
+    pub fn move_tab_to_workspace(
+        &mut self,
+        tab_id: TabId,
+        target_workspace_index: usize,
+    ) -> Result<(String, Vec<EngineEffect>), CoreError> {
+        let Some(tab) = self.state.tab(tab_id) else {
+            return Err(CoreError::UnknownTab(tab_id));
+        };
+        if tab.is_private || self.is_private_workspace_active() {
+            return Err(CoreError::PrivacyBoundaryViolation {
+                tab_id,
+                target_window_id: self.window_id,
+            });
+        }
+        let items = self.workspace_items();
+        let Some(target) = items.get(target_workspace_index) else {
+            return Err(CoreError::UnknownWindow(self.window_id));
+        };
+        if target.is_active {
+            return Ok((target.name.clone(), Vec::new()));
+        }
+        let target_name = target.name.clone();
+        let target_ws_id = target.workspace_id;
+        let target_win_id = if let Some(existing) = self
+            .state
+            .windows()
+            .into_iter()
+            .find(|w| w.workspace_id == target_ws_id && w.private_profile_id.is_none())
+            .map(|w| w.id)
+        {
+            existing
+        } else {
+            self.state.create_window(target_ws_id)?
+        };
+        if target_win_id == self.window_id {
+            return Ok((target_name, Vec::new()));
+        }
+
+        // If the moved tab is part of an active split in the source workspace, cleanly unsplit first.
+        if let Some(split) = self.active_split()
+            && (split.primary == tab_id || split.secondary == tab_id)
+        {
+            let keep_pane = if split.primary == tab_id {
+                SplitPane::Secondary
+            } else {
+                SplitPane::Primary
+            };
+            let _ = self
+                .state
+                .focus_split_pane(self.window_id, keep_pane, &mut self.engine);
+            let _ = self.state.unsplit(self.window_id, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+        }
+
+        let moved_view_id = self.state.tab(tab_id).and_then(|t| t.view_id);
+        self.state
+            .attach_tab(tab_id, target_win_id, AttachMode::AsTab, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+
+        // Keep the user in the source workspace: hide the transferred view and keep the source valid.
+        if let Some(vid) = moved_view_id {
+            let _ = self.engine.apply_lifecycle_op(vid, TabLifecycleOp::Hide);
+            let _ = self
+                .engine
+                .apply_lifecycle_op(vid, TabLifecycleOp::SetFocus(false));
+        }
+        let _ = self.state.focus_window(self.window_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        if self.tab_count() == 0 {
+            let _ = self.state.open_tab(
+                self.window_id,
+                Page::Start.address(),
+                OpenTabOptions {
+                    activate: true,
+                    title: Some(Page::Start.default_title().to_owned()),
+                    ..Default::default()
+                },
+                &mut self.engine,
+            );
+            let _ = self.state.process_engine_events(&mut self.engine);
+        } else {
+            if let Some(active_tid) = self.active_tab_id() {
+                let _ = self.state.activate_tab(active_tid, &mut self.engine);
+                let _ = self.state.process_engine_events(&mut self.engine);
+            }
+            self.show_all_visible_views_in_active_window();
+        }
+        self.save_session_snapshot();
+        Ok((target_name, self.engine.drain_effects()))
     }
 
     /// Create a new named workspace, persist it to `omasium-store`, and switch to it immediately
@@ -1230,9 +1563,12 @@ impl ShellController {
             .and_then(|w| w.mru_cycle.as_ref())
     }
 
-    /// Quiet label for the top-left workspace/profile chip (`Main` or workspace name).
+    /// Quiet label for the top-left workspace/profile chip (`Main`, workspace name, or `Private`).
     #[must_use]
     pub fn workspace_chip_label(&self) -> String {
+        if self.is_private_workspace_active() {
+            return "Private".into();
+        }
         if let Some(ws_id) = self
             .state
             .window(self.window_id)
@@ -1451,16 +1787,31 @@ impl ShellController {
         Ok(Some((tab_id, self.engine.drain_effects())))
     }
 
+    /// True when the per-window `Ctrl+Shift+T` closed-tab stack has an entry to reopen.
+    #[must_use]
+    pub fn has_closed_tabs_to_reopen(&self) -> bool {
+        !self.is_private_workspace_active() && !self.closed_tabs.is_empty()
+    }
+
+    /// Navigate a specific tab to `page`.
+    pub fn navigate_tab(
+        &mut self,
+        tab_id: TabId,
+        page: Page,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        self.state
+            .navigate_tab(tab_id, page.address(), &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
     /// Navigate the active tab to `page`.
     pub fn navigate_active(&mut self, page: Page) -> Result<Vec<EngineEffect>, CoreError> {
         let Some(tab_id) = self.active_tab_id() else {
             let (_, effects) = self.open_new_tab(page, None, true)?;
             return Ok(effects);
         };
-        self.state
-            .navigate_tab(tab_id, page.address(), &mut self.engine)?;
-        let _ = self.state.process_engine_events(&mut self.engine);
-        Ok(self.engine.drain_effects())
+        self.navigate_tab(tab_id, page)
     }
 
     /// Reload the active tab (waking/recreating its view if the CEF host crashed).
@@ -1561,8 +1912,29 @@ impl ShellController {
         Ok((new_id, self.engine.drain_effects()))
     }
 
-    /// Close every unpinned open tab in the active window other than `keep_tab_id`.
-    pub fn close_other_tabs(&mut self, keep_tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+    /// Number of unpinned tabs in the active workspace other than `keep_tab_id`.
+    #[must_use]
+    pub fn other_unpinned_tab_count(&self, keep_tab_id: TabId) -> usize {
+        self.state
+            .window(self.window_id)
+            .map(|w| {
+                w.tabs
+                    .iter()
+                    .copied()
+                    .filter(|&tid| {
+                        tid != keep_tab_id && self.state.tab(tid).is_some_and(|t| !t.is_pinned())
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    /// Close every unpinned open tab in the active workspace other than `keep_tab_id`,
+    /// returning `(closed_tab_ids, engine_effects)` so the shell can clean up Reader/MPRIS state.
+    pub fn close_other_tabs_with_ids(
+        &mut self,
+        keep_tab_id: TabId,
+    ) -> Result<(Vec<TabId>, Vec<EngineEffect>), CoreError> {
         let to_close: Vec<TabId> = self
             .state
             .window(self.window_id)
@@ -1576,9 +1948,11 @@ impl ShellController {
                     .collect()
             })
             .unwrap_or_default();
+        let mut closed = Vec::with_capacity(to_close.len());
         let mut effects = Vec::new();
         for tid in to_close {
             if let Ok((_, fx)) = self.close_tab(tid) {
+                closed.push(tid);
                 effects.extend(fx);
             }
         }
@@ -1588,18 +1962,32 @@ impl ShellController {
         {
             effects.extend(fx);
         }
-        Ok(effects)
+        Ok((closed, effects))
+    }
+
+    /// Close every unpinned open tab in the active workspace other than `keep_tab_id`.
+    #[cfg(test)]
+    pub fn close_other_tabs(&mut self, keep_tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        self.close_other_tabs_with_ids(keep_tab_id)
+            .map(|(_, effects)| effects)
     }
 
     /// Open `url` in a new tab paired with the currently active tab in a bounded 2-pane split
-    /// (falling back cleanly to opening an activated new tab if the active tab cannot be split).
+    /// (replacing any existing split cleanly so opening a new split link always succeeds).
     pub fn open_url_in_split_view(
         &mut self,
         url: &str,
     ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let mut effects = Vec::new();
+        if self.active_split().is_some() {
+            let _ = self.state.unsplit(self.window_id, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+            effects.extend(self.engine.drain_effects());
+        }
         let primary = self.active_tab_id();
         let page = Page::from_stored_url(url);
-        let (secondary, mut effects) = self.open_new_tab(page, primary, true)?;
+        let (secondary, open_fx) = self.open_new_tab(page, primary, true)?;
+        effects.extend(open_fx);
         if let Some(primary_id) = primary
             && primary_id != secondary
             && self
@@ -1614,17 +2002,37 @@ impl ShellController {
                 .is_ok()
         {
             let _ = self.state.process_engine_events(&mut self.engine);
+            self.show_all_visible_views_in_active_window();
             effects.extend(self.engine.drain_effects());
         }
         Ok((secondary, effects))
     }
 
-    /// Pair `target_tab_id` with the active tab in a 2-pane split (or activate `target_tab_id`
-    /// if no distinct partner tab exists or either tab is already split).
+    /// Pair `target_tab_id` with the active tab in a 2-pane split (replacing any prior split
+    /// cleanly, or activating `target_tab_id` if no distinct partner tab exists).
     pub fn open_tab_in_split_view(
         &mut self,
         target_tab_id: TabId,
     ) -> Result<Vec<EngineEffect>, CoreError> {
+        let mut effects = Vec::new();
+        if let Some(split) = self.active_split() {
+            if (split.primary == target_tab_id && split.focused == SplitPane::Secondary)
+                || (split.secondary == target_tab_id && split.focused == SplitPane::Primary)
+            {
+                let target_pane = if split.primary == target_tab_id {
+                    SplitPane::Primary
+                } else {
+                    SplitPane::Secondary
+                };
+                return self.focus_split_pane(target_pane);
+            }
+            if split.primary == target_tab_id || split.secondary == target_tab_id {
+                return Ok(Vec::new());
+            }
+            let _ = self.state.unsplit(self.window_id, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+            effects.extend(self.engine.drain_effects());
+        }
         let partner = self
             .active_tab_id()
             .filter(|&id| id != target_tab_id)
@@ -1646,9 +2054,64 @@ impl ShellController {
                 .is_ok()
         {
             let _ = self.state.process_engine_events(&mut self.engine);
-            return Ok(self.engine.drain_effects());
+            self.show_all_visible_views_in_active_window();
+            effects.extend(self.engine.drain_effects());
+            return Ok(effects);
         }
-        self.activate_tab(target_tab_id)
+        effects.extend(self.activate_tab(target_tab_id)?);
+        Ok(effects)
+    }
+
+    /// Focus `Primary` or `Secondary` pane of the active 2-pane split.
+    pub fn focus_split_pane(&mut self, pane: SplitPane) -> Result<Vec<EngineEffect>, CoreError> {
+        self.state
+            .focus_split_pane(self.window_id, pane, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    /// If `tab_id` is the unfocused pane of the active split, switch focus to it cleanly.
+    pub fn focus_tab_if_in_active_split(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        let Some(split) = self.active_split() else {
+            return Ok(Vec::new());
+        };
+        if split.primary == tab_id && split.focused != SplitPane::Primary {
+            return self.focus_split_pane(SplitPane::Primary);
+        }
+        if split.secondary == tab_id && split.focused != SplitPane::Secondary {
+            return self.focus_split_pane(SplitPane::Secondary);
+        }
+        Ok(Vec::new())
+    }
+
+    /// Update the active split ratio (clamped strictly to `0.25..=0.75`).
+    pub fn set_split_ratio(&mut self, ratio: f32) -> Result<f32, CoreError> {
+        self.state.set_split_ratio(self.window_id, ratio)
+    }
+
+    /// Double-click divider reset to balanced `0.5 / 0.5`.
+    pub fn reset_split_ratio(&mut self) -> Result<f32, CoreError> {
+        self.state.reset_split_ratio(self.window_id)
+    }
+
+    /// Swap left/right (or top/bottom) split panes while preserving focused tab.
+    pub fn swap_split_panes(&mut self) -> Result<(), CoreError> {
+        self.state.swap_split_panes(self.window_id)
+    }
+
+    /// Flip split axis between side-by-side (`Horizontal`) and stacked (`Vertical`).
+    pub fn flip_split_axis(&mut self) -> Result<SplitAxis, CoreError> {
+        self.state.flip_split_axis(self.window_id)
+    }
+
+    /// Exit split view, keeping the focused pane active and retiring its sibling to hidden.
+    pub fn unsplit_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
+        self.state.unsplit(self.window_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
     }
 
     /// Begin or step the frozen `Ctrl+Tab` MRU switcher without mutating MRU order yet.
@@ -3510,5 +3973,105 @@ mod tests {
         let _ = ctrl.close_other_tabs(first_tid).unwrap();
         assert_eq!(ctrl.tab_count(), 1);
         assert_eq!(ctrl.active_tab_id(), Some(first_tid));
+    }
+
+    #[test]
+    fn move_tab_to_workspace_transfers_live_view_without_reloading_and_keeps_source_valid() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let first_tid = ctrl.active_tab_id().unwrap();
+        let (second_tid, _) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), Some(first_tid), true)
+            .unwrap();
+        let moved_vid = ctrl.tab(second_tid).unwrap().view_id.expect("live view");
+
+        let (_ws_id, ws_name, _) = ctrl.create_and_activate_workspace("Research").unwrap();
+        assert_eq!(ws_name, "Research");
+        // Switch back to Main (index 0) and move `second_tid` into Research (index 1).
+        let _ = ctrl.switch_to_workspace_index(0);
+        assert_eq!(ctrl.tab_count(), 2);
+
+        let (dest_name, effects) = ctrl.move_tab_to_workspace(second_tid, 1).unwrap();
+        assert_eq!(dest_name, "Research");
+        assert_eq!(ctrl.tab_count(), 1);
+        assert_eq!(ctrl.active_tab_id(), Some(first_tid));
+        assert!(effects.iter().any(|fx| matches!(
+            fx,
+            EngineEffect::SetHidden { view_id, hidden: true } if *view_id == moved_vid
+        )));
+
+        // Switching to Research finds the exact same live ViewId with zero recreate!
+        let _ = ctrl.switch_to_workspace_index(1);
+        let transferred = ctrl.tab(second_tid).expect("tab exists in Research");
+        assert_eq!(transferred.view_id, Some(moved_vid));
+    }
+
+    #[test]
+    fn ephemeral_private_workspace_isolates_tabs_and_restores_previous_workspace_on_end() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let main_tid = ctrl.active_tab_id().unwrap();
+        assert!(!ctrl.is_private_workspace_active());
+        assert_eq!(ctrl.private_workspace_tab_count(), 0);
+
+        let _ = ctrl.switch_or_create_private_workspace(Some(Page::Web(Route::Draft)));
+        assert!(ctrl.is_private_workspace_active());
+        assert_eq!(ctrl.workspace_chip_label(), "Private");
+        assert_eq!(ctrl.private_workspace_tab_count(), 1);
+        let priv_tid = ctrl.active_tab_id().unwrap();
+        assert!(ctrl.tab(priv_tid).unwrap().is_private);
+        assert!(ctrl.move_tab_to_workspace(priv_tid, 0).is_err());
+
+        let (closed_ids, effects) = ctrl.end_private_workspace();
+        assert_eq!(closed_ids, vec![priv_tid]);
+        assert!(!ctrl.is_private_workspace_active());
+        assert_eq!(ctrl.private_workspace_tab_count(), 0);
+        assert_eq!(ctrl.active_tab_id(), Some(main_tid));
+        assert!(!ctrl.has_closed_tabs_to_reopen());
+        assert!(
+            effects
+                .iter()
+                .any(|fx| matches!(fx, EngineEffect::CloseCefView { .. }))
+        );
+    }
+
+    #[test]
+    fn split_view_lifecycle_tracks_both_visible_views_focus_ratio_swap_axis_and_replace() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let t1 = ctrl.active_tab_id().unwrap();
+        let (t2, _) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), Some(t1), false)
+            .unwrap();
+        let (t3, _) = ctrl
+            .open_new_tab(Page::Web(Route::Controls), Some(t1), false)
+            .unwrap();
+
+        let _ = ctrl.open_tab_in_split_view(t2).unwrap();
+        let split = ctrl.active_split().expect("split active");
+        assert_eq!(split.primary, t1);
+        assert_eq!(split.secondary, t2);
+        let v1 = ctrl.tab(t1).unwrap().view_id.unwrap();
+        let v2 = ctrl.tab(t2).unwrap().view_id.unwrap();
+        assert!(ctrl.is_view_visible(v1));
+        assert!(ctrl.is_view_visible(v2));
+
+        let _ = ctrl.focus_split_pane(SplitPane::Primary).unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(t1));
+        assert_eq!(ctrl.set_split_ratio(0.95).unwrap(), 0.75);
+        assert_eq!(ctrl.reset_split_ratio().unwrap(), 0.5);
+
+        ctrl.swap_split_panes().unwrap();
+        let swapped = ctrl.active_split().unwrap();
+        assert_eq!(swapped.primary, t2);
+        assert_eq!(swapped.secondary, t1);
+
+        let flipped = ctrl.flip_split_axis().unwrap();
+        assert_eq!(flipped, SplitAxis::Vertical);
+
+        // Replacing an already-open split with a third tab succeeds cleanly!
+        let _ = ctrl.open_tab_in_split_view(t3).unwrap();
+        let replaced = ctrl.active_split().expect("replaced split active");
+        assert!(replaced.primary == t3 || replaced.secondary == t3);
+
+        let _ = ctrl.unsplit_active().unwrap();
+        assert!(ctrl.active_split().is_none());
     }
 }

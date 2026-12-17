@@ -214,6 +214,7 @@ fn ctrl_hint_chip(text: &'static str, theme: &Theme) -> gpui::Div {
 pub fn render_top_bar(
     committed_url: &str,
     workspace_label: &str,
+    is_private_workspace: bool,
     workspace_placement: WorkspaceSwitcherPlacement,
     address_entity: &Entity<InputState>,
     rail_open: bool,
@@ -397,7 +398,7 @@ pub fn render_top_bar(
                     .cursor_pointer()
                     .text_size(px(theme.text_meta()))
                     .when(workspace_open, |b| b.bg(rgb(hover_bg)))
-                    .text_color(rgb(if workspace_open {
+                    .text_color(rgb(if workspace_open || is_private_workspace {
                         theme.accent
                     } else {
                         theme.foreground
@@ -420,9 +421,13 @@ pub fn render_top_bar(
                         this.toggle_overlay(OverlayKind::WorkspaceDropdown, window, cx)
                     }))
                     .child(icon_svg(
-                        Icon::Workspace,
+                        if is_private_workspace {
+                            Icon::PrivateMask
+                        } else {
+                            Icon::Workspace
+                        },
                         13.,
-                        if workspace_open {
+                        if workspace_open || is_private_workspace {
                             theme.accent
                         } else {
                             theme.muted

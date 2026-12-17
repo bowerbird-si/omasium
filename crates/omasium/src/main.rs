@@ -13,10 +13,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, FontWeight,
-    KeyBinding, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Role, Task, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    prelude::*, px, rgb, size,
+    AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
+    FontWeight, KeyBinding, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollDelta, ScrollEvent,
+    Task, Window, WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
 };
 use gpui_base::input::{InputAccessibility, InputEvent, InputState, TextareaState};
 use omasium::diagnostics::{
@@ -26,10 +26,10 @@ use omasium::diagnostics::{
 use omasium::gpu_surface::{
     GpuSurfaceToken, create_synthetic_checkerboard_surface, to_consumer_capabilities,
 };
-use omasium::pointer::PointerButton;
+use omasium::pointer::{KineticNext, KineticScroller, KineticWheelEvent, PointerButton};
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
 use omasium_config::{ConfigManager, PanelTab};
-use omasium_core::{FolderId, PinId, RailEntry, TabId, Ulid, UlidGenerator};
+use omasium_core::{FolderId, PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator};
 use omasium_engine::ViewId;
 use omasium_extract::ExtractMode;
 use omasium_library::{SaveReadingRequest, expand_tilde};
@@ -59,6 +59,7 @@ use shell::host_protocol::{
     ContextMenuEditAction, ContextMenuRequest, HostCommand, MAX_READER_IMAGE_BYTES, base64_decode,
     validate_reader_image_url,
 };
+use shell::icons::{Icon, icon_svg, keybind_tooltip};
 use shell::layout::{PanelPresentation, UltraNarrowSide};
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
@@ -79,11 +80,12 @@ use shell::passkey_modal::{
 };
 use shell::rail::render_left_rail;
 use shell::reader_view::{
-    CachedDomSnapshot, PendingSnapshotIntent, ReaderImageCache, ReaderImageEntry,
-    ReaderSnapshotManager, ReaderSource, ReaderTabState, ReaderViewMode, SnapshotResolution,
-    collect_figure_urls, decode_data_image_uri, decode_reader_image_bytes, embedded_fixture_html,
-    format_copy_markdown, html_from_a11y_tree, render_reader_viewport,
-    resolve_local_fixture_figure_image, save_article_to_reading_list_file,
+    CachedDomSnapshot, PendingReaderNavigation, PendingSnapshotIntent, READER_LINE_SCROLL_PX,
+    ReaderImageCache, ReaderImageEntry, ReaderSnapshotManager, ReaderSource, ReaderTabState,
+    ReaderViewMode, SnapshotResolution, apply_reader_vertical_scroll_delta, collect_figure_urls,
+    decode_data_image_uri, decode_reader_image_bytes, embedded_fixture_html, format_copy_markdown,
+    html_from_a11y_tree, render_reader_viewport, resolve_local_fixture_figure_image,
+    save_article_to_reading_list_file,
 };
 use shell::shortcuts::{
     EscapeAction, EscapeContext, FocusRegion, HELD_CTRL_HINT_DELAY, HeldCtrlHints,
@@ -158,7 +160,8 @@ actions!(
         SelectWorkspace6,
         SelectWorkspace7,
         SelectWorkspace8,
-        SelectWorkspace9
+        SelectWorkspace9,
+        OpenPrivateWorkspace
     ]
 );
 
@@ -219,6 +222,12 @@ pub(crate) struct Shell {
     next_reader_image_req_id: u64,
     pending_reader_images: BTreeMap<u64, PendingReaderImageRequest>,
     reader_snapshot_timeouts: BTreeMap<u64, Task<()>>,
+    reader_kinetic: KineticScroller,
+    reader_scroll_inertia_task: Option<Task<()>>,
+    reader_scroll_tab: Option<TabId>,
+    pending_reader_navigations: BTreeMap<ViewId, PendingReaderNavigation>,
+    pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
+    split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
     held_ctrl: HeldCtrlHints,
     ctrl_hint_task: Option<Task<()>>,
     switcher_delay_task: Option<Task<()>>,
@@ -738,6 +747,12 @@ impl Shell {
             next_reader_image_req_id: 0,
             pending_reader_images: BTreeMap::new(),
             reader_snapshot_timeouts: BTreeMap::new(),
+            reader_kinetic: KineticScroller::default(),
+            reader_scroll_inertia_task: None,
+            reader_scroll_tab: None,
+            pending_reader_navigations: BTreeMap::new(),
+            pending_reader_nav_timeouts: BTreeMap::new(),
+            split_resize_drag: None,
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
             switcher_delay_task: None,
@@ -2174,7 +2189,12 @@ impl Shell {
         let Some(tab_id) = self.controller.active_tab_id() else {
             return;
         };
+        self.cancel_reader_scroll_inertia();
         self.reader_snapshots.cancel_reader_for_tab(tab_id);
+        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+            self.pending_reader_navigations.remove(&vid);
+            self.pending_reader_nav_timeouts.remove(&vid);
+        }
         if let Some(removed) = self.reader_tabs.remove(&tab_id) {
             if let Some(req_id) = removed.pending_request_id {
                 self.reader_snapshot_timeouts.remove(&req_id);
@@ -2185,6 +2205,474 @@ impl Shell {
                 self.set_cef_view_hidden_for_reader(vid, false, window);
             }
             self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_reader_scroll_inertia(&mut self) {
+        self.reader_scroll_inertia_task = None;
+        self.reader_kinetic.reset();
+    }
+
+    fn apply_reader_kinetic_events(
+        &mut self,
+        tab_id: TabId,
+        events: Vec<KineticWheelEvent>,
+        is_coasting: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut any_moved = false;
+        let mut hit_wall = false;
+        if let Some(reader) = self.reader_tabs.get(&tab_id) {
+            for ev in events {
+                if ev.wheel.dy != 0.0 {
+                    let (moved, boundary) =
+                        apply_reader_vertical_scroll_delta(&reader.scroll_handle, ev.wheel.dy);
+                    any_moved |= moved;
+                    if boundary && is_coasting {
+                        hit_wall = true;
+                    }
+                }
+            }
+        }
+        if hit_wall {
+            self.cancel_reader_scroll_inertia();
+        }
+        if any_moved {
+            cx.notify();
+        }
+        hit_wall
+    }
+
+    fn step_reader_scroll_inertia(
+        &mut self,
+        tab_id: TabId,
+        now: Instant,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> KineticNext {
+        if !self.reader_tabs.contains_key(&tab_id) || self.reader_scroll_tab != Some(tab_id) {
+            self.cancel_reader_scroll_inertia();
+            return KineticNext::Idle;
+        }
+        let frame_interval = window
+            .refresh_interval(cx)
+            .unwrap_or(Duration::from_micros(16_667));
+        let (events, next) = self.reader_kinetic.tick(now, frame_interval);
+        let hit_wall =
+            self.apply_reader_kinetic_events(tab_id, events, self.reader_kinetic.is_coasting(), cx);
+        if hit_wall || next == KineticNext::Idle {
+            self.reader_scroll_inertia_task = None;
+            return KineticNext::Idle;
+        }
+        next
+    }
+
+    fn ensure_reader_scroll_inertia_task(
+        &mut self,
+        tab_id: TabId,
+        initial_wait: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.reader_scroll_inertia_task.is_some() && self.reader_scroll_tab == Some(tab_id) {
+            return;
+        }
+        self.reader_scroll_tab = Some(tab_id);
+        let task = cx.spawn_in(window, async move |this, cx| {
+            let mut next_deadline = Instant::now() + initial_wait;
+            loop {
+                let wait = next_deadline.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    cx.background_executor().timer(wait).await;
+                }
+                let now = Instant::now();
+                let next = this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.step_reader_scroll_inertia(tab_id, now, window, cx)
+                    })
+                    .unwrap_or(KineticNext::Idle);
+                match next {
+                    KineticNext::Idle => break,
+                    KineticNext::Wait(delay) => {
+                        next_deadline = (next_deadline + delay).max(Instant::now());
+                    }
+                }
+            }
+        });
+        self.reader_scroll_inertia_task = Some(task);
+    }
+
+    pub(crate) fn handle_reader_scroll(
+        &mut self,
+        tab_id: TabId,
+        event: &ScrollEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reader_tabs.contains_key(&tab_id) {
+            return;
+        }
+        if self.reader_scroll_tab != Some(tab_id) {
+            self.cancel_reader_scroll_inertia();
+            self.reader_scroll_tab = Some(tab_id);
+        }
+        let window_x = f32::from(event.position.x);
+        let window_y = f32::from(event.position.y);
+        let mods = web::flags(event.modifiers);
+        match event.delta {
+            ScrollDelta::Pixels(delta) => {
+                let dx = f32::from(delta.x);
+                let dy = f32::from(delta.y);
+                let (events, next) = self.reader_kinetic.on_pixel_scroll(
+                    Instant::now(),
+                    window_x,
+                    window_y,
+                    dx,
+                    dy,
+                    web::touch_phase(event.touch_phase),
+                    mods,
+                );
+                let hit_wall = self.apply_reader_kinetic_events(tab_id, events, false, cx);
+                if hit_wall {
+                    return;
+                }
+                match next {
+                    KineticNext::Idle => {
+                        self.reader_scroll_inertia_task = None;
+                    }
+                    KineticNext::Wait(delay) => {
+                        self.ensure_reader_scroll_inertia_task(tab_id, delay, window, cx);
+                    }
+                }
+            }
+            ScrollDelta::Lines(delta) => {
+                self.cancel_reader_scroll_inertia();
+                let dy = delta.y * READER_LINE_SCROLL_PX;
+                if let Some(reader) = self.reader_tabs.get(&tab_id) {
+                    let (moved, _) = apply_reader_vertical_scroll_delta(&reader.scroll_handle, dy);
+                    if moved {
+                        cx.notify();
+                    }
+                }
+            }
+        }
+    }
+
+    fn dispatch_live_reader_snapshot_for_tab(
+        &mut self,
+        tab_id: TabId,
+        view_id: ViewId,
+        target_view_mode: ReaderViewMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.reader_tabs.contains_key(&tab_id) {
+            return;
+        }
+        let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
+        let (url, title) = self.tab_url_and_title_for_reader(tab_id, Some(view_id));
+
+        if let Some(Page::Web(route)) = self
+            .controller
+            .tab(tab_id)
+            .map(|t| Page::from_stored_url(&t.current_url))
+            && embedded_fixture_html(&route).is_some()
+        {
+            self.set_cef_view_hidden_for_reader(view_id, true, window);
+            let mut reader_state = ReaderTabState::from_source(
+                ReaderSource::LocalFixture(route),
+                &self.config_manager.config().reader,
+                true,
+            );
+            reader_state.view_mode = target_view_mode;
+            reader_state.is_private = is_private;
+            self.reader_tabs.insert(tab_id, reader_state);
+            self.request_reader_figures_for_tab(tab_id, Some(view_id));
+            cx.notify();
+            return;
+        }
+
+        if Self::is_live_http_url(&url) && self.host.is_some() {
+            if let Some(cached) = self.reader_snapshots.lookup_cached(view_id, &url) {
+                self.set_cef_view_hidden_for_reader(view_id, true, window);
+                let reader_cfg = self.config_manager.config().reader.clone();
+                if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
+                    reader.apply_live_snapshot(cached, &reader_cfg, true);
+                    reader.view_mode = target_view_mode;
+                }
+                self.request_reader_figures_for_tab(tab_id, Some(view_id));
+                cx.notify();
+                return;
+            }
+            let request_id = self.reader_snapshots.begin_request(
+                view_id,
+                url.clone(),
+                PendingSnapshotIntent::EnterReader {
+                    tab_id,
+                    target_view_mode,
+                },
+            );
+            if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
+                reader.loading = true;
+                reader.pending_request_id = Some(request_id);
+                reader.update_loading_target(url, title);
+            }
+            if let Some(host) = &self.host {
+                host.extract_dom_snapshot(view_id, request_id);
+            }
+            self.schedule_dom_snapshot_timeout(request_id, Some(window), cx);
+            cx.notify();
+            return;
+        }
+
+        // Non-http(s) fallback (e.g., native Start/About page).
+        self.reader_tabs.remove(&tab_id);
+        self.set_cef_view_hidden_for_reader(view_id, false, window);
+        cx.notify();
+    }
+
+    /// Navigate `tab_id` to `page` while keeping Reader Mode open and immersive so clicking a
+    /// link inside an article transitions directly into Reader Mode for the target page.
+    pub(crate) fn navigate_in_reader(
+        &mut self,
+        tab_id: TabId,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_reader_scroll_inertia();
+        self.cancel_passkey_if_active();
+        self.chrome.overlay = None;
+        self.address_editing = false;
+        self.chrome.fullscreen_bar_revealed = false;
+
+        let target_view_mode = self
+            .reader_tabs
+            .get(&tab_id)
+            .map(|r| r.view_mode)
+            .unwrap_or(ReaderViewMode::Rendered);
+        let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
+        let target_url = page.address().to_owned();
+        let target_title = tab_display_label(page.default_title(), &target_url);
+
+        self.reader_snapshots.cancel_reader_for_tab(tab_id);
+        if let Some(old_req) = self
+            .reader_tabs
+            .get(&tab_id)
+            .and_then(|r| r.pending_request_id)
+        {
+            self.reader_snapshot_timeouts.remove(&old_req);
+        }
+
+        // 1. Local `omasium://` fixture page: navigate and swap Reader immediately with zero flash.
+        if let Page::Web(ref route) = page
+            && embedded_fixture_html(route).is_some()
+        {
+            if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+                self.invalidate_reader_snapshot_for_view(vid);
+                self.pending_reader_navigations.remove(&vid);
+                self.pending_reader_nav_timeouts.remove(&vid);
+            }
+            if let Ok(effects) = self.controller.navigate_tab(tab_id, page.clone()) {
+                self.apply_engine_effects(effects, window, cx);
+            }
+            let vid = self.controller.tab(tab_id).and_then(|t| t.view_id);
+            let cef_hidden = vid.is_some();
+            if let Some(v) = vid {
+                self.set_cef_view_hidden_for_reader(v, true, window);
+            }
+            let mut reader_state = ReaderTabState::from_source(
+                ReaderSource::LocalFixture(route.clone()),
+                &self.config_manager.config().reader,
+                cef_hidden,
+            );
+            reader_state.view_mode = target_view_mode;
+            reader_state.is_private = is_private;
+            self.reader_tabs.insert(tab_id, reader_state);
+            self.request_reader_figures_for_tab(tab_id, vid);
+            self.sync_note_editor_for_active_tab(window, cx);
+            self.controller.save_session_snapshot();
+            self.restore_address(window, cx);
+            self.focus_page(window, cx);
+            cx.notify();
+            return;
+        }
+
+        // 2. Non-web built-in pages (Start / About / SurfaceTest): navigate normally out of Reader.
+        if !matches!(page, Page::Web(_)) {
+            self.navigate_to(page, window, cx);
+            return;
+        }
+
+        // 3. Live `http(s)` web page: immediately render the calm GPUI Reader loading screen
+        //    (zero flash of raw HTML), unhide CEF briefly underneath so JS/CSS hydration runs
+        //    at full foreground speed, and auto-extract as soon as CEF finishes loading!
+        let old_vid = self.controller.tab(tab_id).and_then(|t| t.view_id);
+        let prior_document = old_vid
+            .and_then(|v| self.views.get(&v))
+            .map_or(0, |v| v.document_id());
+        if let Some(v) = old_vid {
+            self.invalidate_reader_snapshot_for_view(v);
+            self.set_cef_view_hidden_for_reader(v, false, window);
+        }
+        let loading_state = ReaderTabState::loading_live(
+            target_url,
+            target_title,
+            target_view_mode,
+            &self.config_manager.config().reader,
+            is_private,
+            0,
+        );
+        self.reader_tabs.insert(tab_id, loading_state);
+
+        if let Ok(effects) = self.controller.navigate_tab(tab_id, page) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+            self.pending_reader_navigations.insert(
+                vid,
+                PendingReaderNavigation {
+                    tab_id,
+                    target_view_mode,
+                    prior_document,
+                    committed: false,
+                    is_private,
+                },
+            );
+            self.pending_reader_nav_timeouts.remove(&vid);
+        }
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.controller.save_session_snapshot();
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn arm_sticky_reader_for_active_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.controller.active_tab_id() else {
+            return;
+        };
+        let (target_view_mode, is_private, old_req) = {
+            let Some(reader) = self.reader_tabs.get(&tab_id) else {
+                return;
+            };
+            (
+                reader.view_mode,
+                reader.is_private,
+                reader.pending_request_id,
+            )
+        };
+        self.cancel_reader_scroll_inertia();
+        self.reader_snapshots.cancel_reader_for_tab(tab_id);
+        if let Some(old_req) = old_req {
+            self.reader_snapshot_timeouts.remove(&old_req);
+        }
+        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+            let prior_document = self.views.get(&vid).map_or(0, |v| v.document_id());
+            self.set_cef_view_hidden_for_reader(vid, false, window);
+            if let Some(reader_mut) = self.reader_tabs.get_mut(&tab_id) {
+                reader_mut.loading = true;
+                reader_mut.cef_hidden = false;
+                reader_mut.pending_request_id = None;
+            }
+            self.pending_reader_navigations.insert(
+                vid,
+                PendingReaderNavigation {
+                    tab_id,
+                    target_view_mode,
+                    prior_document,
+                    committed: false,
+                    is_private,
+                },
+            );
+            self.pending_reader_nav_timeouts.remove(&vid);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn on_reader_nav_committed(
+        &mut self,
+        view_id: ViewId,
+        document: u64,
+        committed_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_reader_navigations.get_mut(&view_id) else {
+            return;
+        };
+        let tab_id = pending.tab_id;
+        pending.committed = true;
+        pending.prior_document = document;
+        if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
+            reader.update_loading_target(
+                committed_url.to_owned(),
+                tab_display_label("", committed_url),
+            );
+        }
+        // Post-commit safety net: if a slow tracker keeps `Loading { busy: true }` open for
+        // more than 2.5 s after commit, extract the already-hydrated DOM anyway.
+        let task = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(2_500))
+                .await;
+            let _ = this.update_in(cx, |shell, window, cx| {
+                if let Some(pending) = shell.pending_reader_navigations.remove(&view_id) {
+                    shell.pending_reader_nav_timeouts.remove(&view_id);
+                    shell.dispatch_live_reader_snapshot_for_tab(
+                        pending.tab_id,
+                        view_id,
+                        pending.target_view_mode,
+                        window,
+                        cx,
+                    );
+                }
+            });
+        });
+        self.pending_reader_nav_timeouts.insert(view_id, task);
+        cx.notify();
+    }
+
+    pub(crate) fn on_reader_nav_load_finished(
+        &mut self,
+        view_id: ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pending) = self.pending_reader_navigations.remove(&view_id) else {
+            return;
+        };
+        self.pending_reader_nav_timeouts.remove(&view_id);
+        self.dispatch_live_reader_snapshot_for_tab(
+            pending.tab_id,
+            view_id,
+            pending.target_view_mode,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn on_reader_nav_failed(
+        &mut self,
+        view_id: ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pending_reader_nav_timeouts.remove(&view_id);
+        if let Some(pending) = self.pending_reader_navigations.remove(&view_id) {
+            self.reader_snapshots.cancel_reader_for_tab(pending.tab_id);
+            if let Some(removed) = self.reader_tabs.remove(&pending.tab_id)
+                && let Some(req_id) = removed.pending_request_id
+            {
+                self.reader_snapshot_timeouts.remove(&req_id);
+            }
+            self.set_cef_view_hidden_for_reader(view_id, false, window);
             cx.notify();
         }
     }
@@ -3560,6 +4048,11 @@ impl Shell {
             PaletteAction::OpenAgentTab => {
                 self.open_right_panel_tab(PanelTab::Agent, window, cx);
             }
+            PaletteAction::MoveActiveTabToWorkspace(workspace_index) => {
+                if let Some(tab_id) = self.controller.active_tab_id() {
+                    self.move_tab_to_workspace(tab_id, workspace_index, window, cx);
+                }
+            }
             PaletteAction::RunCommand(cmd_id) => {
                 self.execute_palette_command(&cmd_id, window, cx);
             }
@@ -3597,6 +4090,11 @@ impl Shell {
             "shortcuts.guide" => self.open_overlay(OverlayKind::ShortcutGuide, window, cx),
             "workspace.switch" => self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx),
             "workspace.new" => self.open_new_workspace_prompt(window, cx),
+            "workspace.private" => self.open_private_workspace(None, window, cx),
+            "workspace.end_private" => self.end_private_workspace(window, cx),
+            "split.close" => self.unsplit_active_view(window, cx),
+            "split.swap" => self.swap_split_panes(cx),
+            "split.flip" => self.flip_split_axis(cx),
             "rail.toggle" => self.toggle_rail(window, cx),
             "pin.toggle" | "pin.add" => self.toggle_pin_active(cx),
             "tab.open" => self.open_new_tab(window, cx),
@@ -4014,8 +4512,24 @@ impl Shell {
         let view_id = tab.view_id;
         let url = tab.current_url.clone();
         let is_pinned = tab.is_pinned();
+        let is_private = tab.is_private;
         let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
+        let is_in_split = self
+            .controller
+            .active_split()
+            .is_some_and(|s| s.primary == tab_id || s.secondary == tab_id);
         let has_other_tabs = self.controller.tab_count() > 1;
+        let other_unpinned_count = self.controller.other_unpinned_tab_count(tab_id);
+        let other_workspaces = if is_private {
+            Vec::new()
+        } else {
+            self.controller
+                .workspace_items()
+                .into_iter()
+                .filter(|w| !w.is_active)
+                .map(|w| (w.index, w.name))
+                .collect()
+        };
         self.open_context_menu_with_target(
             anchor_x,
             anchor_y,
@@ -4025,7 +4539,11 @@ impl Shell {
                 url,
                 is_pinned,
                 is_muted,
+                is_in_split,
+                is_private,
                 has_other_tabs,
+                other_unpinned_count,
+                other_workspaces,
             },
             window,
             cx,
@@ -4048,8 +4566,29 @@ impl Shell {
         let view_id = tab_id
             .and_then(|tid| self.controller.tab(tid))
             .and_then(|t| t.view_id);
+        let is_private = tab_id
+            .and_then(|tid| self.controller.tab(tid))
+            .is_some_and(|t| t.is_private);
         let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
+        let is_in_split = tab_id.is_some_and(|tid| {
+            self.controller
+                .active_split()
+                .is_some_and(|s| s.primary == tid || s.secondary == tid)
+        });
         let has_other_tabs = self.controller.tab_count() > 1;
+        let other_unpinned_count = tab_id
+            .map(|tid| self.controller.other_unpinned_tab_count(tid))
+            .unwrap_or(0);
+        let other_workspaces = if is_private {
+            Vec::new()
+        } else {
+            self.controller
+                .workspace_items()
+                .into_iter()
+                .filter(|w| !w.is_active)
+                .map(|w| (w.index, w.name))
+                .collect()
+        };
         self.open_context_menu_with_target(
             anchor_x,
             anchor_y,
@@ -4059,7 +4598,34 @@ impl Shell {
                 view_id,
                 url,
                 is_muted,
+                is_in_split,
+                is_private,
                 has_other_tabs,
+                other_unpinned_count,
+                other_workspaces,
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn open_tab_bar_context_menu(
+        &mut self,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let can_reopen_closed = self.controller.has_closed_tabs_to_reopen();
+        let is_split = self.controller.active_split().is_some();
+        let is_private = self.controller.is_private_workspace_active();
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::TabBar {
+                can_reopen_closed,
+                is_split,
+                is_private,
             },
             window,
             cx,
@@ -4073,10 +4639,11 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let is_private = self.controller.is_private_workspace_active();
         self.open_context_menu_with_target(
             anchor_x,
             anchor_y,
-            ContextMenuTarget::WorkspacePill,
+            ContextMenuTarget::WorkspacePill { is_private },
             window,
             cx,
         );
@@ -4124,19 +4691,34 @@ impl Shell {
         }
     }
 
-    pub(crate) fn activate_selected_context_menu_item(
+    pub(crate) fn activate_context_menu_index(
         &mut self,
+        idx: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let action = self
             .chrome
             .context_menu
-            .as_ref()
-            .and_then(ContextMenuState::selected_action);
+            .as_mut()
+            .and_then(|menu| menu.activate_index(idx));
         if let Some(action) = action {
             self.execute_context_menu_action(action, window, cx);
+        } else {
+            // Destructive action was armed for 2nd-click confirmation — keep menu open & repaint.
+            cx.notify();
         }
+    }
+
+    pub(crate) fn activate_selected_context_menu_item(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(idx) = self.chrome.context_menu.as_ref().and_then(|m| m.selected) else {
+            return;
+        };
+        self.activate_context_menu_index(idx, window, cx);
     }
 
     pub(crate) fn execute_context_menu_action(
@@ -4159,6 +4741,9 @@ impl Shell {
                     self.focus_page(window, cx);
                     cx.notify();
                 }
+            }
+            ContextMenuAction::OpenUrlPrivate(url) => {
+                self.open_private_workspace(Some(Page::from_stored_url(&url)), window, cx);
             }
             ContextMenuAction::CopyText { text, toast } => {
                 self.copy_text_with_toast(text, toast, window, cx);
@@ -4216,6 +4801,9 @@ impl Shell {
                     cx.notify();
                 }
             }
+            ContextMenuAction::CloseSplitView => {
+                self.unsplit_active_view(window, cx);
+            }
             ContextMenuAction::DuplicateTab(tab_id) => {
                 if let Ok((_, effects)) = self.controller.duplicate_tab(tab_id) {
                     self.apply_engine_effects(effects, window, cx);
@@ -4226,6 +4814,12 @@ impl Shell {
                     cx.notify();
                 }
             }
+            ContextMenuAction::MoveTabToWorkspace {
+                tab_id,
+                workspace_index,
+            } => {
+                self.move_tab_to_workspace(tab_id, workspace_index, window, cx);
+            }
             ContextMenuAction::ToggleMuteView(view_id) => {
                 if view_id.raw() > 0 {
                     self.toggle_view_mute(view_id, cx);
@@ -4234,24 +4828,83 @@ impl Shell {
             ContextMenuAction::CloseTab(tab_id) => {
                 self.close_tab_by_id(tab_id, window, cx);
             }
-            ContextMenuAction::CloseOtherTabs(keep_tab_id) => {
-                if let Ok(effects) = self.controller.close_other_tabs(keep_tab_id) {
+            ContextMenuAction::CloseOtherTabs { keep_tab_id, .. } => {
+                let mut closed_vids = Vec::new();
+                if let Some(win) = self.controller.state().window(self.controller.window_id()) {
+                    for &tid in &win.tabs {
+                        if tid != keep_tab_id
+                            && let Some(tab) = self.controller.tab(tid)
+                            && !tab.is_pinned()
+                            && let Some(vid) = tab.view_id
+                        {
+                            closed_vids.push(vid);
+                        }
+                    }
+                }
+                if let Ok((closed_ids, effects)) =
+                    self.controller.close_other_tabs_with_ids(keep_tab_id)
+                {
+                    for tid in &closed_ids {
+                        self.reader_snapshots.cancel_reader_for_tab(*tid);
+                        if let Some(removed) = self.reader_tabs.remove(tid)
+                            && let Some(req_id) = removed.pending_request_id
+                        {
+                            self.reader_snapshot_timeouts.remove(&req_id);
+                        }
+                        self.mpris.remove_tab(*tid);
+                    }
+                    for vid in closed_vids {
+                        self.pending_reader_navigations.remove(&vid);
+                        self.pending_reader_nav_timeouts.remove(&vid);
+                        self.remove_reader_state_for_view(vid);
+                    }
                     self.apply_engine_effects(effects, window, cx);
                     self.sync_active_native_page(window, cx);
                     self.sync_note_editor_for_active_tab(window, cx);
                     self.controller.save_session_snapshot();
                     self.focus_page(window, cx);
+                    let count = closed_ids.len();
+                    if count > 0 {
+                        let suffix = if self.controller.is_private_workspace_active() {
+                            String::new()
+                        } else {
+                            " · Ctrl+Shift+T to reopen".into()
+                        };
+                        self.show_toast(
+                            format!(
+                                "Closed {count} {}{suffix}",
+                                if count == 1 { "tab" } else { "tabs" }
+                            ),
+                            window,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 }
             }
+            ContextMenuAction::OpenNewTab => {
+                self.open_command_palette(true, window, cx);
+            }
+            ContextMenuAction::ReopenClosedTab => {
+                self.reopen_closed_tab(window, cx);
+            }
             ContextMenuAction::NewWorkspace => {
                 self.open_new_workspace_prompt(window, cx);
+            }
+            ContextMenuAction::OpenPrivateWorkspace => {
+                self.open_private_workspace(None, window, cx);
+            }
+            ContextMenuAction::EndPrivateWorkspace => {
+                self.end_private_workspace(window, cx);
             }
             ContextMenuAction::OpenArchive => {
                 self.open_archive_at_scope(ArchiveScope::Visited, window, cx);
             }
             ContextMenuAction::OpenTabOverview => {
                 self.open_overlay(OverlayKind::TabOverview, window, cx);
+            }
+            ContextMenuAction::ToggleRail => {
+                self.toggle_rail(window, cx);
             }
             ContextMenuAction::PasteAndGo => {
                 if let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text())
@@ -4640,6 +5293,9 @@ impl Shell {
         if let Some(vid) = self.controller.active_view_id() {
             self.invalidate_reader_snapshot_for_view(vid);
         }
+        if self.is_active_tab_in_reader() {
+            self.arm_sticky_reader_for_active_tab(window, cx);
+        }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_back_active() {
             self.apply_engine_effects(effects, window, cx);
@@ -4655,6 +5311,9 @@ impl Shell {
         self.chrome.overlay = None;
         if let Some(vid) = self.controller.active_view_id() {
             self.invalidate_reader_snapshot_for_view(vid);
+        }
+        if self.is_active_tab_in_reader() {
+            self.arm_sticky_reader_for_active_tab(window, cx);
         }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_forward_active() {
@@ -4673,7 +5332,7 @@ impl Shell {
             self.invalidate_reader_snapshot_for_view(vid);
         }
         if self.is_active_tab_in_reader() {
-            self.exit_reader_mode(window, cx);
+            self.arm_sticky_reader_for_active_tab(window, cx);
         }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.reload_active() {
@@ -4843,14 +5502,21 @@ impl Shell {
             self.reader_snapshot_timeouts.remove(&req_id);
         }
         if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+            self.pending_reader_navigations.remove(&vid);
+            self.pending_reader_nav_timeouts.remove(&vid);
             self.remove_reader_state_for_view(vid);
         }
         self.mpris.remove_tab(tab_id);
         self.suspend_page_interaction(window, cx);
+        let was_private_workspace = self.controller.is_private_workspace_active();
         match self.controller.close_tab(tab_id) {
             Ok((next_tab, effects)) => {
                 self.apply_engine_effects(effects, window, cx);
                 if next_tab.is_none() && self.controller.tab_count() == 0 {
+                    if was_private_workspace {
+                        self.end_private_workspace(window, cx);
+                        return;
+                    }
                     self.quit_window(window, cx);
                     return;
                 }
@@ -4894,6 +5560,492 @@ impl Shell {
             self.focus_page(window, cx);
             cx.notify();
         }
+    }
+
+    pub(crate) fn move_tab_to_workspace(
+        &mut self,
+        tab_id: TabId,
+        target_workspace_index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_reader_scroll_inertia();
+        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
+            self.pending_reader_navigations.remove(&vid);
+            self.pending_reader_nav_timeouts.remove(&vid);
+        }
+        self.suspend_page_interaction(window, cx);
+        match self
+            .controller
+            .move_tab_to_workspace(tab_id, target_workspace_index)
+        {
+            Ok((dest_name, effects)) => {
+                self.apply_engine_effects(effects, window, cx);
+                self.sync_active_native_page(window, cx);
+                self.sync_note_editor_for_active_tab(window, cx);
+                self.restore_address(window, cx);
+                self.focus_page(window, cx);
+                self.show_toast(format!("Moved tab to {dest_name}"), window, cx);
+                cx.notify();
+            }
+            Err(_) => {
+                self.show_toast("Cannot move private tab to another workspace", window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn open_private_workspace(
+        &mut self,
+        initial_page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        self.cancel_reader_scroll_inertia();
+        self.chrome.overlay = None;
+        self.chrome.workspace_dropdown_hovered = None;
+        self.suspend_page_interaction(window, cx);
+        let effects = self
+            .controller
+            .switch_or_create_private_workspace(initial_page);
+        self.apply_engine_effects(effects, window, cx);
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        self.show_toast("Private workspace · ephemeral, not saved", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn end_private_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        self.cancel_reader_scroll_inertia();
+        if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown) {
+            self.chrome.overlay = None;
+        }
+        self.suspend_page_interaction(window, cx);
+        let (closed_ids, effects) = self.controller.end_private_workspace();
+        for tid in &closed_ids {
+            self.reader_snapshots.cancel_reader_for_tab(*tid);
+            if let Some(removed) = self.reader_tabs.remove(tid)
+                && let Some(req_id) = removed.pending_request_id
+            {
+                self.reader_snapshot_timeouts.remove(&req_id);
+            }
+            self.mpris.remove_tab(*tid);
+        }
+        self.reader_images.clear_private();
+        self.apply_engine_effects(effects, window, cx);
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        self.show_toast("Private session ended and cleared", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn focus_tab_pane_if_split(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(effects) = self.controller.focus_tab_if_in_active_split(tab_id)
+            && !effects.is_empty()
+        {
+            self.apply_engine_effects(effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.sync_note_editor_for_active_tab(window, cx);
+            self.restore_address(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn unsplit_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.split_resize_drag = None;
+        if let Ok(effects) = self.controller.unsplit_active() {
+            self.apply_engine_effects(effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.sync_note_editor_for_active_tab(window, cx);
+            self.controller.save_session_snapshot();
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn swap_split_panes(&mut self, cx: &mut Context<Self>) {
+        if self.controller.swap_split_panes().is_ok() {
+            self.controller.save_session_snapshot();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn flip_split_axis(&mut self, cx: &mut Context<Self>) {
+        if self.controller.flip_split_axis().is_ok() {
+            self.controller.save_session_snapshot();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_split_divider_drag(
+        &mut self,
+        pos: Point<Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((start_coord, start_ratio, span, axis)) = self.split_resize_drag else {
+            return false;
+        };
+        let cur = match axis {
+            SplitAxis::Horizontal => f32::from(pos.x),
+            SplitAxis::Vertical => f32::from(pos.y),
+        };
+        let delta = (cur - start_coord) / span.max(100.0);
+        let _ = self.controller.set_split_ratio(start_ratio + delta);
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn finish_split_divider_drag(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.split_resize_drag.take().is_some() {
+            self.controller.save_session_snapshot();
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn render_tab_viewport(
+        &mut self,
+        tab_id: TabId,
+        is_focused_pane: bool,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if let Some(reader_state) = self.reader_tabs.get(&tab_id) {
+            return render_reader_viewport(tab_id, reader_state, &self.reader_images, theme, cx);
+        }
+        let page = self
+            .controller
+            .tab(tab_id)
+            .map(|t| Page::from_stored_url(&t.current_url))
+            .unwrap_or(Page::Start);
+        let has_view = self
+            .controller
+            .tab(tab_id)
+            .and_then(|t| t.view_id)
+            .is_some_and(|vid| self.views.contains_key(&vid));
+        if has_view || (is_focused_pane && self.active_view_error().is_some()) {
+            self.render_web_viewport_for_tab(tab_id, is_focused_pane, theme, window, cx)
+        } else {
+            match page {
+                Page::SurfaceTest => self.render_surface_test_viewport(theme, window, cx),
+                Page::Start | Page::About => {
+                    self.render_native_start_or_about(&page, theme, window, cx)
+                }
+                Page::Web(_) => {
+                    self.render_web_viewport_for_tab(tab_id, is_focused_pane, theme, window, cx)
+                }
+            }
+        }
+    }
+
+    fn render_split_pane_chrome(
+        &self,
+        tab_id: TabId,
+        pane: SplitPane,
+        is_focused: bool,
+        show_controls: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (title, url) = self
+            .controller
+            .tab(tab_id)
+            .map(|t| {
+                (
+                    tab_display_label(&t.title, &t.current_url),
+                    t.current_url.clone(),
+                )
+            })
+            .unwrap_or_else(|| ("Tab".into(), String::new()));
+        let host = host_from_url(&url);
+        let label = if host.is_empty() || title.eq_ignore_ascii_case(&host) {
+            title
+        } else {
+            format!("{title} · {host}")
+        };
+        let hover_bg = theme.hover_fill();
+        let pane_tag = match pane {
+            SplitPane::Primary => 1usize,
+            SplitPane::Secondary => 2usize,
+        };
+        div()
+            .id(("split-pane-header", pane_tag))
+            .flex_none()
+            .w_full()
+            .h(px(26.))
+            .px(px(10.))
+            .bg(rgb(theme.field))
+            .border_b_1()
+            .border_color(rgb(if is_focused {
+                theme.accent
+            } else {
+                theme.hairline
+            }))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, _, window, cx| {
+                    this.focus_tab_pane_if_split(tab_id, window, cx);
+                    this.focus_page(window, cx);
+                }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().flex_none().w(px(6.)).h(px(6.)).rounded_full().bg(rgb(
+                        if is_focused {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        },
+                    )))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(theme.text_meta()))
+                            .when(is_focused, |t| t.font_weight(FontWeight::MEDIUM))
+                            .text_color(rgb(if is_focused {
+                                theme.foreground
+                            } else {
+                                theme.muted
+                            }))
+                            .child(label),
+                    ),
+            )
+            .when(show_controls, |bar| {
+                bar.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .id("split-pane-swap")
+                                .role(Role::Button)
+                                .aria_label("Swap split panes")
+                                .px(px(5.))
+                                .py(px(1.5))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
+                                })
+                                .tooltip(keybind_tooltip("Swap panes", None, theme))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.swap_split_panes(cx)))
+                                .child("Swap"),
+                        )
+                        .child(
+                            div()
+                                .id("split-pane-flip")
+                                .role(Role::Button)
+                                .aria_label("Flip split layout")
+                                .px(px(5.))
+                                .py(px(1.5))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
+                                })
+                                .tooltip(keybind_tooltip(
+                                    "Toggle side-by-side / stacked",
+                                    None,
+                                    theme,
+                                ))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, _, cx| this.flip_split_axis(cx)))
+                                .child(icon_svg(Icon::SplitView, 12., theme.muted)),
+                        )
+                        .child(
+                            div()
+                                .id("split-pane-unsplit")
+                                .role(Role::Button)
+                                .aria_label("Close split view")
+                                .w(px(20.))
+                                .h(px(20.))
+                                .rounded(px(4.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .tooltip(keybind_tooltip("Close split view", None, theme))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.unsplit_active_view(window, cx);
+                                }))
+                                .child(icon_svg(Icon::Close, 12., theme.muted)),
+                        ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_split_viewport(
+        &mut self,
+        split: shell::cef_engine::ActiveSplitInfo,
+        page_bounds: omasium::geometry::PageBounds,
+        theme: &Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        const DIVIDER_HIT: f32 = 5.0;
+        let horizontal = split.axis == SplitAxis::Horizontal;
+        let span = if horizontal {
+            (page_bounds.width - DIVIDER_HIT).max(200.0)
+        } else {
+            (page_bounds.height - DIVIDER_HIT).max(200.0)
+        };
+        let primary_px = (span * split.ratio).round().max(120.0);
+        let primary_focused = split.focused == SplitPane::Primary;
+        let secondary_focused = split.focused == SplitPane::Secondary;
+
+        let primary_header = self.render_split_pane_chrome(
+            split.primary,
+            SplitPane::Primary,
+            primary_focused,
+            false,
+            theme,
+            cx,
+        );
+        let secondary_header = self.render_split_pane_chrome(
+            split.secondary,
+            SplitPane::Secondary,
+            secondary_focused,
+            true,
+            theme,
+            cx,
+        );
+        let primary_content =
+            self.render_tab_viewport(split.primary, primary_focused, theme, window, cx);
+        let secondary_content =
+            self.render_tab_viewport(split.secondary, secondary_focused, theme, window, cx);
+
+        let ratio = split.ratio;
+        let axis = split.axis;
+        let divider_cursor = if horizontal {
+            CursorStyle::ResizeLeftRight
+        } else {
+            CursorStyle::ResizeUpDown
+        };
+        let accent = theme.accent;
+        let hairline = theme.hairline;
+
+        let divider = div()
+            .id("split-pane-divider")
+            .flex_none()
+            .when(horizontal, |d| d.w(px(DIVIDER_HIT)).h_full())
+            .when(!horizontal, |d| d.h(px(DIVIDER_HIT)).w_full())
+            .bg(rgb(theme.background))
+            .cursor(divider_cursor)
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    if event.click_count >= 2 {
+                        let _ = this.controller.reset_split_ratio();
+                        this.controller.save_session_snapshot();
+                        this.split_resize_drag = None;
+                        cx.notify();
+                        return;
+                    }
+                    let start = if axis == SplitAxis::Horizontal {
+                        f32::from(event.position.x)
+                    } else {
+                        f32::from(event.position.y)
+                    };
+                    this.split_resize_drag = Some((start, ratio, span, axis));
+                }),
+            )
+            .child(
+                div()
+                    .when(horizontal, |line| line.w(px(1.)).h_full())
+                    .when(!horizontal, |line| line.h(px(1.)).w_full())
+                    .bg(rgb(if self.split_resize_drag.is_some() {
+                        accent
+                    } else {
+                        hairline
+                    })),
+            );
+
+        let primary_pane = div()
+            .id("split-pane-primary")
+            .flex_none()
+            .when(horizontal, |p| p.w(px(primary_px)).h_full())
+            .when(!horizontal, |p| p.h(px(primary_px)).w_full())
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(primary_header)
+            .child(primary_content);
+
+        let secondary_pane = div()
+            .id("split-pane-secondary")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(secondary_header)
+            .child(secondary_content);
+
+        div()
+            .id("split-viewport")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .when(horizontal, |el| el.flex_row())
+            .when(!horizontal, |el| el.flex_col())
+            .child(primary_pane)
+            .child(divider)
+            .child(secondary_pane)
+            .into_any_element()
     }
 
     pub(crate) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5312,7 +6464,12 @@ impl Shell {
             Page::About => (Page::Start, "Start page"),
             _ => unreachable!(),
         };
-        let recent = self.controller.recent_visits(6);
+        let is_private = self.controller.is_private_workspace_active();
+        let recent = if is_private {
+            Vec::new()
+        } else {
+            self.controller.recent_visits(6)
+        };
 
         let prompt = div()
             .id("start-url-prompt")
@@ -5400,7 +6557,49 @@ impl Shell {
                         .child("Read the journal →"),
                 )
             })
-            .when(*page == Page::Start && !recent.is_empty(), |content| {
+            .when(*page == Page::Start && is_private, |content| {
+                content.child(
+                    div()
+                        .w_full()
+                        .mt(px(20.))
+                        .p(px(14.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_start()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .pt(px(2.))
+                                .flex_none()
+                                .child(icon_svg(Icon::PrivateMask, 16., theme.accent)),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.foreground))
+                                        .child("Ephemeral Private Workspace"),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .text_size(px((font - 1.5).max(12.)))
+                                        .text_color(rgb(theme.secondary))
+                                        .child("Isolated in-memory Chromium profile. Visits, cookies, cache, and downloads are never saved to disk and are purged when you end this session or close the last private tab."),
+                                ),
+                        ),
+                )
+            })
+            .when(*page == Page::Start && !is_private && !recent.is_empty(), |content| {
                 content.child(
                     div()
                         .mt(px(20.))
@@ -5552,10 +6751,10 @@ impl Render for Shell {
                 &theme,
                 cx,
             )
-        } else if let Some(reader_state) = self.active_reader_state() {
-            render_reader_viewport(reader_state, &self.reader_images, &theme, cx)
-        } else if self.active_view().is_some() || self.active_view_error().is_some() {
-            self.render_active_web_viewport(&theme, window, cx)
+        } else if let Some(split) = self.controller.active_split() {
+            self.render_split_viewport(split, layout.page_bounds, &theme, window, cx)
+        } else if let Some(active_tid) = self.controller.active_tab_id() {
+            self.render_tab_viewport(active_tid, true, &theme, window, cx)
         } else {
             match active_page {
                 Page::SurfaceTest => self.render_surface_test_viewport(&theme, window, cx),
@@ -5688,12 +6887,15 @@ impl Render for Shell {
                     let delta = start_x - f32::from(event.position.x);
                     this.right_panel.set_width(start_width + delta);
                     cx.notify();
+                } else {
+                    let _ = this.update_split_divider_drag(event.position, cx);
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, window, cx| {
                     this.finish_right_panel_resize(window, cx);
+                    this.finish_split_divider_drag(window, cx);
                 }),
             )
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
@@ -5932,10 +7134,14 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &SelectWorkspace9, window, cx| {
                 this.switch_workspace(8, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenPrivateWorkspace, window, cx| {
+                this.open_private_workspace(None, window, cx)
+            }))
             .when(layout.top_bar_visible, |root| {
                 root.child(render_top_bar(
                     &committed_url,
                     &workspace_label,
+                    self.controller.is_private_workspace_active(),
                     self.chrome.workspace_switcher_placement,
                     &self.address,
                     rail_open,
@@ -6339,6 +7545,7 @@ fn main() {
                 KeyBinding::new("ctrl-h", ToggleArchive, Some("Browser")),
                 KeyBinding::new("ctrl-j", ToggleDownloadsArchive, Some("Browser")),
                 KeyBinding::new("ctrl-shift-j", ToggleWorkspaceDropdown, Some("Browser")),
+                KeyBinding::new("ctrl-shift-n", OpenPrivateWorkspace, Some("Browser")),
                 KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
                 KeyBinding::new("ctrl-shift-/", ToggleShortcutGuide, None),
                 KeyBinding::new("ctrl-?", ToggleShortcutGuide, None),

@@ -30,6 +30,7 @@ pub const CONTEXT_MENU_EDGE_MARGIN: f32 = 8.0;
 pub enum ContextMenuAction {
     OpenUrlNewTab(String),
     OpenUrlSplitView(String),
+    OpenUrlPrivate(String),
     CopyText {
         text: String,
         toast: &'static str,
@@ -50,15 +51,44 @@ pub enum ContextMenuAction {
     TogglePinTab(TabId),
     UnpinById(PinId),
     OpenTabInSplitView(TabId),
+    CloseSplitView,
     DuplicateTab(TabId),
+    MoveTabToWorkspace {
+        tab_id: TabId,
+        workspace_index: usize,
+    },
     ToggleMuteView(ViewId),
     CloseTab(TabId),
-    CloseOtherTabs(TabId),
+    CloseOtherTabs {
+        keep_tab_id: TabId,
+        count: usize,
+    },
+    OpenNewTab,
+    ReopenClosedTab,
     NewWorkspace,
+    OpenPrivateWorkspace,
+    EndPrivateWorkspace,
     OpenArchive,
     OpenTabOverview,
+    ToggleRail,
     PasteAndGo,
     OpenShieldSettings,
+}
+
+impl ContextMenuAction {
+    /// Returns an in-menu danger confirmation label when this action requires a second
+    /// explicit click / Enter press before executing so destructive bulk actions can never
+    /// be triggered by a single stray click.
+    #[must_use]
+    pub fn confirm_prompt(&self) -> Option<String> {
+        match *self {
+            Self::CloseOtherTabs { count, .. } if count > 0 => Some(format!(
+                "Click again to close {count} {}",
+                if count == 1 { "tab" } else { "tabs" }
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// One actionable row in the Omarchy-themed context menu.
@@ -96,7 +126,11 @@ pub enum ContextMenuTarget {
         url: String,
         is_pinned: bool,
         is_muted: bool,
+        is_in_split: bool,
+        is_private: bool,
         has_other_tabs: bool,
+        other_unpinned_count: usize,
+        other_workspaces: Vec<(usize, String)>,
     },
     PinnedTab {
         pin_id: PinId,
@@ -104,9 +138,20 @@ pub enum ContextMenuTarget {
         view_id: Option<ViewId>,
         url: String,
         is_muted: bool,
+        is_in_split: bool,
+        is_private: bool,
         has_other_tabs: bool,
+        other_unpinned_count: usize,
+        other_workspaces: Vec<(usize, String)>,
     },
-    WorkspacePill,
+    TabBar {
+        can_reopen_closed: bool,
+        is_split: bool,
+        is_private: bool,
+    },
+    WorkspacePill {
+        is_private: bool,
+    },
     OriginPill {
         url: String,
         reader_active: bool,
@@ -121,6 +166,8 @@ pub struct ContextMenuState {
     pub anchor_y: f32,
     pub entries: Vec<ContextMenuEntry>,
     pub selected: Option<usize>,
+    /// Index of a destructive row currently armed for 2nd-click confirmation.
+    pub armed_confirm: Option<usize>,
 }
 
 impl ContextMenuState {
@@ -132,6 +179,7 @@ impl ContextMenuState {
             anchor_y,
             entries,
             selected: None,
+            armed_confirm: None,
         }
     }
 
@@ -149,6 +197,7 @@ impl ContextMenuState {
             .collect();
         if enabled_indices.is_empty() {
             self.selected = None;
+            self.armed_confirm = None;
             return;
         }
         let next = match self
@@ -172,6 +221,9 @@ impl ContextMenuState {
                 }
             }
         };
+        if self.armed_confirm != Some(next) {
+            self.armed_confirm = None;
+        }
         self.selected = Some(next);
     }
 
@@ -191,6 +243,7 @@ impl ContextMenuState {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn selected_action(&self) -> Option<ContextMenuAction> {
         let idx = self.selected?;
@@ -198,6 +251,25 @@ impl ContextMenuState {
             Some(ContextMenuEntry::Action(item)) if item.enabled => Some(item.action.clone()),
             _ => None,
         }
+    }
+
+    /// Activate entry at `idx`. For destructive bulk actions (`confirm_prompt().is_some()`),
+    /// the first activation arms the row in place and returns `None` (keeping the menu open);
+    /// the second activation returns `Some(action)` to execute.
+    pub fn activate_index(&mut self, idx: usize) -> Option<ContextMenuAction> {
+        let ContextMenuEntry::Action(item) = self.entries.get(idx)? else {
+            return None;
+        };
+        if !item.enabled {
+            return None;
+        }
+        if item.action.confirm_prompt().is_some() && self.armed_confirm != Some(idx) {
+            self.armed_confirm = Some(idx);
+            self.selected = Some(idx);
+            return None;
+        }
+        self.armed_confirm = None;
+        Some(item.action.clone())
     }
 }
 
@@ -265,6 +337,15 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                             enabled: true,
                             destructive: false,
                             action: ContextMenuAction::OpenUrlSplitView(link_url.to_owned()),
+                        },
+                        ContextMenuItem {
+                            id: "ctx-link-private",
+                            label: "Open link in Private".into(),
+                            icon: Icon::PrivateMask,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::OpenUrlPrivate(link_url.to_owned()),
                         },
                         ContextMenuItem {
                             id: "ctx-link-copy",
@@ -572,89 +653,157 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             url,
             is_pinned,
             is_muted,
+            is_in_split,
+            is_private,
             has_other_tabs,
+            other_unpinned_count,
+            other_workspaces,
         } => {
+            let mut primary = Vec::new();
+            if !is_private {
+                primary.push(ContextMenuItem {
+                    id: "ctx-tab-pin",
+                    label: if is_pinned { "Unpin tab" } else { "Pin tab" }.into(),
+                    icon: Icon::Pin,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::TogglePinTab(tab_id),
+                });
+            }
+            primary.push(if is_in_split {
+                ContextMenuItem {
+                    id: "ctx-tab-close-split",
+                    label: "Close split view".into(),
+                    icon: Icon::SplitView,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::CloseSplitView,
+                }
+            } else {
+                ContextMenuItem {
+                    id: "ctx-tab-split",
+                    label: "Open in Split View".into(),
+                    icon: Icon::SplitView,
+                    shortcut: None,
+                    enabled: has_other_tabs,
+                    destructive: false,
+                    action: ContextMenuAction::OpenTabInSplitView(tab_id),
+                }
+            });
+            primary.push(ContextMenuItem {
+                id: "ctx-tab-duplicate",
+                label: "Duplicate tab".into(),
+                icon: Icon::ExternalLink,
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                action: ContextMenuAction::DuplicateTab(tab_id),
+            });
+            primary.push(ContextMenuItem {
+                id: "ctx-tab-mute",
+                label: if is_muted { "Unmute tab" } else { "Mute tab" }.into(),
+                icon: if is_muted {
+                    Icon::VolumeOn
+                } else {
+                    Icon::VolumeMuted
+                },
+                shortcut: Some("Alt+Shift+M"),
+                enabled: view_id.is_some(),
+                destructive: false,
+                action: ContextMenuAction::ToggleMuteView(
+                    view_id.unwrap_or_else(|| ViewId::new(0)),
+                ),
+            });
+            primary.push(ContextMenuItem {
+                id: "ctx-tab-copy-url",
+                label: "Copy URL".into(),
+                icon: Icon::Copy,
+                shortcut: Some("Ctrl+Shift+C"),
+                enabled: !url.trim().is_empty(),
+                destructive: false,
+                action: ContextMenuAction::CopyText {
+                    text: url,
+                    toast: "Copied tab URL",
+                },
+            });
+            push_section(&mut entries, primary);
+
+            if !is_private {
+                if !other_workspaces.is_empty() {
+                    let move_items = other_workspaces
+                        .into_iter()
+                        .map(|(workspace_index, ws_name)| ContextMenuItem {
+                            id: "ctx-tab-move-workspace",
+                            label: format!("Move to {ws_name}"),
+                            icon: Icon::Workspace,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::MoveTabToWorkspace {
+                                tab_id,
+                                workspace_index,
+                            },
+                        })
+                        .collect();
+                    push_section(&mut entries, move_items);
+                } else {
+                    push_section(
+                        &mut entries,
+                        vec![ContextMenuItem {
+                            id: "ctx-tab-new-workspace",
+                            label: "New workspace…".into(),
+                            icon: Icon::Workspace,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::NewWorkspace,
+                        }],
+                    );
+                }
+            }
+
             push_section(
                 &mut entries,
-                vec![
-                    ContextMenuItem {
-                        id: "ctx-tab-pin",
-                        label: if is_pinned { "Unpin tab" } else { "Pin tab" }.into(),
-                        icon: Icon::Pin,
-                        shortcut: None,
-                        enabled: true,
-                        destructive: false,
-                        action: ContextMenuAction::TogglePinTab(tab_id),
-                    },
-                    ContextMenuItem {
-                        id: "ctx-tab-split",
-                        label: "Open in Split View".into(),
-                        icon: Icon::SplitView,
-                        shortcut: None,
-                        enabled: has_other_tabs,
-                        destructive: false,
-                        action: ContextMenuAction::OpenTabInSplitView(tab_id),
-                    },
-                    ContextMenuItem {
-                        id: "ctx-tab-duplicate",
-                        label: "Duplicate tab".into(),
-                        icon: Icon::ExternalLink,
-                        shortcut: None,
-                        enabled: true,
-                        destructive: false,
-                        action: ContextMenuAction::DuplicateTab(tab_id),
-                    },
-                    ContextMenuItem {
-                        id: "ctx-tab-mute",
-                        label: if is_muted { "Unmute tab" } else { "Mute tab" }.into(),
-                        icon: if is_muted {
-                            Icon::VolumeOn
-                        } else {
-                            Icon::VolumeMuted
-                        },
-                        shortcut: Some("Alt+Shift+M"),
-                        enabled: view_id.is_some(),
-                        destructive: false,
-                        action: ContextMenuAction::ToggleMuteView(
-                            view_id.unwrap_or_else(|| ViewId::new(0)),
-                        ),
-                    },
-                    ContextMenuItem {
-                        id: "ctx-tab-copy-url",
-                        label: "Copy URL".into(),
-                        icon: Icon::Copy,
-                        shortcut: Some("Ctrl+Shift+C"),
-                        enabled: !url.trim().is_empty(),
-                        destructive: false,
-                        action: ContextMenuAction::CopyText {
-                            text: url,
-                            toast: "Copied tab URL",
-                        },
-                    },
-                ],
+                vec![ContextMenuItem {
+                    id: "ctx-tab-close",
+                    label: "Close tab".into(),
+                    icon: Icon::Close,
+                    shortcut: Some("Ctrl+W"),
+                    enabled: true,
+                    destructive: true,
+                    action: ContextMenuAction::CloseTab(tab_id),
+                }],
             );
+            // Separate hairline section + explicit count + 2-click inline confirmation so
+            // bulk tab closure can never be hit accidentally when aiming for `Close tab`.
+            let close_others_label = if other_unpinned_count == 0 {
+                "Close other tabs".into()
+            } else {
+                format!(
+                    "Close {other_unpinned_count} other {}…",
+                    if other_unpinned_count == 1 {
+                        "tab"
+                    } else {
+                        "tabs"
+                    }
+                )
+            };
             push_section(
                 &mut entries,
-                vec![
-                    ContextMenuItem {
-                        id: "ctx-tab-close",
-                        label: "Close tab".into(),
-                        icon: Icon::Close,
-                        shortcut: Some("Ctrl+W"),
-                        enabled: true,
-                        destructive: true,
-                        action: ContextMenuAction::CloseTab(tab_id),
+                vec![ContextMenuItem {
+                    id: "ctx-tab-close-others",
+                    label: close_others_label,
+                    icon: Icon::Trash,
+                    shortcut: None,
+                    enabled: other_unpinned_count > 0,
+                    destructive: true,
+                    action: ContextMenuAction::CloseOtherTabs {
+                        keep_tab_id: tab_id,
+                        count: other_unpinned_count,
                     },
-                    ContextMenuItem {
-                        id: "ctx-tab-close-others",
-                        label: "Close other tabs".into(),
-                        icon: Icon::Trash,
-                        shortcut: None,
-                        enabled: has_other_tabs,
-                        destructive: true,
-                        action: ContextMenuAction::CloseOtherTabs(tab_id),
-                    },
-                ],
+                }],
             );
         }
 
@@ -664,7 +813,11 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             view_id,
             url,
             is_muted,
+            is_in_split,
+            is_private,
             has_other_tabs,
+            other_unpinned_count,
+            other_workspaces,
         } => {
             let mut primary = vec![ContextMenuItem {
                 id: "ctx-pin-unpin",
@@ -676,14 +829,26 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                 action: ContextMenuAction::UnpinById(pin_id),
             }];
             if let Some(tid) = tab_id {
-                primary.push(ContextMenuItem {
-                    id: "ctx-pin-split",
-                    label: "Open in Split View".into(),
-                    icon: Icon::SplitView,
-                    shortcut: None,
-                    enabled: has_other_tabs,
-                    destructive: false,
-                    action: ContextMenuAction::OpenTabInSplitView(tid),
+                primary.push(if is_in_split {
+                    ContextMenuItem {
+                        id: "ctx-pin-close-split",
+                        label: "Close split view".into(),
+                        icon: Icon::SplitView,
+                        shortcut: None,
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::CloseSplitView,
+                    }
+                } else {
+                    ContextMenuItem {
+                        id: "ctx-pin-split",
+                        label: "Open in Split View".into(),
+                        icon: Icon::SplitView,
+                        shortcut: None,
+                        enabled: has_other_tabs,
+                        destructive: false,
+                        action: ContextMenuAction::OpenTabInSplitView(tid),
+                    }
                 });
                 primary.push(ContextMenuItem {
                     id: "ctx-pin-duplicate",
@@ -735,45 +900,205 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             push_section(&mut entries, primary);
 
             if let Some(tid) = tab_id {
+                if !is_private && !other_workspaces.is_empty() {
+                    let move_items = other_workspaces
+                        .into_iter()
+                        .map(|(workspace_index, ws_name)| ContextMenuItem {
+                            id: "ctx-pin-move-workspace",
+                            label: format!("Move to {ws_name}"),
+                            icon: Icon::Workspace,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::MoveTabToWorkspace {
+                                tab_id: tid,
+                                workspace_index,
+                            },
+                        })
+                        .collect();
+                    push_section(&mut entries, move_items);
+                }
                 push_section(
                     &mut entries,
-                    vec![
-                        ContextMenuItem {
-                            id: "ctx-pin-close",
-                            label: "Close tab".into(),
-                            icon: Icon::Close,
-                            shortcut: Some("Ctrl+W"),
-                            enabled: true,
-                            destructive: true,
-                            action: ContextMenuAction::CloseTab(tid),
+                    vec![ContextMenuItem {
+                        id: "ctx-pin-close",
+                        label: "Close tab".into(),
+                        icon: Icon::Close,
+                        shortcut: Some("Ctrl+W"),
+                        enabled: true,
+                        destructive: true,
+                        action: ContextMenuAction::CloseTab(tid),
+                    }],
+                );
+                let close_others_label = if other_unpinned_count == 0 {
+                    "Close other tabs".into()
+                } else {
+                    format!(
+                        "Close {other_unpinned_count} other {}…",
+                        if other_unpinned_count == 1 {
+                            "tab"
+                        } else {
+                            "tabs"
+                        }
+                    )
+                };
+                push_section(
+                    &mut entries,
+                    vec![ContextMenuItem {
+                        id: "ctx-pin-close-others",
+                        label: close_others_label,
+                        icon: Icon::Trash,
+                        shortcut: None,
+                        enabled: other_unpinned_count > 0,
+                        destructive: true,
+                        action: ContextMenuAction::CloseOtherTabs {
+                            keep_tab_id: tid,
+                            count: other_unpinned_count,
                         },
-                        ContextMenuItem {
-                            id: "ctx-pin-close-others",
-                            label: "Close other tabs".into(),
-                            icon: Icon::Trash,
-                            shortcut: None,
-                            enabled: has_other_tabs,
-                            destructive: true,
-                            action: ContextMenuAction::CloseOtherTabs(tid),
-                        },
-                    ],
+                    }],
                 );
             }
         }
 
-        ContextMenuTarget::WorkspacePill => {
+        ContextMenuTarget::TabBar {
+            can_reopen_closed,
+            is_split,
+            is_private,
+        } => {
             push_section(
                 &mut entries,
-                vec![ContextMenuItem {
-                    id: "ctx-ws-new",
-                    label: "New workspace…".into(),
-                    icon: Icon::Plus,
+                vec![
+                    ContextMenuItem {
+                        id: "ctx-tabbar-new-tab",
+                        label: "New tab".into(),
+                        icon: Icon::Plus,
+                        shortcut: Some("Ctrl+T"),
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::OpenNewTab,
+                    },
+                    ContextMenuItem {
+                        id: "ctx-tabbar-reopen-tab",
+                        label: "Reopen closed tab".into(),
+                        icon: Icon::History,
+                        shortcut: Some("Ctrl+Shift+T"),
+                        enabled: can_reopen_closed,
+                        destructive: false,
+                        action: ContextMenuAction::ReopenClosedTab,
+                    },
+                ],
+            );
+            let mut ws_items = vec![ContextMenuItem {
+                id: "ctx-tabbar-new-workspace",
+                label: "New workspace…".into(),
+                icon: Icon::Workspace,
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                action: ContextMenuAction::NewWorkspace,
+            }];
+            if is_private {
+                ws_items.push(ContextMenuItem {
+                    id: "ctx-tabbar-end-private",
+                    label: "End Private session".into(),
+                    icon: Icon::PrivateMask,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: true,
+                    action: ContextMenuAction::EndPrivateWorkspace,
+                });
+            } else {
+                ws_items.push(ContextMenuItem {
+                    id: "ctx-tabbar-private-workspace",
+                    label: "New Private workspace".into(),
+                    icon: Icon::PrivateMask,
+                    shortcut: Some("Ctrl+Shift+N"),
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::OpenPrivateWorkspace,
+                });
+            }
+            push_section(&mut entries, ws_items);
+
+            let mut nav_items = vec![
+                ContextMenuItem {
+                    id: "ctx-tabbar-overview",
+                    label: "Tab Overview".into(),
+                    icon: Icon::Overview,
+                    shortcut: Some("Ctrl+Shift+A"),
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::OpenTabOverview,
+                },
+                ContextMenuItem {
+                    id: "ctx-tabbar-archive",
+                    label: "Open Archive".into(),
+                    icon: Icon::History,
+                    shortcut: Some("Ctrl+H"),
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::OpenArchive,
+                },
+            ];
+            if is_split {
+                nav_items.push(ContextMenuItem {
+                    id: "ctx-tabbar-close-split",
+                    label: "Close split view".into(),
+                    icon: Icon::SplitView,
                     shortcut: None,
                     enabled: true,
                     destructive: false,
-                    action: ContextMenuAction::NewWorkspace,
+                    action: ContextMenuAction::CloseSplitView,
+                });
+            }
+            push_section(&mut entries, nav_items);
+
+            push_section(
+                &mut entries,
+                vec![ContextMenuItem {
+                    id: "ctx-tabbar-collapse",
+                    label: "Collapse tab bar".into(),
+                    icon: Icon::RailLeft,
+                    shortcut: Some("Ctrl+B"),
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::ToggleRail,
                 }],
             );
+        }
+
+        ContextMenuTarget::WorkspacePill { is_private } => {
+            let mut ws_items = vec![ContextMenuItem {
+                id: "ctx-ws-new",
+                label: "New workspace…".into(),
+                icon: Icon::Plus,
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                action: ContextMenuAction::NewWorkspace,
+            }];
+            if is_private {
+                ws_items.push(ContextMenuItem {
+                    id: "ctx-ws-end-private",
+                    label: "End Private session".into(),
+                    icon: Icon::PrivateMask,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: true,
+                    action: ContextMenuAction::EndPrivateWorkspace,
+                });
+            } else {
+                ws_items.push(ContextMenuItem {
+                    id: "ctx-ws-private",
+                    label: "New Private workspace".into(),
+                    icon: Icon::PrivateMask,
+                    shortcut: Some("Ctrl+Shift+N"),
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::OpenPrivateWorkspace,
+                });
+            }
+            push_section(&mut entries, ws_items);
             push_section(
                 &mut entries,
                 vec![
@@ -955,7 +1280,9 @@ pub fn render_context_menu(
         viewport_h,
     );
     let selected = menu.selected;
+    let armed_confirm = menu.armed_confirm;
     let wash = theme.wash;
+    let danger_wash = Theme::mix_rgb(theme.field, theme.danger, 0.22);
     let fg = theme.foreground;
     let muted = theme.muted;
     let danger = theme.danger;
@@ -995,28 +1322,34 @@ pub fn render_context_menu(
                     .into_any_element(),
                 ContextMenuEntry::Action(item) => {
                     let is_selected = selected == Some(idx);
+                    let is_armed = armed_confirm == Some(idx);
                     let enabled = item.enabled;
                     let destructive = item.destructive;
                     let label_color = if !enabled {
                         muted
-                    } else if destructive && is_selected {
+                    } else if is_armed || (destructive && is_selected) {
                         danger
                     } else {
                         fg
                     };
                     let icon_color = if !enabled {
                         muted
-                    } else if destructive {
+                    } else if is_armed || destructive {
                         danger
                     } else if is_selected {
                         accent
                     } else {
                         muted
                     };
-                    let action = item.action.clone();
-                    let label = item.label.clone();
-                    let shortcut = item.shortcut;
-                    let icon = item.icon;
+                    let label = if is_armed {
+                        item.action
+                            .confirm_prompt()
+                            .unwrap_or_else(|| item.label.clone())
+                    } else {
+                        item.label.clone()
+                    };
+                    let shortcut = if is_armed { None } else { item.shortcut };
+                    let icon = if is_armed { Icon::Alert } else { item.icon };
                     let mono = font_mono.clone();
 
                     div()
@@ -1033,8 +1366,13 @@ pub fn render_context_menu(
                         .when(!enabled, |row| row.opacity(0.42))
                         .when(enabled, |row| {
                             row.cursor_pointer()
-                                .when(is_selected, |r| r.bg(rgb(wash)))
-                                .hover(move |s| s.bg(rgb(wash)))
+                                .when(is_armed, |r| {
+                                    r.bg(rgb(danger_wash)).border_1().border_color(rgb(danger))
+                                })
+                                .when(!is_armed && is_selected, |r| r.bg(rgb(wash)))
+                                .hover(move |s| {
+                                    s.bg(rgb(if is_armed { danger_wash } else { wash }))
+                                })
                                 .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
                                     this.set_context_menu_hovered(hovered.then_some(idx), cx);
                                 }))
@@ -1042,11 +1380,7 @@ pub fn render_context_menu(
                                     MouseButton::Left,
                                     cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
-                                        this.execute_context_menu_action(
-                                            action.clone(),
-                                            window,
-                                            cx,
-                                        );
+                                        this.activate_context_menu_index(idx, window, cx);
                                     }),
                                 )
                         })
@@ -1064,7 +1398,9 @@ pub fn render_context_menu(
                                         .min_w_0()
                                         .truncate()
                                         .text_size(px(text_ui))
-                                        .when(is_selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                        .when(is_selected || is_armed, |t| {
+                                            t.font_weight(FontWeight::MEDIUM)
+                                        })
                                         .text_color(rgb(label_color))
                                         .child(label),
                                 ),
@@ -1188,7 +1524,11 @@ mod tests {
             url: "https://omarchy.org".into(),
             is_pinned: false,
             is_muted: false,
+            is_in_split: false,
+            is_private: false,
             has_other_tabs: true,
+            other_unpinned_count: 3,
+            other_workspaces: vec![(1, "Research".into())],
         });
         let tab_ids = action_ids(&tab_entries);
         assert_eq!(
@@ -1199,15 +1539,79 @@ mod tests {
                 "ctx-tab-duplicate",
                 "ctx-tab-mute",
                 "ctx-tab-copy-url",
+                "ctx-tab-move-workspace",
                 "ctx-tab-close",
                 "ctx-tab-close-others",
             ]
         );
+        // Verify hairline divider separates `Close tab` from `Close 3 other tabs…`.
+        let close_pos = tab_entries
+            .iter()
+            .position(|e| matches!(e, ContextMenuEntry::Action(i) if i.id == "ctx-tab-close"))
+            .unwrap();
+        assert!(matches!(
+            tab_entries.get(close_pos + 1),
+            Some(ContextMenuEntry::Divider)
+        ));
 
-        let ws_entries = build_context_menu_entries(ContextMenuTarget::WorkspacePill);
+        // Verify two-step inline confirmation for `Close other tabs`.
+        let mut menu = ContextMenuState::new(
+            40.0,
+            40.0,
+            ContextMenuTarget::TabRow {
+                tab_id,
+                view_id: Some(ViewId::new(7)),
+                url: "https://omarchy.org".into(),
+                is_pinned: false,
+                is_muted: false,
+                is_in_split: false,
+                is_private: false,
+                has_other_tabs: true,
+                other_unpinned_count: 3,
+                other_workspaces: vec![],
+            },
+        );
+        let close_others_idx = menu
+            .entries
+            .iter()
+            .position(
+                |e| matches!(e, ContextMenuEntry::Action(i) if i.id == "ctx-tab-close-others"),
+            )
+            .unwrap();
+        // First click arms confirmation instead of executing!
+        assert_eq!(menu.activate_index(close_others_idx), None);
+        assert_eq!(menu.armed_confirm, Some(close_others_idx));
+        // Second click executes!
+        assert_eq!(
+            menu.activate_index(close_others_idx),
+            Some(ContextMenuAction::CloseOtherTabs {
+                keep_tab_id: tab_id,
+                count: 3,
+            })
+        );
+
+        let tabbar_entries = build_context_menu_entries(ContextMenuTarget::TabBar {
+            can_reopen_closed: true,
+            is_split: true,
+            is_private: false,
+        });
+        let tabbar_ids = action_ids(&tabbar_entries);
+        assert!(tabbar_ids.contains(&"ctx-tabbar-new-tab"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-reopen-tab"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-private-workspace"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-close-split"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-collapse"));
+
+        let ws_entries =
+            build_context_menu_entries(ContextMenuTarget::WorkspacePill { is_private: false });
         assert_eq!(
             action_ids(&ws_entries),
-            vec!["ctx-ws-new", "ctx-ws-archive", "ctx-ws-overview"]
+            vec![
+                "ctx-ws-new",
+                "ctx-ws-private",
+                "ctx-ws-archive",
+                "ctx-ws-overview"
+            ]
         );
 
         let origin_entries = build_context_menu_entries(ContextMenuTarget::OriginPill {

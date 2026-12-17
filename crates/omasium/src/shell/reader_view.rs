@@ -16,10 +16,10 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    AnyElement, App, Context, Entity, FontStyle, FontWeight, HighlightStyle, Image, ImageFormat,
-    ImageSource, InteractiveText, ObjectFit, RenderOnce, Role, ScrollHandle, SharedString,
-    StrikethroughStyle, StyledText, UnderlineStyle, Window, div, img, point, prelude::*, px,
-    relative, rgb,
+    AnyElement, App, Context, DispatchPhase, Entity, FontStyle, FontWeight, HighlightStyle,
+    HitboxBehavior, Image, ImageFormat, ImageSource, InteractiveText, ObjectFit, RenderOnce, Role,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
+    UnderlineStyle, Window, canvas, div, img, point, prelude::*, px, relative, rgb,
 };
 use omasium::Route;
 use omasium::accessibility::{A11yDocumentState, A11yRole};
@@ -62,6 +62,109 @@ pub const JOURNAL_INLINE_FIGURE_URI: &str = "omasium-inline://journal/figure-0.s
 
 /// Maximum displayed figure height in Reader Mode before clamping (logical px).
 const READER_FIGURE_MAX_HEIGHT_PX: f32 = 520.0;
+
+/// Discrete mouse-wheel line step in Reader Mode, matching CEF's `40.0 px/line` in `web.rs`.
+pub const READER_LINE_SCROLL_PX: f32 = 40.0;
+
+/// Tracks a navigation initiated from inside Reader Mode (link click, Back/Forward, Reload)
+/// so the destination opens directly in Reader Mode without flashing raw page HTML.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingReaderNavigation {
+    pub tab_id: TabId,
+    pub target_view_mode: ReaderViewMode,
+    pub prior_document: u64,
+    pub committed: bool,
+    pub is_private: bool,
+}
+
+/// Apply a vertical scroll delta (in logical pixels, GPUI sign convention where negative
+/// scrolls downward) to `scroll_handle`, clamped cleanly to `[-max_offset.y, 0.0]`.
+///
+/// Returns `(moved, hit_boundary)` so kinetic coasting can stop cleanly at top/bottom.
+#[must_use]
+pub fn apply_reader_vertical_scroll_delta(scroll_handle: &ScrollHandle, dy: f32) -> (bool, bool) {
+    if !dy.is_finite() || dy == 0.0 {
+        return (false, false);
+    }
+    let current = scroll_handle.offset();
+    let max_y = f32::from(scroll_handle.max_offset().y).max(0.0);
+    let current_y = f32::from(current.y);
+    let next_y = (current_y + dy).clamp(-max_y, 0.0);
+    let moved = (next_y - current_y).abs() > 0.01;
+    let hit_boundary = (dy > 0.0 && next_y >= -0.01) || (dy < 0.0 && next_y <= -max_y + 0.01);
+    if moved {
+        scroll_handle.set_offset(point(current.x, px(next_y)));
+    }
+    (moved, hit_boundary)
+}
+
+/// Returns `true` when `event` is a predominantly horizontal scroll gesture that should
+/// pass through to `.overflow_x_scroll()` code blocks or tables rather than driving
+/// Reader Mode's vertical kinetic scroller.
+#[must_use]
+pub fn is_predominantly_horizontal_scroll(event: &ScrollEvent) -> bool {
+    let (dx, dy) = match event.delta {
+        ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y)),
+        ScrollDelta::Lines(delta) => (delta.x, delta.y),
+    };
+    dx.is_finite() && dy.is_finite() && dx.abs() > 0.0 && dx.abs() > dy.abs()
+}
+
+/// Resolve a clicked Reader Mode hyperlink (absolute or relative to `base_url`) into a
+/// safe navigable [`Page`], rejecting unsafe schemes (`javascript:`, `data:`, `file:`).
+#[must_use]
+pub fn resolve_reader_navigation_page(href: &str, base_url: Option<&str>) -> Option<Page> {
+    let trimmed = href.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("omasium://")
+    {
+        return Page::resolve(trimmed);
+    }
+    // Reject explicit non-navigable schemes (`mailto:`, `javascript:`, `data:`, `blob:`, `tel:`).
+    if let Some(colon) = trimmed.find(':') {
+        let before = &trimmed[..colon];
+        if !before.is_empty()
+            && !before.contains('/')
+            && !before.contains('?')
+            && !before.contains('#')
+        {
+            return None;
+        }
+    }
+    let base = base_url?.trim();
+    let scheme_end = base.find("://")?;
+    let scheme = &base[..scheme_end];
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    if trimmed.starts_with("//") {
+        return Page::resolve(&format!("{scheme}:{trimmed}"));
+    }
+    let after_scheme = &base[scheme_end + 3..];
+    let origin_len = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let origin = &base[..scheme_end + 3 + origin_len];
+    if trimmed.starts_with('/') {
+        return Page::resolve(&format!("{origin}{trimmed}"));
+    }
+    let path_without_q = base.split(['?', '#']).next().unwrap_or(base);
+    let dir = match path_without_q.rfind('/') {
+        Some(idx) if idx >= scheme_end + 3 => &path_without_q[..=idx],
+        _ => origin,
+    };
+    let joined = if dir.ends_with('/') {
+        format!("{dir}{trimmed}")
+    } else {
+        format!("{dir}/{trimmed}")
+    };
+    Page::resolve(&joined)
+}
 
 // ---------------------------------------------------------------------------
 // Live DOM Snapshot Cache & Generation-Safe Request Tracking (`BWB-1578`)
@@ -881,6 +984,28 @@ impl ReaderTabState {
             last_scrolled_heading: Cell::new(None),
             last_scrolled_footnote: RefCell::new(None),
         }
+    }
+
+    /// Update the loading placeholder's displayed URL/title once CEF commits a navigation
+    /// (for example after an HTTP redirect during sticky Reader link navigation).
+    pub fn update_loading_target(&mut self, url: String, title: String) {
+        if !self.loading {
+            return;
+        }
+        let fallback_title = if title.trim().is_empty() {
+            host_from_url(&url)
+        } else {
+            title
+        };
+        self.source = ReaderSource::LiveHtml {
+            url: url.clone(),
+            title: fallback_title.clone(),
+            html: String::new(),
+            selection_html: None,
+        };
+        self.result.document.metadata.url = Some(url.clone());
+        self.result.document.metadata.canonical_url = Some(url);
+        self.result.document.metadata.title = Some(fallback_title);
     }
 
     /// Populate this tab from a completed live DOM snapshot (or fallback HTML).
@@ -3288,11 +3413,18 @@ impl RenderOnce for ReaderOutlineButton {
 
 /// Render the full Native GPUI Reader Mode viewport (Reader strip + Rendered AST or Raw Markdown).
 pub fn render_reader_viewport(
+    tab_id: TabId,
     state: &ReaderTabState,
     images: &ReaderImageCache,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
+    let tid_raw = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        tab_id.hash(&mut h);
+        h.finish() as usize
+    };
     let meta = &state.result.document.metadata;
     let report = &state.result.report;
     let s = state.font_size;
@@ -3317,7 +3449,7 @@ pub fn render_reader_viewport(
          active: bool,
          on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
             div()
-                .id(id)
+                .id((id, tid_raw))
                 .role(Role::Button)
                 .aria_label(label)
                 .cursor_pointer()
@@ -3335,7 +3467,10 @@ pub fn render_reader_viewport(
                         .hover(|st| st.text_color(rgb(theme.foreground)))
                 })
                 .tooltip(keybind_tooltip(label, shortcut, theme))
-                .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.focus_tab_pane_if_split(tab_id, window, cx);
+                    on_click(this, window, cx);
+                }))
                 .child(label)
         };
 
@@ -3346,7 +3481,7 @@ pub fn render_reader_viewport(
                     active: bool,
                     on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
         div()
-            .id(id)
+            .id((id, tid_raw))
             .role(Role::Button)
             .aria_label(label)
             .cursor_pointer()
@@ -3362,12 +3497,15 @@ pub fn render_reader_viewport(
             .when(active, |el| el.font_weight(FontWeight::MEDIUM))
             .hover(|st| st.text_color(rgb(theme.foreground)))
             .tooltip(keybind_tooltip(tip_label, shortcut, theme))
-            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.focus_tab_pane_if_split(tab_id, window, cx);
+                on_click(this, window, cx);
+            }))
             .child(label)
     };
 
     let reader_strip = div()
-        .id("reader-strip")
+        .id(("reader-strip", tid_raw))
         .relative()
         .flex_none()
         .w_full()
@@ -3665,20 +3803,26 @@ pub fn render_reader_viewport(
                         &headings_snapshot,
                         &footnotes_snapshot,
                     ) {
-                        let _ = shell_weak.update(cx, |shell, cx| match target {
-                            ReaderAnchorTarget::Heading(h_idx) => {
-                                shell.select_reader_heading(h_idx, cx);
-                            }
-                            ReaderAnchorTarget::Footnote(fn_id) => {
-                                shell.select_reader_footnote(fn_id, cx);
+                        let _ = shell_weak.update(cx, |shell, cx| {
+                            shell.focus_tab_pane_if_split(tab_id, window, cx);
+                            shell.cancel_reader_scroll_inertia();
+                            match target {
+                                ReaderAnchorTarget::Heading(h_idx) => {
+                                    shell.select_reader_heading(h_idx, cx);
+                                }
+                                ReaderAnchorTarget::Footnote(fn_id) => {
+                                    shell.select_reader_footnote(fn_id, cx);
+                                }
                             }
                         });
                         return;
                     }
-                    let trimmed = href.trim();
-                    if let Some(page) = Page::resolve(trimmed) {
+                    if let Some(page) =
+                        resolve_reader_navigation_page(&href, page_url_snapshot.as_deref())
+                    {
                         let _ = shell_weak.update(cx, |shell, cx| {
-                            shell.navigate_to(page, window, cx);
+                            shell.focus_tab_pane_if_split(tab_id, window, cx);
+                            shell.navigate_in_reader(tab_id, page, window, cx);
                         });
                     }
                 });
@@ -3946,8 +4090,10 @@ pub fn render_reader_viewport(
         }
     }
 
+    let scroll_shell = cx.entity().downgrade();
+
     div()
-        .id("reader-viewport")
+        .id(("reader-viewport", tid_raw))
         .flex_1()
         .min_w_0()
         .min_h_0()
@@ -3957,25 +4103,72 @@ pub fn render_reader_viewport(
         .flex_col()
         .on_mouse_down(
             gpui::MouseButton::Left,
-            cx.listener(|this, _, window, cx| {
+            cx.listener(move |this, _, window, cx| {
+                this.cancel_reader_scroll_inertia();
+                this.focus_tab_pane_if_split(tab_id, window, cx);
                 this.focus_page(window, cx);
             }),
         )
         .child(reader_strip)
         .child(
             div()
-                .id("reader-scroll")
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&state.scroll_handle)
-                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                .pt(px(64.))
-                .px(px(28.))
+                .w_full()
                 .flex()
                 .flex_col()
-                .items_center()
-                .children(scroll_children),
+                .child(
+                    div()
+                        .id(("reader-scroll", tid_raw))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .track_scroll(&state.scroll_handle)
+                        .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                        .pt(px(64.))
+                        .px(px(28.))
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .children(scroll_children),
+                )
+                // Capture-phase kinetic scroll interceptor so Reader Mode shares the exact
+                // `KineticScroller` physics, 40 px/line wheel step, and two-finger hold braking
+                // as the live CEF browser viewport, while passing horizontal scroll through to
+                // wide code blocks and tables (`overflow_x_scroll`).
+                .child(
+                    div().absolute().inset_0().child(
+                        canvas(
+                            move |bounds, window, _| {
+                                window.insert_hitbox(bounds, HitboxBehavior::Normal)
+                            },
+                            move |_, hitbox, window, _| {
+                                let shell = scroll_shell.clone();
+                                window.on_mouse_event(
+                                    move |event: &ScrollEvent, phase, window, cx| {
+                                        if phase != DispatchPhase::Capture
+                                            || !hitbox.should_handle_scroll(window)
+                                        {
+                                            return;
+                                        }
+                                        if is_predominantly_horizontal_scroll(event) {
+                                            let _ = shell.update(cx, |this, _| {
+                                                this.cancel_reader_scroll_inertia();
+                                            });
+                                            return;
+                                        }
+                                        let _ = shell.update(cx, |this, cx| {
+                                            this.handle_reader_scroll(tab_id, event, window, cx);
+                                        });
+                                        cx.stop_propagation();
+                                    },
+                                );
+                            },
+                        )
+                        .size_full(),
+                    ),
+                ),
         )
         .into_any_element()
 }
@@ -4466,5 +4659,59 @@ fn import_plane() -> bool { true }
             ),
             None
         );
+    }
+
+    #[test]
+    fn resolve_reader_navigation_page_resolves_relative_and_blocks_unsafe_schemes() {
+        let base = Some("https://en.wikipedia.org/wiki/Rust_(programming_language)");
+        assert_eq!(
+            resolve_reader_navigation_page("/wiki/Cargo_(software)", base)
+                .map(|p| p.address().to_owned()),
+            Some("https://en.wikipedia.org/wiki/Cargo_(software)".to_owned())
+        );
+        assert_eq!(
+            resolve_reader_navigation_page("//docs.rs/tokio", base).map(|p| p.address().to_owned()),
+            Some("https://docs.rs/tokio".to_owned())
+        );
+        assert_eq!(
+            resolve_reader_navigation_page("Memory_safety", base).map(|p| p.address().to_owned()),
+            Some("https://en.wikipedia.org/wiki/Memory_safety".to_owned())
+        );
+        assert_eq!(
+            resolve_reader_navigation_page("https://news.ycombinator.com/item?id=1", base)
+                .map(|p| p.address().to_owned()),
+            Some("https://news.ycombinator.com/item?id=1".to_owned())
+        );
+        assert_eq!(
+            resolve_reader_navigation_page("omasium://journal/", base)
+                .map(|p| p.address().to_owned()),
+            Some("omasium://journal/".to_owned())
+        );
+        assert!(resolve_reader_navigation_page("javascript:alert(1)", base).is_none());
+        assert!(resolve_reader_navigation_page("data:text/html,hi", base).is_none());
+        assert!(resolve_reader_navigation_page("mailto:test@example.com", base).is_none());
+        assert!(resolve_reader_navigation_page("#section", base).is_none());
+    }
+
+    #[test]
+    fn horizontal_scroll_classifier_preserves_vertical_and_hold_braking() {
+        let vert = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(2.0), px(-18.0))),
+            ..Default::default()
+        };
+        assert!(!is_predominantly_horizontal_scroll(&vert));
+
+        let hold_brake = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(0.0), px(0.0))),
+            touch_phase: gpui::TouchPhase::Started,
+            ..Default::default()
+        };
+        assert!(!is_predominantly_horizontal_scroll(&hold_brake));
+
+        let horiz = ScrollEvent {
+            delta: ScrollDelta::Pixels(point(px(-24.0), px(-3.0))),
+            ..Default::default()
+        };
+        assert!(is_predominantly_horizontal_scroll(&horiz));
     }
 }

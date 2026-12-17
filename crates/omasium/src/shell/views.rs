@@ -655,6 +655,8 @@ fn render_workspace_dropdown(
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
     let items = controller.workspace_items();
+    let is_private_active = controller.is_private_workspace_active();
+    let private_tab_count = controller.private_workspace_tab_count();
     let hover_bg = theme.hover_fill();
 
     // Footer inspects hovered workspace (falling back to active workspace).
@@ -849,6 +851,145 @@ fn render_workspace_dropdown(
                             }),
                     )
             })),
+    )
+    .child(
+        // Dedicated ephemeral Privacy Workspace row (`Ctrl+Shift+N`): zero history/session/cookies.
+        div()
+            .px(px(6.))
+            .py(px(5.))
+            .border_t_1()
+            .border_color(rgb(theme.hairline))
+            .child(
+                div()
+                    .id("ws-private-row")
+                    .role(Role::Button)
+                    .aria_label("Ephemeral Private workspace")
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(is_private_active, |r| r.bg(rgb(theme.selection)))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_private_workspace(None, window, cx);
+                        }),
+                    )
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(icon_svg(
+                                        Icon::PrivateMask,
+                                        14.,
+                                        if is_private_active || private_tab_count > 0 {
+                                            theme.accent
+                                        } else {
+                                            theme.muted
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(theme.text_ui()))
+                                            .when(is_private_active, |t| {
+                                                t.font_weight(FontWeight::SEMIBOLD)
+                                            })
+                                            .text_color(rgb(if is_private_active {
+                                                theme.accent
+                                            } else {
+                                                theme.foreground
+                                            }))
+                                            .child("Private"),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .child("Ephemeral · not saved"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(private_tab_count > 0, |el| {
+                                el.child(
+                                    div()
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
+                                        .child(private_tab_count.to_string()),
+                                )
+                                .child(
+                                    div()
+                                        .id("ws-private-end-btn")
+                                        .role(Role::Button)
+                                        .aria_label("End Private session")
+                                        .px(px(6.))
+                                        .py(px(1.5))
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme.background))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                        .text_size(px(10.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(theme.danger))
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.end_private_workspace(window, cx);
+                                            }),
+                                        )
+                                        .child("End"),
+                                )
+                            })
+                            .when(private_tab_count == 0, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(4.5))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme.background))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme.muted))
+                                        .child("Ctrl ⇧ N"),
+                                )
+                            }),
+                    ),
+            ),
     )
     .child(
         // Inline `+ New workspace` trigger or live focused name input.

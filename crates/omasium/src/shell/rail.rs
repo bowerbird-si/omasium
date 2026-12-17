@@ -61,6 +61,7 @@ struct TabRow {
     favicon: Option<Arc<Image>>,
     label: String,
     is_active: bool,
+    is_split_member: bool,
     is_private: bool,
     is_loading: bool,
     crashed: bool,
@@ -72,6 +73,7 @@ struct TabRow {
 
 fn render_workspace_head(
     workspace_label: &str,
+    is_private_workspace: bool,
     tab_count: usize,
     dropdown_open: bool,
     border_bottom: bool,
@@ -80,10 +82,15 @@ fn render_workspace_head(
 ) -> impl IntoElement + use<> {
     let hover_bg = theme.hover_fill();
     let label = workspace_label.to_owned();
-    let icon_color = if dropdown_open {
+    let icon_color = if dropdown_open || is_private_workspace {
         theme.accent
     } else {
         theme.muted
+    };
+    let head_icon = if is_private_workspace {
+        Icon::PrivateMask
+    } else {
+        Icon::Workspace
     };
 
     div()
@@ -131,14 +138,14 @@ fn render_workspace_head(
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .child(icon_svg(Icon::Workspace, 14., icon_color))
+                .child(icon_svg(head_icon, 14., icon_color))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
                         .text_size(px(theme.text_ui()))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(if dropdown_open {
+                        .text_color(rgb(if dropdown_open || is_private_workspace {
                             theme.accent
                         } else {
                             theme.foreground
@@ -170,6 +177,7 @@ pub fn render_left_rail(
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
     let active_tab_id = controller.active_tab_id();
+    let is_private_workspace = controller.is_private_workspace_active();
     let entries = controller.rail_entries();
     let workspace_label = controller.workspace_chip_label();
     let open_tab_count = controller.tab_count();
@@ -178,11 +186,46 @@ pub fn render_left_rail(
     let mut pin_rows: Vec<PinRow> = Vec::new();
     let mut folder_rows: Vec<FolderRow> = Vec::new();
     let mut tab_rows: Vec<TabRow> = Vec::new();
+    let mut next_slot = 1usize;
 
-    for (idx, entry) in entries.into_iter().enumerate() {
-        let slot = idx + 1;
+    let mut push_tab_row = |tab_id: TabId, is_split_member: bool, slot: usize| {
+        if let Some(tab) = controller.tab(tab_id) {
+            let is_active = active_tab_id == Some(tab_id);
+            let label = tab_display_label(&tab.title, &tab.current_url);
+            let origin = classify_origin(&tab.current_url);
+            let insecure = origin.is_insecure_warning();
+            let audio = tab
+                .view_id
+                .map(|vid| controller.view_audio_state(vid))
+                .unwrap_or_default();
+            let favicon = shell
+                .favicon_for_tab(tab.view_id, &tab.current_url)
+                .cloned();
+            tab_rows.push(TabRow {
+                slot,
+                tab_id,
+                view_id: tab.view_id,
+                url: tab.current_url.clone(),
+                favicon,
+                label,
+                is_active,
+                is_split_member,
+                is_private: tab.is_private,
+                is_loading: tab.is_loading,
+                crashed: tab.crashed,
+                insecure,
+                is_cold: tab.view_id.is_none(),
+                audible: audio.audible,
+                muted: audio.muted,
+            });
+        }
+    };
+
+    for entry in entries {
         match entry {
             RailEntry::Pin(pin_id) => {
+                let slot = next_slot;
+                next_slot += 1;
                 if let Some(pin) = controller.pin(pin_id) {
                     let is_active = pin.tab_id.is_some() && pin.tab_id == active_tab_id;
                     let is_cold = pin.tab_id.is_none();
@@ -214,6 +257,8 @@ pub fn render_left_rail(
                 collapsed,
                 ..
             } => {
+                let slot = next_slot;
+                next_slot += 1;
                 if let Some(folder) = controller.folder(folder_id) {
                     let depth = u8::from(folder.parent_folder_id.is_some());
                     folder_rows.push(FolderRow {
@@ -226,37 +271,20 @@ pub fn render_left_rail(
                 }
             }
             RailEntry::Tab(tab_id) => {
-                if let Some(tab) = controller.tab(tab_id) {
-                    let is_active = active_tab_id == Some(tab_id);
-                    let label = tab_display_label(&tab.title, &tab.current_url);
-                    let origin = classify_origin(&tab.current_url);
-                    let insecure = origin.is_insecure_warning();
-                    let audio = tab
-                        .view_id
-                        .map(|vid| controller.view_audio_state(vid))
-                        .unwrap_or_default();
-                    let favicon = shell
-                        .favicon_for_tab(tab.view_id, &tab.current_url)
-                        .cloned();
-                    tab_rows.push(TabRow {
-                        slot,
-                        tab_id,
-                        view_id: tab.view_id,
-                        url: tab.current_url.clone(),
-                        favicon,
-                        label,
-                        is_active,
-                        is_private: tab.is_private,
-                        is_loading: tab.is_loading,
-                        crashed: tab.crashed,
-                        insecure,
-                        is_cold: tab.view_id.is_none(),
-                        audible: audio.audible,
-                        muted: audio.muted,
-                    });
+                let slot = next_slot;
+                next_slot += 1;
+                push_tab_row(tab_id, false, slot);
+            }
+            RailEntry::SplitPair(pair_id) => {
+                if let Some(pair) = controller.split_pair(pair_id) {
+                    let primary_slot = next_slot;
+                    next_slot += 1;
+                    push_tab_row(pair.primary, true, primary_slot);
+                    let secondary_slot = next_slot;
+                    next_slot += 1;
+                    push_tab_row(pair.secondary, true, secondary_slot);
                 }
             }
-            RailEntry::SplitPair(_) => {}
         }
     }
 
@@ -501,6 +529,7 @@ pub fn render_left_rail(
                 favicon,
                 label,
                 is_active,
+                is_split_member,
                 is_private,
                 is_loading,
                 crashed,
@@ -577,6 +606,19 @@ pub fn render_left_rail(
                         .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
                         .child(label),
                 )
+                .when(is_split_member, |row| {
+                    row.child(
+                        div()
+                            .id(("rail-tab-split", slot))
+                            .flex_none()
+                            .tooltip(keybind_tooltip("Split pane", None, theme))
+                            .child(icon_svg(
+                                Icon::SplitView,
+                                12.,
+                                if is_active { theme.accent } else { theme.muted },
+                            )),
+                    )
+                })
                 .when_some(
                     (audible || muted).then_some(view_id).flatten(),
                     |row, vid| {
@@ -805,6 +847,18 @@ pub fn render_left_rail(
                 this.mark_focus_in_left_rail(cx);
             }),
         )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_tab_bar_context_menu(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
         .when(is_overlay, |rail| {
             rail.absolute()
                 .top_0()
@@ -819,6 +873,7 @@ pub fn render_left_rail(
             |rail| {
                 rail.child(render_workspace_head(
                     &workspace_label,
+                    is_private_workspace,
                     open_tab_count,
                     workspace_dropdown_open,
                     true,
@@ -828,11 +883,71 @@ pub fn render_left_rail(
             },
         )
         .child(rail_list)
+        .when(is_private_workspace, |rail| {
+            rail.child(
+                div()
+                    .id("rail-private-banner")
+                    .flex_none()
+                    .mt(px(4.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .bg(rgb(theme.background))
+                    .border_1()
+                    .border_color(rgb(theme.hairline))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(icon_svg(Icon::PrivateMask, 13., theme.accent))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child("Ephemeral"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rail-end-private")
+                            .role(Role::Button)
+                            .aria_label("End Private session")
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .cursor_pointer()
+                            .text_size(px(theme.text_meta()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.danger))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip(
+                                "Close all private tabs & purge session",
+                                None,
+                                theme,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.end_private_workspace(window, cx);
+                            }))
+                            .child("End"),
+                    ),
+            )
+        })
         .when(
             workspace_placement == WorkspaceSwitcherPlacement::RailBottom,
             |rail| {
                 rail.child(render_workspace_head(
                     &workspace_label,
+                    is_private_workspace,
                     open_tab_count,
                     workspace_dropdown_open,
                     false,
