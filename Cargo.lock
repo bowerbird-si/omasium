@@ -4359,7 +4359,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
 ]
 
 [[package]]
@@ -4477,7 +4477,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "url",
  "zbus 5.19.0",
 ]
@@ -4519,7 +4519,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
- "toml 0.8.23",
+ "toml 1.2.3+spec-1.1.0",
  "url",
 ]
 
