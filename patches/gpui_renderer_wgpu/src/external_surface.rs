@@ -1060,6 +1060,9 @@ fn query_capabilities(
                 "GPUI renderer backend is {} instead of Vulkan",
                 caps.backend
             ));
+            if let Some(reason) = crate::wgpu_context::last_vulkan_surface_error() {
+                caps.missing_guarantees.push(reason);
+            }
             return caps;
         };
 

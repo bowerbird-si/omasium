@@ -9,6 +9,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use wgpu::TextureFormat;
 
+#[cfg(not(target_family = "wasm"))]
+static LAST_VULKAN_SURFACE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn last_vulkan_surface_error() -> Option<String> {
+    LAST_VULKAN_SURFACE_ERROR.lock().clone()
+}
+
 #[derive(Clone)]
 pub struct WgpuContext {
     pub instance: wgpu::Instance,
@@ -18,6 +26,7 @@ pub struct WgpuContext {
     backend: WgpuBackend,
     dual_source_blending: bool,
     color_texture_format: wgpu::TextureFormat,
+    prefer_fifo: bool,
     errors: Arc<DeviceErrorState>,
 }
 
@@ -161,7 +170,7 @@ impl WgpuContext {
 
         // Select an adapter by actually testing surface configuration with the real device.
         // This is the only reliable way to determine compatibility on hybrid GPU systems.
-        let (adapter, device, queue, dual_source_blending, color_texture_format) =
+        let (adapter, device, queue, dual_source_blending, color_texture_format, prefer_fifo) =
             gpui::block_on(Self::select_adapter_and_device(
                 &instance,
                 device_id_filter,
@@ -171,14 +180,16 @@ impl WgpuContext {
                 reject_software,
             ))?;
 
-        Ok(Self::from_native_adapter_and_device(
+        let mut context = Self::from_native_adapter_and_device(
             instance,
             adapter,
             device,
             queue,
             dual_source_blending,
             color_texture_format,
-        ))
+        );
+        context.prefer_fifo = prefer_fifo;
+        Ok(context)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -314,6 +325,7 @@ impl WgpuContext {
             backend,
             dual_source_blending,
             color_texture_format,
+            prefer_fifo: false,
             errors,
         }
     }
@@ -425,6 +437,7 @@ impl WgpuContext {
             backend,
             dual_source_blending,
             color_texture_format,
+            prefer_fifo: false,
             errors,
         };
         Ok(PreparedWebGraphics { context, surface })
@@ -530,6 +543,7 @@ impl WgpuContext {
         wgpu::Queue,
         bool,
         TextureFormat,
+        bool,
     )> {
         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
 
@@ -557,6 +571,8 @@ impl WgpuContext {
             );
         }
 
+        let mut vulkan_failure: Option<String> = None;
+
         // Test each adapter by creating a device and configuring the surface
         for adapter in adapters {
             let info = adapter.get_info();
@@ -574,6 +590,15 @@ impl WgpuContext {
 
             match Self::try_adapter_with_surface(&adapter, surface, config).await {
                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
+                    if info.backend == wgpu::Backend::Vulkan {
+                        *LAST_VULKAN_SURFACE_ERROR.lock() = None;
+                    } else if let Some(reason) = vulkan_failure.take() {
+                        eprintln!(
+                            "omasium/wgpu: fell back to {:?} ({}) after Vulkan failure: {reason}",
+                            info.backend, info.name
+                        );
+                        *LAST_VULKAN_SURFACE_ERROR.lock() = Some(reason);
+                    }
                     log::info!(
                         "Selected GPU (passed configuration test): {} ({:?})",
                         info.name,
@@ -585,19 +610,66 @@ impl WgpuContext {
                         queue,
                         dual_source_blending,
                         color_atlas_texture_format,
+                        false,
                     ));
                 }
-                Err(e) => {
+                Err(first_err) => {
+                    if info.backend == wgpu::Backend::Vulkan
+                        && config.preferred_present_mode.is_some()
+                    {
+                        let fifo_config = WgpuSurfaceConfig {
+                            size: config.size,
+                            transparent: config.transparent,
+                            preferred_present_mode: None,
+                        };
+                        match Self::try_adapter_with_surface(&adapter, surface, &fifo_config).await
+                        {
+                            Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
+                                *LAST_VULKAN_SURFACE_ERROR.lock() = None;
+                                log::info!(
+                                    "Selected GPU with FIFO fallback: {} ({:?})",
+                                    info.name,
+                                    info.backend
+                                );
+                                return Ok((
+                                    adapter,
+                                    device,
+                                    queue,
+                                    dual_source_blending,
+                                    color_atlas_texture_format,
+                                    true,
+                                ));
+                            }
+                            Err(fifo_err) => {
+                                if info.device_type != wgpu::DeviceType::Cpu {
+                                    vulkan_failure = Some(format!(
+                                        "{} (Vulkan) failed surface configure: {first_err}; FIFO retry failed: {fifo_err}",
+                                        info.name
+                                    ));
+                                }
+                            }
+                        }
+                    } else if info.backend == wgpu::Backend::Vulkan
+                        && info.device_type != wgpu::DeviceType::Cpu
+                    {
+                        vulkan_failure = Some(format!(
+                            "{} (Vulkan) failed surface configure: {first_err}",
+                            info.name
+                        ));
+                    }
                     log::info!(
                         "  Adapter {} ({:?}) failed: {}, trying next...",
                         info.name,
                         info.backend,
-                        e
+                        first_err
                     );
                 }
             }
         }
 
+        if let Some(reason) = vulkan_failure {
+            *LAST_VULKAN_SURFACE_ERROR.lock() = Some(reason);
+        }
         anyhow::bail!("No GPU adapter found that can configure the display surface")
     }
 
@@ -757,6 +829,10 @@ impl WgpuContext {
 
     pub fn color_texture_format(&self) -> wgpu::TextureFormat {
         self.color_texture_format
+    }
+
+    pub(crate) fn prefer_fifo(&self) -> bool {
+        self.prefer_fifo
     }
 
     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).

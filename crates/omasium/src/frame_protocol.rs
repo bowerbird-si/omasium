@@ -157,13 +157,30 @@ impl ConsumerCapabilities {
                 self.device_name
             ));
         }
+        if !self.backend.is_empty() && !self.backend.eq_ignore_ascii_case("Vulkan") {
+            return Some(format!(
+                "GPUI renderer is using {} backend ({}) instead of Vulkan; hardware DMA-BUF presentation requires Vulkan",
+                self.backend, self.device_name
+            ));
+        }
         if !self.has_external_memory_fd
             || !self.has_external_memory_dma_buf
             || !self.has_drm_format_modifier
         {
+            let mut missing = Vec::new();
+            if !self.has_external_memory_fd {
+                missing.push("VK_KHR_external_memory_fd");
+            }
+            if !self.has_external_memory_dma_buf {
+                missing.push("VK_EXT_external_memory_dma_buf");
+            }
+            if !self.has_drm_format_modifier {
+                missing.push("VK_EXT_image_drm_format_modifier");
+            }
             return Some(format!(
-                "GPUI Vulkan device ({}) lacks required DMA-BUF import extensions",
-                self.device_name
+                "GPUI Vulkan device ({}) lacks required DMA-BUF import extensions ({})",
+                self.device_name,
+                missing.join(", ")
             ));
         }
         Some(format!(
@@ -431,5 +448,40 @@ mod tests {
             too_small.validate(4096),
             Err(LayoutValidationError::BufferTooSmall { .. })
         ));
+    }
+
+    #[test]
+    fn unavailable_reason_distinguishes_non_vulkan_backend_from_missing_extensions() {
+        let base = ConsumerCapabilities {
+            device_name: "Apple M1 Pro (G13S C0)".into(),
+            driver_name: "Borealis".into(),
+            driver_info: String::new(),
+            backend: "Gl".into(),
+            is_software_emulated: false,
+            max_texture_dimension_2d: 16384,
+            max_slots: 4,
+            device_identity: None,
+            has_external_memory_fd: false,
+            has_external_memory_dma_buf: false,
+            has_drm_format_modifier: false,
+            has_external_semaphore_fd: false,
+            supported_bgra8_modifiers: Vec::new(),
+            missing_guarantees: Vec::new(),
+        };
+        let gl_reason = base.unavailable_reason().expect("Gl is unsupported");
+        assert!(gl_reason.contains("Gl backend"));
+        assert!(!gl_reason.contains("lacks required DMA-BUF import extensions"));
+
+        let vk_missing = ConsumerCapabilities {
+            backend: "Vulkan".into(),
+            has_external_memory_fd: true,
+            ..base
+        };
+        let vk_reason = vk_missing
+            .unavailable_reason()
+            .expect("missing Vulkan exts");
+        assert!(vk_reason.contains("VK_EXT_external_memory_dma_buf"));
+        assert!(vk_reason.contains("VK_EXT_image_drm_format_modifier"));
+        assert!(!vk_reason.contains("VK_KHR_external_memory_fd"));
     }
 }

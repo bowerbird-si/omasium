@@ -30,8 +30,8 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  features = [
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	1970-01-01 01:00:00.000000000 +0100
-+++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-17 11:02:55.579261625 +0100
-@@ -0,0 +1,1501 @@
++++ b/gpui_renderer_wgpu-0.3.0/src/external_surface.rs	2026-12-17 12:07:13.890096735 +0100
+@@ -0,0 +1,1504 @@
 +//! External GPU surface registry and single-plane DMA-BUF / synthetic GPU
 +//! texture support for GPUI's wgpu renderer.
 +//!
@@ -1094,6 +1094,9 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
 +                "GPUI renderer backend is {} instead of Vulkan",
 +                caps.backend
 +            ));
++            if let Some(reason) = crate::wgpu_context::last_vulkan_surface_error() {
++                caps.missing_guarantees.push(reason);
++            }
 +            return caps;
 +        };
 +
@@ -1550,7 +1553,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  pub use wgpu_context::*;
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2026-12-17 11:15:34.094575430 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_atlas.rs	2026-12-17 11:35:38.019268230 +0100
 @@ -13,7 +13,7 @@
      time::Duration,
  };
@@ -1694,9 +1697,60 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
  
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-17 11:02:55.579261625 +0100
-@@ -181,10 +181,12 @@
-         ))
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_context.rs	2026-12-17 12:07:13.821094540 +0100
+@@ -9,6 +9,14 @@
+ use std::sync::atomic::{AtomicBool, Ordering};
+ use wgpu::TextureFormat;
+ 
++#[cfg(not(target_family = "wasm"))]
++static LAST_VULKAN_SURFACE_ERROR: Mutex<Option<String>> = Mutex::new(None);
++
++#[cfg(not(target_family = "wasm"))]
++pub(crate) fn last_vulkan_surface_error() -> Option<String> {
++    LAST_VULKAN_SURFACE_ERROR.lock().clone()
++}
++
+ #[derive(Clone)]
+ pub struct WgpuContext {
+     pub instance: wgpu::Instance,
+@@ -18,6 +26,7 @@
+     backend: WgpuBackend,
+     dual_source_blending: bool,
+     color_texture_format: wgpu::TextureFormat,
++    prefer_fifo: bool,
+     errors: Arc<DeviceErrorState>,
+ }
+ 
+@@ -161,7 +170,7 @@
+ 
+         // Select an adapter by actually testing surface configuration with the real device.
+         // This is the only reliable way to determine compatibility on hybrid GPU systems.
+-        let (adapter, device, queue, dual_source_blending, color_texture_format) =
++        let (adapter, device, queue, dual_source_blending, color_texture_format, prefer_fifo) =
+             gpui::block_on(Self::select_adapter_and_device(
+                 &instance,
+                 device_id_filter,
+@@ -171,20 +180,24 @@
+                 reject_software,
+             ))?;
+ 
+-        Ok(Self::from_native_adapter_and_device(
++        let mut context = Self::from_native_adapter_and_device(
+             instance,
+             adapter,
+             device,
+             queue,
+             dual_source_blending,
+             color_texture_format,
+-        ))
++        );
++        context.prefer_fifo = prefer_fifo;
++        Ok(context)
++    }
++
++    #[cfg(not(target_family = "wasm"))]
++    pub(crate) fn new_headless_for_surface_check() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
++        Self::new_headless()
      }
  
 -    #[cfg(all(
@@ -1704,15 +1758,10 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
 -        any(test, feature = "bench-support", feature = "test-support")
 -    ))]
 +    #[cfg(not(target_family = "wasm"))]
-+    pub(crate) fn new_headless_for_surface_check() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
-+        Self::new_headless()
-+    }
-+
-+    #[cfg(not(target_family = "wasm"))]
      pub(crate) fn new_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
          // Creating a device takes tens of milliseconds, and benchmarks create a headless
          // renderer for every window they open, so the process shares one device until it
-@@ -203,10 +205,7 @@
+@@ -203,10 +216,7 @@
          Ok(created)
      }
  
@@ -1724,7 +1773,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      fn create_headless() -> anyhow::Result<(Self, wgpu::TextureFormat)> {
          let instance = Self::instance(None);
          let device_id_filter = Self::device_id_filter();
-@@ -269,10 +268,7 @@
+@@ -269,10 +279,7 @@
          ))
      }
  
@@ -1736,7 +1785,23 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      /// Both candidates are 8-bit RGBA-ordered or BGRA-ordered formats: headless readback
      /// copies rows as 4 bytes per pixel and only swizzles, so no other formats may be added
      /// here without updating it.
-@@ -492,7 +488,8 @@
+@@ -318,6 +325,7 @@
+             backend,
+             dual_source_blending,
+             color_texture_format,
++            prefer_fifo: false,
+             errors,
+         }
+     }
+@@ -429,6 +437,7 @@
+             backend,
+             dual_source_blending,
+             color_texture_format,
++            prefer_fifo: false,
+             errors,
+         };
+         Ok(PreparedWebGraphics { context, surface })
+@@ -492,7 +501,8 @@
      pub fn instance(display: Option<Box<dyn wgpu::wgt::WgpuHasDisplayHandle>>) -> wgpu::Instance {
          wgpu::Instance::new(wgpu::InstanceDescriptor {
              backends: wgpu::Backends::VULKAN | wgpu::Backends::GL,
@@ -1746,9 +1811,122 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
              backend_options: wgpu::BackendOptions::default(),
              memory_budget_thresholds: wgpu::MemoryBudgetThresholds::default(),
              display,
+@@ -533,6 +543,7 @@
+         wgpu::Queue,
+         bool,
+         TextureFormat,
++        bool,
+     )> {
+         let mut adapters: Vec<_> = instance.enumerate_adapters(wgpu::Backends::all()).await;
+ 
+@@ -560,6 +571,8 @@
+             );
+         }
+ 
++        let mut vulkan_failure: Option<String> = None;
++
+         // Test each adapter by creating a device and configuring the surface
+         for adapter in adapters {
+             let info = adapter.get_info();
+@@ -577,6 +590,15 @@
+ 
+             match Self::try_adapter_with_surface(&adapter, surface, config).await {
+                 Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
++                    if info.backend == wgpu::Backend::Vulkan {
++                        *LAST_VULKAN_SURFACE_ERROR.lock() = None;
++                    } else if let Some(reason) = vulkan_failure.take() {
++                        eprintln!(
++                            "omasium/wgpu: fell back to {:?} ({}) after Vulkan failure: {reason}",
++                            info.backend, info.name
++                        );
++                        *LAST_VULKAN_SURFACE_ERROR.lock() = Some(reason);
++                    }
+                     log::info!(
+                         "Selected GPU (passed configuration test): {} ({:?})",
+                         info.name,
+@@ -588,19 +610,66 @@
+                         queue,
+                         dual_source_blending,
+                         color_atlas_texture_format,
++                        false,
+                     ));
+                 }
+-                Err(e) => {
++                Err(first_err) => {
++                    if info.backend == wgpu::Backend::Vulkan
++                        && config.preferred_present_mode.is_some()
++                    {
++                        let fifo_config = WgpuSurfaceConfig {
++                            size: config.size,
++                            transparent: config.transparent,
++                            preferred_present_mode: None,
++                        };
++                        match Self::try_adapter_with_surface(&adapter, surface, &fifo_config).await
++                        {
++                            Ok((device, queue, dual_source_blending, color_atlas_texture_format)) => {
++                                *LAST_VULKAN_SURFACE_ERROR.lock() = None;
++                                log::info!(
++                                    "Selected GPU with FIFO fallback: {} ({:?})",
++                                    info.name,
++                                    info.backend
++                                );
++                                return Ok((
++                                    adapter,
++                                    device,
++                                    queue,
++                                    dual_source_blending,
++                                    color_atlas_texture_format,
++                                    true,
++                                ));
++                            }
++                            Err(fifo_err) => {
++                                if info.device_type != wgpu::DeviceType::Cpu {
++                                    vulkan_failure = Some(format!(
++                                        "{} (Vulkan) failed surface configure: {first_err}; FIFO retry failed: {fifo_err}",
++                                        info.name
++                                    ));
++                                }
++                            }
++                        }
++                    } else if info.backend == wgpu::Backend::Vulkan
++                        && info.device_type != wgpu::DeviceType::Cpu
++                    {
++                        vulkan_failure = Some(format!(
++                            "{} (Vulkan) failed surface configure: {first_err}",
++                            info.name
++                        ));
++                    }
+                     log::info!(
+                         "  Adapter {} ({:?}) failed: {}, trying next...",
+                         info.name,
+                         info.backend,
+-                        e
++                        first_err
+                     );
+                 }
+             }
+         }
+ 
++        if let Some(reason) = vulkan_failure {
++            *LAST_VULKAN_SURFACE_ERROR.lock() = Some(reason);
++        }
+         anyhow::bail!("No GPU adapter found that can configure the display surface")
+     }
+ 
+@@ -762,6 +831,10 @@
+         self.color_texture_format
+     }
+ 
++    pub(crate) fn prefer_fifo(&self) -> bool {
++        self.prefer_fifo
++    }
++
+     /// Returns true if the GPU device was lost (e.g., due to driver crash, suspend/resume).
+     /// When this returns true, the context should be recreated.
+     pub fn device_lost(&self) -> bool {
 diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--exclude=Cargo.toml.orig' a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs
 --- a/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2006-07-24 03:21:28.000000000 +0200
-+++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-17 11:15:34.061575349 +0100
++++ b/gpui_renderer_wgpu-0.3.0/src/wgpu_renderer.rs	2026-12-17 12:07:13.851095494 +0100
 @@ -211,7 +211,7 @@
      bind_group: wgpu::BindGroup,
  }
@@ -1758,7 +1936,23 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      resources: WgpuResources,
      atlas: Arc<WgpuAtlas>,
      gamma_offset: u64,
-@@ -505,6 +505,9 @@
+@@ -489,11 +489,14 @@
+         gpu_context: Option<GpuContext>,
+         context: &WgpuContext,
+         surface: wgpu::Surface<'static>,
+-        config: WgpuSurfaceConfig,
++        mut config: WgpuSurfaceConfig,
+         surface_configured: bool,
+         compositor_gpu: Option<CompositorGpuHint>,
+         atlas: Arc<WgpuAtlas>,
+     ) -> anyhow::Result<Self> {
++        if context.prefer_fifo() {
++            config.preferred_present_mode = None;
++        }
+         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
+             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
+         // Adapter selection configures the surface with this same configuration when it
+@@ -505,6 +508,9 @@
          let surface_format = surface_config.format;
          let alpha_mode = surface_config.alpha_mode;
          let max_texture_size = context.device.limits().max_texture_dimension_2d;
@@ -1768,7 +1962,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
          let core = WgpuRendererCore::new(context, atlas.clone(), surface_format, alpha_mode);
  
          Ok(Self {
-@@ -1177,6 +1180,33 @@
+@@ -1177,6 +1183,33 @@
  }
  
  impl WgpuRendererCore {
@@ -1802,7 +1996,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
      fn new(
          context: &WgpuContext,
          atlas: Arc<WgpuAtlas>,
-@@ -1424,6 +1454,11 @@
+@@ -1424,6 +1457,11 @@
          // rely on.
          debug_assert_eq!(instance_bindings.quads.first_instance, 0);
  
@@ -1814,7 +2008,7 @@ diff -ruN '--exclude=benches' '--exclude=.cargo*' '--exclude=Cargo.lock' '--excl
          let mut encoder =
              self.resources()
                  .device
-@@ -1569,9 +1604,15 @@
+@@ -1569,9 +1607,15 @@
              }
          }
  

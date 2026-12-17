@@ -769,6 +769,12 @@ impl VulkanContext {
         let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
             Ok(mem) => mem,
             Err(e) => {
+                if std::env::var_os("OMASIUM_GPU_TRACE").is_some() {
+                    eprintln!(
+                        "omasium-gpu-trace: vkAllocateMemory(exportable) failed: {e:?} extent={width}x{height} mod={modifier:#x} size={} mem_type={memory_type_index} bits={:#x}",
+                        mem_reqs.size, mem_reqs.memory_type_bits
+                    );
+                }
                 unsafe { self.device.destroy_image(image, None) };
                 return Err(vk_err("vkAllocateMemory(exportable)", e));
             }
@@ -1108,7 +1114,18 @@ impl GpuFrameProducer {
         height: u32,
         preferred_modifier: u64,
     ) -> Result<(), GpuError> {
-        if self.active_extent == Some((width, height)) && self.pool.capacity() == self.slot_capacity
+        // High-DPI full-screen surfaces (e.g. 3452×2146 @ 2× ≈ 29 MiB/slot)
+        // need at most 3 slots with immediate completion polling, keeping GPU
+        // shmem usage bounded on 16 GiB unified-memory machines.
+        let high_res = u64::from(width) * u64::from(height) > 4_000_000;
+        let target_slots = if high_res {
+            self.slot_capacity.min(3)
+        } else {
+            self.slot_capacity
+        };
+        if self.active_extent == Some((width, height))
+            && self.pool.capacity() >= 1
+            && self.pool.capacity() <= target_slots
         {
             return Ok(());
         }
@@ -1123,8 +1140,26 @@ impl GpuFrameProducer {
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC;
 
-        let mut new_slots = Vec::with_capacity(self.slot_capacity);
-        for _ in 0..self.slot_capacity {
+        // Free idle slots from the previous pool BEFORE allocating the new
+        // pool so resizes never double peak GPU memory.
+        let old_active = self.live_owned_slot_images;
+        let idle_old = self.pool.retire_active();
+        let moved_to_retired = old_active.saturating_sub(idle_old.len());
+        self.live_retired_slot_images += moved_to_retired;
+        self.live_owned_slot_images = 0;
+        self.active_extent = None;
+        for slot in idle_old {
+            unsafe {
+                self.ctx.device.destroy_image(slot.image, None);
+                self.ctx.device.free_memory(slot.memory, None);
+            }
+            drop(slot.dmabuf_fd);
+            drop(slot.ready_sync_fd);
+        }
+
+        let min_viable_slots = target_slots.min(2);
+        let mut new_slots = Vec::with_capacity(target_slots);
+        for slot_idx in 0..target_slots {
             match self
                 .ctx
                 .create_exportable_image(width, height, owned_modifier, usage)
@@ -1138,6 +1173,17 @@ impl GpuFrameProducer {
                         ready_sync_fd: None,
                     });
                 }
+                Err(GpuError::Vulkan { code, .. })
+                    if (code == vk::Result::ERROR_OUT_OF_DEVICE_MEMORY.as_raw()
+                        || code == vk::Result::ERROR_OUT_OF_HOST_MEMORY.as_raw())
+                        && new_slots.len() >= min_viable_slots =>
+                {
+                    eprintln!(
+                        "omasium: GPU pool stepped down from {target_slots} to {} slots for {width}×{height} (slot {slot_idx} hit VkResult({code}))",
+                        new_slots.len()
+                    );
+                    break;
+                }
                 Err(e) => {
                     for s in new_slots {
                         unsafe {
@@ -1150,11 +1196,9 @@ impl GpuFrameProducer {
             }
         }
 
-        let old_active = self.live_owned_slot_images;
+        let allocated = new_slots.len();
         let to_destroy = self.pool.reallocate(new_slots);
-        let moved_to_retired = old_active.saturating_sub(to_destroy.len());
-        self.live_retired_slot_images += moved_to_retired;
-        self.live_owned_slot_images = self.slot_capacity;
+        self.live_owned_slot_images = allocated;
         for slot in to_destroy {
             unsafe {
                 self.ctx.device.destroy_image(slot.image, None);
@@ -1313,6 +1357,17 @@ impl GpuFrameProducer {
         let usage = vk::ImageUsageFlags::TRANSFER_DST
             | vk::ImageUsageFlags::SAMPLED
             | vk::ImageUsageFlags::TRANSFER_SRC;
+
+        let idle_old = self.popup_pool.retire_active();
+        self.popup_extent = None;
+        for slot in idle_old {
+            unsafe {
+                self.ctx.device.destroy_image(slot.image, None);
+                self.ctx.device.free_memory(slot.memory, None);
+            }
+            drop(slot.dmabuf_fd);
+            drop(slot.ready_sync_fd);
+        }
 
         let mut new_slots = Vec::with_capacity(POPUP_SLOT_CAPACITY);
         for _ in 0..POPUP_SLOT_CAPACITY {
