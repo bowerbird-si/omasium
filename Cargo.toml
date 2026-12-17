@@ -1,5 +1,9 @@
 [workspace]
-members = ["crates/omasium"]
+members = [
+    "crates/omasium",
+    "crates/omasium-engine",
+    "crates/omasium-core",
+]
 resolver = "3"
 
 [workspace.package]
