@@ -1,6 +1,11 @@
+mod adapter;
 mod engine;
 mod theme;
 mod web;
+use omasium::diagnostics::{
+    CHECK_FRAMES_USAGE, CheckFramesOptions, FrameMode, ReportInputs, build_report,
+    cef_to_vk_format_name, evaluate_case, format_summary, parse_modifier, skipped_case,
+};
 use omasium::{Control, Route};
 use web::Live;
 
@@ -417,10 +422,157 @@ fn emblem(theme: &Theme) -> impl IntoElement + use<> {
         )
 }
 
+fn run_check_frames(raw_args: Vec<std::ffi::OsString>) -> i32 {
+    let mut args = Vec::with_capacity(raw_args.len());
+    for arg in raw_args {
+        let Some(text) = arg.to_str() else {
+            eprintln!("omasium: --check-frames arguments must be valid UTF-8");
+            return 2;
+        };
+        args.push(text.to_owned());
+    }
+
+    let opts = match CheckFramesOptions::parse(&args) {
+        Ok(opts) => opts,
+        Err(error) => {
+            eprintln!("omasium: {error}\n\n{CHECK_FRAMES_USAGE}");
+            return 2;
+        }
+    };
+    if opts.help {
+        println!("{CHECK_FRAMES_USAGE}");
+        return 0;
+    }
+
+    if !engine::installed() {
+        eprintln!("omasium: build the engine helper with `cargo build --locked --features cef`");
+        return 1;
+    }
+
+    let env_info = adapter::host_environment();
+    let initial_adapter = adapter::probe_vulkan(&[]);
+    let accelerated_skip_reason = if !env_info.wayland_display_present {
+        Some(
+            "no Wayland display (offscreen helper runs with --ozone-platform=headless --disable-gpu)"
+                .to_owned(),
+        )
+    } else if !initial_adapter.has_hardware_gpu() {
+        let detail = initial_adapter
+            .reason
+            .as_deref()
+            .unwrap_or("no hardware Vulkan adapter accessible");
+        Some(format!("no hardware GPU access ({detail})"))
+    } else {
+        None
+    };
+
+    let mut engine_banner = None;
+    let mut raw_cases = Vec::new();
+    let mut modifier_targets: Vec<(&'static str, u64)> = Vec::new();
+
+    for request in opts.requests() {
+        if request.mode == FrameMode::Accelerated
+            && let Some(reason) = &accelerated_skip_reason
+        {
+            raw_cases.push((request, None, Some(reason.clone())));
+            continue;
+        }
+        match engine::run_frame_case(&request) {
+            Ok((obs, banner)) => {
+                if engine_banner.is_none() {
+                    engine_banner = banner;
+                }
+                if let Some(frame) = &obs.frame
+                    && let Some(hex) = frame.modifier.as_deref()
+                    && let Some(modifier) = parse_modifier(hex)
+                    && let Some(format) = cef_to_vk_format_name(&frame.format)
+                {
+                    modifier_targets.push((format, modifier));
+                }
+                raw_cases.push((request, Some(obs), None));
+            }
+            Err(error) => {
+                eprintln!("omasium: {error}");
+                return 1;
+            }
+        }
+    }
+
+    if engine_banner.is_none() {
+        let ver = engine::version();
+        if ver.starts_with("Chromium ") {
+            engine_banner = Some(ver);
+        }
+    }
+
+    let final_adapter = if modifier_targets.is_empty() {
+        initial_adapter
+    } else {
+        adapter::probe_vulkan(&modifier_targets)
+    };
+
+    let cases = raw_cases
+        .into_iter()
+        .map(|(request, obs, skip)| match (obs, skip) {
+            (Some(obs), _) => evaluate_case(request, obs, &final_adapter),
+            (None, Some(reason)) => skipped_case(request, reason),
+            (None, None) => unreachable!(),
+        })
+        .collect();
+
+    let report = build_report(
+        engine_banner,
+        ReportInputs::current(),
+        env_info,
+        final_adapter,
+        cases,
+    );
+
+    let json = match serde_json::to_string_pretty(&report) {
+        Ok(json) => json,
+        Err(error) => {
+            eprintln!("omasium: failed to serialize frame diagnostics: {error}");
+            return 1;
+        }
+    };
+
+    let saved_path = if let Some(path) = &opts.output {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(error) = std::fs::create_dir_all(parent)
+        {
+            eprintln!(
+                "omasium: failed to create output directory {}: {error}",
+                parent.display()
+            );
+            return 1;
+        }
+        if let Err(error) = std::fs::write(path, format!("{json}\n")) {
+            eprintln!("omasium: failed to write {}: {error}", path.display());
+            return 1;
+        }
+        Some(path.display().to_string())
+    } else {
+        None
+    };
+
+    if opts.json_stdout {
+        println!("{json}");
+    } else {
+        print!("{}", format_summary(&report, saved_path.as_deref()));
+    }
+
+    i32::from(report.summary.assertion_counts.fail > 0)
+}
+
 fn main() {
-    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://start | omasium://about | --check-engine | --check-fixture]";
+    let usage = "Usage: omasium [omasium://journal/ | omasium://draft/ | omasium://start | omasium://about | --check-engine | --check-fixture | --check-frames]";
     let mut args = std::env::args_os().skip(1);
-    let page = match (args.next(), args.next()) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-frames")) {
+        std::process::exit(run_check_frames(args.collect()));
+    }
+    let page = match (first, args.next()) {
         (None, _) if engine::installed() => Some(Page::Web(Route::Journal)),
         (None, _) => Some(Page::Start),
         (Some(arg), None) if arg == "--check-engine" || arg == "--check-fixture" => {

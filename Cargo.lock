@@ -3980,6 +3980,7 @@ name = "omasium"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "ash",
  "async-channel",
  "cef",
  "gpui",
@@ -3989,6 +3990,7 @@ dependencies = [
  "notify",
  "serde",
  "serde_json",
+ "sha2",
  "tempfile",
  "toml 1.2.3+spec-1.1.0",
 ]

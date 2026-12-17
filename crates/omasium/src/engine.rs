@@ -1,5 +1,7 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
+use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::{Control, Event, Route, Update, Viewport, pixel_bytes, receive, send};
+use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
 use std::os::fd::OwnedFd;
@@ -71,6 +73,86 @@ pub fn check(fixture: bool) -> io::Result<()> {
         return Err(io::Error::other(format!("CEF check failed ({status})")));
     }
     home.close()
+}
+
+pub fn run_frame_case(request: &FrameCaseRequest) -> io::Result<(CefObservation, Option<String>)> {
+    let started = Instant::now();
+    let (mut command, home) = launch("--frames")?;
+    let stdout_path = home.path().join("stdout.log");
+    let stderr_path = home.path().join("stderr.log");
+    let stdout_file = File::create(&stdout_path)?;
+    let stderr_file = File::create(&stderr_path)?;
+
+    let (socket, peer) = UnixStream::pair()?;
+    let outer_timeout = Duration::from_millis(request.deadline_ms.saturating_add(5_000));
+    socket.set_read_timeout(Some(outer_timeout))?;
+    send(&socket, request)?;
+
+    let mut child = command
+        .stdin(Stdio::from(OwnedFd::from(peer)))
+        .stdout(Stdio::from(stdout_file))
+        .stderr(Stdio::from(stderr_file))
+        .spawn()?;
+
+    let received = receive::<CefObservation>(&socket);
+    let _ = socket.shutdown(Shutdown::Both);
+
+    let wait_deadline = Instant::now() + Duration::from_secs(4);
+    let exit_status = loop {
+        match child.try_wait()? {
+            Some(status) => break Some(status),
+            None if Instant::now() < wait_deadline => thread::sleep(Duration::from_millis(10)),
+            None => {
+                let _ = child.kill();
+                break child.wait().ok();
+            }
+        }
+    };
+
+    let engine_banner = fs::read_to_string(&stdout_path)
+        .ok()
+        .and_then(|s| s.lines().next().map(str::trim).map(str::to_owned))
+        .filter(|s| s.starts_with("Chromium "));
+
+    let clean_shutdown = exit_status.is_some_and(|s| s.success());
+    let mut observation = match received {
+        Ok(mut obs) => {
+            obs.clean_shutdown = clean_shutdown;
+            obs
+        }
+        Err(err) => {
+            let timed_out = matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            );
+            let exit_note = exit_status
+                .map(|s| format!("helper exited with {s}"))
+                .unwrap_or_else(|| "helper timed out before exiting".to_owned());
+            CefObservation {
+                actual_callback: ObservedCallback::None,
+                software_paint_count: 0,
+                accelerated_paint_count: 0,
+                popup_paint_count: 0,
+                screen_info_queries: 0,
+                screen_info_scale_returned: None,
+                page: None,
+                frame: None,
+                wall_ms: started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64,
+                timed_out,
+                clean_shutdown: false,
+                error: Some(format!("{exit_note} ({err})")),
+            }
+        }
+    };
+    if !clean_shutdown && observation.error.is_none() && !observation.timed_out {
+        let note = exit_status
+            .map(|s| format!("helper exited with {s}"))
+            .unwrap_or_else(|| "helper did not exit cleanly".to_owned());
+        observation.error = Some(note);
+    }
+
+    let _ = home.close();
+    Ok((observation, engine_banner))
 }
 
 pub struct Session {

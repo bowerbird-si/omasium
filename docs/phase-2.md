@@ -44,16 +44,13 @@ Start with 2.1. Then 2.2 (scale), 2.3 (ownership) and the first accessibility ac
 
 ### 2.1 Make frame production observable
 
-**First change.** Extend the existing offscreen fixture with an opt-in frame diagnostic. Keep `--check-fixture` and its green-pixel assertion intact. A proposed invocation is `omasium --check-frames`. It does not exist yet.
+Run `target/debug/omasium --check-frames --output target/frame-diagnostics.json` after a [CEF build](../README.md#check-frame-production). It runs the [local frame fixture](../fixtures/frames.html) once per mode and scale in a disposable profile. The original `--check-fixture` green-pixel assertion stays independent.
 
-- Run independent software and shared-texture cases with the same page. Include static content, a moving frame number, colored corners and an HTML select menu. End each case on a bounded deadline.
-- Report the requested mode, actual callback, logical view, scale, CSS size, page pixel ratio, visible and coded pixel sizes, dirty regions, format, plane count, stride, offset, modifier, GPU, driver and callback duration. Separate data observed in CEF from capabilities queried on the adapter. Keep raw descriptors and page text out of reports.
-- Record **pass**, **fail**, **unsupported** or **untested** for each assertion. An accelerated request that only receives software paints fails the accelerated test. A machine without GPU access is untested. Save machine-readable results with the lockfile hash and fixture revision.
-- Repeat on the Asahi display and a physical x86_64 GPU. Proceed on either available target while the other is pending. Preserve the [private Sway tests](../scripts/live-smoke) as the software control. Keep the packaged sandbox configuration and disposable profiles throughout.
+**Reading a report.** Start with `first_failing_stage` in each case. The five stages are fixture, callback, resolution, import and presentation. A shared-texture request that yields only software paints fails the callback check. An unavailable hardware path is untested. The Vulkan section describes a host adapter's advertised capabilities. It cannot prove which device produced the frame or that Omasium can import it. The report includes the lockfile and fixture hashes and omits page text and raw file descriptors.
 
-The first report should reproduce the experiment above with the pinned Rust bindings. For a 2× request, a passing accelerated callback and an 800 × 600 image should produce separate results of `callback=pass`, `resolution=fail`, `import=untested` and `presentation=untested`.
+**Asahi verification · 2026-12-16.** On the M1 Pro with 16 KiB pages, all six native Wayland cases passed the fixture and callback checks. Both modes delivered 800 × 600 pixels at DPR 1 for every requested scale. The four higher-scale cases failed first at resolution, so the diagnostic wrote the report and exited 1. The accelerated 2× case reported `callback=pass`, `resolution=fail`, `import=untested` and `presentation=untested`.
 
-**Exit test.** A reviewer can identify the first failing stage from one report. A callback can pass while resolution, import and presentation remain red or untested.
+For the headless control, unset `WAYLAND_DISPLAY`, `WAYLAND_SOCKET` and `DISPLAY` for the diagnostic process. Software delivered 800 × 600, 1000 × 750 and 1600 × 1200 at DPR 1, 1.25 and 2. Accelerated cases were untested. This narrows the next investigation to the platform-dependent path. The scale inputs were simulated on one display. A physical x86_64 Wayland GPU and a real output move remain unverified.
 
 ### 2.2 Fix scale and geometry
 
