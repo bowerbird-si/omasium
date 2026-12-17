@@ -1,6 +1,6 @@
 # Omasium Open Design & Functionality Backlog (Decide Later)
 
-17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Shield](shield.md) · [Auth & extensions](auth-extensions.md) · [Routing & Peek](routing-peek.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
+17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Shield](shield.md) · [Auth & extensions](auth-extensions.md) · [Routing & Peek](routing-peek.md) · [Downloads & media](downloads-media.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
 
 **Purpose.** Track high-leverage UX surfaces and daily-driver functionality that are intentionally parked for later design passes — so nothing gets forgotten, without stalling Phase 2–4 engineering.
 
@@ -12,7 +12,7 @@
 | --- | --- | --- | --- |
 | 1 | ~~Native Ad, Tracker & Cookie-Banner Shield (`adblock-rust`)~~ → **Locked in [shield.md](shield.md)** | Locked | Done |
 | 2 | ~~External Links, "Little Omasium" & Site Routing Rules~~ → **Locked in [routing-peek.md](routing-peek.md)** | Locked | Done |
-| 3 | [Downloads, Media Controls & Auto Picture-in-Picture](#3-downloads-media-controls--auto-picture-in-picture) | Phase 5 / 6 | High |
+| 3 | ~~Downloads, Media Controls & Auto Picture-in-Picture~~ → **Locked in [downloads-media.md](downloads-media.md)** | Locked | Done |
 | 4 | [DevTools, "Inspect → Agent" Bridge & Native Page Capture](#4-devtools-inspect--agent-bridge--native-page-capture) | Phase 5 / 9 | High |
 | 5 | [Omarchy Web-App / SSB Runtime (`omasium --app`)](#5-omarchy-web-app--ssb-runtime-omasium---app) | Phase 6 | Medium |
 | 6 | ~~Extensions, Password Managers & Autofill Chrome~~ → **Locked in [auth-extensions.md](auth-extensions.md)** | Locked | Done |
@@ -31,12 +31,8 @@
 ### 2. External Links, "Little Omasium" & Site Routing Rules — **Locked**
 - **Decision:** Locked in [routing-peek.md](routing-peek.md) (normal `xdg-open` clicks always open as regular tabs after Shield URL unwrap + built-in OAuth Callback Guard; floating **Little Omasium** `app_id = omasium-peek` is strictly keybind/CLI-only on `Super+Alt+B` / `Super+Ctrl+B` with zero hidden tabs, zero-reload `Ctrl+O` Promote, smart `Esc`/`Ctrl+W`, and `ephemeral_history = true`; declarative Lua `routing.rules` with `omasium route test` and 1-click `About`/`Ctrl+K` rule creation). Kept here only as a breadcrumb.
 
-### 3. Downloads, Media Controls & Auto Picture-in-Picture
-- **Current state:** Only single-line mentions in [features.md](features.md#1-everyday-browsing).
-- **Why decide:** Everyday browsing needs frictionless file downloads and background audio/video control without adding permanent toolbar icons to the 30 px top bar ([right-panel.md](right-panel.md)).
-- **Options to decide later:**
-  - **Downloads:** Transient progress pill in the 30 px top bar *only* while downloading (disappears cleanly after completion), plus drag-out from Omasium directly into T3 Code/Slack/terminals, instant path copy, and `Archive → Downloads` (or `Ctrl+J`).
-  - **Media & Auto-PiP:** Per-tab mute toggle in the left rail, subtle audio indicator in the top bar when the rail is folded, and opt-in **automatic Hyprland floating Picture-in-Picture** when switching away from a playing video tab (Arc/Zen style).
+### 3. Downloads, Media Controls & Auto Picture-in-Picture — **Locked**
+- **Decision:** Locked in [downloads-media.md](downloads-media.md) (transient Download Pill with `15 s` linger, native Wayland `text/uri-list` drag-out, Copy path / Send to Agent, and `Archive → Downloads` on `Ctrl+J`; per-tab mute on `Alt+Shift+M`, transient Audio Pill + Media Popover, native `org.mpris.MediaPlayer2.omasium` with `mpris_private = "hide"`; and native GPUI floating `omasium-pip` on `Ctrl+Alt+P` matching Omarchy's pinned `+pip` rules with Auto-PiP `"off"` by default and opt-in `"meetings"`/`"media"`). Kept here only as a breadcrumb.
 
 ### 4. DevTools, "Inspect → Agent" Bridge & Native Page Capture
 - **Current state:** Only *"owner developer tools"* in [features.md](features.md#1-everyday-browsing).

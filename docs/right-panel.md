@@ -113,11 +113,11 @@ Notes extend the six primitives in [organization.md](organization.md) as a clean
 
 ## 4. Unified Archive (`Ctrl+H`) alongside the Right Panel
 
-Memory (`Ctrl+H`) becomes the unified full-width **Archive** with four scopes:
+Memory (`Ctrl+H`) becomes the unified full-width **Archive** with five scopes:
 
-`Visited` · `Reading list` · `Saved` · `Notes`
+`Visited` · `Reading list` · `Saved` · `Notes` · `Downloads`
 
-- `Ctrl+H` opens Archive at `Visited` (30-day FTS5 browsing memory).
+- `Ctrl+H` opens Archive at `Visited` (30-day FTS5 browsing memory); `Ctrl+J` jumps straight to `Downloads` ([downloads-media.md](downloads-media.md#12-unified-archive-ctrlj--safety-invariants)).
 - `Ctrl+Shift+L` opens the Reading List (`Read` tab in the right panel, or maximized via `Ctrl+Alt+E`, configurable to open Archive's `Reading list` scope).
 - `Ctrl+D` saves/unsaves the current page to `Saved` (flat bookmark entry with optional path tags; no nested bookmark-tree sidebar).
 - `Ctrl+K` searches across open tabs, pinned folders, `Saved`, `Reading list`, `Notes`, and `Visited` in one ranked palette.
@@ -166,7 +166,8 @@ Escape dismisses floating surfaces and never silently rearranges docked layout o
 | `Ctrl+D` | Save / unsave current page to **`Saved`** bookmarks. |
 | `Ctrl+Shift+D` | Save current page as plain `.md` to **`Read`** (Reading List). |
 | `Ctrl+Shift+L` | Open **`Read`** (Reading List). |
-| `Ctrl+H` | Open unified full-width **Archive** (`Visited · Reading list · Saved · Notes`). |
+| `Ctrl+H` | Open unified full-width **Archive** (`Visited · Reading list · Saved · Notes · Downloads`). |
+| `Ctrl+J` | Open unified **Archive** directly at **`Downloads`** ([downloads-media.md](downloads-media.md)). |
 | `F6` / `Shift+F6` | Cycle keyboard focus cleanly between Left Rail, Page, and Right Panel. |
 
 ### CLI & Lua actions
