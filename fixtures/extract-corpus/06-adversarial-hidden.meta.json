@@ -1,0 +1,16 @@
+{
+  "options": {
+    "mode": "full",
+    "base_url": "https://app.omasium.dev/releases/v1",
+    "header": "none",
+    "strip_tracking_params": true,
+    "extra_strip_selectors": [],
+    "saved_at": null,
+    "selection_ancestors": []
+  },
+  "expected_adapter": "generic",
+  "expected_confidence": "high",
+  "min_stripped_hidden": 7,
+  "expected_sanitized_urls": 3,
+  "expected_omitted_frames": 1
+}

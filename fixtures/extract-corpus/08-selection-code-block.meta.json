@@ -1,0 +1,21 @@
+{
+  "options": {
+    "mode": "selection",
+    "base_url": "https://docs.rs/omasium-core/latest/",
+    "header": "none",
+    "strip_tracking_params": true,
+    "extra_strip_selectors": [],
+    "saved_at": null,
+    "selection_ancestors": [
+      {
+        "kind": "code_block",
+        "language": "rust"
+      }
+    ]
+  },
+  "expected_adapter": "generic",
+  "expected_confidence": "high",
+  "min_stripped_hidden": 0,
+  "expected_sanitized_urls": 0,
+  "expected_omitted_frames": 0
+}

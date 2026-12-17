@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>BrowserState in omasium_core - Rust</title>
+  <link rel="canonical" href="https://docs.rs/omasium-core/0.1.0/omasium_core/struct.BrowserState.html">
+</head>
+<body class="rustdoc">
+  <nav class="sidebar">
+    <h2>Crate omasium_core</h2>
+    <ul><li><a href="index.html">Overview</a></li><li><a href="struct.Tab.html">Tab</a></li></ul>
+  </nav>
+  <main id="main-content">
+    <div class="main-heading">
+      <h1 id="struct-browserstate">Struct <code>BrowserState</code> <a class="anchor" href="#struct-browserstate">§</a></h1>
+      <a class="src-link" href="../src/omasium_core/state.rs.html">source</a>
+    </div>
+
+    <div class="item-decl"><pre class="rust"><code>pub struct BrowserState&lt;C: Clock&gt; {
+    pub clock: C,
+}</code></pre></div>
+
+    <div class="docblock">
+      <p>Manages windows, tabs, and <code>memory_reclaim_v2</code> lifecycle transitions without spawning a display server.</p>
+
+      <div class="markdown-alert markdown-alert-note">
+        <p class="markdown-alert-title">Note</p>
+        <p>All transitions are deterministic when driven by <code>FakeClock</code>.</p>
+      </div>
+
+      <h2 id="example">Example <a class="headerlink" href="#example">#</a></h2>
+      <div class="code-wrapper">
+        <pre><span class="line-numbers-rows"><span>1</span><span>2</span><span>3</span></span><code class="language-markdown">Use fenced blocks inside docs:
+```rust
+let state = BrowserState::new(clock);
+```</code><button class="copy-button">Copy</button></pre>
+      </div>
+
+      <div class="admonition admonition-warning">
+        <p class="admonition-title">Warning</p>
+        <p>Never mutate profile boundaries for already-open tabs during config reload.</p>
+      </div>
+
+      <h2 id="tiers">Lifecycle Tiers <a class="anchor" href="#tiers">§</a></h2>
+      <table>
+        <thead>
+          <tr>
+            <th align="left">Tier</th>
+            <th align="center">Renderer</th>
+            <th align="right">Est. RAM</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>T0 Active</code></td>
+            <td>Live GPU</td>
+            <td>90 MiB</td>
+          </tr>
+          <tr>
+            <td><code>T3 Frozen</code></td>
+            <td>Frozen</td>
+            <td>18 MiB</td>
+          </tr>
+          <tr>
+            <td><code>T5 Cold</code></td>
+            <td>Metadata only</td>
+            <td>0 MiB</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+  <aside class="table-of-contents">
+    <h3>On this page</h3>
+    <ul><li><a href="#example">Example</a></li><li><a href="#tiers">Lifecycle Tiers</a></li></ul>
+  </aside>
+  <footer>Rustdoc Footer</footer>
+</body>
+</html>

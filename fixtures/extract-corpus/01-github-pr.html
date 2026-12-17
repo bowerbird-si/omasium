@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Zero-copy DMA-BUF frame ownership (#482) · omarchy/shell</title>
+  <link rel="canonical" href="https://github.com/omarchy/shell/pull/482">
+</head>
+<body>
+  <header class="AppHeader">
+    <nav><a href="/pulls">Pull requests</a> <a href="/issues">Issues</a></nav>
+    <a class="js-skip-to-content" href="#main">Skip to content</a>
+  </header>
+  <main id="main">
+    <div class="gh-header-show">
+      <h1 class="gh-header-title">Zero-copy DMA-BUF frame ownership <span class="f1-light">#482</span></h1>
+      <div class="gh-header-actions"><button>Edit</button></div>
+      <div class="gh-header-meta">Open · ruttydm wants to merge 3 commits into main</div>
+    </div>
+
+    <div class="Layout-sidebar">
+      <h3>Reviewers</h3>
+      <ul><li>elena</li></ul>
+    </div>
+
+    <div class="timeline-comment">
+      <div class="timeline-comment-header">
+        <a class="author" href="/ruttydm">ruttydm</a>
+        <div class="timeline-comment-actions"><button>Edit</button></div>
+      </div>
+      <div class="comment-body">
+        <p>Moves DMA-BUF swapchain registration into <code>omasium_surface_v2</code> so GPUI composites frames without CPU readback.</p>
+        <ul>
+          <li><input type="checkbox" checked> Register external DMA-BUF texture handles</li>
+          <li><input type="checkbox"> Verify 120 Hz pacing on Asahi aarch64</li>
+        </ul>
+        <p>See <a href="/omarchy/shell/issues/410?utm_source=email">tracking issue #410</a> for latency traces.</p>
+      </div>
+      <div class="reaction-summary"><button>👍 4</button><button>🚀 2</button></div>
+    </div>
+
+    <div class="timeline-comment review-comment">
+      <div class="timeline-comment-header">
+        <a class="author" href="/elena">elena</a>
+      </div>
+      <div class="comment-body">
+        <p>Looks clean! Make sure we release the fence when <code>WasHidden(true)</code> runs.</p>
+      </div>
+      <div class="comment-reactions"><button>Add reaction</button></div>
+    </div>
+
+    <aside class="file-tree">
+      <ul><li>crates/omasium/src/surface.rs</li></ul>
+    </aside>
+
+    <div class="file" data-path="crates/omasium/src/surface.rs">
+      <div class="file-header">
+        <div class="file-info"><a href="#diff-1">crates/omasium/src/surface.rs</a></div>
+      </div>
+      <table class="diff-table">
+        <tbody>
+          <tr>
+            <td class="blob-num">...</td>
+            <td class="blob-num">...</td>
+            <td class="blob-code-hunk">@@ -40,4 +40,5 @@ pub fn attach_dmabuf(slot: &amp;mut Slot, fd: RawFd) {</td>
+          </tr>
+          <tr>
+            <td class="blob-num">40</td>
+            <td class="blob-num">40</td>
+            <td class="blob-code blob-code-context">    slot.release_previous();</td>
+          </tr>
+          <tr>
+            <td class="blob-num">41</td>
+            <td class="blob-num"></td>
+            <td class="blob-code blob-code-deletion">    slot.upload_cpu_fallback(fd);</td>
+          </tr>
+          <tr>
+            <td class="blob-num"></td>
+            <td class="blob-num">41</td>
+            <td class="blob-code blob-code-addition">    slot.import_external_dmabuf(fd)?;</td>
+          </tr>
+          <tr>
+            <td class="blob-num"></td>
+            <td class="blob-num">42</td>
+            <td class="blob-code blob-code-addition">    slot.mark_gpu_ready();</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </main>
+  <footer>GitHub Footer Chrome</footer>
+</body>
+</html>

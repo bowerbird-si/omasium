@@ -3,6 +3,8 @@ members = [
     "crates/omasium",
     "crates/omasium-engine",
     "crates/omasium-core",
+    "crates/omasium-config",
+    "crates/omasium-extract",
 ]
 resolver = "3"
 
