@@ -13,12 +13,14 @@ Earlier mockups placed collapse buttons (`◧` and `◨`) at the bottom-left of 
 Omasium resolves both with one **quiet 30 px top bar** spanning the browser window (the same spatial model as T3 Code):
 
 ```text
-Expanded left rail, Right panel CLOSED (0 px horizontal right chrome):
+Expanded left rail, Right panel CLOSED (Vivaldi-style top-of-rail workspace header — default):
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ ◧  shell ▾    🔒 github.com/omarchy/shell/pull/482        ⌕         ◨• │
+│ ◧             🔒 github.com/omarchy/shell/pull/482        ⌕         ◨• │
 ├────────────────┬────────────────────────────────────────────────────────┤
-│ ▾ Sprint 14    │                                                        │
-│   #482 hotplug │                         page                           │
+│ ◈ shell ▾    3 │                                                        │
+│ ────────────── │                                                        │
+│ ▾ Sprint 14    │                         page                           │
+│   #482 hotplug │                                                        │
 │ ────────────── │                                                        │
 │ open tabs      │                                                        │
 │       +        │                                                        │
@@ -35,11 +37,13 @@ Collapsed left rail (click ◧ or Ctrl+Shift+B — 0 px button jump, 0 px vertic
 
 Right panel OPEN (click ◨• on the RIGHT or Ctrl+Alt+B / Ctrl+Shift+.):
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ ◧  shell ▾    🔒 github.com/omarchy/shell/pull/482        ⌕         ◨• │
+│ ◧             🔒 github.com/omarchy/shell/pull/482        ⌕         ◨• │
 ├────────────────┬──────────────────────────────────┬─────────────────────┤
-│ ▾ Sprint 14    │                                  │ About Note Read Sv ⤢│
-│   #482 hotplug │               page               │ ─────────────────── │
-│ ────────────── │                                  │ (active surface)    │
+│ ◈ shell ▾    3 │                                  │ About Note Read Sv ⤢│
+│ ────────────── │                                  │ ─────────────────── │
+│ ▾ Sprint 14    │               page               │ (active surface)    │
+│   #482 hotplug │                                  │                     │
+│ ────────────── │                                  │                     │
 │ open tabs      │                                  │                     │
 │       +        │                                  │                     │
 │ ◷  ▦           │                                  │                     │
@@ -47,7 +51,8 @@ Right panel OPEN (click ◨• on the RIGHT or Ctrl+Alt+B / Ctrl+Shift+.):
 ```
 
 ### Spatial invariants
-- **Left cluster (`◧  shell ▾`):** Left-rail toggle (`◧` · `Ctrl+Shift+B`) and workspace switcher (`shell ▾` · `Ctrl+Shift+J`) stay at the exact same top-left pixel coordinates whether expanded or folded (**0 px cursor travel**).
+- **Left-rail toggle (`◧` · `Ctrl+Shift+B`):** Stays at the exact same top-left pixel coordinates whether expanded or folded (**0 px cursor travel**).
+- **Vivaldi-style Workspace Switcher (`◈ shell ▾  3` · `Ctrl+Shift+J`):** Lives by default at the **top of the left rail** (`rail.workspace_switcher = "rail_top"` — directly scoping the pins, folders, and tabs below it and keeping the 30 px top bar symmetrically balanced). Clicking opens a Vivaldi-style workspace dropdown showing each workspace's icon, name, open-tab count, profile/account subtitle, `Alt 1–9` shortcut, and `+ New workspace`. When the left rail is folded, a quiet `shell ▾` chip remains reachable beside `◧`. Configurable in `config.lua`: `rail.workspace_switcher = "rail_top" | "topbar" | "rail_bottom"`.
 - **New tab (`+` · `Ctrl+T`):** A quiet centered `+` button directly underneath the last open tab inside the vertical left rail (Vivaldi style — no label clutter, right where the new tab appears; always reachable via `Ctrl+T` when folded).
 - **Right cluster (`◨•` · `Ctrl+Alt+B` / `Ctrl+Shift+.`):** Always pinned alone at **top-right on the right side**, directly above where the right panel opens, with zero unrelated actions beside it. A single quiet accent dot (`•`) appears on `◨` whenever the active page has a saved note; the panel never auto-opens.
 - **Zero vertical page jump:** Folding or unfolding the left rail never inserts or removes a `.peek` strip above the viewport — the top bar stays fixed at 30 px, and site identity (`🔒 host/path`) never moves or disappears.
