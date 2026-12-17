@@ -4295,6 +4295,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-automation"
+version = "0.1.0"
+dependencies = [
+ "getrandom 0.3.4",
+ "hex",
+ "mlua",
+ "omasium-broker",
+ "omasium-core",
+ "omasium-engine",
+ "omasium-extract",
+ "omasium-protocol",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "omasium-broker"
 version = "0.1.0"
 dependencies = [
