@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Run the Omasium Phase 3 Compatibility Gates suite on real CEF 158.
+
+Gates covered:
+  - cli-visible     (BWB-1451 / BWB-1452 / BWB-1453): Visible-page CLI automation feasibility
+  - confined-worker (BWB-1454 / BWB-1455): Confined external worker owned-frame display & isolation
+  - sites-media-16k (BWB-1457..BWB-1461): Everyday sites, WebGL2, Wasm 16 KiB, codecs/MSE/EME, PDF, portals, 5x churn
+"""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import subprocess
+import sys
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = ROOT / "fixtures/compat-probe"
+BIN_PATH = ROOT / "target/debug/omasium-cef"
+SHARED_CEF_CANDIDATES = (
+    ROOT / "target/cef",
+    Path("/home/ruttydm/Projects/omarchy-browser/target/cef"),
+)
+ALL_CASES = ("cli-visible", "confined-worker", "sites-media-16k")
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def resolve_cef_path(env: dict) -> str | None:
+    if env.get("CEF_PATH"):
+        return env["CEF_PATH"]
+    for candidate in SHARED_CEF_CANDIDATES:
+        if (candidate / "158.0.7/cef_linux_aarch64/archive.json").is_file() or (
+            candidate / "158.0.7/cef_linux_x86_64/archive.json"
+        ).is_file():
+            return str(candidate)
+    return None
+
+
+def fixture_hashes() -> dict[str, str]:
+    out = {}
+    for path in sorted(FIXTURES_DIR.rglob("*")):
+        if path.is_file():
+            out[str(path.relative_to(ROOT))] = sha256(path)
+    return out
+
+
+def find_leftover_omasium_cef(bin_path: Path) -> tuple[list[int], list[dict]]:
+    """Return (pids_matching_this_binary, all_user_omasium_cef_entries)."""
+    uid = os.getuid()
+    resolved_bin = str(bin_path.resolve())
+    ours: list[int] = []
+    any_cef: list[dict] = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        pid = int(entry.name)
+        if pid == os.getpid():
+            continue
+        try:
+            st = entry.stat()
+            if st.st_uid != uid:
+                continue
+            exe = os.readlink(entry / "exe")
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\x00", b" ").decode(errors="replace").strip()
+        except OSError:
+            continue
+        if exe == resolved_bin or "omasium-cef" in Path(exe).name:
+            any_cef.append({"pid": pid, "exe": exe, "cmdline": cmdline[:160]})
+            if exe == resolved_bin:
+                ours.append(pid)
+    return ours, any_cef
+
+
+def parse_json_tolerant(raw: str) -> tuple[dict | None, str | None]:
+    if not raw:
+        return None, "empty stdout"
+    try:
+        return json.loads(raw), None
+    except json.JSONDecodeError as exc:
+        first = raw.find("{")
+        last = raw.rfind("}")
+        if first != -1 and last > first:
+            try:
+                return json.loads(raw[first : last + 1]), f"stripped_prefix_bytes={first}"
+            except json.JSONDecodeError:
+                return None, str(exc)
+        return None, str(exc)
+
+
+def collect_host_metadata() -> dict:
+    meminfo = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            toks = v.split()
+            if toks and toks[0].isdigit():
+                meminfo[k.strip()] = int(toks[0])
+
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    git_rev = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT, text=True).strip():
+        git_rev += "-dirty"
+
+    cef_version = subprocess.check_output([str(BIN_PATH), "--version"], cwd=ROOT, text=True).strip()
+    os_name = None
+    try:
+        os_name = platform.freedesktop_os_release().get("PRETTY_NAME")
+    except OSError:
+        pass
+
+    return {
+        "utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "git_revision": git_rev,
+        "lock_sha256": sha256(ROOT / "Cargo.lock"),
+        "fixture_sha256": fixture_hashes(),
+        "rustc": subprocess.check_output(["rustc", "-V"], cwd=ROOT, text=True).strip(),
+        "dependencies": {
+            p["name"]: p["version"]
+            for p in lock["package"]
+            if p["name"] in ("gpui", "cef", "cef-dll-sys")
+        },
+        "cef_version": cef_version,
+        "arch": platform.machine(),
+        "os": os_name,
+        "kernel": platform.release(),
+        "page_size_bytes": os.sysconf("SC_PAGE_SIZE"),
+        "wayland_display": os.environ.get("WAYLAND_DISPLAY"),
+        "desktop": os.environ.get("XDG_CURRENT_DESKTOP"),
+        "mem_total_kib": meminfo.get("MemTotal"),
+        "mem_available_kib": meminfo.get("MemAvailable"),
+    }
+
+
+def run_case(case: str, out_dir: Path, env: dict, timeout_s: int) -> dict:
+    stdout_path = out_dir / f"{case}.json"
+    stderr_path = out_dir / f"{case}.stderr.log"
+    cmd = [
+        "timeout",
+        "-k",
+        "5s",
+        f"{timeout_s}s",
+        str(BIN_PATH),
+        "--probe-compat",
+        case,
+        "--fixtures-dir",
+        str(FIXTURES_DIR),
+        "--json",
+    ]
+    print(f"[{case}] running ...", file=sys.stderr, flush=True)
+    started = time.monotonic()
+    res = subprocess.run(
+        cmd,
+        cwd=ROOT,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    wall_ms = round((time.monotonic() - started) * 1000)
+    stderr_path.write_text(res.stderr)
+    parsed, parse_note = parse_json_tolerant(res.stdout.strip())
+    if parsed is not None:
+        stdout_path.write_text(json.dumps(parsed, indent=2) + "\n")
+    elif res.stdout:
+        (out_dir / f"{case}.stdout.raw").write_text(res.stdout)
+
+    ok = res.returncode == 0 and parsed is not None and parsed.get("ok") is True
+    status = "PASS" if ok else "FAIL"
+    print(f"[{case}] {status} (exit={res.returncode}, {wall_ms} ms)", file=sys.stderr, flush=True)
+    if not ok:
+        tail = "\n".join(res.stderr.splitlines()[-20:])
+        if tail:
+            print(f"--- {case} stderr tail ---\n{tail}", file=sys.stderr)
+        if parsed is None and res.stdout.strip():
+            print(f"--- {case} stdout tail ---\n{res.stdout.strip()[-800:]}", file=sys.stderr)
+
+    entry = {
+        "case": case,
+        "ok": ok,
+        "exit_code": res.returncode,
+        "wall_ms": wall_ms,
+        "json_file": str(stdout_path) if parsed is not None else None,
+        "stderr_file": str(stderr_path),
+        "data": parsed,
+    }
+    if parse_note:
+        entry["parse_note"] = parse_note
+    return entry
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "cases",
+        nargs="*",
+        default=["all"],
+        help=f"Subset to run: all, {', '.join(ALL_CASES)}",
+    )
+    parser.add_argument("--no-build", action="store_true", help="skip cargo build")
+    parser.add_argument("-j", "--jobs", type=int, default=1, help="cargo build -j N (default 1)")
+    parser.add_argument("--out", type=Path, default=None, help="output directory for JSON logs")
+    parser.add_argument("--json", action="store_true", help="print full summary JSON to stdout")
+    args = parser.parse_args()
+
+    env = os.environ.copy()
+    cef_path = resolve_cef_path(env)
+    if cef_path:
+        env["CEF_PATH"] = cef_path
+
+    if not args.no_build:
+        build_cmd = [
+            "cargo",
+            "build",
+            "--locked",
+            "--features",
+            "cef",
+            "--bin",
+            "omasium-cef",
+            "-j",
+            str(args.jobs),
+        ]
+        print(
+            f"[build] CEF_PATH={env.get('CEF_PATH', '<default>')} {' '.join(build_cmd)}",
+            file=sys.stderr,
+            flush=True,
+        )
+        subprocess.run(build_cmd, cwd=ROOT, env=env, check=True)
+
+    if not BIN_PATH.is_file():
+        print(f"error: missing binary {BIN_PATH}; run without --no-build", file=sys.stderr)
+        return 1
+
+    selected = list(ALL_CASES) if "all" in args.cases else [c for c in args.cases if c in ALL_CASES]
+    if not selected:
+        print(f"error: unknown cases {args.cases}; expected one of: all, {', '.join(ALL_CASES)}", file=sys.stderr)
+        return 2
+
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    out_dir = args.out or (ROOT / "target/compat-probe" / stamp)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    timeouts = {
+        "cli-visible": 90,
+        "confined-worker": 90,
+        "sites-media-16k": 180,
+    }
+    runs = []
+    for case in selected:
+        runs.append(run_case(case, out_dir, env, timeouts.get(case, 120)))
+
+    # Brief grace settle, then verify zero leftover omasium-cef processes from this build
+    time.sleep(0.3)
+    ours_leftover, all_cef = find_leftover_omasium_cef(BIN_PATH)
+
+    summary = {
+        "host": collect_host_metadata(),
+        "runs": runs,
+        "leftover_omasium_cef_pids": ours_leftover,
+        "all_user_omasium_cef_processes": all_cef,
+        "all_passed": all(r["ok"] for r in runs) and len(ours_leftover) == 0,
+    }
+    summary_path = out_dir / "summary.json"
+    summary_text = json.dumps(summary, indent=2) + "\n"
+    summary_path.write_text(summary_text)
+
+    if args.json:
+        print(summary_text, end="")
+    else:
+        print(f"\nSummary written to {summary_path}")
+        for r in runs:
+            print(f"  {r['case']:20s} {'PASS' if r['ok'] else 'FAIL':4s}  exit={r['exit_code']}  wall={r['wall_ms']}ms")
+        print(f"  leftover omasium-cef pids (this binary): {len(ours_leftover)}")
+
+    if not summary["all_passed"]:
+        failed = [r["case"] for r in runs if not r["ok"]]
+        if failed:
+            print(f"FAILED cases: {', '.join(failed)}", file=sys.stderr)
+        if ours_leftover:
+            print(f"LEFTOVER omasium-cef PIDs: {ours_leftover}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

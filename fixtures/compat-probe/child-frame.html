@@ -1,0 +1,65 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omasium Compat Child Frame</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 10px 12px;
+      background: #eef4f1;
+      color: #192a24;
+      font: 13px/1.4 system-ui, sans-serif;
+    }
+    h2 { margin: 0 0 8px 0; font-size: 15px; }
+    .controls { display: flex; gap: 8px; align-items: center; }
+    input { padding: 4px 6px; border: 1px solid #6b7d76; border-radius: 4px; width: 150px; }
+    button {
+      padding: 8px 12px;
+      border: 1px solid #2b5448;
+      background: #d5e8df;
+      color: #14241f;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    p { margin: 8px 0 0 0; font-family: monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h2 id="frame-heading">Child Frame</h2>
+  <div class="controls">
+    <input id="frame-note" type="text" value="default-note" aria-label="Child Frame Note">
+    <button id="frame-confirm-btn" type="button">Confirm Frame</button>
+  </div>
+  <p id="frame-status" role="status">Frame ready</p>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const originMode = params.get("origin") === "cross" ? "cross" : "same";
+    const labelPrefix = originMode === "cross" ? "Cross Origin" : "Same Origin";
+    document.getElementById("frame-heading").textContent = labelPrefix + " Frame";
+    const noteInput = document.getElementById("frame-note");
+    noteInput.setAttribute("aria-label", labelPrefix + " Note");
+    noteInput.value = originMode + "-initial";
+    const btn = document.getElementById("frame-confirm-btn");
+    btn.textContent = "Confirm " + labelPrefix;
+
+    let clicks = 0;
+    window.__frameOriginMode = originMode;
+    window.__frameClicks = 0;
+
+    btn.addEventListener("click", () => {
+      clicks += 1;
+      window.__frameClicks = clicks;
+      const note = noteInput.value;
+      document.getElementById("frame-status").textContent =
+        labelPrefix + " clicked #" + clicks + " (" + note + ")";
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage(
+          { type: "frame-confirm", origin: originMode, note, count: clicks },
+          "*"
+        );
+      }
+    });
+  </script>
+</body>
+</html>

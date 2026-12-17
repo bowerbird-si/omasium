@@ -7,6 +7,8 @@ mod accelerated;
 mod accessibility;
 #[path = "omasium-cef/auth_probe.rs"]
 mod auth_probe;
+#[path = "omasium-cef/compat_probe.rs"]
+mod compat_probe;
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
 #[path = "omasium-cef/frames.rs"]
@@ -22,6 +24,8 @@ mod live;
 mod pages;
 #[path = "omasium-cef/pointer.rs"]
 mod pointer;
+#[path = "omasium-cef/ram_probe.rs"]
+mod ram_probe;
 
 use std::ffi::CStr;
 use std::path::Path;
@@ -82,7 +86,15 @@ fn runtime_version() -> Result<String> {
     Ok(format!("Chromium {w}.{x}.{y}.{z} · CEF {a}.{b}.{c}"))
 }
 
-fn check_files(dir: &Path) -> Result<()> {
+fn log_status(quiet_stdout: bool, msg: &str) {
+    if quiet_stdout {
+        eprintln!("{msg}");
+    } else {
+        println!("{msg}");
+    }
+}
+
+fn check_files(dir: &Path, quiet_stdout: bool) -> Result<()> {
     for file in MAPPED_FILES.into_iter().chain([
         "libvk_swiftshader.so",
         "libvulkan.so.1",
@@ -105,13 +117,13 @@ fn check_files(dir: &Path) -> Result<()> {
         output.status.success() && output.stdout.trim_ascii() == b"1",
         "chrome-sandbox API check failed"
     );
-    println!("chrome-sandbox: API 1");
+    log_status(quiet_stdout, "chrome-sandbox: API 1");
     Ok(())
 }
 
 // Check the actual mappings because CEF can fall back to a different scale
 // or language and still return a resource.
-fn check_zygote(exe: &Path, dir: &Path) -> Result<()> {
+fn check_zygote(exe: &Path, dir: &Path, quiet_stdout: bool) -> Result<()> {
     let children = fs::read_to_string(format!("/proc/self/task/{}/children", std::process::id()))?;
     for pid in children.split_ascii_whitespace() {
         let child = Path::new("/proc").join(pid);
@@ -135,13 +147,16 @@ fn check_zygote(exe: &Path, dir: &Path) -> Result<()> {
                 path.display()
             );
         }
-        println!("Zygote: libcef, V8 snapshot, ICU, resources, 100% and 200% packs, en-US");
+        log_status(
+            quiet_stdout,
+            "Zygote: libcef, V8 snapshot, ICU, resources, 100% and 200% packs, en-US",
+        );
         return Ok(());
     }
     anyhow::bail!("no Chromium zygote running from {}", exe.display())
 }
 
-fn check_resources() -> Result<()> {
+fn check_resources(quiet_stdout: bool) -> Result<()> {
     let bundle = cef::resource_bundle_get_global().context("missing CEF resource bundle")?;
     let text = CefString::from(&bundle.localized_string(sys::IDS_CANCEL)).to_string();
     ensure!(text == "Cancel", "unexpected en-US translation {text:?}");
@@ -149,9 +164,12 @@ fn check_resources() -> Result<()> {
         .data_resource(sys::IDR_CEF_LICENSE_TXT)
         .context("missing CEF license")?;
     ensure!(license.size() > 0, "empty CEF license");
-    println!(
-        "en-US: {text}, resources.pak: {} bytes of license text",
-        license.size()
+    log_status(
+        quiet_stdout,
+        &format!(
+            "en-US: {text}, resources.pak: {} bytes of license text",
+            license.size()
+        ),
     );
     Ok(())
 }
@@ -173,17 +191,32 @@ fn main() -> Result<()> {
     if mode == "--probe-auth" {
         return auth_probe::run(&version, args);
     }
+    if mode == "--probe-compat" {
+        return compat_probe::run(&version, args);
+    }
     ensure!(
         matches!(
             mode.as_str(),
-            "--probe" | "--fixture" | "--frames" | "--live" | "--verify-gpu-ownership"
+            "--probe"
+                | "--fixture"
+                | "--frames"
+                | "--live"
+                | "--verify-gpu-ownership"
+                | "--probe-ram"
         ),
         "unknown helper mode"
     );
-    println!("{version} · API {}", cef::api_version());
+    let quiet_stdout = mode == "--probe-ram" && ram_probe::wants_json_stdout();
+    log_status(
+        quiet_stdout,
+        &format!("{version} · API {}", cef::api_version()),
+    );
     let exe = env::current_exe()?;
     let dir = exe.parent().context("missing executable directory")?;
-    check_files(dir)?;
+    check_files(dir, quiet_stdout)?;
+    if mode == "--probe-ram" && ram_probe::is_pre_init_case() {
+        return ram_probe::run_e5_coordinator();
+    }
     let temp = tempfile::Builder::new().prefix("omasium-cef-").tempdir()?;
     let settings = cef::Settings {
         browser_subprocess_path: exe.to_string_lossy().as_ref().into(),
@@ -206,19 +239,20 @@ fn main() -> Result<()> {
         cef::get_exit_code()
     );
     // Drop every CEF handle before shutdown, including on a failed check.
-    let result = check_resources()
-        .and_then(|_| check_zygote(&exe, dir))
+    let result = check_resources(quiet_stdout)
+        .and_then(|_| check_zygote(&exe, dir, quiet_stdout))
         .and_then(|_| match mode.as_str() {
             "--fixture" => fixture::run(),
             "--frames" => frames::run(),
             "--live" => live::run(),
             #[cfg(target_os = "linux")]
             "--verify-gpu-ownership" => gpu_ownership::run(),
+            "--probe-ram" => ram_probe::run(temp.path()),
             _ => Ok(()),
         });
     cef::shutdown();
     result?;
     temp.close()?;
-    println!("CEF shut down cleanly");
+    log_status(quiet_stdout, "CEF shut down cleanly");
     Ok(())
 }

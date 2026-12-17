@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omasium Phase 3 Media, WebGL2, Wasm &amp; PDF Compatibility Probe</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #101826;
+      color: #e6eef8;
+      font: 14px/1.45 system-ui, sans-serif;
+    }
+    .grid { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
+    canvas { border: 1px solid #3c5478; display: block; }
+    embed { border: 1px solid #3c5478; background: #ffffff; }
+    pre {
+      background: #0b111c;
+      padding: 10px;
+      border-radius: 6px;
+      max-height: 220px;
+      overflow: auto;
+      font-size: 11px;
+    }
+  </style>
+</head>
+<body>
+  <h1>Omasium Phase 3 Compatibility Matrix Fixture</h1>
+  <div class="grid">
+    <canvas id="gl-canvas" width="256" height="256"></canvas>
+    <embed id="pdf-embed" type="application/pdf" src="/sample.pdf" width="320" height="256" />
+  </div>
+  <audio id="wav-audio" preload="metadata" src="/tone.wav"></audio>
+  <pre id="report-out">Running compatibility checks...</pre>
+
+  <script>
+    window.__compatMediaReady = false;
+    window.__compatMediaReport = null;
+
+    function testWebGL2() {
+      const canvas = document.getElementById("gl-canvas");
+      const gl = canvas.getContext("webgl2", { preserveDrawingBuffer: true, antialias: false });
+      if (!gl) {
+        const gl1 = canvas.getContext("webgl");
+        return {
+          context_created: false,
+          webgl1_fallback_available: Boolean(gl1),
+          triangle_rendered_ok: false,
+          error: "canvas.getContext('webgl2') returned null",
+        };
+      }
+
+      const vsSrc = `#version 300 es
+        in vec2 a_pos;
+        void main() { gl_Position = vec4(a_pos, 0.0, 1.0); }`;
+      const fsSrc = `#version 300 es
+        precision mediump float;
+        out vec4 outColor;
+        void main() { outColor = vec4(46.0/255.0, 204.0/255.0, 113.0/255.0, 1.0); }`;
+
+      function compile(type, src) {
+        const shader = gl.createShader(type);
+        gl.shaderSource(shader, src);
+        gl.compileShader(shader);
+        if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+          throw new Error(gl.getShaderInfoLog(shader) || "shader compile failed");
+        }
+        return shader;
+      }
+
+      let error = null;
+      let center = [0, 0, 0, 0];
+      let corner = [0, 0, 0, 0];
+      let triangleOk = false;
+      try {
+        const vs = compile(gl.VERTEX_SHADER, vsSrc);
+        const fs = compile(gl.FRAGMENT_SHADER, fsSrc);
+        const prog = gl.createProgram();
+        gl.attachShader(prog, vs);
+        gl.attachShader(prog, fs);
+        gl.linkProgram(prog);
+        if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+          throw new Error(gl.getProgramInfoLog(prog) || "program link failed");
+        }
+
+        const buf = gl.createBuffer();
+        gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+        gl.bufferData(
+          gl.ARRAY_BUFFER,
+          new Float32Array([0.0, 0.7, -0.7, -0.6, 0.7, -0.6]),
+          gl.STATIC_DRAW
+        );
+        const loc = gl.getAttribLocation(prog, "a_pos");
+        gl.viewport(0, 0, canvas.width, canvas.height);
+        gl.clearColor(18 / 255, 28 / 255, 48 / 255, 1.0);
+        gl.clear(gl.COLOR_BUFFER_BIT);
+        gl.useProgram(prog);
+        gl.enableVertexAttribArray(loc);
+        gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0);
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        gl.finish();
+
+        const pxCenter = new Uint8Array(4);
+        const pxCorner = new Uint8Array(4);
+        gl.readPixels(128, 128, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxCenter);
+        gl.readPixels(8, 8, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pxCorner);
+        center = Array.from(pxCenter);
+        corner = Array.from(pxCorner);
+
+        const close = (a, b) => Math.abs(a - b) <= 3;
+        triangleOk =
+          close(center[0], 46) && close(center[1], 204) && close(center[2], 113) && center[3] === 255 &&
+          close(corner[0], 18) && close(corner[1], 28) && close(corner[2], 48) && corner[3] === 255;
+      } catch (e) {
+        error = String(e);
+      }
+
+      const dbg = gl.getExtension("WEBGL_debug_renderer_info");
+      return {
+        context_created: true,
+        version: gl.getParameter(gl.VERSION),
+        shading_language_version: gl.getParameter(gl.SHADING_LANGUAGE_VERSION),
+        vendor: gl.getParameter(gl.VENDOR),
+        renderer: gl.getParameter(gl.RENDERER),
+        unmasked_vendor: dbg ? gl.getParameter(dbg.UNMASKED_VENDOR_WEBGL) : null,
+        unmasked_renderer: dbg ? gl.getParameter(dbg.UNMASKED_RENDERER_WEBGL) : null,
+        max_texture_size: gl.getParameter(gl.MAX_TEXTURE_SIZE),
+        triangle_center_rgba: center,
+        background_corner_rgba: corner,
+        triangle_rendered_ok: triangleOk,
+        error,
+      };
+    }
+
+    async function testWasm16k() {
+      const out = {
+        wasm_available: typeof WebAssembly === "object",
+        streaming_used: false,
+        add_result: null,
+        add_ok: false,
+        memory_initial_bytes: 0,
+        memory_after_grow_bytes: 0,
+        boundary_checksum_expected: 0,
+        boundary_checksum_actual: 0,
+        page_16k_boundary_ok: false,
+        error: null,
+      };
+      if (!out.wasm_available) {
+        out.error = "WebAssembly global unavailable";
+        return out;
+      }
+      try {
+        let instantiated;
+        if (typeof WebAssembly.instantiateStreaming === "function") {
+          try {
+            instantiated = await WebAssembly.instantiateStreaming(fetch("/compute.wasm"));
+            out.streaming_used = true;
+          } catch (_e) {
+            const bytes = await (await fetch("/compute.wasm")).arrayBuffer();
+            instantiated = await WebAssembly.instantiate(bytes);
+          }
+        } else {
+          const bytes = await (await fetch("/compute.wasm")).arrayBuffer();
+          instantiated = await WebAssembly.instantiate(bytes);
+        }
+        const exports = instantiated.instance.exports;
+        out.add_result = exports.add(40, 2);
+        out.add_ok = out.add_result === 42;
+
+        // Exercise Wasm 64 KiB pages grown across multiple 16 KiB host page boundaries
+        const mem = exports.memory;
+        out.memory_initial_bytes = mem.buffer.byteLength;
+        const prevPages = mem.grow(3); // 1 -> 4 Wasm pages = 256 KiB (16 x 16 KiB host pages)
+        out.memory_after_grow_bytes = mem.buffer.byteLength;
+        const view = new Uint8Array(mem.buffer);
+        const offsets = [0, 16384, 32768, 49152, 65536, 131072, 196608, 245760];
+        let expected = 0;
+        for (let i = 0; i < offsets.length; i++) {
+          const val = (i + 1) * 17;
+          view[offsets[i]] = val;
+          expected += val;
+        }
+        let actual = 0;
+        for (const off of offsets) {
+          actual += exports.read_byte(off);
+        }
+        out.boundary_checksum_expected = expected;
+        out.boundary_checksum_actual = actual;
+        out.page_16k_boundary_ok =
+          prevPages >= 1 &&
+          out.memory_after_grow_bytes >= 262144 &&
+          actual === expected;
+      } catch (e) {
+        out.error = String(e);
+      }
+      return out;
+    }
+
+    async function testAudioAndWav() {
+      const audioEl = document.getElementById("wav-audio");
+      const elementStatus = await new Promise((resolve) => {
+        if (audioEl.readyState >= 1) {
+          resolve({
+            loaded_metadata: true,
+            duration_s: Number(audioEl.duration.toFixed(4)),
+            ready_state: audioEl.readyState,
+            error: null,
+          });
+          return;
+        }
+        const timer = setTimeout(() => {
+          resolve({
+            loaded_metadata: audioEl.readyState >= 1,
+            duration_s: Number.isFinite(audioEl.duration) ? Number(audioEl.duration.toFixed(4)) : null,
+            ready_state: audioEl.readyState,
+            error: "timed out waiting for wav loadedmetadata",
+          });
+        }, 4000);
+        audioEl.addEventListener("loadedmetadata", () => {
+          clearTimeout(timer);
+          resolve({
+            loaded_metadata: true,
+            duration_s: Number(audioEl.duration.toFixed(4)),
+            ready_state: audioEl.readyState,
+            error: null,
+          });
+        }, { once: true });
+        audioEl.addEventListener("error", () => {
+          clearTimeout(timer);
+          resolve({
+            loaded_metadata: false,
+            duration_s: null,
+            ready_state: audioEl.readyState,
+            error: audioEl.error ? String(audioEl.error.code) : "audio error",
+          });
+        }, { once: true });
+        audioEl.load();
+      });
+
+      const webAudio = {
+        audio_context_available: typeof AudioContext === "function",
+        offline_audio_context_available: typeof OfflineAudioContext === "function",
+        wav_decoded_ok: false,
+        wav_sample_rate: null,
+        wav_length_frames: null,
+        wav_rms: null,
+        synth_ok: false,
+        synth_rms: null,
+        error: null,
+      };
+      try {
+        const offline = new OfflineAudioContext(1, 4410, 44100);
+        const wavBytes = await (await fetch("/tone.wav")).arrayBuffer();
+        const decoded = await offline.decodeAudioData(wavBytes.slice(0));
+        const ch = decoded.getChannelData(0);
+        let sumSq = 0;
+        for (let i = 0; i < ch.length; i++) sumSq += ch[i] * ch[i];
+        const rms = Math.sqrt(sumSq / Math.max(1, ch.length));
+        webAudio.wav_sample_rate = decoded.sampleRate;
+        webAudio.wav_length_frames = decoded.length;
+        webAudio.wav_rms = Number(rms.toFixed(5));
+        webAudio.wav_decoded_ok = decoded.length > 1000 && rms > 0.05;
+
+        const osc = offline.createOscillator();
+        const gain = offline.createGain();
+        osc.frequency.value = 440;
+        gain.gain.value = 0.25;
+        osc.connect(gain);
+        gain.connect(offline.destination);
+        osc.start(0);
+        const rendered = await offline.startRendering();
+        const rch = rendered.getChannelData(0);
+        let rSumSq = 0;
+        for (let i = 0; i < rch.length; i++) rSumSq += rch[i] * rch[i];
+        const rRms = Math.sqrt(rSumSq / Math.max(1, rch.length));
+        webAudio.synth_rms = Number(rRms.toFixed(5));
+        webAudio.synth_ok = rRms > 0.05;
+      } catch (e) {
+        webAudio.error = String(e);
+      }
+
+      return { html_audio_wav: elementStatus, web_audio: webAudio };
+    }
+
+    async function testCodecsMseEme() {
+      const video = document.createElement("video");
+      const audio = document.createElement("audio");
+
+      const videoProbes = {
+        h264_baseline: 'video/mp4; codecs="avc1.42E01E"',
+        h264_high: 'video/mp4; codecs="avc1.640028"',
+        hevc_h265: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+        vp8_webm: 'video/webm; codecs="vp8"',
+        vp9_webm: 'video/webm; codecs="vp09.00.10.08"',
+        av1_mp4: 'video/mp4; codecs="av01.0.04M.08"',
+        av1_webm: 'video/webm; codecs="av01.0.04M.08"',
+        theora_ogg: 'video/ogg; codecs="theora"',
+      };
+      const audioProbes = {
+        opus_webm: 'audio/webm; codecs="opus"',
+        opus_ogg: 'audio/ogg; codecs="opus"',
+        vorbis_ogg: 'audio/ogg; codecs="vorbis"',
+        aac_mp4: 'audio/mp4; codecs="mp4a.40.2"',
+        mp3: 'audio/mpeg',
+        flac: 'audio/flac',
+        wav_pcm: 'audio/wav; codecs="1"',
+      };
+
+      const htmlVideo = {};
+      for (const [k, mime] of Object.entries(videoProbes)) {
+        htmlVideo[k] = { mime, can_play: video.canPlayType(mime) };
+      }
+      const htmlAudio = {};
+      for (const [k, mime] of Object.entries(audioProbes)) {
+        htmlAudio[k] = { mime, can_play: audio.canPlayType(mime) };
+      }
+
+      const mseAvailable = typeof MediaSource === "function" && typeof MediaSource.isTypeSupported === "function";
+      const mseTypes = {
+        h264_mp4: 'video/mp4; codecs="avc1.42E01E"',
+        vp9_webm: 'video/webm; codecs="vp09.00.10.08"',
+        av1_mp4: 'video/mp4; codecs="av01.0.04M.08"',
+        av1_webm: 'video/webm; codecs="av01.0.04M.08"',
+        opus_webm: 'audio/webm; codecs="opus"',
+        aac_mp4: 'audio/mp4; codecs="mp4a.40.2"',
+      };
+      const mseSupport = {};
+      for (const [k, mime] of Object.entries(mseTypes)) {
+        mseSupport[k] = { mime, supported: mseAvailable ? MediaSource.isTypeSupported(mime) : false };
+      }
+
+      const webcodecs = { available: typeof VideoDecoder === "function", decoders: {} };
+      if (webcodecs.available) {
+        const configs = {
+          h264_baseline: { codec: "avc1.42E01E", codedWidth: 640, codedHeight: 360 },
+          vp9: { codec: "vp09.00.10.08", codedWidth: 640, codedHeight: 360 },
+          av1: { codec: "av01.0.04M.08", codedWidth: 640, codedHeight: 360 },
+        };
+        for (const [k, cfg] of Object.entries(configs)) {
+          try {
+            const res = await VideoDecoder.isConfigSupported(cfg);
+            webcodecs.decoders[k] = { codec: cfg.codec, supported: Boolean(res.supported) };
+          } catch (e) {
+            webcodecs.decoders[k] = { codec: cfg.codec, supported: false, error: String(e) };
+          }
+        }
+      }
+
+      const eme = {
+        api_available: typeof navigator.requestMediaKeySystemAccess === "function",
+        clearkey: { supported: false, error: null },
+        widevine: { key_system: "com.widevine.alpha", supported: false, error: null },
+      };
+      if (eme.api_available) {
+        try {
+          await navigator.requestMediaKeySystemAccess("org.w3.clearkey", [
+            {
+              initDataTypes: ["webm", "keyids"],
+              videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }],
+            },
+          ]);
+          eme.clearkey.supported = true;
+        } catch (e) {
+          eme.clearkey.error = e && e.name ? e.name + ": " + e.message : String(e);
+        }
+        try {
+          await navigator.requestMediaKeySystemAccess("com.widevine.alpha", [
+            {
+              initDataTypes: ["cenc"],
+              videoCapabilities: [{ contentType: 'video/mp4; codecs="avc1.42E01E"' }],
+            },
+            {
+              initDataTypes: ["webm"],
+              videoCapabilities: [{ contentType: 'video/webm; codecs="vp9"' }],
+            },
+          ]);
+          eme.widevine.supported = true;
+        } catch (e) {
+          eme.widevine.error = e && e.name ? e.name + ": " + e.message : String(e);
+        }
+      }
+
+      return {
+        html_video_can_play: htmlVideo,
+        html_audio_can_play: htmlAudio,
+        mse_available: mseAvailable,
+        mse_is_type_supported: mseSupport,
+        webcodecs_video_decoder: webcodecs,
+        eme,
+      };
+    }
+
+    async function testMediaDevicesReadOnly() {
+      const md = navigator.mediaDevices;
+      const out = {
+        api_present: Boolean(md),
+        has_get_user_media: Boolean(md && typeof md.getUserMedia === "function"),
+        has_get_display_media: Boolean(md && typeof md.getDisplayMedia === "function"),
+        enumerate_devices_ok: false,
+        counts: { audioinput: 0, audiooutput: 0, videoinput: 0, other: 0 },
+        error: null,
+      };
+      if (md && typeof md.enumerateDevices === "function") {
+        try {
+          const devices = await md.enumerateDevices();
+          out.enumerate_devices_ok = true;
+          for (const d of devices) {
+            if (d.kind in out.counts) out.counts[d.kind] += 1;
+            else out.counts.other += 1;
+          }
+        } catch (e) {
+          out.error = String(e);
+        }
+      }
+      return out;
+    }
+
+    function testPdfCapabilities() {
+      const embed = document.getElementById("pdf-embed");
+      const rect = embed ? embed.getBoundingClientRect() : null;
+      let mimePresent = false;
+      try {
+        mimePresent = Boolean(navigator.mimeTypes && navigator.mimeTypes["application/pdf"]);
+      } catch (_e) {}
+      return {
+        navigator_pdf_viewer_enabled: Boolean(navigator.pdfViewerEnabled),
+        mime_type_pdf_present: mimePresent,
+        embed_dimensions: rect ? [Math.round(rect.width), Math.round(rect.height)] : null,
+      };
+    }
+
+    (async () => {
+      const report = {
+        user_agent: navigator.userAgent,
+        is_secure_context: window.isSecureContext,
+        hardware_concurrency: navigator.hardwareConcurrency,
+        webgl2: testWebGL2(),
+        wasm_16k: await testWasm16k(),
+        audio: await testAudioAndWav(),
+        codecs: await testCodecsMseEme(),
+        media_devices: await testMediaDevicesReadOnly(),
+        pdf_embed_hints: testPdfCapabilities(),
+      };
+      window.__compatMediaReport = report;
+      window.__compatMediaReady = true;
+      document.getElementById("report-out").textContent = JSON.stringify(report, null, 2);
+    })();
+  </script>
+</body>
+</html>

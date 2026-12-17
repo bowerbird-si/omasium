@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omasium Confined Worker Surface</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 0;
+      background: #14222b;
+      color: #eef5f7;
+      font: 14px/1.4 system-ui, sans-serif;
+      overflow: hidden;
+    }
+    #worker-action-btn {
+      position: fixed;
+      left: 40px;
+      top: 40px;
+      width: 240px;
+      height: 80px;
+      background: #2f855a;
+      color: #ffffff;
+      border: 2px solid #9ae6b4;
+      border-radius: 6px;
+      font-size: 16px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    #frame-canvas {
+      position: fixed;
+      left: 40px;
+      top: 140px;
+      width: 320px;
+      height: 120px;
+      border: 1px solid #4a6b7c;
+    }
+    #worker-status {
+      position: fixed;
+      left: 40px;
+      top: 280px;
+      font-family: monospace;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <button id="worker-action-btn" type="button">Worker Action</button>
+  <canvas id="frame-canvas" width="320" height="120"></canvas>
+  <div id="worker-status" role="status">tick=0 clicks=0 focus=0 blur=0</div>
+  <script>
+    window.__workerReady = true;
+    window.__frameTick = 0;
+    window.__clickCount = 0;
+    window.__focusCount = 0;
+    window.__blurCount = 0;
+    window.__extensionsVisible = Boolean(
+      window.chrome && window.chrome.runtime && window.chrome.runtime.id
+    );
+
+    const statusEl = document.getElementById("worker-status");
+    const canvas = document.getElementById("frame-canvas");
+    const ctx = canvas.getContext("2d");
+
+    function updateStatus() {
+      statusEl.textContent =
+        "tick=" + window.__frameTick +
+        " clicks=" + window.__clickCount +
+        " focus=" + window.__focusCount +
+        " blur=" + window.__blurCount;
+    }
+
+    document.getElementById("worker-action-btn").addEventListener("click", () => {
+      window.__clickCount += 1;
+      updateStatus();
+    });
+
+    window.addEventListener("focus", () => {
+      window.__focusCount += 1;
+      updateStatus();
+    });
+
+    window.addEventListener("blur", () => {
+      window.__blurCount += 1;
+      updateStatus();
+    });
+
+    function drawFrame() {
+      window.__frameTick += 1;
+      const t = window.__frameTick;
+      const r = (t * 23) % 200 + 30;
+      const g = (t * 47) % 200 + 30;
+      const b = (t * 71) % 200 + 30;
+      ctx.fillStyle = "rgb(" + r + "," + g + "," + b + ")";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect((t * 11) % 280, 40, 32, 32);
+      updateStatus();
+      requestAnimationFrame(drawFrame);
+    }
+    requestAnimationFrame(drawFrame);
+  </script>
+</body>
+</html>
