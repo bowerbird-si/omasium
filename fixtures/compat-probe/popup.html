@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omasium Review Popup</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #f0f5ff;
+      color: #152540;
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    h1 { margin: 0 0 12px 0; font-size: 18px; }
+    button {
+      padding: 8px 14px;
+      border: 1px solid #2b4e8f;
+      background: #dce8ff;
+      color: #152540;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    p { margin-top: 10px; font-family: monospace; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <h1>Review Popup</h1>
+  <button id="popup-approve-btn" type="button">Approve From Popup</button>
+  <p id="popup-local-status" role="status">Waiting for popup approval</p>
+  <script>
+    window.__popupClicked = false;
+    document.getElementById("popup-approve-btn").addEventListener("click", () => {
+      window.__popupClicked = true;
+      document.getElementById("popup-local-status").textContent = "Popup approval sent";
+      if (window.opener) {
+        window.opener.postMessage(
+          { type: "popup-approved", token: "popup-ok-158" },
+          "*"
+        );
+      }
+    });
+  </script>
+</body>
+</html>

@@ -7,6 +7,8 @@ mod accelerated;
 mod accessibility;
 #[path = "omasium-cef/auth_probe.rs"]
 mod auth_probe;
+#[path = "omasium-cef/compat_probe.rs"]
+mod compat_probe;
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
 #[path = "omasium-cef/frames.rs"]
@@ -188,6 +190,9 @@ fn main() -> Result<()> {
     let mode = env::args().nth(1).context("missing helper mode")?;
     if mode == "--probe-auth" {
         return auth_probe::run(&version, args);
+    }
+    if mode == "--probe-compat" {
+        return compat_probe::run(&version, args);
     }
     ensure!(
         matches!(
