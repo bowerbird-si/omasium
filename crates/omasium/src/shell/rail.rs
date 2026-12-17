@@ -18,19 +18,20 @@
 use std::sync::Arc;
 
 use gpui::{
-    Context, FocusHandle, FontWeight, Image, MouseButton, MouseDownEvent, Role, SharedString, div,
-    prelude::*, px, rgb,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, Image, KeyDownEvent, MouseButton,
+    MouseDownEvent, Role, SharedString, div, prelude::*, px, rgb,
 };
-use omasium_core::{FolderId, PinId, RailEntry, TabId};
+use gpui_base::input::{Input as RailInput, InputState};
+use omasium_core::{FolderId, FolderKind, PinId, RailEntry, TabId};
 use omasium_engine::ViewId;
 
 use crate::{Shell, Theme};
 
 use super::cef_engine::ShellController;
-use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
+use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon, workspace_icon};
 use super::layout::{PanelPresentation, RAIL_WIDTH, WorkspaceSwitcherPlacement};
 use super::origin::{classify_origin, tab_display_label};
-use super::views::OverlayKind;
+use super::views::{OverlayKind, RailFolderPrompt};
 
 struct PinRow {
     slot: usize,
@@ -45,12 +46,17 @@ struct PinRow {
     muted: bool,
 }
 
-struct FolderRow {
+struct FolderBlock {
     slot: usize,
     folder_id: FolderId,
     name: String,
+    kind: FolderKind,
     collapsed: bool,
-    depth: u8,
+    contains_active: bool,
+    item_count: usize,
+    pins: Vec<PinRow>,
+    tabs: Vec<TabRow>,
+    children: Vec<FolderBlock>,
 }
 
 struct TabRow {
@@ -71,8 +77,10 @@ struct TabRow {
     muted: bool,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_workspace_head(
     workspace_label: &str,
+    workspace_icon_key: Option<&str>,
     is_private_workspace: bool,
     tab_count: usize,
     dropdown_open: bool,
@@ -90,7 +98,7 @@ fn render_workspace_head(
     let head_icon = if is_private_workspace {
         Icon::PrivateMask
     } else {
-        Icon::Workspace
+        workspace_icon(workspace_icon_key)
     };
 
     div()
@@ -173,6 +181,9 @@ pub fn render_left_rail(
     rail_focus: &FocusHandle,
     ctrl_hints_visible: bool,
     active_overlay: Option<OverlayKind>,
+    rail_folder_prompt: Option<&RailFolderPrompt>,
+    rail_folder_error: Option<&str>,
+    rail_folder_input: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -180,115 +191,200 @@ pub fn render_left_rail(
     let is_private_workspace = controller.is_private_workspace_active();
     let entries = controller.rail_entries();
     let workspace_label = controller.workspace_chip_label();
+    let workspace_icon_key = controller.active_workspace_icon();
     let open_tab_count = controller.tab_count();
     let hover_bg = theme.hover_fill();
 
     let mut pin_rows: Vec<PinRow> = Vec::new();
-    let mut folder_rows: Vec<FolderRow> = Vec::new();
+    let mut pinned_folder_blocks: Vec<FolderBlock> = Vec::new();
+    let mut tab_folder_blocks: Vec<FolderBlock> = Vec::new();
     let mut tab_rows: Vec<TabRow> = Vec::new();
     let mut next_slot = 1usize;
+    let mut nested_uid = 10_000usize;
 
-    let mut push_tab_row = |tab_id: TabId, is_split_member: bool, slot: usize| {
-        if let Some(tab) = controller.tab(tab_id) {
-            let is_active = active_tab_id == Some(tab_id);
-            let label = tab_display_label(&tab.title, &tab.current_url);
-            let origin = classify_origin(&tab.current_url);
-            let insecure = origin.is_insecure_warning();
-            let audio = tab
-                .view_id
-                .map(|vid| controller.view_audio_state(vid))
-                .unwrap_or_default();
-            let favicon = shell
-                .favicon_for_tab(tab.view_id, &tab.current_url)
-                .cloned();
-            tab_rows.push(TabRow {
-                slot,
-                tab_id,
-                view_id: tab.view_id,
-                url: tab.current_url.clone(),
-                favicon,
-                label,
-                is_active,
-                is_split_member,
-                is_private: tab.is_private,
-                is_loading: tab.is_loading,
-                crashed: tab.crashed,
-                insecure,
-                is_cold: tab.view_id.is_none(),
-                audible: audio.audible,
-                muted: audio.muted,
-            });
-        }
+    let build_tab_row = |tab_id: TabId, is_split_member: bool, slot: usize| -> Option<TabRow> {
+        let tab = controller.tab(tab_id)?;
+        let is_active = active_tab_id == Some(tab_id);
+        let label = tab_display_label(&tab.title, &tab.current_url);
+        let origin = classify_origin(&tab.current_url);
+        let insecure = origin.is_insecure_warning();
+        let audio = tab
+            .view_id
+            .map(|vid| controller.view_audio_state(vid))
+            .unwrap_or_default();
+        let favicon = shell
+            .favicon_for_tab(tab.view_id, &tab.current_url)
+            .cloned();
+        Some(TabRow {
+            slot,
+            tab_id,
+            view_id: tab.view_id,
+            url: tab.current_url.clone(),
+            favicon,
+            label,
+            is_active,
+            is_split_member: is_split_member || tab.split_pair_id.is_some(),
+            is_private: tab.is_private,
+            is_loading: tab.is_loading,
+            crashed: tab.crashed,
+            insecure,
+            is_cold: tab.view_id.is_none(),
+            audible: audio.audible,
+            muted: audio.muted,
+        })
     };
+
+    let build_pin_row = |pin_id: PinId, slot: usize| -> Option<PinRow> {
+        let pin = controller.pin(pin_id)?;
+        let is_active = pin.tab_id.is_some() && pin.tab_id == active_tab_id;
+        let is_cold = pin.tab_id.is_none();
+        let label = tab_display_label(&pin.title, &pin.current_url);
+        let view_id = pin
+            .tab_id
+            .and_then(|tid| controller.tab(tid))
+            .and_then(|t| t.view_id);
+        let audio = view_id
+            .map(|vid| controller.view_audio_state(vid))
+            .unwrap_or_default();
+        let favicon = shell.favicon_for_tab(view_id, &pin.current_url).cloned();
+        Some(PinRow {
+            slot,
+            pin_id,
+            view_id,
+            url: pin.current_url.clone(),
+            favicon,
+            label,
+            is_active,
+            is_cold,
+            audible: audio.audible,
+            muted: audio.muted,
+        })
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_folder_block(
+        controller: &ShellController,
+        folder_id: FolderId,
+        slot: usize,
+        contains_active: bool,
+        item_count: usize,
+        nested_uid: &mut usize,
+        build_pin_row: &impl Fn(PinId, usize) -> Option<PinRow>,
+        build_tab_row: &impl Fn(TabId, bool, usize) -> Option<TabRow>,
+    ) -> Option<FolderBlock> {
+        let folder = controller.folder(folder_id)?;
+        let mut pins = Vec::new();
+        let mut tabs = Vec::new();
+        let mut children = Vec::new();
+        if !folder.collapsed {
+            for &pid in &folder.pins {
+                *nested_uid += 1;
+                if let Some(row) = build_pin_row(pid, *nested_uid) {
+                    pins.push(row);
+                }
+            }
+            for &tid in &folder.tabs {
+                *nested_uid += 1;
+                if let Some(row) = build_tab_row(tid, false, *nested_uid) {
+                    tabs.push(row);
+                }
+            }
+            for &cid in &folder.child_folders {
+                *nested_uid += 1;
+                let c_slot = *nested_uid;
+                let c_active = controller
+                    .state()
+                    .folder_contains_active_tab(controller.window_id(), cid);
+                let c_count = controller
+                    .folder(cid)
+                    .map_or(0, |f| f.pins.len() + f.tabs.len());
+                if let Some(child_block) = build_folder_block(
+                    controller,
+                    cid,
+                    c_slot,
+                    c_active,
+                    c_count,
+                    nested_uid,
+                    build_pin_row,
+                    build_tab_row,
+                ) {
+                    children.push(child_block);
+                }
+            }
+        }
+        Some(FolderBlock {
+            slot,
+            folder_id,
+            name: folder.title.clone(),
+            kind: folder.kind,
+            collapsed: folder.collapsed,
+            contains_active,
+            item_count,
+            pins,
+            tabs,
+            children,
+        })
+    }
 
     for entry in entries {
         match entry {
             RailEntry::Pin(pin_id) => {
                 let slot = next_slot;
                 next_slot += 1;
-                if let Some(pin) = controller.pin(pin_id) {
-                    let is_active = pin.tab_id.is_some() && pin.tab_id == active_tab_id;
-                    let is_cold = pin.tab_id.is_none();
-                    let label = tab_display_label(&pin.title, &pin.current_url);
-                    let view_id = pin
-                        .tab_id
-                        .and_then(|tid| controller.tab(tid))
-                        .and_then(|t| t.view_id);
-                    let audio = view_id
-                        .map(|vid| controller.view_audio_state(vid))
-                        .unwrap_or_default();
-                    let favicon = shell.favicon_for_tab(view_id, &pin.current_url).cloned();
-                    pin_rows.push(PinRow {
-                        slot,
-                        pin_id,
-                        view_id,
-                        url: pin.current_url.clone(),
-                        favicon,
-                        label,
-                        is_active,
-                        is_cold,
-                        audible: audio.audible,
-                        muted: audio.muted,
-                    });
+                if let Some(row) = build_pin_row(pin_id, slot) {
+                    pin_rows.push(row);
                 }
             }
             RailEntry::Folder {
                 folder_id,
-                collapsed,
+                contains_active,
+                item_count,
                 ..
             } => {
                 let slot = next_slot;
                 next_slot += 1;
-                if let Some(folder) = controller.folder(folder_id) {
-                    let depth = u8::from(folder.parent_folder_id.is_some());
-                    folder_rows.push(FolderRow {
-                        slot,
-                        folder_id,
-                        name: folder.title.clone(),
-                        collapsed,
-                        depth,
-                    });
+                if let Some(block) = build_folder_block(
+                    controller,
+                    folder_id,
+                    slot,
+                    contains_active,
+                    item_count,
+                    &mut nested_uid,
+                    &build_pin_row,
+                    &build_tab_row,
+                ) {
+                    if block.kind == FolderKind::Dynamic {
+                        tab_folder_blocks.push(block);
+                    } else {
+                        pinned_folder_blocks.push(block);
+                    }
                 }
             }
             RailEntry::Tab(tab_id) => {
                 let slot = next_slot;
                 next_slot += 1;
-                push_tab_row(tab_id, false, slot);
+                if let Some(row) = build_tab_row(tab_id, false, slot) {
+                    tab_rows.push(row);
+                }
             }
             RailEntry::SplitPair(pair_id) => {
                 if let Some(pair) = controller.split_pair(pair_id) {
                     let primary_slot = next_slot;
                     next_slot += 1;
-                    push_tab_row(pair.primary, true, primary_slot);
+                    if let Some(row) = build_tab_row(pair.primary, true, primary_slot) {
+                        tab_rows.push(row);
+                    }
                     let secondary_slot = next_slot;
                     next_slot += 1;
-                    push_tab_row(pair.secondary, true, secondary_slot);
+                    if let Some(row) = build_tab_row(pair.secondary, true, secondary_slot) {
+                        tab_rows.push(row);
+                    }
                 }
             }
         }
     }
 
-    let has_pins_or_folders = !pin_rows.is_empty() || !folder_rows.is_empty();
+    let has_pinned_section = !pin_rows.is_empty() || !pinned_folder_blocks.is_empty();
     let theme_accent = theme.accent;
     let theme_bg = theme.background;
     let theme_danger = theme.danger;
@@ -354,6 +450,576 @@ pub fn render_left_rail(
             .when(is_active, |el| el.bg(rgb(theme_accent)))
     };
 
+    let render_pin_row = |row: PinRow| -> AnyElement {
+        let PinRow {
+            slot,
+            pin_id,
+            view_id,
+            url,
+            favicon,
+            label,
+            is_active,
+            is_cold,
+            audible,
+            muted,
+        } = row;
+        let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
+        div()
+            .id(("rail-pin", slot))
+            .role(Role::Button)
+            .aria_label(format!("Pinned: {label}"))
+            .h(px(30.))
+            .px(px(5.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(is_active, |r| r.bg(rgb(theme.selection)))
+            .text_color(rgb(if is_active {
+                theme.foreground
+            } else if is_cold {
+                theme.muted
+            } else {
+                theme.secondary
+            }))
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_pin_context_menu(
+                        pin_id,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_pin(pin_id, window, cx);
+            }))
+            .child(active_pill(is_active))
+            .child(lead_slot(
+                slot,
+                favicon.as_ref(),
+                &url,
+                true,
+                is_active,
+                false,
+                false,
+                false,
+                false,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
+                    .child(label),
+            )
+            .when_some(
+                (audible || muted).then_some(view_id).flatten(),
+                |row, vid| {
+                    let color = if muted { theme.muted } else { theme.accent };
+                    row.child(
+                        div()
+                            .id(("rail-pin-mute", slot))
+                            .role(Role::Button)
+                            .aria_label(mute_tip)
+                            .flex_none()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(theme.background)))
+                            .tooltip(keybind_tooltip(mute_tip, Some("Alt ⇧ M"), theme))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_view_mute(vid, cx);
+                            }))
+                            .child(icon_svg(
+                                if muted {
+                                    Icon::VolumeMuted
+                                } else {
+                                    Icon::VolumeOn
+                                },
+                                13.,
+                                color,
+                            )),
+                    )
+                },
+            )
+            .into_any_element()
+    };
+
+    let render_tab_row = |row: TabRow| -> AnyElement {
+        let TabRow {
+            slot,
+            tab_id,
+            view_id,
+            url,
+            favicon,
+            label,
+            is_active,
+            is_split_member,
+            is_private,
+            is_loading,
+            crashed,
+            insecure,
+            is_cold,
+            audible,
+            muted,
+        } = row;
+        let row_group: SharedString = format!("rail-tab-row-{slot}").into();
+        let close_group = row_group.clone();
+        let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
+
+        div()
+            .id(("rail-tab", slot))
+            .group(row_group)
+            .role(Role::Button)
+            .aria_label(label.clone())
+            .h(px(30.))
+            .px(px(5.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(is_active, |r| r.bg(rgb(theme.selection)))
+            .text_color(rgb(if is_active {
+                theme.foreground
+            } else if is_cold {
+                theme.muted
+            } else {
+                theme.secondary
+            }))
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(move |this, _: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.close_tab_by_id(tab_id, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_tab_context_menu(
+                        tab_id,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.activate_tab_by_id(tab_id, window, cx);
+            }))
+            .child(active_pill(is_active))
+            .child(lead_slot(
+                slot,
+                favicon.as_ref(),
+                &url,
+                false,
+                is_active,
+                is_private,
+                is_loading,
+                crashed,
+                insecure,
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
+                    .child(label),
+            )
+            .when(is_split_member, |row| {
+                row.child(
+                    div()
+                        .id(("rail-tab-split", slot))
+                        .flex_none()
+                        .tooltip(keybind_tooltip("Split pane", None, theme))
+                        .child(icon_svg(
+                            Icon::SplitView,
+                            12.,
+                            if is_active { theme.accent } else { theme.muted },
+                        )),
+                )
+            })
+            .when_some(
+                (audible || muted).then_some(view_id).flatten(),
+                |row, vid| {
+                    let color = if muted { theme.muted } else { theme.accent };
+                    row.child(
+                        div()
+                            .id(("rail-tab-mute", slot))
+                            .role(Role::Button)
+                            .aria_label(mute_tip)
+                            .flex_none()
+                            .w(px(18.))
+                            .h(px(18.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(|s| s.bg(rgb(theme.background)))
+                            .tooltip(keybind_tooltip(mute_tip, Some("Alt ⇧ M"), theme))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_view_mute(vid, cx);
+                            }))
+                            .child(icon_svg(
+                                if muted {
+                                    Icon::VolumeMuted
+                                } else {
+                                    Icon::VolumeOn
+                                },
+                                13.,
+                                color,
+                            )),
+                    )
+                },
+            )
+            .child(
+                // Reserved 18 px close slot: visible on row hover or active tab (zero layout shift).
+                div()
+                    .id(("rail-tab-close", slot))
+                    .role(Role::Button)
+                    .aria_label("Close tab")
+                    .flex_none()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!is_active, |el| {
+                        el.opacity(0.).group_hover(close_group, |s| s.opacity(1.))
+                    })
+                    .hover(|s| s.bg(rgb(theme.background)))
+                    .tooltip(keybind_tooltip("Close tab", Some("Ctrl W"), theme))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.close_tab_by_id(tab_id, window, cx);
+                    }))
+                    .child(icon_svg(Icon::Close, 12., theme.muted)),
+            )
+            .into_any_element()
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_folder_block(
+        folder: FolderBlock,
+        hover_bg: u32,
+        theme: &Theme,
+        cx: &Context<Shell>,
+        render_pin_row: &impl Fn(PinRow) -> AnyElement,
+        render_tab_row: &impl Fn(TabRow) -> AnyElement,
+    ) -> AnyElement {
+        let folder_id = folder.folder_id;
+        let is_pinned = folder.kind == FolderKind::Pinned;
+        let show_active_dot = folder.collapsed && folder.contains_active;
+        let folder_group: SharedString = format!("rail-folder-grp-{}", folder.slot).into();
+        let pin_btn_group = folder_group.clone();
+        let has_children =
+            !folder.pins.is_empty() || !folder.tabs.is_empty() || !folder.children.is_empty();
+
+        let header = div()
+            .id(("rail-folder", folder.slot))
+            .group(folder_group)
+            .role(Role::Button)
+            .aria_label(format!("Folder: {}", folder.name))
+            .h(px(30.))
+            .pl(px(5.))
+            .pr(px(5.))
+            .rounded(px(5.))
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .cursor_pointer()
+            .when(show_active_dot, |el| el.bg(rgb(theme.wash)))
+            .text_color(rgb(if show_active_dot {
+                theme.foreground
+            } else {
+                theme.secondary
+            }))
+            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    this.open_folder_context_menu(
+                        folder_id,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                        window,
+                        cx,
+                    );
+                }),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_folder_collapsed(folder_id, cx);
+            }))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(2.))
+                    .h(px(14.))
+                    .rounded(px(1.))
+                    .when(show_active_dot, |el| el.bg(rgb(theme.accent))),
+            )
+            .child(icon_svg(
+                if folder.collapsed {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                },
+                11.,
+                theme.muted,
+            ))
+            .child(icon_svg(
+                Icon::Folder,
+                14.,
+                if is_pinned || show_active_dot {
+                    theme.accent
+                } else {
+                    theme.muted
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(theme.text_ui()))
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(folder.name),
+            )
+            .child(
+                // Quick pin / unpin button: always subtly visible on Pinned folders, appears on hover for Tab folders.
+                div()
+                    .id(("rail-folder-pin", folder.slot))
+                    .role(Role::Button)
+                    .aria_label(if is_pinned {
+                        "Unpin folder"
+                    } else {
+                        "Pin folder"
+                    })
+                    .flex_none()
+                    .w(px(18.))
+                    .h(px(18.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(!is_pinned, |el| {
+                        el.opacity(0.).group_hover(pin_btn_group, |s| s.opacity(1.))
+                    })
+                    .hover(|s| s.bg(rgb(theme.background)))
+                    .tooltip(keybind_tooltip(
+                        if is_pinned {
+                            "Unpin folder"
+                        } else {
+                            "Pin folder"
+                        },
+                        None,
+                        theme,
+                    ))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_folder_pinned(folder_id, !is_pinned, cx);
+                    }))
+                    .child(icon_svg(
+                        Icon::Pin,
+                        11.,
+                        if is_pinned { theme.accent } else { theme.muted },
+                    )),
+            )
+            .when(folder.item_count > 0, |row| {
+                row.child(
+                    div()
+                        .flex_none()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.muted))
+                        .child(folder.item_count.to_string()),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(header)
+            .when(!folder.collapsed && has_children, |col| {
+                col.child(
+                    div()
+                        .ml(px(11.))
+                        .pl(px(6.))
+                        .border_l_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(folder.pins.into_iter().map(render_pin_row))
+                        .children(folder.tabs.into_iter().map(render_tab_row))
+                        .children(folder.children.into_iter().map(|child| {
+                            render_folder_block(
+                                child,
+                                hover_bg,
+                                theme,
+                                cx,
+                                render_pin_row,
+                                render_tab_row,
+                            )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    let folder_prompt_card = rail_folder_prompt.map(|prompt| {
+        let heading = match prompt {
+            RailFolderPrompt::Create {
+                parent: Some(_), ..
+            } => "New subfolder",
+            RailFolderPrompt::Create { pinned: true, .. } => "New pinned folder",
+            RailFolderPrompt::Create {
+                attach_tab: Some(_),
+                ..
+            } => "Group tab in folder",
+            RailFolderPrompt::Create { .. } => "New tab folder",
+            RailFolderPrompt::Rename { .. } => "Rename folder",
+        };
+        let err_msg = rail_folder_error.map(str::to_owned);
+        div()
+            .id("rail-folder-prompt")
+            .my(px(4.))
+            .p(px(6.))
+            .rounded(px(6.))
+            .bg(rgb(theme.background))
+            .border_1()
+            .border_color(rgb(if err_msg.is_some() {
+                theme.warning
+            } else {
+                theme.accent
+            }))
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.cancel_rail_folder_prompt(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(icon_svg(Icon::Folder, 12., theme.accent))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.muted))
+                                    .child(heading),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rail-folder-prompt-cancel")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_rail_folder_prompt(window, cx);
+                            }))
+                            .child(icon_svg(Icon::Close, 11., theme.muted)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(24.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.field))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(RailInput::new(rail_folder_input)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("rail-folder-prompt-submit")
+                            .role(Role::Button)
+                            .h(px(24.))
+                            .px(px(7.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.selection))
+                            .border_1()
+                            .border_color(rgb(theme.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.accent))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.submit_rail_folder_prompt(window, cx);
+                            }))
+                            .child("Save"),
+                    ),
+            )
+            .when_some(err_msg, |col, msg| {
+                col.child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.warning))
+                        .child(msg),
+                )
+            })
+    });
+
     let rail_list = div()
         .id("rail-tab-list")
         .flex_1()
@@ -362,155 +1028,12 @@ pub fn render_left_rail(
         .flex()
         .flex_col()
         .gap(px(2.))
-        // Optional pins & folders section at top — omits empty headers & dividers when unpinned.
-        .when(has_pins_or_folders, |list| {
-            list.children(folder_rows.into_iter().map(|folder| {
-                let indent = px(f32::from(folder.depth) * 10.);
-                let folder_id = folder.folder_id;
-                div()
-                    .id(("rail-folder", folder.slot))
-                    .role(Role::Button)
-                    .aria_label(format!("Folder: {}", folder.name))
-                    .h(px(30.))
-                    .pl(px(6.) + indent)
-                    .pr(px(6.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .text_color(rgb(theme.muted))
-                    .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_folder_collapsed(folder_id, cx);
-                    }))
-                    .child(icon_svg(
-                        if folder.collapsed {
-                            Icon::ChevronRight
-                        } else {
-                            Icon::ChevronDown
-                        },
-                        12.,
-                        theme.muted,
-                    ))
-                    .child(icon_svg(Icon::Folder, 14., theme.muted))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(theme.text_ui()))
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(folder.name),
-                    )
+        // Pinned tabs & Pinned folders section at top — omits divider when empty.
+        .when(has_pinned_section, |list| {
+            list.children(pinned_folder_blocks.into_iter().map(|block| {
+                render_folder_block(block, hover_bg, theme, cx, &render_pin_row, &render_tab_row)
             }))
-            .children(pin_rows.into_iter().map(|row| {
-                let PinRow {
-                    slot,
-                    pin_id,
-                    view_id,
-                    url,
-                    favicon,
-                    label,
-                    is_active,
-                    is_cold,
-                    audible,
-                    muted,
-                } = row;
-                let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
-                div()
-                    .id(("rail-pin", slot))
-                    .role(Role::Button)
-                    .aria_label(format!("Pinned: {label}"))
-                    .h(px(30.))
-                    .px(px(5.))
-                    .rounded(px(5.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .when(is_active, |r| r.bg(rgb(theme.selection)))
-                    .text_color(rgb(if is_active {
-                        theme.foreground
-                    } else if is_cold {
-                        theme.muted
-                    } else {
-                        theme.secondary
-                    }))
-                    .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.open_pin_context_menu(
-                                pin_id,
-                                f32::from(event.position.x),
-                                f32::from(event.position.y),
-                                window,
-                                cx,
-                            );
-                        }),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.activate_pin(pin_id, window, cx);
-                    }))
-                    .child(active_pill(is_active))
-                    .child(lead_slot(
-                        slot,
-                        favicon.as_ref(),
-                        &url,
-                        true,
-                        is_active,
-                        false,
-                        false,
-                        false,
-                        false,
-                    ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
-                            .child(label),
-                    )
-                    .when_some(
-                        (audible || muted).then_some(view_id).flatten(),
-                        |row, vid| {
-                            let color = if muted { theme.muted } else { theme.accent };
-                            row.child(
-                                div()
-                                    .id(("rail-pin-mute", slot))
-                                    .role(Role::Button)
-                                    .aria_label(mute_tip)
-                                    .flex_none()
-                                    .w(px(18.))
-                                    .h(px(18.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .hover(|s| s.bg(rgb(theme.background)))
-                                    .tooltip(keybind_tooltip(mute_tip, Some("Alt ⇧ M"), theme))
-                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                        cx.stop_propagation();
-                                    })
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_view_mute(vid, cx);
-                                    }))
-                                    .child(icon_svg(
-                                        if muted {
-                                            Icon::VolumeMuted
-                                        } else {
-                                            Icon::VolumeOn
-                                        },
-                                        13.,
-                                        color,
-                                    )),
-                            )
-                        },
-                    )
-            }))
+            .children(pin_rows.into_iter().map(&render_pin_row))
             .child(
                 div()
                     .h(px(1.))
@@ -519,189 +1042,72 @@ pub fn render_left_rail(
                     .bg(rgb(theme.hairline)),
             )
         })
-        // Unlabelled ordered open-tab list driven directly by `BrowserState`.
-        .children(tab_rows.into_iter().map(|row| {
-            let TabRow {
-                slot,
-                tab_id,
-                view_id,
-                url,
-                favicon,
-                label,
-                is_active,
-                is_split_member,
-                is_private,
-                is_loading,
-                crashed,
-                insecure,
-                is_cold,
-                audible,
-                muted,
-            } = row;
-            let row_group: SharedString = format!("rail-tab-row-{slot}").into();
-            let close_group = row_group.clone();
-            let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
-
+        // Inline create/rename folder row when triggered.
+        .when_some(folder_prompt_card, |list, card| list.child(card))
+        // Unpinned tab-group folders (`FolderKind::Dynamic`) in the open-tabs section.
+        .children(tab_folder_blocks.into_iter().map(|block| {
+            render_folder_block(block, hover_bg, theme, cx, &render_pin_row, &render_tab_row)
+        }))
+        // Ungrouped ordered open-tab list driven directly by `BrowserState`.
+        .children(tab_rows.into_iter().map(&render_tab_row))
+        // Centered `+` directly underneath the open tabs + quiet new-folder icon beside it.
+        .child(
             div()
-                .id(("rail-tab", slot))
-                .group(row_group)
-                .role(Role::Button)
-                .aria_label(label.clone())
-                .h(px(30.))
-                .px(px(5.))
-                .rounded(px(5.))
+                .mt(px(4.))
                 .flex()
                 .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(is_active, |r| r.bg(rgb(theme.selection)))
-                .text_color(rgb(if is_active {
-                    theme.foreground
-                } else if is_cold {
-                    theme.muted
-                } else {
-                    theme.secondary
-                }))
-                .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
-                .on_mouse_down(
-                    MouseButton::Middle,
-                    cx.listener(move |this, _: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.close_tab_by_id(tab_id, window, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, event: &MouseDownEvent, window, cx| {
-                        cx.stop_propagation();
-                        this.open_tab_context_menu(
-                            tab_id,
-                            f32::from(event.position.x),
-                            f32::from(event.position.y),
-                            window,
-                            cx,
-                        );
-                    }),
-                )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.activate_tab_by_id(tab_id, window, cx);
-                }))
-                .child(active_pill(is_active))
-                .child(lead_slot(
-                    slot,
-                    favicon.as_ref(),
-                    &url,
-                    false,
-                    is_active,
-                    is_private,
-                    is_loading,
-                    crashed,
-                    insecure,
-                ))
+                .gap(px(3.))
                 .child(
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
-                        .child(label),
-                )
-                .when(is_split_member, |row| {
-                    row.child(
-                        div()
-                            .id(("rail-tab-split", slot))
-                            .flex_none()
-                            .tooltip(keybind_tooltip("Split pane", None, theme))
-                            .child(icon_svg(
-                                Icon::SplitView,
-                                12.,
-                                if is_active { theme.accent } else { theme.muted },
-                            )),
-                    )
-                })
-                .when_some(
-                    (audible || muted).then_some(view_id).flatten(),
-                    |row, vid| {
-                        let color = if muted { theme.muted } else { theme.accent };
-                        row.child(
-                            div()
-                                .id(("rail-tab-mute", slot))
-                                .role(Role::Button)
-                                .aria_label(mute_tip)
-                                .flex_none()
-                                .w(px(18.))
-                                .h(px(18.))
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .hover(|s| s.bg(rgb(theme.background)))
-                                .tooltip(keybind_tooltip(mute_tip, Some("Alt ⇧ M"), theme))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.toggle_view_mute(vid, cx);
-                                }))
-                                .child(icon_svg(
-                                    if muted {
-                                        Icon::VolumeMuted
-                                    } else {
-                                        Icon::VolumeOn
-                                    },
-                                    13.,
-                                    color,
-                                )),
-                        )
-                    },
-                )
-                .child(
-                    // Reserved 18 px close slot: visible on row hover or active tab (zero layout shift).
-                    div()
-                        .id(("rail-tab-close", slot))
+                        .id("rail-new-tab")
                         .role(Role::Button)
-                        .aria_label("Close tab")
-                        .flex_none()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded(px(4.))
+                        .aria_label("New tab")
+                        .flex_1()
+                        .h(px(28.))
+                        .rounded(px(5.))
                         .flex()
                         .items_center()
                         .justify_center()
-                        .when(!is_active, |el| {
-                            el.opacity(0.).group_hover(close_group, |s| s.opacity(1.))
-                        })
-                        .hover(|s| s.bg(rgb(theme.background)))
-                        .tooltip(keybind_tooltip("Close tab", Some("Ctrl W"), theme))
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            cx.stop_propagation();
-                        })
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.close_tab_by_id(tab_id, window, cx);
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip("New tab", Some("Ctrl T"), theme))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_command_palette(true, window, cx);
                         }))
-                        .child(icon_svg(Icon::Close, 12., theme.muted)),
+                        .child(icon_svg(Icon::Plus, 15., theme.muted)),
                 )
-        }))
-        // Centered `+` directly underneath the open tabs (opens Arc-style Ctrl+T Command Palette).
-        .child(
-            div()
-                .id("rail-new-tab")
-                .role(Role::Button)
-                .aria_label("New tab")
-                .w_full()
-                .h(px(28.))
-                .mt(px(4.))
-                .rounded(px(5.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(rgb(hover_bg)))
-                .tooltip(keybind_tooltip("New tab", Some("Ctrl T"), theme))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.open_command_palette(true, window, cx);
-                }))
-                .child(icon_svg(Icon::Plus, 15., theme.muted)),
+                .when(!is_private_workspace, |row| {
+                    row.child(
+                        div()
+                            .id("rail-new-folder")
+                            .role(Role::Button)
+                            .aria_label("New tab folder")
+                            .flex_none()
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(px(5.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("New tab folder", None, theme))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.begin_rail_folder_prompt(
+                                    RailFolderPrompt::Create {
+                                        parent: None,
+                                        pinned: false,
+                                        attach_tab: None,
+                                    },
+                                    "",
+                                    window,
+                                    cx,
+                                );
+                            }))
+                            .child(icon_svg(Icon::Folder, 14., theme.muted)),
+                    )
+                }),
         );
 
     let archive_active = active_overlay == Some(OverlayKind::Archive);
@@ -873,6 +1279,7 @@ pub fn render_left_rail(
             |rail| {
                 rail.child(render_workspace_head(
                     &workspace_label,
+                    workspace_icon_key.as_deref(),
                     is_private_workspace,
                     open_tab_count,
                     workspace_dropdown_open,
@@ -947,6 +1354,7 @@ pub fn render_left_rail(
             |rail| {
                 rail.child(render_workspace_head(
                     &workspace_label,
+                    workspace_icon_key.as_deref(),
                     is_private_workspace,
                     open_tab_count,
                     workspace_dropdown_open,

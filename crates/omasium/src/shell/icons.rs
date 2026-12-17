@@ -63,6 +63,17 @@ pub enum Icon {
     Code,
     Info,
     Terminal,
+    Home,
+    Briefcase,
+    Spark,
+    Music,
+    Mail,
+    Cart,
+    Flask,
+    Gamepad,
+    Heart,
+    Star,
+    Compass,
 }
 
 impl Icon {
@@ -116,6 +127,17 @@ impl Icon {
         Self::Code,
         Self::Info,
         Self::Terminal,
+        Self::Home,
+        Self::Briefcase,
+        Self::Spark,
+        Self::Music,
+        Self::Mail,
+        Self::Cart,
+        Self::Flask,
+        Self::Gamepad,
+        Self::Heart,
+        Self::Star,
+        Self::Compass,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -171,6 +193,17 @@ impl Icon {
             Self::Code => "icons/code.svg",
             Self::Info => "icons/info.svg",
             Self::Terminal => "icons/terminal.svg",
+            Self::Home => "icons/home.svg",
+            Self::Briefcase => "icons/briefcase.svg",
+            Self::Spark => "icons/spark.svg",
+            Self::Music => "icons/music.svg",
+            Self::Mail => "icons/mail.svg",
+            Self::Cart => "icons/cart.svg",
+            Self::Flask => "icons/flask.svg",
+            Self::Gamepad => "icons/gamepad.svg",
+            Self::Heart => "icons/heart.svg",
+            Self::Star => "icons/star.svg",
+            Self::Compass => "icons/compass.svg",
         }
     }
 
@@ -325,8 +358,155 @@ impl Icon {
             Self::Terminal => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4.5" width="18" height="15" rx="2"/><path d="M7.5 10l3 2.5-3 2.5"/><path d="M12.5 15h4"/></svg>"##
             }
+            Self::Home => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 10.5L12 3.5l8.5 7"/><path d="M5.5 9.2V19.5a1 1 0 0 0 1 1h11a1 1 0 0 0 1-1V9.2"/><path d="M9.5 20.5v-6h5v6"/></svg>"##
+            }
+            Self::Briefcase => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="7.5" width="17" height="12.5" rx="2"/><path d="M8.5 7.5V5.5a1.5 1.5 0 0 1 1.5-1.5h4a1.5 1.5 0 0 1 1.5 1.5v2"/><path d="M3.5 13h17"/></svg>"##
+            }
+            Self::Spark => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2L12 3z"/></svg>"##
+            }
+            Self::Music => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.5V6.5l10-2v11"/><circle cx="6.5" cy="17.5" r="2.5"/><circle cx="16.5" cy="15.5" r="2.5"/></svg>"##
+            }
+            Self::Mail => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="5.5" width="17" height="13" rx="2"/><path d="M4.2 6.5L12 12.8l7.8-6.3"/></svg>"##
+            }
+            Self::Cart => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 5h2.5l2 10.5h10.5l2-7.5H7"/><circle cx="9.5" cy="19" r="1.4"/><circle cx="17" cy="19" r="1.4"/></svg>"##
+            }
+            Self::Flask => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3.5h6"/><path d="M10 3.5v5.8L5 18.5a1.5 1.5 0 0 0 1.3 2.2h11.4a1.5 1.5 0 0 0 1.3-2.2L14 9.3V3.5"/><path d="M7.5 14.5h9"/></svg>"##
+            }
+            Self::Gamepad => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="11" rx="4"/><path d="M7.5 12.5h4M9.5 10.5v4"/><circle cx="15.5" cy="11.5" r="0.8" fill="#000"/><circle cx="17.5" cy="13.5" r="0.8" fill="#000"/></svg>"##
+            }
+            Self::Heart => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7.5-4.8-8.8-9.3A4.8 4.8 0 0 1 12 6.8a4.8 4.8 0 0 1 8.8 3.9C19.5 15.2 12 20 12 20z"/></svg>"##
+            }
+            Self::Star => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5l2.6 5.4 6 .9-4.3 4.2 1 6-5.3-2.8-5.3 2.8 1-6-4.3-4.2 6-.9L12 3.5z"/></svg>"##
+            }
+            Self::Compass => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><polygon points="15.5 8.5 13.5 13.5 8.5 15.5 10.5 10.5 15.5 8.5"/></svg>"##
+            }
         }
     }
+}
+
+/// Curated monochrome workspace icon entry (persisted by stable `key` slug).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkspaceIconChoice {
+    pub key: &'static str,
+    pub label: &'static str,
+    pub icon: Icon,
+}
+
+/// 18 curated Omarchy workspace icons (6×3 picker grid).
+pub const WORKSPACE_ICONS: &[WorkspaceIconChoice] = &[
+    WorkspaceIconChoice {
+        key: "layers",
+        label: "Default",
+        icon: Icon::Workspace,
+    },
+    WorkspaceIconChoice {
+        key: "home",
+        label: "Home",
+        icon: Icon::Home,
+    },
+    WorkspaceIconChoice {
+        key: "briefcase",
+        label: "Work",
+        icon: Icon::Briefcase,
+    },
+    WorkspaceIconChoice {
+        key: "code",
+        label: "Code",
+        icon: Icon::Code,
+    },
+    WorkspaceIconChoice {
+        key: "terminal",
+        label: "Terminal",
+        icon: Icon::Terminal,
+    },
+    WorkspaceIconChoice {
+        key: "book",
+        label: "Reading",
+        icon: Icon::Reader,
+    },
+    WorkspaceIconChoice {
+        key: "globe",
+        label: "Research",
+        icon: Icon::Globe,
+    },
+    WorkspaceIconChoice {
+        key: "note",
+        label: "Notes",
+        icon: Icon::Note,
+    },
+    WorkspaceIconChoice {
+        key: "folder",
+        label: "Projects",
+        icon: Icon::Folder,
+    },
+    WorkspaceIconChoice {
+        key: "spark",
+        label: "AI / Lab",
+        icon: Icon::Spark,
+    },
+    WorkspaceIconChoice {
+        key: "music",
+        label: "Media",
+        icon: Icon::Music,
+    },
+    WorkspaceIconChoice {
+        key: "mail",
+        label: "Inbox",
+        icon: Icon::Mail,
+    },
+    WorkspaceIconChoice {
+        key: "cart",
+        label: "Shopping",
+        icon: Icon::Cart,
+    },
+    WorkspaceIconChoice {
+        key: "flask",
+        label: "Experiments",
+        icon: Icon::Flask,
+    },
+    WorkspaceIconChoice {
+        key: "gamepad",
+        label: "Games",
+        icon: Icon::Gamepad,
+    },
+    WorkspaceIconChoice {
+        key: "heart",
+        label: "Personal",
+        icon: Icon::Heart,
+    },
+    WorkspaceIconChoice {
+        key: "star",
+        label: "Favorites",
+        icon: Icon::Star,
+    },
+    WorkspaceIconChoice {
+        key: "compass",
+        label: "Explore",
+        icon: Icon::Compass,
+    },
+];
+
+/// Resolve a workspace icon slug (`Option<&str>`) to its embedded [`Icon`], defaulting to [`Icon::Workspace`].
+#[must_use]
+pub fn workspace_icon(key: Option<&str>) -> Icon {
+    let Some(slug) = key.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Icon::Workspace;
+    };
+    WORKSPACE_ICONS
+        .iter()
+        .find(|choice| choice.key.eq_ignore_ascii_case(slug))
+        .map_or(Icon::Workspace, |choice| choice.icon)
 }
 
 /// GPUI [`AssetSource`] serving Omasium's embedded crisp vector SVGs from memory.
@@ -582,5 +762,18 @@ mod tests {
         let decoded_ico =
             decode_favicon_image("image/x-icon", &ico_header).expect("ico detected by mime");
         assert_eq!(decoded_ico.format(), ImageFormat::Ico);
+    }
+
+    #[test]
+    fn workspace_icon_catalog_has_unique_slugs_and_resolves_cleanly() {
+        let mut keys = std::collections::BTreeSet::new();
+        assert_eq!(WORKSPACE_ICONS.len(), 18);
+        for choice in WORKSPACE_ICONS {
+            assert!(!choice.key.is_empty());
+            assert!(keys.insert(choice.key), "duplicate key {}", choice.key);
+            assert_eq!(workspace_icon(Some(choice.key)), choice.icon);
+        }
+        assert_eq!(workspace_icon(None), Icon::Workspace);
+        assert_eq!(workspace_icon(Some("unknown-slug")), Icon::Workspace);
     }
 }

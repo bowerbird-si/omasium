@@ -23,8 +23,9 @@ fn wal_mode_foreign_keys_sync_ready_schema_and_fts5_tables() {
     assert!(store.foreign_keys_enabled().unwrap());
     store.check_integrity().unwrap();
     let migrations = store.applied_migrations().unwrap();
-    assert_eq!(migrations.len(), 1);
+    assert_eq!(migrations.len(), 2);
     assert_eq!(migrations[0].version, 1);
+    assert_eq!(migrations[1].version, 2);
 
     // Verify all required syncable tables have ULID `id`, `hlc_ts`, and `deleted_at`.
     let syncable_tables = [
@@ -659,22 +660,22 @@ fn transactional_migration_rollback_and_interrupted_write_recovery() {
     let mut store = Store::open(&db_path, "mbp").unwrap();
     store.save_session_snapshot(&state).unwrap();
 
-    // 2. Interrupted / failing v2 migration must roll back atomically!
-    let faulty_v2 = [Migration {
-        version: 2,
+    // 2. Interrupted / failing v3 migration must roll back atomically!
+    let faulty_v3 = [Migration {
+        version: 3,
         name: "interrupted_migration",
         sql: "CREATE TABLE partial_should_rollback (id TEXT PRIMARY KEY);
               THIS IS INVALID SQL SIMULATING MID-MIGRATION FAILURE;",
     }];
     let err = store
-        .apply_migrations(&faulty_v2, 1_797_465_610_000)
+        .apply_migrations(&faulty_v3, 1_797_465_610_000)
         .unwrap_err();
     assert!(matches!(
         err,
-        StoreError::MigrationFailed { version: 2, .. }
+        StoreError::MigrationFailed { version: 3, .. }
     ));
 
-    // Partial table must NOT exist, schema_migrations stays at v1, existing v1 rows preserved!
+    // Partial table must NOT exist, schema_migrations stays at v2, existing rows preserved!
     let partial_exists: i64 = store
         .connection()
         .query_row(
@@ -684,19 +685,19 @@ fn transactional_migration_rollback_and_interrupted_write_recovery() {
         )
         .unwrap();
     assert_eq!(partial_exists, 0);
-    assert_eq!(store.applied_migrations().unwrap().len(), 1);
+    assert_eq!(store.applied_migrations().unwrap().len(), 2);
     assert_eq!(store.load_session_snapshot().unwrap().tabs.len(), 1);
 
-    // Subsequent valid v2 migration succeeds cleanly.
-    let valid_v2 = [Migration {
-        version: 2,
+    // Subsequent valid v3 migration succeeds cleanly.
+    let valid_v3 = [Migration {
+        version: 3,
         name: "add_device_metadata",
         sql: "CREATE TABLE device_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     }];
     let applied = store
-        .apply_migrations(&valid_v2, 1_797_465_611_000)
+        .apply_migrations(&valid_v3, 1_797_465_611_000)
         .unwrap();
-    assert_eq!(applied.len(), 2);
+    assert_eq!(applied.len(), 3);
 
     // 3. Interrupted write transaction (dropped without commit) preserves previous data cleanly!
     {

@@ -17,9 +17,9 @@ use omasium::Route;
 use omasium_config::{ReadingListConfig, WorkspaceConfig};
 use omasium_core::{
     AttachMode, BrowserConfig, BrowserState, ContentSlot, CoreError, DesktopMapping, Folder,
-    FolderId, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink,
-    RailEntry, SplitAxis, SplitOptions, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator,
-    WindowId, WorkspaceId,
+    FolderId, FolderKind, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId, ProfileId,
+    ProjectLink, RailEntry, SplitAxis, SplitOptions, SplitPane, SystemClock, Tab, TabId, Ulid,
+    UlidGenerator, WindowId, WorkspaceId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
@@ -715,11 +715,23 @@ pub struct WorkspaceItem {
     pub index: usize,
     pub workspace_id: Option<WorkspaceId>,
     pub name: String,
+    pub icon: Option<String>,
     pub profile: String,
     pub open_tabs: usize,
     pub is_active: bool,
     pub desktop_display: Option<String>,
     pub desktop_slot: Option<u32>,
+}
+
+/// Summary of a tab or pinned folder in the active workspace/window scope.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderSummary {
+    pub id: FolderId,
+    pub title: String,
+    pub kind: FolderKind,
+    pub collapsed: bool,
+    pub depth: u8,
+    pub item_count: usize,
 }
 
 #[derive(Clone, Debug)]
@@ -737,6 +749,7 @@ pub struct ShellController {
     engine: ShellEngine,
     window_id: WindowId,
     last_non_private_window_id: Option<WindowId>,
+    main_workspace_icon: Option<String>,
     closed_tabs: ClosedTabStack,
     store: Option<Store>,
     persist_session: bool,
@@ -773,11 +786,15 @@ impl ShellController {
         );
         let _ = state.process_engine_events(&mut engine);
         let effects = engine.drain_effects();
+        let main_workspace_icon = store
+            .as_ref()
+            .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
         let mut ctrl = Self {
             state,
             engine,
             window_id,
             last_non_private_window_id: Some(window_id),
+            main_workspace_icon,
             closed_tabs: ClosedTabStack::default(),
             store,
             persist_session: true,
@@ -822,6 +839,7 @@ impl ShellController {
             engine,
             window_id,
             last_non_private_window_id: None,
+            main_workspace_icon: None,
             closed_tabs: ClosedTabStack::default(),
             store: None,
             persist_session: false,
@@ -874,11 +892,15 @@ impl ShellController {
                     let _ = state.process_engine_events(&mut engine);
                 }
                 let effects = engine.drain_effects();
+                let main_workspace_icon = store
+                    .as_ref()
+                    .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
                 let mut ctrl = Self {
                     state,
                     engine,
                     window_id: win_id,
                     last_non_private_window_id: Some(win_id),
+                    main_workspace_icon,
                     closed_tabs: ClosedTabStack::default(),
                     store,
                     persist_session: true,
@@ -1101,6 +1123,7 @@ impl ShellController {
             index: 0,
             workspace_id: None,
             name: default_profile.clone(),
+            icon: self.main_workspace_icon.clone(),
             profile: default_profile.clone(),
             open_tabs: default_win_tabs,
             is_active: !active_is_private && active_ws_id.is_none(),
@@ -1124,6 +1147,7 @@ impl ShellController {
                 index: items.len(),
                 workspace_id: Some(ws.id),
                 name: ws.name.clone(),
+                icon: ws.icon.clone(),
                 profile,
                 open_tabs,
                 is_active: !active_is_private && active_ws_id == Some(ws.id),
@@ -1509,16 +1533,20 @@ impl ShellController {
         Ok((target_name, self.engine.drain_effects()))
     }
 
-    /// Create a new named workspace, persist it to `omasium-store`, and switch to it immediately
-    /// with a clean initial tab.
-    pub fn create_and_activate_workspace(
+    /// Create a new named workspace with an optional semantic icon slug, persist it to
+    /// `omasium-store`, and switch to it immediately with a clean initial tab.
+    pub fn create_and_activate_workspace_with_icon(
         &mut self,
         raw_name: &str,
+        icon: Option<String>,
     ) -> Result<(WorkspaceId, String, Vec<EngineEffect>), CoreError> {
         let trimmed = raw_name.trim();
         let ws_id = self
             .state
             .create_workspace(trimmed.to_owned(), None, None, None)?;
+        if let Some(slug) = icon.filter(|s| !s.trim().is_empty() && s != "layers") {
+            let _ = self.state.set_workspace_icon(ws_id, Some(slug));
+        }
         let created_name = self
             .state
             .workspace(ws_id)
@@ -1532,6 +1560,232 @@ impl ShellController {
         let effects = self.switch_to_workspace_index(target_idx);
         self.save_session_snapshot();
         Ok((ws_id, created_name, effects))
+    }
+
+    /// Create a new named workspace, persist it to `omasium-store`, and switch to it immediately
+    /// with a clean initial tab.
+    #[cfg(test)]
+    pub fn create_and_activate_workspace(
+        &mut self,
+        raw_name: &str,
+    ) -> Result<(WorkspaceId, String, Vec<EngineEffect>), CoreError> {
+        self.create_and_activate_workspace_with_icon(raw_name, None)
+    }
+
+    /// Active workspace icon slug (`None` = default `Icon::Workspace`).
+    #[must_use]
+    pub fn active_workspace_icon(&self) -> Option<String> {
+        if self.is_private_workspace_active() {
+            return None;
+        }
+        if let Some(ws_id) = self
+            .state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id)
+        {
+            return self.state.workspace(ws_id).and_then(|w| w.icon.clone());
+        }
+        self.main_workspace_icon.clone()
+    }
+
+    /// Update the chosen icon slug for workspace `index` (`0` = Main, `1..` = named workspaces)
+    /// and persist it cleanly to SQLite.
+    pub fn set_workspace_icon_by_index(
+        &mut self,
+        index: usize,
+        icon: Option<String>,
+    ) -> Result<(), CoreError> {
+        let normalized = icon
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty() && s != "layers");
+        let items = self.workspace_items();
+        let Some(item) = items.get(index) else {
+            return Err(CoreError::UnknownWindow(self.window_id));
+        };
+        if let Some(ws_id) = item.workspace_id {
+            self.state.set_workspace_icon(ws_id, normalized)?;
+            self.save_session_snapshot();
+        } else {
+            self.main_workspace_icon = normalized.clone();
+            let now_ms = self.state.now_wall_ms() as i64;
+            if let Some(store) = &mut self.store {
+                let _ = store.set_preference("main_workspace_icon", normalized.as_deref(), now_ms);
+            }
+        }
+        Ok(())
+    }
+
+    /// Active organization scope for the current window (`Workspace` or `Window`).
+    #[must_use]
+    pub fn active_org_scope(&self) -> OrgScope {
+        self.state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id)
+            .map(OrgScope::Workspace)
+            .unwrap_or(OrgScope::Window(self.window_id))
+    }
+
+    /// Depth-ordered list of folders in the active workspace/window scope (empty in Private mode).
+    #[must_use]
+    pub fn folders_in_active_scope(&self) -> Vec<FolderSummary> {
+        if self.is_private_workspace_active() {
+            return Vec::new();
+        }
+        let scope = self.active_org_scope();
+        let mut out = Vec::new();
+        for folder in self.state.top_level_folders(scope) {
+            let count = folder.pins.len() + folder.tabs.len();
+            out.push(FolderSummary {
+                id: folder.id,
+                title: folder.title.clone(),
+                kind: folder.kind,
+                collapsed: folder.collapsed,
+                depth: 1,
+                item_count: count,
+            });
+            for &child_id in &folder.child_folders {
+                if let Some(child) = self.state.folder(child_id) {
+                    out.push(FolderSummary {
+                        id: child.id,
+                        title: child.title.clone(),
+                        kind: child.kind,
+                        collapsed: child.collapsed,
+                        depth: 2,
+                        item_count: child.pins.len() + child.tabs.len(),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    /// Create a tab-group (`pinned = false`) or pinned (`pinned = true`) folder in the active scope.
+    pub fn create_folder_in_active_scope(
+        &mut self,
+        raw_title: &str,
+        parent: Option<FolderId>,
+        pinned: bool,
+    ) -> Result<FolderId, CoreError> {
+        if self.is_private_workspace_active() {
+            return Err(CoreError::PrivateWindowCannotStash(self.window_id));
+        }
+        let scope = self.active_org_scope();
+        let kind = if let Some(pid) = parent {
+            self.state.folder(pid).map(|f| f.kind).unwrap_or(if pinned {
+                FolderKind::Pinned
+            } else {
+                FolderKind::Dynamic
+            })
+        } else if pinned {
+            FolderKind::Pinned
+        } else {
+            FolderKind::Dynamic
+        };
+        let fid = self
+            .state
+            .create_folder(scope, parent, raw_title, kind, false)?;
+        self.save_session_snapshot();
+        Ok(fid)
+    }
+
+    /// Create a new folder and immediately move `tab_id` into it.
+    pub fn create_folder_with_tab(
+        &mut self,
+        raw_title: &str,
+        tab_id: TabId,
+        pinned: bool,
+    ) -> Result<FolderId, CoreError> {
+        let fid = self.create_folder_in_active_scope(raw_title, None, pinned)?;
+        self.state.move_tab_to_folder(tab_id, Some(fid))?;
+        self.save_session_snapshot();
+        Ok(fid)
+    }
+
+    /// Rename an existing tab or pinned folder.
+    pub fn rename_folder(&mut self, folder_id: FolderId, new_title: &str) -> Result<(), CoreError> {
+        self.state.rename_folder(folder_id, new_title)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Pin or unpin a folder (seamlessly converting grouped tabs <-> persistent pins).
+    pub fn set_folder_pinned(
+        &mut self,
+        folder_id: FolderId,
+        pinned: bool,
+    ) -> Result<(), CoreError> {
+        self.state.set_folder_pinned(folder_id, pinned)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Move an open tab into `target_folder` (or back to ungrouped tabs when `None`).
+    pub fn move_tab_to_folder(
+        &mut self,
+        tab_id: TabId,
+        target_folder: Option<FolderId>,
+    ) -> Result<(), CoreError> {
+        self.state.move_tab_to_folder(tab_id, target_folder)?;
+        if let Some(fid) = target_folder {
+            let _ = self.state.set_folder_collapsed(fid, false);
+        }
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Move a persistent pin into `target_folder` (or back to top-level pins when `None`).
+    pub fn move_pin_to_folder(
+        &mut self,
+        pin_id: PinId,
+        target_folder: Option<FolderId>,
+    ) -> Result<(), CoreError> {
+        self.state.move_pin(pin_id, target_folder)?;
+        if let Some(fid) = target_folder {
+            let _ = self.state.set_folder_collapsed(fid, false);
+        }
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Open a new tab directly inside `folder_id` (pinned if folder is pinned, grouped otherwise).
+    pub fn open_tab_in_folder(
+        &mut self,
+        folder_id: FolderId,
+        page: Page,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let opener = self.active_tab_id();
+        let (tab_id, effects) = self.open_new_tab(page, opener, true)?;
+        self.state.move_tab_to_folder(tab_id, Some(folder_id))?;
+        let _ = self.state.set_folder_collapsed(folder_id, false);
+        self.save_session_snapshot();
+        Ok((tab_id, effects))
+    }
+
+    /// Dissolve a folder without closing any live tabs.
+    pub fn ungroup_folder(&mut self, folder_id: FolderId) -> Result<(), CoreError> {
+        self.state.ungroup_folder(folder_id)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Delete a folder (unlinking any live tabs back to ungrouped tabs).
+    pub fn delete_folder(&mut self, folder_id: FolderId) -> Result<(), CoreError> {
+        self.state.delete_folder(folder_id)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Reset all pins inside `folder_id` back to their saved `home_url`.
+    pub fn reset_folder_pins(
+        &mut self,
+        folder_id: FolderId,
+    ) -> Result<(usize, Vec<EngineEffect>), CoreError> {
+        let reset = self
+            .state
+            .reset_folder_pins(folder_id, Some(&mut self.engine))?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.save_session_snapshot();
+        Ok((reset.len(), self.engine.drain_effects()))
     }
 
     #[must_use]
@@ -2480,17 +2734,175 @@ impl ShellController {
 
     #[must_use]
     pub fn is_active_bookmarked(&self) -> bool {
-        let Some(tab) = self.active_tab() else {
-            return false;
-        };
+        self.active_bookmark_record().is_some()
+    }
+
+    /// Return the saved [`BookmarkRecord`] for the active tab, if bookmarked.
+    #[must_use]
+    pub fn active_bookmark_record(&self) -> Option<BookmarkRecord> {
+        let tab = self.active_tab()?;
         let canon = canonical_url(&tab.current_url);
-        let Some(store) = &self.store else {
-            return false;
-        };
+        let store = self.store.as_ref()?;
         store
             .list_bookmarks()
-            .map(|list| list.iter().any(|b| b.canonical_url == canon))
-            .unwrap_or(false)
+            .ok()?
+            .into_iter()
+            .find(|b| b.canonical_url == canon)
+    }
+
+    /// Sorted list of all bookmark folders (union of persisted empty folders and bookmark `path_tags`).
+    #[must_use]
+    pub fn bookmark_folders(&self) -> Vec<String> {
+        let Some(store) = &self.store else {
+            return Vec::new();
+        };
+        let mut folders = std::collections::BTreeSet::new();
+        if let Ok(explicit) = store.list_bookmark_folders() {
+            for path in explicit {
+                let norm = omasium_library::normalize_path_tag_str(&path);
+                if !norm.is_empty() {
+                    folders.insert(norm);
+                }
+            }
+        }
+        if let Ok(bms) = store.list_bookmarks() {
+            for bm in bms {
+                let (path_tag, _) = omasium_library::decode_path_tags(&bm.path_tags);
+                if !path_tag.is_empty() {
+                    folders.insert(path_tag);
+                }
+            }
+        }
+        folders.into_iter().collect()
+    }
+
+    /// Create and persist a bookmark folder (supports slash-nested paths like `"dev/rust"`).
+    pub fn create_bookmark_folder(&mut self, raw_path: &str) -> Result<String, String> {
+        let norm = omasium_library::normalize_path_tag_str(raw_path);
+        if norm.is_empty() {
+            return Err("Folder name cannot be empty".into());
+        }
+        let now_ms = self.state.now_wall_ms() as i64;
+        let Some(store) = &mut self.store else {
+            return Err("Bookmark store unavailable".into());
+        };
+        store
+            .create_bookmark_folder(&norm, now_ms)
+            .map_err(|e| e.to_string())?;
+        Ok(norm)
+    }
+
+    /// Delete a bookmark folder and safely move any bookmarks inside it back to Unfiled (root).
+    pub fn delete_bookmark_folder(&mut self, folder_path: &str) -> Result<usize, String> {
+        let norm = omasium_library::normalize_path_tag_str(folder_path);
+        if norm.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = self.state.now_wall_ms();
+        let Some(store) = &mut self.store else {
+            return Err("Bookmark store unavailable".into());
+        };
+        let _ = store.delete_bookmark_folder(&norm);
+        let mut moved = 0usize;
+        if let Ok(bms) = store.list_bookmarks() {
+            for mut bm in bms {
+                let (path_tag, extra_tags) = omasium_library::decode_path_tags(&bm.path_tags);
+                let matches = path_tag == norm
+                    || path_tag
+                        .strip_prefix(&norm)
+                        .is_some_and(|rest| rest.starts_with('/'));
+                if matches {
+                    bm.path_tags = omasium_library::encode_path_tags("", &extra_tags);
+                    bm.hlc_ts = store.next_hlc(now_ms);
+                    if store.upsert_bookmark(&bm).is_ok() {
+                        moved += 1;
+                    }
+                }
+            }
+        }
+        Ok(moved)
+    }
+
+    /// Move an existing saved bookmark into `folder` (`None` = Unfiled/root), preserving extra tags.
+    pub fn move_bookmark_to_folder(
+        &mut self,
+        bookmark_id: Ulid,
+        folder: Option<&str>,
+    ) -> Result<(), String> {
+        let norm_folder = folder
+            .map(omasium_library::normalize_path_tag_str)
+            .filter(|s| !s.is_empty());
+        let now_ms = self.state.now_wall_ms();
+        let Some(store) = &mut self.store else {
+            return Err("Bookmark store unavailable".into());
+        };
+        if let Some(ref f) = norm_folder {
+            let _ = store.create_bookmark_folder(f, now_ms as i64);
+        }
+        let Some(mut bm) = store
+            .list_bookmarks()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .find(|b| b.id == bookmark_id)
+        else {
+            return Err("Bookmark not found".into());
+        };
+        let (_, extra_tags) = omasium_library::decode_path_tags(&bm.path_tags);
+        bm.path_tags =
+            omasium_library::encode_path_tags(norm_folder.as_deref().unwrap_or(""), &extra_tags);
+        bm.hlc_ts = store.next_hlc(now_ms);
+        store.upsert_bookmark(&bm).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    /// Save (or move if already saved) the active page into `folder` (`None` = Unfiled).
+    pub fn save_active_bookmark_in_folder(&mut self, folder: Option<&str>) -> bool {
+        let Some(tab) = self.active_tab().cloned() else {
+            return false;
+        };
+        if tab.is_private {
+            return false;
+        }
+        let canon = canonical_url(&tab.current_url);
+        if canon.is_empty() {
+            return false;
+        }
+        let norm_folder = folder
+            .map(omasium_library::normalize_path_tag_str)
+            .filter(|s| !s.is_empty());
+        let now_ms = self.state.now_wall_ms();
+        self.ensure_profile_persisted(tab.profile_id);
+        let Some(store) = &mut self.store else {
+            return false;
+        };
+        if let Some(ref f) = norm_folder {
+            let _ = store.create_bookmark_folder(f, now_ms as i64);
+        }
+        if let Ok(existing) = store.list_bookmarks()
+            && let Some(mut found) = existing.into_iter().find(|b| b.canonical_url == canon)
+        {
+            let (_, extra_tags) = omasium_library::decode_path_tags(&found.path_tags);
+            found.path_tags = omasium_library::encode_path_tags(
+                norm_folder.as_deref().unwrap_or(""),
+                &extra_tags,
+            );
+            found.hlc_ts = store.next_hlc(now_ms);
+            return store.upsert_bookmark(&found).is_ok();
+        }
+        let id = self.ulids.generate(now_ms);
+        let rec = BookmarkRecord {
+            id,
+            profile_id: tab.profile_id,
+            url: tab.current_url.clone(),
+            canonical_url: canon,
+            title: tab_display_label(&tab.title, &tab.current_url),
+            path_tags: norm_folder.unwrap_or_default(),
+            sort_key: format!("{now_ms:016}"),
+            created_at_ms: now_ms as i64,
+            hlc_ts: store.next_hlc(now_ms),
+            deleted_at: None,
+        };
+        store.upsert_bookmark(&rec).is_ok()
     }
 
     /// True if the active page (or its bound pin) has a saved owner-only note in
@@ -4073,5 +4485,148 @@ mod tests {
 
         let _ = ctrl.unsplit_active().unwrap();
         assert!(ctrl.active_split().is_none());
+    }
+
+    #[test]
+    fn workspace_icons_create_update_and_persist_across_sqlite_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium.sqlite");
+        {
+            let store = Store::open(&db, "test-dev").unwrap();
+            let (mut ctrl, _) =
+                ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+            ctrl.set_workspace_icon_by_index(0, Some("home".into()))
+                .unwrap();
+            assert_eq!(ctrl.active_workspace_icon().as_deref(), Some("home"));
+
+            let (_ws_id, name, _) = ctrl
+                .create_and_activate_workspace_with_icon("Work", Some("briefcase".into()))
+                .unwrap();
+            assert_eq!(name, "Work");
+            assert_eq!(ctrl.active_workspace_icon().as_deref(), Some("briefcase"));
+
+            let items = ctrl.workspace_items();
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].icon.as_deref(), Some("home"));
+            assert_eq!(items[1].icon.as_deref(), Some("briefcase"));
+        }
+
+        // Reopen from disk and verify BOTH Main icon (app_preferences) and Work icon (workspaces.icon) persist!
+        let reopened_store = Store::open(&db, "test-dev").unwrap();
+        let (reopened, _) =
+            ShellController::new_restoring_or_default(Page::Start, Some(reopened_store), true);
+        let items = reopened.workspace_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].icon.as_deref(), Some("home"));
+        assert_eq!(items[1].name, "Work");
+        assert_eq!(items[1].icon.as_deref(), Some("briefcase"));
+    }
+
+    #[test]
+    fn tab_folders_group_tabs_pin_unpin_persist_and_ungroup_without_losing_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium.sqlite");
+        let store = Store::open(&db, "test-dev").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let t1 = ctrl.active_tab_id().unwrap();
+        let (t2, _) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), Some(t1), false)
+            .unwrap();
+        let (t3, _) = ctrl
+            .open_new_tab(Page::Web(Route::Controls), Some(t1), false)
+            .unwrap();
+
+        // Create unpinned tab folder with t1 and move t2 into it; t3 stays ungrouped.
+        let fid = ctrl.create_folder_with_tab("Research", t1, false).unwrap();
+        ctrl.move_tab_to_folder(t2, Some(fid)).unwrap();
+
+        let folder = ctrl.folder(fid).unwrap();
+        assert_eq!(folder.kind, FolderKind::Dynamic);
+        assert_eq!(folder.tabs, vec![t1, t2]);
+        assert!(folder.pins.is_empty());
+
+        // Rail entries emit 1 Folder entry + 1 ungrouped tab (t3), with no duplicate root rows for t1/t2.
+        let entries = ctrl.rail_entries();
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(
+            entries[0],
+            RailEntry::Folder {
+                folder_id,
+                contains_active: true,
+                item_count: 2,
+                ..
+            } if folder_id == fid
+        ));
+        assert!(matches!(entries[1], RailEntry::Tab(tid) if tid == t3));
+
+        // Pin the folder -> promotes to FolderKind::Pinned and converts grouped tabs into persistent pins!
+        ctrl.set_folder_pinned(fid, true).unwrap();
+        let pinned_folder = ctrl.folder(fid).unwrap();
+        assert_eq!(pinned_folder.kind, FolderKind::Pinned);
+        assert_eq!(pinned_folder.pins.len(), 2);
+        assert!(pinned_folder.tabs.is_empty());
+        assert!(ctrl.tab(t1).unwrap().is_pinned());
+        assert!(ctrl.tab(t2).unwrap().is_pinned());
+
+        // Unpin the folder -> converts back to FolderKind::Dynamic with both tabs still grouped!
+        ctrl.set_folder_pinned(fid, false).unwrap();
+        let unpinned_folder = ctrl.folder(fid).unwrap();
+        assert_eq!(unpinned_folder.kind, FolderKind::Dynamic);
+        assert!(unpinned_folder.pins.is_empty());
+        assert_eq!(unpinned_folder.tabs, vec![t1, t2]);
+        assert!(!ctrl.tab(t1).unwrap().is_pinned());
+        assert_eq!(ctrl.tab(t1).unwrap().folder_id, Some(fid));
+
+        // Reopen from SQLite -> dynamic tab folder & its grouped tabs round-trip cleanly!
+        drop(ctrl);
+        let reopened_store = Store::open(&db, "test-dev").unwrap();
+        let (mut reopened, _) =
+            ShellController::new_restoring_or_default(Page::Start, Some(reopened_store), true);
+        let folders = reopened.folders_in_active_scope();
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].title, "Research");
+        assert_eq!(folders[0].kind, FolderKind::Dynamic);
+        assert_eq!(folders[0].item_count, 2);
+
+        // Ungrouping dissolves the folder without closing any tabs.
+        let reopened_fid = folders[0].id;
+        reopened.ungroup_folder(reopened_fid).unwrap();
+        assert!(reopened.folders_in_active_scope().is_empty());
+        assert_eq!(reopened.tab_count(), 3);
+    }
+
+    #[test]
+    fn bookmark_folders_create_move_and_dissolve_preserve_bookmarks() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium.sqlite");
+        let store = Store::open(&db, "test-dev").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+
+        // Empty folder persists in SQLite immediately.
+        let created = ctrl.create_bookmark_folder("Dev / Rust").unwrap();
+        assert_eq!(created, "dev/rust");
+        assert_eq!(ctrl.bookmark_folders(), vec!["dev/rust".to_owned()]);
+
+        // Save active page directly into that folder.
+        assert!(ctrl.save_active_bookmark_in_folder(Some("dev/rust")));
+        let active_bm = ctrl.active_bookmark_record().expect("active bookmark");
+        assert_eq!(active_bm.path_tags, "dev/rust");
+
+        // Move bookmark to a new folder and back.
+        ctrl.move_bookmark_to_folder(active_bm.id, Some("reading"))
+            .unwrap();
+        assert_eq!(ctrl.active_bookmark_record().unwrap().path_tags, "reading");
+        assert_eq!(
+            ctrl.bookmark_folders(),
+            vec!["dev/rust".to_owned(), "reading".to_owned()]
+        );
+
+        // Dissolving "reading" removes the folder while preserving the bookmark safely in Unfiled!
+        let moved = ctrl.delete_bookmark_folder("reading").unwrap();
+        assert_eq!(moved, 1);
+        assert_eq!(ctrl.active_bookmark_record().unwrap().path_tags, "");
+        assert_eq!(ctrl.bookmark_folders(), vec!["dev/rust".to_owned()]);
     }
 }

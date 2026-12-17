@@ -22,7 +22,7 @@ use gpui::{
 use gpui_base::input::{Input as ChromeInput, InputState};
 use omasium::Route;
 use omasium::pointer::PointerButton;
-use omasium_core::TabId;
+use omasium_core::{FolderId, TabId};
 use omasium_engine::ViewId;
 use omasium_store::DownloadState;
 
@@ -34,7 +34,7 @@ pub use super::switcher::render_mru_switcher;
 
 use super::cef_engine::ShellController;
 use super::context_menu::{ContextMenuState, render_context_menu};
-use super::icons::{Icon, icon_svg, keybind_tooltip};
+use super::icons::{Icon, WORKSPACE_ICONS, icon_svg, keybind_tooltip, workspace_icon};
 use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement};
 use super::origin::{OriginSecurity, classify_origin, host_from_url, tab_display_label};
 use super::palette::{PaletteItem, render_palette_card_with_scroll};
@@ -96,6 +96,19 @@ impl OverlayKind {
     }
 }
 
+/// Inline folder prompt active inside the vertical left rail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RailFolderPrompt {
+    Create {
+        parent: Option<FolderId>,
+        pinned: bool,
+        attach_tab: Option<TabId>,
+    },
+    Rename {
+        folder_id: FolderId,
+    },
+}
+
 #[derive(Clone, Debug)]
 pub struct ShellChromeState {
     pub fullscreen: bool,
@@ -112,7 +125,11 @@ pub struct ShellChromeState {
     pub workspace_selected: usize,
     pub workspace_dropdown_hovered: Option<usize>,
     pub creating_workspace: bool,
+    pub new_workspace_icon: Option<String>,
+    pub editing_workspace_icon_idx: Option<usize>,
     pub new_workspace_error: Option<String>,
+    pub rail_folder_prompt: Option<RailFolderPrompt>,
+    pub rail_folder_error: Option<String>,
     pub workspace_switcher_placement: WorkspaceSwitcherPlacement,
     pub context_menu: Option<ContextMenuState>,
     pub passthrough_ctrl_k_hosts: BTreeSet<String>,
@@ -143,7 +160,11 @@ impl Default for ShellChromeState {
             workspace_selected: 0,
             workspace_dropdown_hovered: None,
             creating_workspace: false,
+            new_workspace_icon: None,
+            editing_workspace_icon_idx: None,
             new_workspace_error: None,
+            rail_folder_prompt: None,
+            rail_folder_error: None,
             workspace_switcher_placement: WorkspaceSwitcherPlacement::from_env(),
             context_menu: None,
             passthrough_ctrl_k_hosts: BTreeSet::new(),
@@ -174,7 +195,11 @@ impl PartialEq for ShellChromeState {
             && self.workspace_selected == other.workspace_selected
             && self.workspace_dropdown_hovered == other.workspace_dropdown_hovered
             && self.creating_workspace == other.creating_workspace
+            && self.new_workspace_icon == other.new_workspace_icon
+            && self.editing_workspace_icon_idx == other.editing_workspace_icon_idx
             && self.new_workspace_error == other.new_workspace_error
+            && self.rail_folder_prompt == other.rail_folder_prompt
+            && self.rail_folder_error == other.rail_folder_error
             && self.workspace_switcher_placement == other.workspace_switcher_placement
             && self.context_menu == other.context_menu
             && self.passthrough_ctrl_k_hosts == other.passthrough_ctrl_k_hosts
@@ -198,6 +223,8 @@ impl ShellChromeState {
         self.workspace_dropdown_hovered = None;
         if kind != OverlayKind::WorkspaceDropdown {
             self.creating_workspace = false;
+            self.new_workspace_icon = None;
+            self.editing_workspace_icon_idx = None;
             self.new_workspace_error = None;
         }
         if kind != OverlayKind::ContextMenu {
@@ -268,6 +295,8 @@ pub fn render_overlay(
                 chrome.workspace_switcher_placement,
                 chrome.workspace_dropdown_hovered,
                 chrome.creating_workspace,
+                chrome.new_workspace_icon.as_deref(),
+                chrome.editing_workspace_icon_idx,
                 chrome.new_workspace_error.as_deref(),
                 new_workspace_input,
                 theme,
@@ -649,6 +678,8 @@ fn render_workspace_dropdown(
     placement: WorkspaceSwitcherPlacement,
     hovered_idx: Option<usize>,
     creating_workspace: bool,
+    new_workspace_icon: Option<&str>,
+    editing_workspace_icon_idx: Option<usize>,
     new_workspace_error: Option<&str>,
     new_workspace_input: &Entity<InputState>,
     theme: &Theme,
@@ -698,6 +729,9 @@ fn render_workspace_dropdown(
             if event.keystroke.key == "escape" {
                 if this.chrome.creating_workspace {
                     this.cancel_new_workspace_input(window, cx);
+                } else if this.chrome.editing_workspace_icon_idx.is_some() {
+                    this.chrome.editing_workspace_icon_idx = None;
+                    cx.notify();
                 } else {
                     this.dismiss_overlay(None, window, cx);
                 }
@@ -752,104 +786,244 @@ fn render_workspace_dropdown(
                 let idx = item.index;
                 let current = item.is_active;
                 let shortcut_label = (idx < 9).then(|| format!("Alt {}", idx + 1));
+                let ws_icon = workspace_icon(item.icon.as_deref());
+                let active_slug = item.icon.clone().unwrap_or_else(|| "layers".to_owned());
+                let editing_this_icon = editing_workspace_icon_idx == Some(idx);
 
                 div()
-                    .id(("ws-row", idx))
-                    .role(Role::Button)
-                    .aria_label(format!("Switch to workspace {}", item.name))
-                    .px(px(8.))
-                    .py(px(6.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .when(current, |r| r.bg(rgb(theme.selection)))
-                    .hover(move |s| s.bg(rgb(hover_bg)))
-                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
-                        this.set_workspace_dropdown_hovered(hovered.then_some(idx), cx);
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.switch_workspace(idx, window, cx);
-                        }),
-                    )
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
+                    .flex_col()
+                    .gap(px(3.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .id(("ws-row", idx))
+                            .role(Role::Button)
+                            .aria_label(format!("Switch to workspace {}", item.name))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .when(current, |r| r.bg(rgb(theme.selection)))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                                this.set_workspace_dropdown_hovered(hovered.then_some(idx), cx);
+                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.switch_workspace(idx, window, cx);
+                                }),
+                            )
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap(px(8.))
-                            .child(
-                                div()
-                                    .flex_none()
-                                    .w(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .when(current, |el| {
-                                        el.child(icon_svg(Icon::Check, 13., theme.accent))
-                                    })
-                                    .when(!current, |el| {
-                                        el.child(icon_svg(Icon::Workspace, 13., theme.muted))
-                                    }),
-                            )
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap(px(8.))
                                     .child(
+                                        // Clickable workspace icon pill -> opens inline 6x3 icon picker!
                                         div()
-                                            .truncate()
-                                            .text_size(px(theme.text_ui()))
-                                            .when(current, |t| t.font_weight(FontWeight::SEMIBOLD))
-                                            .text_color(rgb(theme.foreground))
-                                            .child(item.name),
+                                            .id(("ws-row-icon-btn", idx))
+                                            .role(Role::Button)
+                                            .aria_label(format!("Change icon for {}", item.name))
+                                            .flex_none()
+                                            .w(px(24.))
+                                            .h(px(24.))
+                                            .rounded(px(5.))
+                                            .bg(rgb(if editing_this_icon {
+                                                theme.wash
+                                            } else {
+                                                theme.background
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if editing_this_icon || current {
+                                                theme.accent
+                                            } else {
+                                                theme.hairline
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.border_color(rgb(theme.accent)))
+                                            .tooltip(keybind_tooltip("Choose icon", None, theme))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_workspace_icon_picker(idx, cx);
+                                                }),
+                                            )
+                                            .child(icon_svg(
+                                                ws_icon,
+                                                13.,
+                                                if current || editing_this_icon {
+                                                    theme.accent
+                                                } else {
+                                                    theme.muted
+                                                },
+                                            )),
                                     )
                                     .child(
                                         div()
-                                            .truncate()
-                                            .text_size(px(theme.text_meta()))
-                                            .text_color(rgb(theme.muted))
-                                            .child(item.profile),
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(theme.text_ui()))
+                                                    .when(current, |t| {
+                                                        t.font_weight(FontWeight::SEMIBOLD)
+                                                    })
+                                                    .text_color(rgb(theme.foreground))
+                                                    .child(item.name),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
+                                                    .child(item.profile),
+                                            ),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
+                            )
                             .child(
                                 div()
-                                    .font_family(theme.font_mono.clone())
-                                    .text_size(px(theme.text_meta()))
-                                    .text_color(rgb(theme.muted))
-                                    .child(item.open_tabs.to_string()),
-                            )
-                            .when_some(shortcut_label, |el, sc| {
-                                el.child(
-                                    div()
-                                        .px(px(4.5))
-                                        .py(px(1.))
-                                        .rounded(px(4.))
-                                        .bg(rgb(theme.background))
-                                        .border_1()
-                                        .border_color(rgb(theme.hairline))
-                                        .font_family(theme.font_mono.clone())
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.muted))
-                                        .child(sc),
-                                )
-                            }),
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .font_family(theme.font_mono.clone())
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .child(item.open_tabs.to_string()),
+                                    )
+                                    .when_some(shortcut_label, |el, sc| {
+                                        el.child(
+                                            div()
+                                                .px(px(4.5))
+                                                .py(px(1.))
+                                                .rounded(px(4.))
+                                                .bg(rgb(theme.background))
+                                                .border_1()
+                                                .border_color(rgb(theme.hairline))
+                                                .font_family(theme.font_mono.clone())
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.muted))
+                                                .child(sc),
+                                        )
+                                    }),
+                            ),
                     )
+                    .when(editing_this_icon, |col| {
+                        col.child(
+                            div()
+                                .mx(px(4.))
+                                .mb(px(4.))
+                                .p(px(6.))
+                                .rounded(px(6.))
+                                .bg(rgb(theme.background))
+                                .border_1()
+                                .border_color(rgb(theme.hairline))
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_size(px(10.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(theme.muted))
+                                                .child("WORKSPACE ICON"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("ws-icon-picker-close", idx))
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.muted))
+                                                .hover(|s| s.text_color(rgb(theme.foreground)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.chrome.editing_workspace_icon_idx =
+                                                            None;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("Done"),
+                                        ),
+                                )
+                                .child(div().flex().flex_wrap().gap(px(4.)).children(
+                                    WORKSPACE_ICONS.iter().enumerate().map(|(i_idx, choice)| {
+                                        let is_selected = active_slug == choice.key;
+                                        let slug = choice.key;
+                                        div()
+                                            .id(("ws-edit-icon", idx * 32 + i_idx))
+                                            .role(Role::Button)
+                                            .aria_label(format!("Icon: {}", choice.label))
+                                            .w(px(34.))
+                                            .h(px(28.))
+                                            .rounded(px(5.))
+                                            .bg(rgb(if is_selected {
+                                                theme.wash
+                                            } else {
+                                                theme.field
+                                            }))
+                                            .border_1()
+                                            .border_color(rgb(if is_selected {
+                                                theme.accent
+                                            } else {
+                                                theme.hairline
+                                            }))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(move |s| {
+                                                s.bg(rgb(hover_bg)).border_color(rgb(theme.accent))
+                                            })
+                                            .tooltip(keybind_tooltip(choice.label, None, theme))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.set_workspace_icon(
+                                                        idx,
+                                                        Some(slug.to_owned()),
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(icon_svg(
+                                                choice.icon,
+                                                14.,
+                                                if is_selected {
+                                                    theme.accent
+                                                } else {
+                                                    theme.foreground
+                                                },
+                                            ))
+                                    }),
+                                )),
+                        )
+                    })
             })),
     )
     .child(
@@ -1001,11 +1175,76 @@ fn render_workspace_dropdown(
             .map(|section| {
                 if creating_workspace {
                     let err_msg = new_workspace_error.map(str::to_owned);
+                    let chosen_slug = new_workspace_icon.unwrap_or("layers").to_owned();
                     section.child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(5.))
+                            .gap(px(6.))
+                            .child(
+                                // Compact 6x3 icon selector right above the new workspace name input.
+                                div()
+                                    .p(px(5.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.background))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(4.))
+                                    .children(WORKSPACE_ICONS.iter().enumerate().map(
+                                        |(i_idx, choice)| {
+                                            let is_selected = chosen_slug == choice.key;
+                                            let slug = choice.key;
+                                            div()
+                                                .id(("ws-new-icon", i_idx))
+                                                .role(Role::Button)
+                                                .aria_label(format!("Icon: {}", choice.label))
+                                                .w(px(34.))
+                                                .h(px(26.))
+                                                .rounded(px(4.))
+                                                .bg(rgb(if is_selected {
+                                                    theme.wash
+                                                } else {
+                                                    theme.field
+                                                }))
+                                                .border_1()
+                                                .border_color(rgb(if is_selected {
+                                                    theme.accent
+                                                } else {
+                                                    theme.hairline
+                                                }))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .cursor_pointer()
+                                                .hover(move |s| {
+                                                    s.bg(rgb(hover_bg))
+                                                        .border_color(rgb(theme.accent))
+                                                })
+                                                .tooltip(keybind_tooltip(choice.label, None, theme))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.select_new_workspace_icon(
+                                                            slug.to_owned(),
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icon_svg(
+                                                    choice.icon,
+                                                    13.,
+                                                    if is_selected {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.foreground
+                                                    },
+                                                ))
+                                        },
+                                    )),
+                            )
                             .child(
                                 div()
                                     .flex()

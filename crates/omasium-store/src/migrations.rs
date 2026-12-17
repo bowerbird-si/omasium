@@ -286,12 +286,37 @@ CREATE VIRTUAL TABLE notes_fts USING fts5(
 );
 ";
 
+/// Migration v2: add optional workspace icon slug, app preferences KV table
+/// (persisting default Main workspace icon & shell UI preferences), and
+/// persistent bookmark folders table (preserving user-created empty folders).
+pub const MIGRATION_V2_SQL: &str = r#"
+ALTER TABLE workspaces ADD COLUMN icon TEXT;
+
+CREATE TABLE IF NOT EXISTS app_preferences (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bookmark_folders (
+    path TEXT PRIMARY KEY NOT NULL,
+    created_at_ms INTEGER NOT NULL
+);
+"#;
+
 /// All standard ordered schema migrations.
-pub const STANDARD_MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_sync_ready_schema",
-    sql: MIGRATION_V1_SQL,
-}];
+pub const STANDARD_MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_sync_ready_schema",
+        sql: MIGRATION_V1_SQL,
+    },
+    Migration {
+        version: 2,
+        name: "workspace_icons_preferences_and_bookmark_folders",
+        sql: MIGRATION_V2_SQL,
+    },
+];
 
 /// Ensure `schema_migrations` exists and apply all pending migrations inside
 /// individual `IMMEDIATE` transactions.

@@ -478,6 +478,8 @@ impl SyncableTierA for SyncFolder {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SyncWorkspace {
     pub name: String,
+    #[serde(default)]
+    pub icon: Option<String>,
     pub assigned_profile_id: Option<ProfileId>,
     pub project_link: Option<ProjectLink>,
     pub cleanup_override: Option<CleanupPolicy>,
@@ -490,6 +492,7 @@ impl SyncWorkspace {
     pub fn from_saved_workspace(ws: &SavedWorkspace) -> Self {
         Self {
             name: ws.name.clone(),
+            icon: ws.icon.clone(),
             assigned_profile_id: ws.assigned_profile_id,
             project_link: ws.project_link.clone(),
             cleanup_override: ws.cleanup_override.clone(),

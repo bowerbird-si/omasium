@@ -29,7 +29,9 @@ use omasium::gpu_surface::{
 use omasium::pointer::{KineticNext, KineticScroller, KineticWheelEvent, PointerButton};
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
 use omasium_config::{ConfigManager, PanelTab};
-use omasium_core::{FolderId, PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator};
+use omasium_core::{
+    FolderId, FolderKind, PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator,
+};
 use omasium_engine::ViewId;
 use omasium_extract::ExtractMode;
 use omasium_library::{SaveReadingRequest, expand_tilde};
@@ -94,7 +96,9 @@ use shell::shortcuts::{
 use shell::topbar::{
     TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
 };
-use shell::views::{OverlayKind, ShellChromeState, render_mru_switcher, render_overlay};
+use shell::views::{
+    OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
+};
 use theme::Theme;
 use web::{LiveHost, TabSurface};
 
@@ -207,6 +211,8 @@ pub(crate) struct Shell {
     saved_filter: Entity<InputState>,
     history_filter: Entity<InputState>,
     new_workspace_input: Entity<InputState>,
+    rail_folder_input: Entity<InputState>,
+    bookmark_folder_input: Entity<InputState>,
     zap_selector_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
     note_syncing_programmatically: bool,
@@ -384,6 +390,24 @@ impl Shell {
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("New workspace name".into())),
+            );
+            field
+        });
+
+        let rail_folder_input = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Folder name…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Tab folder name".into())),
+            );
+            field
+        });
+
+        let bookmark_folder_input = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Folder (e.g. dev/rust)…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Bookmark folder path".into())),
             );
             field
         });
@@ -570,6 +594,58 @@ impl Shell {
         .detach();
 
         cx.subscribe_in(
+            &rail_folder_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.chrome.rail_folder_error = None;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if this.chrome.rail_folder_prompt.is_some() {
+                            this.submit_rail_folder_prompt(window, cx);
+                        }
+                    }
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::LeftRail;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+                    }
+                    InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &bookmark_folder_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        this.right_panel.new_bookmark_folder_error = None;
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if this.right_panel.creating_bookmark_folder {
+                            this.submit_new_bookmark_folder(window, cx);
+                        }
+                    }
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::RightPanel;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+                    }
+                    InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &zap_selector_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -732,6 +808,8 @@ impl Shell {
             saved_filter,
             history_filter,
             new_workspace_input,
+            rail_folder_input,
+            bookmark_folder_input,
             zap_selector_input,
             note_textarea,
             note_syncing_programmatically: false,
@@ -1551,6 +1629,10 @@ impl Shell {
     pub(crate) fn is_right_panel_text_focused(&self, window: &Window, cx: &App) -> bool {
         self.note_textarea.focus_handle(cx).is_focused(window)
             || self.saved_filter.focus_handle(cx).is_focused(window)
+            || self
+                .bookmark_folder_input
+                .focus_handle(cx)
+                .is_focused(window)
             || self.history_filter.focus_handle(cx).is_focused(window)
             || self.zap_selector_input.focus_handle(cx).is_focused(window)
             || self.agent_focus.is_focused(window)
@@ -3474,10 +3556,167 @@ impl Shell {
 
     pub(crate) fn delete_bookmark_by_id(&mut self, id: Ulid, cx: &mut Context<Self>) {
         let now_ms = self.now_wall_ms();
+        if self.right_panel.editing_bookmark_folder_id == Some(id) {
+            self.right_panel.editing_bookmark_folder_id = None;
+        }
         if let Some(store) = self.controller.store_mut() {
             let _ = store.soft_delete_bookmark(id, now_ms);
         }
         cx.notify();
+    }
+
+    pub(crate) fn toggle_new_bookmark_folder_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.right_panel.creating_bookmark_folder {
+            self.cancel_new_bookmark_folder_input(window, cx);
+        } else {
+            self.open_new_bookmark_folder_input(window, cx);
+        }
+    }
+
+    pub(crate) fn open_new_bookmark_folder_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_panel.creating_bookmark_folder = true;
+        self.right_panel.new_bookmark_folder_error = None;
+        self.bookmark_folder_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_new_bookmark_folder_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.right_panel.creating_bookmark_folder = false;
+        self.right_panel.new_bookmark_folder_error = None;
+        self.bookmark_folder_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.right_panel_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_new_bookmark_folder(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let raw = self
+            .bookmark_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        match self.controller.create_bookmark_folder(&raw) {
+            Ok(folder) => {
+                self.right_panel.creating_bookmark_folder = false;
+                self.right_panel.new_bookmark_folder_error = None;
+                self.right_panel.collapsed_bookmark_folders.remove(&folder);
+                self.bookmark_folder_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.right_panel_focus.focus(window, cx);
+                self.show_toast(format!("Created bookmark folder \"{folder}\""), window, cx);
+            }
+            Err(err) => {
+                self.right_panel.new_bookmark_folder_error = Some(err);
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn toggle_bookmark_folder_collapsed(
+        &mut self,
+        folder_path: String,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .right_panel
+            .collapsed_bookmark_folders
+            .remove(&folder_path)
+        {
+            self.right_panel
+                .collapsed_bookmark_folders
+                .insert(folder_path);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bookmark_folder_picker(&mut self, id: Ulid, cx: &mut Context<Self>) {
+        if self.right_panel.editing_bookmark_folder_id == Some(id) {
+            self.right_panel.editing_bookmark_folder_id = None;
+        } else {
+            self.right_panel.editing_bookmark_folder_id = Some(id);
+            self.right_panel.editing_active_bookmark_folder = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn move_bookmark_to_folder(
+        &mut self,
+        id: Ulid,
+        folder: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.move_bookmark_to_folder(id, folder).is_ok() {
+            self.right_panel.editing_bookmark_folder_id = None;
+            self.right_panel.editing_active_bookmark_folder = false;
+            if let Some(f) = folder {
+                self.right_panel.collapsed_bookmark_folders.remove(f);
+            }
+            let msg = match folder {
+                Some(f) => format!("Moved bookmark to \"{f}\""),
+                None => "Moved bookmark to Unfiled".into(),
+            };
+            self.show_toast_bg(&msg, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn save_active_bookmark_in_folder(
+        &mut self,
+        folder: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.save_active_bookmark_in_folder(folder) {
+            if let Some(f) = folder {
+                self.right_panel.collapsed_bookmark_folders.remove(f);
+            }
+            let msg = match folder {
+                Some(f) => format!("Saved bookmark in \"{f}\""),
+                None => "Saved to Bookmarks".into(),
+            };
+            self.show_toast_bg(&msg, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn delete_bookmark_folder(&mut self, folder_path: &str, cx: &mut Context<Self>) {
+        if let Ok(moved) = self.controller.delete_bookmark_folder(folder_path) {
+            self.right_panel
+                .collapsed_bookmark_folders
+                .remove(folder_path);
+            if self.right_panel.saved_tag_filter.as_deref() == Some(folder_path) {
+                self.right_panel.saved_tag_filter = None;
+            }
+            let msg = if moved == 0 {
+                format!("Removed folder \"{folder_path}\"")
+            } else {
+                format!(
+                    "Removed folder \"{folder_path}\" ({moved} {} kept in Unfiled)",
+                    if moved == 1 { "bookmark" } else { "bookmarks" }
+                )
+            };
+            self.show_toast_bg(&msg, cx);
+            cx.notify();
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -4090,6 +4329,41 @@ impl Shell {
             "shortcuts.guide" => self.open_overlay(OverlayKind::ShortcutGuide, window, cx),
             "workspace.switch" => self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx),
             "workspace.new" => self.open_new_workspace_prompt(window, cx),
+            "workspace.change_icon" => self.open_workspace_icon_picker_for_active(window, cx),
+            "folder.new_tab" => self.begin_rail_folder_prompt(
+                RailFolderPrompt::Create {
+                    parent: None,
+                    pinned: false,
+                    attach_tab: None,
+                },
+                "",
+                window,
+                cx,
+            ),
+            "folder.new_pinned" => self.begin_rail_folder_prompt(
+                RailFolderPrompt::Create {
+                    parent: None,
+                    pinned: true,
+                    attach_tab: None,
+                },
+                "",
+                window,
+                cx,
+            ),
+            "folder.group_active_tab" => {
+                if let Some(tid) = self.controller.active_tab_id() {
+                    self.begin_rail_folder_prompt(
+                        RailFolderPrompt::Create {
+                            parent: None,
+                            pinned: false,
+                            attach_tab: Some(tid),
+                        },
+                        "",
+                        window,
+                        cx,
+                    );
+                }
+            }
             "workspace.private" => self.open_private_workspace(None, window, cx),
             "workspace.end_private" => self.end_private_workspace(window, cx),
             "split.close" => self.unsplit_active_view(window, cx),
@@ -4385,11 +4659,67 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.chrome.creating_workspace = true;
+        self.chrome.editing_workspace_icon_idx = None;
+        self.chrome.new_workspace_icon = Some("layers".into());
         self.chrome.new_workspace_error = None;
         self.new_workspace_input.update(cx, |input, cx| {
             input.set_value(String::new(), window, cx);
             input.focus(window, cx);
         });
+        cx.notify();
+    }
+
+    pub(crate) fn select_new_workspace_icon(&mut self, slug: String, cx: &mut Context<Self>) {
+        self.chrome.new_workspace_icon = Some(slug);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_workspace_icon_picker(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if self.chrome.editing_workspace_icon_idx == Some(idx) {
+            self.chrome.editing_workspace_icon_idx = None;
+        } else {
+            self.chrome.editing_workspace_icon_idx = Some(idx);
+            self.chrome.creating_workspace = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_workspace_icon(
+        &mut self,
+        idx: usize,
+        icon: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .controller
+            .set_workspace_icon_by_index(idx, icon)
+            .is_ok()
+        {
+            self.chrome.editing_workspace_icon_idx = None;
+            self.show_toast_bg("Updated workspace icon", cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_workspace_icon_picker_for_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.is_private_workspace_active() {
+            return;
+        }
+        let active_idx = self
+            .controller
+            .workspace_items()
+            .iter()
+            .find(|w| w.is_active)
+            .map_or(0, |w| w.index);
+        if self.chrome.overlay != Some(OverlayKind::WorkspaceDropdown) {
+            self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx);
+        }
+        self.chrome.creating_workspace = false;
+        self.chrome.editing_workspace_icon_idx = Some(active_idx);
         cx.notify();
     }
 
@@ -4399,6 +4729,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.chrome.creating_workspace = false;
+        self.chrome.new_workspace_icon = None;
         self.chrome.new_workspace_error = None;
         self.new_workspace_input
             .update(cx, |input, cx| input.set_value(String::new(), window, cx));
@@ -4424,9 +4755,14 @@ impl Shell {
             cx.notify();
             return;
         }
-        match self.controller.create_and_activate_workspace(&name) {
+        let chosen_icon = self.chrome.new_workspace_icon.clone();
+        match self
+            .controller
+            .create_and_activate_workspace_with_icon(&name, chosen_icon)
+        {
             Ok((_, created_name, effects)) => {
                 self.chrome.creating_workspace = false;
+                self.chrome.new_workspace_icon = None;
                 self.chrome.new_workspace_error = None;
                 self.chrome.overlay = None;
                 self.chrome.workspace_dropdown_hovered = None;
@@ -4445,6 +4781,173 @@ impl Shell {
                 cx.notify();
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Rail Tab & Pinned Folders (`omasium-core::Folder`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn begin_rail_folder_prompt(
+        &mut self,
+        prompt: RailFolderPrompt,
+        initial_text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.is_private_workspace_active() {
+            self.show_toast(
+                "Folders are not persisted in Private workspaces",
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.controller.rail_folded() {
+            let _ = self.controller.toggle_rail_folded();
+        }
+        self.chrome.rail_folder_prompt = Some(prompt);
+        self.chrome.rail_folder_error = None;
+        let initial = initial_text.to_owned();
+        self.rail_folder_input.update(cx, |input, cx| {
+            input.set_value(initial, window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn cancel_rail_folder_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.rail_folder_prompt = None;
+        self.chrome.rail_folder_error = None;
+        self.rail_folder_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn submit_rail_folder_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(prompt) = self.chrome.rail_folder_prompt.clone() else {
+            return;
+        };
+        let title = self.rail_folder_input.read(cx).value().trim().to_owned();
+        if title.is_empty() {
+            self.chrome.rail_folder_error = Some("Enter a folder name".into());
+            cx.notify();
+            return;
+        }
+        let result = match prompt {
+            RailFolderPrompt::Create {
+                parent,
+                pinned,
+                attach_tab: Some(tab_id),
+            } => {
+                if parent.is_none() {
+                    self.controller
+                        .create_folder_with_tab(&title, tab_id, pinned)
+                        .map(|_| format!("Grouped tab in \"{title}\""))
+                } else {
+                    self.controller
+                        .create_folder_in_active_scope(&title, parent, pinned)
+                        .and_then(|fid| self.controller.move_tab_to_folder(tab_id, Some(fid)))
+                        .map(|()| format!("Grouped tab in \"{title}\""))
+                }
+            }
+            RailFolderPrompt::Create {
+                parent,
+                pinned,
+                attach_tab: None,
+            } => self
+                .controller
+                .create_folder_in_active_scope(&title, parent, pinned)
+                .map(|_| {
+                    if pinned {
+                        format!("Created pinned folder \"{title}\"")
+                    } else {
+                        format!("Created folder \"{title}\"")
+                    }
+                }),
+            RailFolderPrompt::Rename { folder_id } => self
+                .controller
+                .rename_folder(folder_id, &title)
+                .map(|()| format!("Renamed folder to \"{title}\"")),
+        };
+        match result {
+            Ok(msg) => {
+                self.chrome.rail_folder_prompt = None;
+                self.chrome.rail_folder_error = None;
+                self.rail_folder_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.focus_page(window, cx);
+                self.show_toast(msg, window, cx);
+            }
+            Err(err) => {
+                self.chrome.rail_folder_error = Some(err.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn set_folder_pinned(
+        &mut self,
+        folder_id: FolderId,
+        pinned: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let title = self
+            .controller
+            .folder(folder_id)
+            .map(|f| f.title.clone())
+            .unwrap_or_else(|| "Folder".into());
+        if self.controller.set_folder_pinned(folder_id, pinned).is_ok() {
+            self.show_toast_bg(
+                &if pinned {
+                    format!("Pinned folder \"{title}\"")
+                } else {
+                    format!("Unpinned folder \"{title}\"")
+                },
+                cx,
+            );
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_folder_context_menu(
+        &mut self,
+        folder_id: FolderId,
+        anchor_x: f32,
+        anchor_y: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = self.controller.folder(folder_id) else {
+            return;
+        };
+        let title = folder.title.clone();
+        let is_pinned = folder.kind == FolderKind::Pinned;
+        let collapsed = folder.collapsed;
+        let depth = self.controller.state().folder_depth(folder_id).unwrap_or(1);
+        let item_count = folder.pins.len() + folder.tabs.len();
+        self.open_context_menu_with_target(
+            anchor_x,
+            anchor_y,
+            ContextMenuTarget::FolderRow {
+                folder_id,
+                title,
+                is_pinned,
+                collapsed,
+                depth,
+                item_count,
+            },
+            window,
+            cx,
+        );
     }
 
     // -------------------------------------------------------------------------
@@ -4520,6 +5023,16 @@ impl Shell {
             .is_some_and(|s| s.primary == tab_id || s.secondary == tab_id);
         let has_other_tabs = self.controller.tab_count() > 1;
         let other_unpinned_count = self.controller.other_unpinned_tab_count(tab_id);
+        let current_folder_id = tab.folder_id;
+        let available_folders = if is_private {
+            Vec::new()
+        } else {
+            self.controller
+                .folders_in_active_scope()
+                .into_iter()
+                .map(|f| (f.id, f.title, f.kind == FolderKind::Pinned))
+                .collect()
+        };
         let other_workspaces = if is_private {
             Vec::new()
         } else {
@@ -4527,7 +5040,7 @@ impl Shell {
                 .workspace_items()
                 .into_iter()
                 .filter(|w| !w.is_active)
-                .map(|w| (w.index, w.name))
+                .map(|w| (w.index, w.name, w.icon))
                 .collect()
         };
         self.open_context_menu_with_target(
@@ -4543,6 +5056,8 @@ impl Shell {
                 is_private,
                 has_other_tabs,
                 other_unpinned_count,
+                current_folder_id,
+                available_folders,
                 other_workspaces,
             },
             window,
@@ -4579,6 +5094,17 @@ impl Shell {
         let other_unpinned_count = tab_id
             .map(|tid| self.controller.other_unpinned_tab_count(tid))
             .unwrap_or(0);
+        let current_folder_id = pin.folder_id;
+        let pinned_folders = if is_private {
+            Vec::new()
+        } else {
+            self.controller
+                .folders_in_active_scope()
+                .into_iter()
+                .filter(|f| f.kind == FolderKind::Pinned)
+                .map(|f| (f.id, f.title))
+                .collect()
+        };
         let other_workspaces = if is_private {
             Vec::new()
         } else {
@@ -4586,7 +5112,7 @@ impl Shell {
                 .workspace_items()
                 .into_iter()
                 .filter(|w| !w.is_active)
-                .map(|w| (w.index, w.name))
+                .map(|w| (w.index, w.name, w.icon))
                 .collect()
         };
         self.open_context_menu_with_target(
@@ -4602,6 +5128,8 @@ impl Shell {
                 is_private,
                 has_other_tabs,
                 other_unpinned_count,
+                current_folder_id,
+                pinned_folders,
                 other_workspaces,
             },
             window,
@@ -4819,6 +5347,121 @@ impl Shell {
                 workspace_index,
             } => {
                 self.move_tab_to_workspace(tab_id, workspace_index, window, cx);
+            }
+            ContextMenuAction::CreateTabFolder {
+                pinned,
+                parent,
+                attach_tab,
+            } => {
+                self.begin_rail_folder_prompt(
+                    RailFolderPrompt::Create {
+                        parent,
+                        pinned,
+                        attach_tab,
+                    },
+                    "",
+                    window,
+                    cx,
+                );
+            }
+            ContextMenuAction::MoveTabToFolder { tab_id, folder_id } => {
+                let target_title = folder_id
+                    .and_then(|fid| self.controller.folder(fid))
+                    .map(|f| f.title.clone());
+                if self
+                    .controller
+                    .move_tab_to_folder(tab_id, folder_id)
+                    .is_ok()
+                {
+                    let msg = match target_title {
+                        Some(title) => format!("Moved tab to \"{title}\""),
+                        None => "Removed tab from folder".into(),
+                    };
+                    self.show_toast(msg, window, cx);
+                }
+            }
+            ContextMenuAction::MovePinToFolder { pin_id, folder_id } => {
+                let target_title = folder_id
+                    .and_then(|fid| self.controller.folder(fid))
+                    .map(|f| f.title.clone());
+                if self
+                    .controller
+                    .move_pin_to_folder(pin_id, folder_id)
+                    .is_ok()
+                {
+                    let msg = match target_title {
+                        Some(title) => format!("Moved pin to \"{title}\""),
+                        None => "Moved pin out of folder".into(),
+                    };
+                    self.show_toast(msg, window, cx);
+                }
+            }
+            ContextMenuAction::ToggleFolderPinned { folder_id, pinned } => {
+                self.set_folder_pinned(folder_id, pinned, cx);
+            }
+            ContextMenuAction::OpenNewTabInFolder(folder_id) => {
+                if let Ok((_, effects)) = self.controller.open_tab_in_folder(folder_id, Page::Start)
+                {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.restore_address(window, cx);
+                    self.focus_page(window, cx);
+                    cx.notify();
+                }
+            }
+            ContextMenuAction::RenameFolder(folder_id) => {
+                let current = self
+                    .controller
+                    .folder(folder_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_default();
+                self.begin_rail_folder_prompt(
+                    RailFolderPrompt::Rename { folder_id },
+                    &current,
+                    window,
+                    cx,
+                );
+            }
+            ContextMenuAction::ToggleFolderCollapsed(folder_id) => {
+                self.toggle_folder_collapsed(folder_id, cx);
+            }
+            ContextMenuAction::ResetFolderPins(folder_id) => {
+                if let Ok((count, effects)) = self.controller.reset_folder_pins(folder_id) {
+                    self.apply_engine_effects(effects, window, cx);
+                    self.sync_active_native_page(window, cx);
+                    self.show_toast(
+                        format!(
+                            "Reset {count} {} to home URL",
+                            if count == 1 { "pin" } else { "pins" }
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            ContextMenuAction::UngroupFolder(folder_id) => {
+                let title = self
+                    .controller
+                    .folder(folder_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_else(|| "Folder".into());
+                if self.controller.ungroup_folder(folder_id).is_ok() {
+                    self.show_toast(format!("Ungrouped \"{title}\""), window, cx);
+                }
+            }
+            ContextMenuAction::DeleteFolder { folder_id, .. } => {
+                let title = self
+                    .controller
+                    .folder(folder_id)
+                    .map(|f| f.title.clone())
+                    .unwrap_or_else(|| "Folder".into());
+                if self.controller.delete_folder(folder_id).is_ok() {
+                    self.show_toast(format!("Removed folder \"{title}\""), window, cx);
+                }
+            }
+            ContextMenuAction::ChangeWorkspaceIcon => {
+                self.open_workspace_icon_picker_for_active(window, cx);
             }
             ContextMenuAction::ToggleMuteView(view_id) => {
                 if view_id.raw() > 0 {
@@ -5125,6 +5768,29 @@ impl Shell {
             && self.chrome.creating_workspace
         {
             self.cancel_new_workspace_input(window, cx);
+            return;
+        }
+        if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown)
+            && self.chrome.editing_workspace_icon_idx.is_some()
+        {
+            self.chrome.editing_workspace_icon_idx = None;
+            cx.notify();
+            return;
+        }
+        if self.chrome.rail_folder_prompt.is_some() {
+            self.cancel_rail_folder_prompt(window, cx);
+            return;
+        }
+        if self.right_panel.creating_bookmark_folder {
+            self.cancel_new_bookmark_folder_input(window, cx);
+            return;
+        }
+        if self.right_panel.editing_bookmark_folder_id.is_some()
+            || self.right_panel.editing_active_bookmark_folder
+        {
+            self.right_panel.editing_bookmark_folder_id = None;
+            self.right_panel.editing_active_bookmark_folder = false;
+            cx.notify();
             return;
         }
         let layout = self.chrome_layout(window);
@@ -6789,6 +7455,9 @@ impl Render for Shell {
                         &self.rail_focus,
                         self.held_ctrl.is_visible(),
                         self.chrome.overlay,
+                        self.chrome.rail_folder_prompt.as_ref(),
+                        self.chrome.rail_folder_error.as_deref(),
+                        &self.rail_folder_input,
                         &theme,
                         cx,
                     ))
@@ -6807,6 +7476,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.bookmark_folder_input,
                         &self.history_filter,
                         &self.zap_selector_input,
                         &self.agent_tab,
@@ -6828,6 +7498,9 @@ impl Render for Shell {
                         &self.rail_focus,
                         self.held_ctrl.is_visible(),
                         self.chrome.overlay,
+                        self.chrome.rail_folder_prompt.as_ref(),
+                        self.chrome.rail_folder_error.as_deref(),
+                        &self.rail_folder_input,
                         &theme,
                         cx,
                     ))
@@ -6848,6 +7521,7 @@ impl Render for Shell {
                         &self.right_panel_focus,
                         &self.note_textarea,
                         &self.saved_filter,
+                        &self.bookmark_folder_input,
                         &self.history_filter,
                         &self.zap_selector_input,
                         &self.agent_tab,
@@ -7138,9 +7812,11 @@ impl Render for Shell {
                 this.open_private_workspace(None, window, cx)
             }))
             .when(layout.top_bar_visible, |root| {
+                let workspace_icon_key = self.controller.active_workspace_icon();
                 root.child(render_top_bar(
                     &committed_url,
                     &workspace_label,
+                    workspace_icon_key.as_deref(),
                     self.controller.is_private_workspace_active(),
                     self.chrome.workspace_switcher_placement,
                     &self.address,

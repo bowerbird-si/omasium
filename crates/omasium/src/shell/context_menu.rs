@@ -4,13 +4,13 @@
 //! here decoupled from GPUI handles so every menu surface and edge case is unit-tested.
 
 use gpui::{Context, FontWeight, MouseButton, Role, div, prelude::*, px, rgb};
-use omasium_core::{PinId, TabId};
+use omasium_core::{FolderId, PinId, TabId};
 use omasium_engine::ViewId;
 
 use crate::{Shell, Theme};
 
 use super::host_protocol::{ContextMenuEditAction, ContextMenuRequest};
-use super::icons::{Icon, icon_svg};
+use super::icons::{Icon, icon_svg, workspace_icon};
 
 /// Minimum width (logical px) of the native GPUI context menu.
 pub const CONTEXT_MENU_MIN_WIDTH: f32 = 224.0;
@@ -57,6 +57,33 @@ pub enum ContextMenuAction {
         tab_id: TabId,
         workspace_index: usize,
     },
+    CreateTabFolder {
+        pinned: bool,
+        parent: Option<FolderId>,
+        attach_tab: Option<TabId>,
+    },
+    MoveTabToFolder {
+        tab_id: TabId,
+        folder_id: Option<FolderId>,
+    },
+    MovePinToFolder {
+        pin_id: PinId,
+        folder_id: Option<FolderId>,
+    },
+    ToggleFolderPinned {
+        folder_id: FolderId,
+        pinned: bool,
+    },
+    OpenNewTabInFolder(FolderId),
+    RenameFolder(FolderId),
+    ToggleFolderCollapsed(FolderId),
+    ResetFolderPins(FolderId),
+    UngroupFolder(FolderId),
+    DeleteFolder {
+        folder_id: FolderId,
+        item_count: usize,
+    },
+    ChangeWorkspaceIcon,
     ToggleMuteView(ViewId),
     CloseTab(TabId),
     CloseOtherTabs {
@@ -86,6 +113,9 @@ impl ContextMenuAction {
                 "Click again to close {count} {}",
                 if count == 1 { "tab" } else { "tabs" }
             )),
+            Self::DeleteFolder { item_count, .. } if item_count > 0 => {
+                Some(format!("Click again to remove folder ({item_count})"))
+            }
             _ => None,
         }
     }
@@ -130,7 +160,9 @@ pub enum ContextMenuTarget {
         is_private: bool,
         has_other_tabs: bool,
         other_unpinned_count: usize,
-        other_workspaces: Vec<(usize, String)>,
+        current_folder_id: Option<FolderId>,
+        available_folders: Vec<(FolderId, String, bool)>,
+        other_workspaces: Vec<(usize, String, Option<String>)>,
     },
     PinnedTab {
         pin_id: PinId,
@@ -142,7 +174,17 @@ pub enum ContextMenuTarget {
         is_private: bool,
         has_other_tabs: bool,
         other_unpinned_count: usize,
-        other_workspaces: Vec<(usize, String)>,
+        current_folder_id: Option<FolderId>,
+        pinned_folders: Vec<(FolderId, String)>,
+        other_workspaces: Vec<(usize, String, Option<String>)>,
+    },
+    FolderRow {
+        folder_id: FolderId,
+        title: String,
+        is_pinned: bool,
+        collapsed: bool,
+        depth: u8,
+        item_count: usize,
     },
     TabBar {
         can_reopen_closed: bool,
@@ -657,6 +699,8 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             is_private,
             has_other_tabs,
             other_unpinned_count,
+            current_folder_id,
+            available_folders,
             other_workspaces,
         } => {
             let mut primary = Vec::new();
@@ -731,13 +775,68 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             push_section(&mut entries, primary);
 
             if !is_private {
+                // Tab folder grouping section (add to new folder, move to existing folder, or ungroup).
+                let mut folder_items = vec![ContextMenuItem {
+                    id: "ctx-tab-new-folder",
+                    label: "Add to new folder…".into(),
+                    icon: Icon::Folder,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::CreateTabFolder {
+                        pinned: false,
+                        parent: None,
+                        attach_tab: Some(tab_id),
+                    },
+                }];
+                for (fid, ftitle, folder_is_pinned) in available_folders {
+                    if current_folder_id == Some(fid) {
+                        continue;
+                    }
+                    folder_items.push(ContextMenuItem {
+                        id: "ctx-tab-move-folder",
+                        label: if folder_is_pinned {
+                            format!("Pin to folder: {ftitle}")
+                        } else {
+                            format!("Move to folder: {ftitle}")
+                        },
+                        icon: if folder_is_pinned {
+                            Icon::Pin
+                        } else {
+                            Icon::Folder
+                        },
+                        shortcut: None,
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::MoveTabToFolder {
+                            tab_id,
+                            folder_id: Some(fid),
+                        },
+                    });
+                }
+                if current_folder_id.is_some() {
+                    folder_items.push(ContextMenuItem {
+                        id: "ctx-tab-remove-folder",
+                        label: "Remove from folder".into(),
+                        icon: Icon::Folder,
+                        shortcut: None,
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::MoveTabToFolder {
+                            tab_id,
+                            folder_id: None,
+                        },
+                    });
+                }
+                push_section(&mut entries, folder_items);
+
                 if !other_workspaces.is_empty() {
                     let move_items = other_workspaces
                         .into_iter()
-                        .map(|(workspace_index, ws_name)| ContextMenuItem {
+                        .map(|(workspace_index, ws_name, ws_icon)| ContextMenuItem {
                             id: "ctx-tab-move-workspace",
                             label: format!("Move to {ws_name}"),
-                            icon: Icon::Workspace,
+                            icon: workspace_icon(ws_icon.as_deref()),
                             shortcut: None,
                             enabled: true,
                             destructive: false,
@@ -817,6 +916,8 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             is_private,
             has_other_tabs,
             other_unpinned_count,
+            current_folder_id,
+            pinned_folders,
             other_workspaces,
         } => {
             let mut primary = vec![ContextMenuItem {
@@ -899,14 +1000,50 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             });
             push_section(&mut entries, primary);
 
+            if !is_private {
+                let mut pin_folder_items = Vec::new();
+                for (fid, ftitle) in pinned_folders {
+                    if current_folder_id == Some(fid) {
+                        continue;
+                    }
+                    pin_folder_items.push(ContextMenuItem {
+                        id: "ctx-pin-move-folder",
+                        label: format!("Move to folder: {ftitle}"),
+                        icon: Icon::Folder,
+                        shortcut: None,
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::MovePinToFolder {
+                            pin_id,
+                            folder_id: Some(fid),
+                        },
+                    });
+                }
+                if current_folder_id.is_some() {
+                    pin_folder_items.push(ContextMenuItem {
+                        id: "ctx-pin-remove-folder",
+                        label: "Move out of folder".into(),
+                        icon: Icon::Folder,
+                        shortcut: None,
+                        enabled: true,
+                        destructive: false,
+                        action: ContextMenuAction::MovePinToFolder {
+                            pin_id,
+                            folder_id: None,
+                        },
+                    });
+                }
+                push_section(&mut entries, pin_folder_items);
+            }
+
             if let Some(tid) = tab_id {
                 if !is_private && !other_workspaces.is_empty() {
                     let move_items = other_workspaces
                         .into_iter()
-                        .map(|(workspace_index, ws_name)| ContextMenuItem {
+                        .map(|(workspace_index, ws_name, ws_icon)| ContextMenuItem {
                             id: "ctx-pin-move-workspace",
                             label: format!("Move to {ws_name}"),
-                            icon: Icon::Workspace,
+                            icon: workspace_icon(ws_icon.as_deref()),
                             shortcut: None,
                             enabled: true,
                             destructive: false,
@@ -960,6 +1097,124 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             }
         }
 
+        ContextMenuTarget::FolderRow {
+            folder_id,
+            title: _,
+            is_pinned,
+            collapsed,
+            depth,
+            item_count,
+        } => {
+            let mut primary = vec![
+                ContextMenuItem {
+                    id: "ctx-folder-pin-toggle",
+                    label: if is_pinned {
+                        "Unpin folder".into()
+                    } else {
+                        "Pin folder".into()
+                    },
+                    icon: Icon::Pin,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::ToggleFolderPinned {
+                        folder_id,
+                        pinned: !is_pinned,
+                    },
+                },
+                ContextMenuItem {
+                    id: "ctx-folder-new-tab",
+                    label: "New tab in folder".into(),
+                    icon: Icon::Plus,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::OpenNewTabInFolder(folder_id),
+                },
+                ContextMenuItem {
+                    id: "ctx-folder-rename",
+                    label: "Rename folder…".into(),
+                    icon: Icon::Note,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::RenameFolder(folder_id),
+                },
+            ];
+            if depth < 2 {
+                primary.push(ContextMenuItem {
+                    id: "ctx-folder-subfolder",
+                    label: "New subfolder…".into(),
+                    icon: Icon::Folder,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::CreateTabFolder {
+                        pinned: is_pinned,
+                        parent: Some(folder_id),
+                        attach_tab: None,
+                    },
+                });
+            }
+            primary.push(ContextMenuItem {
+                id: "ctx-folder-toggle-collapse",
+                label: if collapsed {
+                    "Expand folder".into()
+                } else {
+                    "Collapse folder".into()
+                },
+                icon: if collapsed {
+                    Icon::ChevronRight
+                } else {
+                    Icon::ChevronDown
+                },
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                action: ContextMenuAction::ToggleFolderCollapsed(folder_id),
+            });
+            if is_pinned {
+                primary.push(ContextMenuItem {
+                    id: "ctx-folder-reset-pins",
+                    label: "Reset folder pins to home".into(),
+                    icon: Icon::Reload,
+                    shortcut: None,
+                    enabled: item_count > 0,
+                    destructive: false,
+                    action: ContextMenuAction::ResetFolderPins(folder_id),
+                });
+            }
+            push_section(&mut entries, primary);
+
+            push_section(
+                &mut entries,
+                vec![ContextMenuItem {
+                    id: "ctx-folder-ungroup",
+                    label: "Ungroup tabs".into(),
+                    icon: Icon::Folder,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::UngroupFolder(folder_id),
+                }],
+            );
+            push_section(
+                &mut entries,
+                vec![ContextMenuItem {
+                    id: "ctx-folder-delete",
+                    label: "Remove folder".into(),
+                    icon: Icon::Trash,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: true,
+                    action: ContextMenuAction::DeleteFolder {
+                        folder_id,
+                        item_count,
+                    },
+                }],
+            );
+        }
+
         ContextMenuTarget::TabBar {
             can_reopen_closed,
             is_split,
@@ -988,6 +1243,39 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                     },
                 ],
             );
+            if !is_private {
+                push_section(
+                    &mut entries,
+                    vec![
+                        ContextMenuItem {
+                            id: "ctx-tabbar-new-folder",
+                            label: "New tab folder…".into(),
+                            icon: Icon::Folder,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::CreateTabFolder {
+                                pinned: false,
+                                parent: None,
+                                attach_tab: None,
+                            },
+                        },
+                        ContextMenuItem {
+                            id: "ctx-tabbar-new-pinned-folder",
+                            label: "New pinned folder…".into(),
+                            icon: Icon::Pin,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::CreateTabFolder {
+                                pinned: true,
+                                parent: None,
+                                attach_tab: None,
+                            },
+                        },
+                    ],
+                );
+            }
             let mut ws_items = vec![ContextMenuItem {
                 id: "ctx-tabbar-new-workspace",
                 label: "New workspace…".into(),
@@ -1068,7 +1356,19 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
         }
 
         ContextMenuTarget::WorkspacePill { is_private } => {
-            let mut ws_items = vec![ContextMenuItem {
+            let mut ws_items = Vec::new();
+            if !is_private {
+                ws_items.push(ContextMenuItem {
+                    id: "ctx-ws-change-icon",
+                    label: "Change workspace icon…".into(),
+                    icon: Icon::Spark,
+                    shortcut: None,
+                    enabled: true,
+                    destructive: false,
+                    action: ContextMenuAction::ChangeWorkspaceIcon,
+                });
+            }
+            ws_items.push(ContextMenuItem {
                 id: "ctx-ws-new",
                 label: "New workspace…".into(),
                 icon: Icon::Plus,
@@ -1076,7 +1376,7 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                 enabled: true,
                 destructive: false,
                 action: ContextMenuAction::NewWorkspace,
-            }];
+            });
             if is_private {
                 ws_items.push(ContextMenuItem {
                     id: "ctx-ws-end-private",
@@ -1528,7 +1828,9 @@ mod tests {
             is_private: false,
             has_other_tabs: true,
             other_unpinned_count: 3,
-            other_workspaces: vec![(1, "Research".into())],
+            current_folder_id: None,
+            available_folders: vec![],
+            other_workspaces: vec![(1, "Research".into(), Some("globe".into()))],
         });
         let tab_ids = action_ids(&tab_entries);
         assert_eq!(
@@ -1539,6 +1841,7 @@ mod tests {
                 "ctx-tab-duplicate",
                 "ctx-tab-mute",
                 "ctx-tab-copy-url",
+                "ctx-tab-new-folder",
                 "ctx-tab-move-workspace",
                 "ctx-tab-close",
                 "ctx-tab-close-others",
@@ -1568,6 +1871,8 @@ mod tests {
                 is_private: false,
                 has_other_tabs: true,
                 other_unpinned_count: 3,
+                current_folder_id: None,
+                available_folders: vec![],
                 other_workspaces: vec![],
             },
         );
@@ -1598,15 +1903,52 @@ mod tests {
         let tabbar_ids = action_ids(&tabbar_entries);
         assert!(tabbar_ids.contains(&"ctx-tabbar-new-tab"));
         assert!(tabbar_ids.contains(&"ctx-tabbar-reopen-tab"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-new-folder"));
+        assert!(tabbar_ids.contains(&"ctx-tabbar-new-pinned-folder"));
         assert!(tabbar_ids.contains(&"ctx-tabbar-private-workspace"));
         assert!(tabbar_ids.contains(&"ctx-tabbar-close-split"));
         assert!(tabbar_ids.contains(&"ctx-tabbar-collapse"));
+
+        let folder_id = omasium_core::FolderId::from_ulid(ulids.generate(1_700_000_000_010));
+        let mut folder_menu = ContextMenuState::new(
+            30.0,
+            30.0,
+            ContextMenuTarget::FolderRow {
+                folder_id,
+                title: "Research".into(),
+                is_pinned: false,
+                collapsed: false,
+                depth: 1,
+                item_count: 2,
+            },
+        );
+        let folder_ids = action_ids(&folder_menu.entries);
+        assert!(folder_ids.contains(&"ctx-folder-pin-toggle"));
+        assert!(folder_ids.contains(&"ctx-folder-new-tab"));
+        assert!(folder_ids.contains(&"ctx-folder-rename"));
+        assert!(folder_ids.contains(&"ctx-folder-subfolder"));
+        assert!(folder_ids.contains(&"ctx-folder-ungroup"));
+        assert!(folder_ids.contains(&"ctx-folder-delete"));
+        let del_idx = folder_menu
+            .entries
+            .iter()
+            .position(|e| matches!(e, ContextMenuEntry::Action(i) if i.id == "ctx-folder-delete"))
+            .unwrap();
+        assert_eq!(folder_menu.activate_index(del_idx), None);
+        assert_eq!(
+            folder_menu.activate_index(del_idx),
+            Some(ContextMenuAction::DeleteFolder {
+                folder_id,
+                item_count: 2
+            })
+        );
 
         let ws_entries =
             build_context_menu_entries(ContextMenuTarget::WorkspacePill { is_private: false });
         assert_eq!(
             action_ids(&ws_entries),
             vec![
+                "ctx-ws-change-icon",
                 "ctx-ws-new",
                 "ctx-ws-private",
                 "ctx-ws-archive",

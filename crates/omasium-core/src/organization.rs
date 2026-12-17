@@ -45,7 +45,11 @@ pub enum FolderKind {
     Dynamic,
 }
 
-/// Collapsible Pinned Folder (hard depth cap `<= 2`).
+/// Collapsible folder in the vertical rail (hard depth cap `<= 2`).
+///
+/// - [`FolderKind::Pinned`]: pinned section folder holding persistent [`PinId`]s.
+/// - [`FolderKind::Dynamic`]: open-tabs group folder holding live/cold [`TabId`]s.
+/// - [`FolderKind::Stashed`]: collapsed quick-stash folder.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Folder {
     pub id: FolderId,
@@ -56,6 +60,8 @@ pub struct Folder {
     pub collapsed: bool,
     pub child_folders: Vec<FolderId>,
     pub pins: Vec<PinId>,
+    #[serde(default)]
+    pub tabs: Vec<TabId>,
 }
 
 /// Persistent pin inside a workspace/window or Pinned Folder.

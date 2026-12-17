@@ -341,6 +341,7 @@ fn three_device_offline_partition_reordering_and_duplicate_replay_converges_iden
             ws_shell_id.as_ulid().to_string(),
             SyncWorkspace {
                 name: "shell".to_owned(),
+                icon: Some("terminal".to_owned()),
                 assigned_profile_id: Some(profile_id),
                 project_link: Some(ProjectLink {
                     git_repo: Some("~/Projects/shell".to_owned()),
@@ -1024,6 +1025,7 @@ fn trust_boundary_firewall_strictly_rejects_tier_c_and_tier_b_from_oplogs() {
     let saved_ws = SavedWorkspace {
         id: WorkspaceId::from_ulid(ulids.generate(1_007)),
         name: "studio".to_owned(),
+        icon: Some("spark".to_owned()),
         assigned_profile_id: Some(profile_id),
         project_link: None,
         desktop_mapping: Some(DesktopMapping {
@@ -1393,6 +1395,7 @@ fn mode2_tailscale_discovery_pairing_relay_actions_and_profile_transfer() {
             ws_shell_id.as_ulid().to_string(),
             SyncWorkspace {
                 name: "shell".to_owned(),
+                icon: Some("terminal".to_owned()),
                 assigned_profile_id: Some(profile_id),
                 project_link: None,
                 cleanup_override: None,

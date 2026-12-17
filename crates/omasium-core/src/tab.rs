@@ -1,7 +1,7 @@
 //! Core logical [`Tab`] entity decoupled from visible rail index and live
 //! engine view handles.
 
-use crate::id::{PinId, ProfileId, SplitPairId, TabId, WindowId};
+use crate::id::{FolderId, PinId, ProfileId, SplitPairId, TabId, WindowId};
 use crate::lifecycle::{MemoryPolicy, ProtectionReason, TabLifecycleState, TabLifecycleTier};
 use omasium_engine::{DocumentId, ViewId};
 use serde::{Deserialize, Serialize};
@@ -23,6 +23,9 @@ pub struct Tab {
     pub global_pin_id: Option<PinId>,
     /// Optional bounded 2-pane split pair containing this tab.
     pub split_pair_id: Option<SplitPairId>,
+    /// Optional tab-group folder (`FolderKind::Dynamic`) containing this unpinned tab.
+    #[serde(default)]
+    pub folder_id: Option<FolderId>,
     /// Active engine view handle (`None` when `T4: Hibernated` or `T5: Cold`).
     pub view_id: Option<ViewId>,
     /// Latest accepted committed main-frame document generation.
