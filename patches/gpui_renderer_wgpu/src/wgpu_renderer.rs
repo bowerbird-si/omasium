@@ -489,11 +489,14 @@ impl WgpuRenderer {
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
         surface: wgpu::Surface<'static>,
-        config: WgpuSurfaceConfig,
+        mut config: WgpuSurfaceConfig,
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
     ) -> anyhow::Result<Self> {
+        if context.prefer_fifo() {
+            config.preferred_present_mode = None;
+        }
         let (surface_config, transparent_alpha_mode, opaque_alpha_mode) =
             Self::surface_configuration(&surface, &context.adapter, &context.device, &config)?;
         // Adapter selection configures the surface with this same configuration when it

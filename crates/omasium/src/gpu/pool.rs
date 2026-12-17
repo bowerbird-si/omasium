@@ -93,23 +93,14 @@ impl<T> SlotPool<T> {
         self.slots.get_mut(index).map(|s| &mut s.resource)
     }
 
-    /// Replace active slots with a new generation (e.g. on dimension/layout change).
-    /// Returns any non-`InUse` resources from the old generation so the caller
-    /// can destroy them immediately. Any `InUse` slots are preserved in
-    /// `retired_in_use` until the consumer explicitly calls `release`.
-    pub fn reallocate(&mut self, new_resources: Vec<T>) -> Vec<T> {
+    /// Retire active slots prior to allocating a replacement generation so idle
+    /// (`Free`/`Ready`/`Released`/`Copying`) GPU memory can be destroyed before
+    /// allocating the new pool, avoiding 2× peak VRAM during resize. Any `InUse`
+    /// slots remain preserved in `retired_in_use` under the current generation
+    /// until the consumer explicitly calls `release`.
+    pub fn retire_active(&mut self) -> Vec<T> {
         let old_gen = self.generation;
-        self.generation = self.generation.wrapping_add(1).max(1);
-        let old_slots = std::mem::replace(
-            &mut self.slots,
-            new_resources
-                .into_iter()
-                .map(|resource| SlotEntry {
-                    state: SlotState::Free,
-                    resource,
-                })
-                .collect(),
-        );
+        let old_slots = std::mem::take(&mut self.slots);
         let mut to_destroy = Vec::new();
         for (idx, entry) in old_slots.into_iter().enumerate() {
             match entry.state {
@@ -125,6 +116,23 @@ impl<T> SlotPool<T> {
                 }
             }
         }
+        to_destroy
+    }
+
+    /// Replace active slots with a new generation (e.g. on dimension/layout change).
+    /// Returns any non-`InUse` resources from the old generation so the caller
+    /// can destroy them immediately. Any `InUse` slots are preserved in
+    /// `retired_in_use` until the consumer explicitly calls `release`.
+    pub fn reallocate(&mut self, new_resources: Vec<T>) -> Vec<T> {
+        let to_destroy = self.retire_active();
+        self.generation = self.generation.wrapping_add(1).max(1);
+        self.slots = new_resources
+            .into_iter()
+            .map(|resource| SlotEntry {
+                state: SlotState::Free,
+                resource,
+            })
+            .collect();
         to_destroy
     }
 
@@ -309,5 +317,38 @@ impl<T> SlotPool<T> {
             }
         }
         stats
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retire_active_frees_idle_slots_while_preserving_in_use_until_release() {
+        let mut pool = SlotPool::new(1, vec![10u32, 20, 30]);
+        let (gen1, idx0, seq0) = pool.begin_copy().expect("begin 0");
+        pool.finish_copy(idx0, seq0).expect("finish 0");
+        pool.acquire_slot(gen1, idx0).expect("acquire 0");
+
+        let (_, idx1, seq1) = pool.begin_copy().expect("begin 1");
+        pool.finish_copy(idx1, seq1).expect("finish 1");
+
+        // Slot 0 is InUse, slot 1 is Ready, slot 2 is Free.
+        let freed = pool.retire_active();
+        assert_eq!(freed, vec![20, 30]);
+        assert_eq!(pool.capacity(), 0);
+        assert_eq!(pool.stats().retired_in_use_slots, 1);
+
+        // Installing the replacement pool bumps the generation and leaves retired slot 0 alive.
+        let extra = pool.reallocate(vec![40, 50]);
+        assert!(extra.is_empty());
+        assert_eq!(pool.generation(), 2);
+        assert_eq!(pool.capacity(), 2);
+        assert_eq!(pool.stats().retired_in_use_slots, 1);
+
+        // Releasing the retired gen1 slot returns its resource for destruction.
+        assert_eq!(pool.release(gen1, idx0).expect("release gen1"), Some(10));
+        assert_eq!(pool.stats().retired_in_use_slots, 0);
     }
 }
