@@ -14,10 +14,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use omasium::Route;
-use omasium_config::ReadingListConfig;
+use omasium_config::{ReadingListConfig, WorkspaceConfig};
 use omasium_core::{
-    BrowserConfig, BrowserState, CoreError, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId,
-    ProfileId, RailEntry, SplitPane, SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId,
+    BrowserConfig, BrowserState, CoreError, DesktopMapping, Folder, FolderId, MruCycleState,
+    OpenTabOptions, OrgScope, Pin, PinId, ProfileId, ProjectLink, RailEntry, SplitPane,
+    SystemClock, Tab, TabId, Ulid, UlidGenerator, WindowId, WorkspaceId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
@@ -676,6 +677,28 @@ pub struct ViewAudioState {
     pub has_audio_access: bool,
 }
 
+/// Summary row for a switchable workspace (or the default `"Main"` window) in the
+/// Vivaldi-style workspace switcher (`mockups/workspaces.html`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceItem {
+    pub index: usize,
+    pub workspace_id: Option<WorkspaceId>,
+    pub name: String,
+    pub profile: String,
+    pub open_tabs: usize,
+    pub is_active: bool,
+    pub desktop_display: Option<String>,
+    pub desktop_slot: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct RecordedVisit {
+    canonical_url: String,
+    id: Ulid,
+    visited_at_ms: i64,
+    title: String,
+}
+
 /// Single-source-of-truth multi-tab window controller backed by `omasium-core`,
 /// `omasium-engine`, `omasium-store`, and `omasium-library`.
 pub struct ShellController {
@@ -693,6 +716,7 @@ pub struct ShellController {
     last_download_completed_at: Option<Instant>,
     download_pill_dismissed: bool,
     view_audio: BTreeMap<ViewId, ViewAudioState>,
+    last_recorded_visit: BTreeMap<ViewId, RecordedVisit>,
 }
 
 impl ShellController {
@@ -731,6 +755,7 @@ impl ShellController {
             last_download_completed_at: None,
             download_pill_dismissed: false,
             view_audio: BTreeMap::new(),
+            last_recorded_visit: BTreeMap::new(),
         };
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
@@ -772,6 +797,7 @@ impl ShellController {
             last_download_completed_at: None,
             download_pill_dismissed: false,
             view_audio: BTreeMap::new(),
+            last_recorded_visit: BTreeMap::new(),
         };
         (ctrl, effects)
     }
@@ -826,6 +852,7 @@ impl ShellController {
                     last_download_completed_at: None,
                     download_pill_dismissed: false,
                     view_audio: BTreeMap::new(),
+                    last_recorded_visit: BTreeMap::new(),
                 };
                 let default_pid = ctrl.state.default_profile_id();
                 ctrl.ensure_profile_persisted(default_pid);
@@ -941,6 +968,188 @@ impl ShellController {
     #[must_use]
     pub fn tab(&self, tab_id: TabId) -> Option<&Tab> {
         self.state.tab(tab_id)
+    }
+
+    #[must_use]
+    pub fn tab_by_view(&self, view_id: ViewId) -> Option<&Tab> {
+        self.state.tab_by_view(view_id)
+    }
+
+    #[must_use]
+    pub fn folder(&self, folder_id: FolderId) -> Option<&Folder> {
+        self.state.folder(folder_id)
+    }
+
+    /// Synchronize configured Lua workspaces (`config.workspaces`) into `BrowserState`
+    /// without duplicating any workspace already restored from the session snapshot.
+    pub fn sync_configured_workspaces(&mut self, configured: &[WorkspaceConfig]) {
+        for ws in configured {
+            if self.state.workspace_by_name(&ws.name).is_some() {
+                continue;
+            }
+            let assigned_profile_id = ws.profile.as_deref().and_then(|prof_name| {
+                if let Some(existing) = self.state.profile_by_name(prof_name) {
+                    Some(existing.id)
+                } else {
+                    self.state.create_profile(prof_name).ok()
+                }
+            });
+            let project_link = ws.project.as_ref().map(|p| ProjectLink {
+                git_repo: p.repo.clone(),
+                t3_project: p.t3.clone(),
+                dev_machine: p.dev_machine.clone(),
+            });
+            let desktop_mapping = ws.desktop.as_ref().map(|d| DesktopMapping {
+                display: d.display.clone(),
+                slot: d.slot,
+            });
+            if let Ok(ws_id) = self.state.create_workspace(
+                ws.name.clone(),
+                assigned_profile_id,
+                project_link,
+                desktop_mapping,
+            ) {
+                let pin_profile =
+                    assigned_profile_id.unwrap_or_else(|| self.state.default_profile_id());
+                for pin in &ws.pins {
+                    let _ = self.state.add_pin(
+                        OrgScope::Workspace(ws_id),
+                        None,
+                        pin.title.clone(),
+                        pin.url.clone(),
+                        pin_profile,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Ordered workspace list (`0` = default `"Main"` window, `1..` = named workspaces)
+    /// for the Vivaldi-style workspace switcher dropdown and `Alt+1..9` shortcuts.
+    #[must_use]
+    pub fn workspace_items(&self) -> Vec<WorkspaceItem> {
+        let active_ws_id = self
+            .state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id);
+        let default_win_tabs = self
+            .state
+            .windows()
+            .into_iter()
+            .find(|w| w.workspace_id.is_none() && w.private_profile_id.is_none())
+            .map_or(0, |w| w.tabs.len());
+        let default_profile = self
+            .state
+            .profile(self.state.default_profile_id())
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Main".to_owned());
+
+        let mut items = vec![WorkspaceItem {
+            index: 0,
+            workspace_id: None,
+            name: default_profile.clone(),
+            profile: default_profile.clone(),
+            open_tabs: default_win_tabs,
+            is_active: active_ws_id.is_none(),
+            desktop_display: None,
+            desktop_slot: None,
+        }];
+
+        for ws in self.state.workspaces() {
+            let profile = ws
+                .assigned_profile_id
+                .and_then(|pid| self.state.profile(pid))
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| default_profile.clone());
+            let open_tabs = self
+                .state
+                .windows()
+                .into_iter()
+                .find(|w| w.workspace_id == Some(ws.id))
+                .map_or(0, |w| w.tabs.len());
+            items.push(WorkspaceItem {
+                index: items.len(),
+                workspace_id: Some(ws.id),
+                name: ws.name.clone(),
+                profile,
+                open_tabs,
+                is_active: active_ws_id == Some(ws.id),
+                desktop_display: ws.desktop_mapping.as_ref().and_then(|d| d.display.clone()),
+                desktop_slot: ws.desktop_mapping.as_ref().and_then(|d| d.slot),
+            });
+        }
+        items
+    }
+
+    /// Switch the active workspace within this window to `index` (`0` = default `"Main"`,
+    /// `1..` = configured/created named workspaces), retiring the previous workspace's
+    /// visible CEF view and activating the target workspace's active tab.
+    pub fn switch_to_workspace_index(&mut self, index: usize) -> Vec<EngineEffect> {
+        let items = self.workspace_items();
+        let Some(target) = items.get(index) else {
+            return Vec::new();
+        };
+        if target.is_active {
+            return Vec::new();
+        }
+        let target_ws_id = target.workspace_id;
+        let target_win_id = if let Some(existing) = self
+            .state
+            .windows()
+            .into_iter()
+            .find(|w| w.workspace_id == target_ws_id && w.private_profile_id.is_none())
+            .map(|w| w.id)
+        {
+            existing
+        } else {
+            match self.state.create_window(target_ws_id) {
+                Ok(id) => id,
+                Err(_) => return Vec::new(),
+            }
+        };
+        if target_win_id == self.window_id {
+            return Vec::new();
+        }
+
+        // Preserve rail fold state across workspace switch for spatial calm.
+        let was_folded = self.rail_folded();
+        if let Some(old_vid) = self.active_view_id() {
+            let _ = self
+                .engine
+                .apply_lifecycle_op(old_vid, TabLifecycleOp::Hide);
+            let _ = self
+                .engine
+                .apply_lifecycle_op(old_vid, TabLifecycleOp::SetFocus(false));
+        }
+
+        self.window_id = target_win_id;
+        let _ = self.state.set_window_rail_folded(target_win_id, was_folded);
+        let _ = self.state.focus_window(target_win_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+
+        if self.tab_count() == 0 {
+            let _ = self.state.open_tab(
+                target_win_id,
+                Page::Start.address(),
+                OpenTabOptions {
+                    activate: true,
+                    title: Some(Page::Start.default_title().to_owned()),
+                    ..Default::default()
+                },
+                &mut self.engine,
+            );
+            let _ = self.state.process_engine_events(&mut self.engine);
+        } else if let Some(active_tid) = self.active_tab_id() {
+            let _ = self.state.activate_tab(active_tid, &mut self.engine);
+            let _ = self.state.process_engine_events(&mut self.engine);
+            if let Some(vid) = self.active_view_id() {
+                let _ = self.engine.apply_lifecycle_op(vid, TabLifecycleOp::Show);
+                let _ = self
+                    .engine
+                    .apply_lifecycle_op(vid, TabLifecycleOp::SetFocus(true));
+            }
+        }
+        self.engine.drain_effects()
     }
 
     #[must_use]
@@ -1454,19 +1663,48 @@ impl ShellController {
             .window(tab.window_id)
             .and_then(|w| w.workspace_id);
         let now_ms = self.state.now_wall_ms();
+        let trimmed_title = title.trim();
+
+        // Update the existing visit row in-place when the same `(view_id, canonical_url)`
+        // fires commit -> address -> title in sequence instead of minting duplicate ULIDs.
+        let (id, visited_at_ms, resolved_title) = if let Some(prev) =
+            self.last_recorded_visit.get(&view_id)
+            && prev.canonical_url == cleaned
+        {
+            let next_title = if !trimmed_title.is_empty() {
+                trimmed_title.to_owned()
+            } else {
+                prev.title.clone()
+            };
+            (prev.id, prev.visited_at_ms, next_title)
+        } else {
+            let id = self.ulids.generate(now_ms);
+            (id, now_ms as i64, trimmed_title.to_owned())
+        };
+
+        self.last_recorded_visit.insert(
+            view_id,
+            RecordedVisit {
+                canonical_url: cleaned.clone(),
+                id,
+                visited_at_ms,
+                title: resolved_title.clone(),
+            },
+        );
+
         self.ensure_profile_persisted(profile_id);
         let Some(store) = &mut self.store else {
             return;
         };
         let rec = VisitedHistoryRecord {
-            id: self.ulids.generate(now_ms),
+            id,
             profile_id,
             workspace_id,
             host: host_from_url(&cleaned),
             url: cleaned,
-            title: title.to_owned(),
+            title: resolved_title,
             excerpt: String::new(),
-            visited_at_ms: now_ms as i64,
+            visited_at_ms,
             hlc_ts: store.next_hlc(now_ms),
             deleted_at: None,
         };
@@ -2314,6 +2552,7 @@ impl ShellController {
                 });
                 let _ = self.state.process_engine_events(&mut self.engine);
             }
+            HelperExtensionEvent::FaviconUpdated { .. } => {}
         }
     }
 
@@ -2888,5 +3127,83 @@ mod tests {
         let urls: Vec<String> = ctrl2.saved_bookmarks().into_iter().map(|b| b.url).collect();
         assert!(urls.contains(&"https://hyprland.org/".to_owned()));
         assert!(urls.contains(&"https://rust-lang.org/".to_owned()));
+    }
+
+    #[test]
+    fn commit_address_and_title_updates_single_visit_row_in_place() {
+        let store = Store::open_in_memory("dedup-visit").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let vid = ctrl.active_view_id().unwrap();
+        let route = Route::Web("https://example.com/article".into());
+
+        ctrl.on_cef_committed(vid, 1, &route);
+        ctrl.on_cef_address(vid, 1, &route);
+        ctrl.on_cef_title(vid, 1, "Example Article Title");
+
+        let count: i64 = ctrl
+            .store()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT COUNT(*) FROM visited_history WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 1, "commit + address + title must produce 1 row");
+
+        let stored_title: String = ctrl
+            .store()
+            .unwrap()
+            .connection()
+            .query_row(
+                "SELECT title FROM visited_history WHERE deleted_at IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_title, "Example Article Title");
+    }
+
+    #[test]
+    fn switching_workspaces_scopes_tabs_and_hides_previous_cef_view() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let main_vid = ctrl.active_view_id().unwrap();
+        ctrl.sync_configured_workspaces(&[WorkspaceConfig {
+            name: "shell".into(),
+            profile: Some("Work".into()),
+            project: None,
+            desktop: Some(omasium_config::WorkspaceDesktopConfig {
+                display: Some("DP-1".into()),
+                slot: Some(2),
+            }),
+            pins: Vec::new(),
+            cleanup: None,
+        }]);
+
+        let items = ctrl.workspace_items();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].name, "Main");
+        assert!(items[0].is_active);
+        assert_eq!(items[1].name, "shell");
+        assert_eq!(items[1].profile, "Work");
+        assert_eq!(items[1].desktop_display.as_deref(), Some("DP-1"));
+        assert_eq!(items[1].desktop_slot, Some(2));
+
+        let effects = ctrl.switch_to_workspace_index(1);
+        assert!(effects.contains(&EngineEffect::SetHidden {
+            view_id: main_vid,
+            hidden: true,
+        }));
+        assert_eq!(ctrl.workspace_chip_label(), "shell");
+        assert_eq!(ctrl.tab_count(), 1);
+
+        let effects_back = ctrl.switch_to_workspace_index(0);
+        assert_eq!(ctrl.workspace_chip_label(), "Main");
+        assert!(effects_back.contains(&EngineEffect::SetHidden {
+            view_id: main_vid,
+            hidden: false,
+        }));
     }
 }

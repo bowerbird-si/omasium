@@ -2033,6 +2033,7 @@ struct MultiTabContext {
     shield: Arc<shield_handler::ShieldRuntime>,
     downloads_media: Arc<downloads_media::DownloadMediaRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
+    favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     #[cfg(target_os = "linux")]
     accel: Option<Arc<Mutex<MultiTabAccel>>>,
     shared_texture_enabled: bool,
@@ -2047,6 +2048,7 @@ struct MultiViewBridge {
     document: AtomicU64,
     ime: Mutex<input::ImeTracker>,
     a11y: Arc<A11yBridge>,
+    last_favicon_key: Mutex<Option<(String, String)>>,
 }
 
 impl MultiViewBridge {
@@ -2413,6 +2415,59 @@ wrap_display_handler! {
                 self.state.report(Update::Title(title.to_string()), &[]);
             }
         }
+        fn on_favicon_urlchange(
+            &self,
+            browser: Option<&mut Browser>,
+            icon_urls: Option<&mut CefStringList>,
+        ) {
+            let Some(browser) = browser else { return };
+            let Some(icon_urls) = icon_urls else { return };
+            let urls = extract_cef_string_list(icon_urls);
+            let Some(chosen_url) = pick_best_favicon_url(&urls) else {
+                return;
+            };
+            let page_url = browser
+                .main_frame()
+                .map(|frame| CefString::from(&frame.url()).to_string())
+                .unwrap_or_default();
+            {
+                let mut last = self.state.last_favicon_key.lock().unwrap();
+                let key = (page_url.clone(), chosen_url.clone());
+                if last.as_ref() == Some(&key) {
+                    return;
+                }
+                *last = Some(key);
+            }
+            if let Some(cached) = self
+                .state
+                .ctx
+                .favicon_cache
+                .lock()
+                .unwrap()
+                .get(&chosen_url)
+                .cloned()
+            {
+                write_extension_event(
+                    &self.state.ctx.socket,
+                    &self.state.ctx.extended_events,
+                    &HelperExtensionEvent::FaviconUpdated {
+                        view_id: self.state.view_id,
+                        page_url,
+                        mime_type: "image/png".into(),
+                        bytes: cached,
+                    },
+                );
+                return;
+            }
+            if let Some(host) = browser.host() {
+                let mut cb = FaviconDownloadCallback::new(
+                    Arc::clone(&self.state),
+                    page_url,
+                    chosen_url.clone(),
+                );
+                host.download_image(Some(&chosen_url.as_str().into()), 1, 64, 0, Some(&mut cb));
+            }
+        }
         fn on_fullscreen_mode_change(&self, _browser: Option<&mut Browser>, fullscreen: i32) {
             self.state.report(Update::Fullscreen(fullscreen != 0), &[]);
         }
@@ -2442,6 +2497,109 @@ wrap_display_handler! {
                 self.state.view_id,
                 has_video_access != 0,
                 has_audio_access != 0,
+            );
+        }
+    }
+}
+
+const MAX_FAVICON_BYTES: usize = 65_536;
+const MAX_FAVICON_CACHE_ENTRIES: usize = 256;
+
+fn extract_cef_string_list(list: &CefStringList) -> Vec<String> {
+    let raw: *const sys::_cef_string_list_t = list.into();
+    if raw.is_null() {
+        return Vec::new();
+    }
+    let raw_mut = raw as *mut sys::_cef_string_list_t;
+    // SAFETY: `list` is a valid borrowed `CefStringList` from CEF for the duration of this call.
+    let count = unsafe { sys::cef_string_list_size(raw_mut) };
+    let mut out = Vec::with_capacity(count);
+    for idx in 0..count {
+        // SAFETY: `value` is zero-initialized and populated by `cef_string_list_value`.
+        let mut value: sys::_cef_string_utf16_t = unsafe { std::mem::zeroed() };
+        let ok = unsafe { sys::cef_string_list_value(raw_mut, idx, &mut value) };
+        if ok > 0 {
+            let s = CefString::from(std::ptr::from_ref(&value)).to_string();
+            unsafe { sys::cef_string_utf16_clear(&mut value) };
+            if !s.is_empty() {
+                out.push(s);
+            }
+        }
+    }
+    out
+}
+
+fn pick_best_favicon_url(urls: &[String]) -> Option<String> {
+    let candidates: Vec<&String> = urls
+        .iter()
+        .filter(|u| {
+            let lower = u.trim().to_ascii_lowercase();
+            lower.starts_with("https://") || lower.starts_with("http://")
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+    for ext in [".png", ".webp", ".svg", ".ico"] {
+        if let Some(found) = candidates.iter().find(|u| {
+            let base = u.split('?').next().unwrap_or(u).to_ascii_lowercase();
+            base.ends_with(ext)
+        }) {
+            return Some((*found).clone());
+        }
+    }
+    Some(candidates[0].clone())
+}
+
+wrap_download_image_callback! {
+    struct FaviconDownloadCallback {
+        state: Arc<MultiViewBridge>,
+        page_url: String,
+        icon_url: String,
+    }
+    impl DownloadImageCallback {
+        fn on_download_image_finished(
+            &self,
+            _image_url: Option<&CefString>,
+            _http_status_code: i32,
+            image: Option<&mut Image>,
+        ) {
+            let Some(image) = image else { return };
+            if image.is_empty() != 0 {
+                return;
+            }
+            let mut w = 0i32;
+            let mut h = 0i32;
+            let binary = image
+                .as_png(2.0, 1, Some(&mut w), Some(&mut h))
+                .or_else(|| image.as_png(1.0, 1, Some(&mut w), Some(&mut h)));
+            let Some(binary) = binary else { return };
+            let size = binary.size();
+            if size == 0 || size > MAX_FAVICON_BYTES {
+                return;
+            }
+            let mut bytes = vec![0u8; size];
+            let copied = binary.data(Some(&mut bytes), 0);
+            bytes.truncate(copied);
+            if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
+                return;
+            }
+            {
+                let mut cache = self.state.ctx.favicon_cache.lock().unwrap();
+                if cache.len() >= MAX_FAVICON_CACHE_ENTRIES {
+                    cache.clear();
+                }
+                cache.insert(self.icon_url.clone(), bytes.clone());
+            }
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::FaviconUpdated {
+                    view_id: self.state.view_id,
+                    page_url: self.page_url.clone(),
+                    mime_type: "image/png".into(),
+                    bytes,
+                },
             );
         }
     }
@@ -2772,6 +2930,7 @@ wrap_task! {
                         document: AtomicU64::new(0),
                         ime: Mutex::new(input::ImeTracker::default()),
                         a11y,
+                        last_favicon_key: Mutex::new(None),
                     });
                     #[cfg(target_os = "linux")]
                     if let Some(accel) = &self.ctx.accel {
@@ -3198,6 +3357,7 @@ fn run_multi_tab() -> Result<()> {
             views: HashMap::new(),
             shutting_down: false,
         })),
+        favicon_cache: Arc::new(Mutex::new(HashMap::new())),
         #[cfg(target_os = "linux")]
         accel,
         shared_texture_enabled,

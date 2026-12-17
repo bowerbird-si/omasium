@@ -1,20 +1,27 @@
-//! Unified full-width Archive overlay (`Ctrl+H` / `Ctrl+J`, `docs/right-panel.md` §4).
+//! Full-page unified Archive (`Ctrl+H` / `Ctrl+J`, `mockups/history.html`, `docs/right-panel.md` §4).
 //!
-//! Five scopes backed live by `omasium-store` SQLite FTS5 + `omasium-notes`:
+//! Five scopes backed live by `omasium-store` SQLite search + `omasium-notes`:
 //! `Visited · Reading list · Saved · Notes · Downloads`
 //!
-//! - `Ctrl+H` opens at `Visited` (30-day local FTS5 browsing memory; Private visits excluded).
+//! - Renders as a full-viewport native GPUI view filling the main content area
+//!   (canvas `theme.background`, zero modal box, zero scrim; 30 px top bar and
+//!   left rail remain intact; `Esc` or clicking any rail tab returns to the live page).
+//! - `Ctrl+H` opens at `Visited` (kept 30 days on this device; Private windows excluded).
 //! - `Ctrl+J` jumps straight to `Downloads`.
-//! - Supports instant keyboard filtering, `↑`/`↓` row selection, `Enter` open, and
-//!   `Shift+Delete` (or row button) forget (removing row + FTS5 index immediately).
+//! - Supports instant search, `Tab`/`Shift+Tab` scope switching, `↑`/`↓` row
+//!   selection with wired `ScrollHandle`, `Enter` open, left-click-only `Forget`
+//!   (with 2-click confirmation `Delete file…` -> `Confirm delete?` in `Notes`),
+//!   and `Shift+Delete` forget.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use gpui::{
-    Context, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role, div, prelude::*,
-    px, rgb,
+    AnyElement, Context, Entity, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, Role,
+    ScrollHandle, SharedString, div, prelude::*, px, rgb,
 };
 use gpui_base::input::{Input as FilterInput, InputState};
 use omasium_core::Ulid;
@@ -24,7 +31,8 @@ use omasium_store::{DownloadRecord, DownloadState, NoteScopeKind, Store};
 use crate::{Shell, Theme};
 
 use super::cef_engine::LiveDownloadItem;
-use super::origin::tab_display_label;
+use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
+use super::origin::{canonical_url, host_from_url, tab_display_label};
 use super::views::pointer_button;
 
 /// Five unified Archive scopes (`docs/right-panel.md` §4).
@@ -57,6 +65,23 @@ impl ArchiveScope {
             Self::Downloads => "Downloads",
         }
     }
+
+    #[must_use]
+    pub const fn step(self, reverse: bool) -> Self {
+        let idx = match self {
+            Self::Visited => 0,
+            Self::ReadingList => 1,
+            Self::Saved => 2,
+            Self::Notes => 3,
+            Self::Downloads => 4,
+        };
+        let next = if reverse {
+            (idx + Self::ALL.len() - 1) % Self::ALL.len()
+        } else {
+            (idx + 1) % Self::ALL.len()
+        };
+        Self::ALL[next]
+    }
 }
 
 /// Action performed when opening an Archive row (`Enter` or left-click).
@@ -77,7 +102,7 @@ pub enum ArchiveAction {
     None,
 }
 
-/// Single rendered row inside the unified full-width Archive.
+/// Single rendered row inside the unified full-page Archive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveEntry {
     pub id: Option<Ulid>,
@@ -87,12 +112,28 @@ pub struct ArchiveEntry {
     pub title: String,
     pub subtitle: String,
     pub meta: String,
+    pub url: Option<String>,
+    pub timestamp_ms: Option<i64>,
     pub file_path: Option<String>,
     pub action: ArchiveAction,
 }
 
+impl ArchiveEntry {
+    /// Stable per-entry key for 2-click delete confirmation in `Notes`.
+    #[must_use]
+    pub fn confirm_key(&self) -> String {
+        if let Some(id) = self.id {
+            id.to_string()
+        } else if let Some(ref path) = self.file_path {
+            path.clone()
+        } else {
+            format!("{}:{}", self.scope.label(), self.subtitle)
+        }
+    }
+}
+
 /// Sanitize arbitrary user input into a safe SQLite FTS5 prefix query so punctuation
-/// like `-`, `/`, `:`, or unmatched quotes never raise FTS5 syntax errors.
+/// like `-`, `/`, `:`, or unmatched quotes never raise syntax errors.
 #[must_use]
 pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     let tokens: Vec<String> = raw
@@ -107,11 +148,105 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
+/// Strip `https://` / `http://` and trailing `/` for clean archive display.
+#[must_use]
+pub fn strip_url_scheme(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let without = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    without.strip_suffix('/').unwrap_or(without).to_owned()
+}
+
+fn local_ymd_hm(timestamp_ms: i64) -> (i32, u32, u32, u32, u32) {
+    let secs = timestamp_ms.div_euclid(1000) as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    // SAFETY: `localtime_r` writes into stack-local `tm` and is thread-safe.
+    let ptr = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if ptr.is_null() {
+        return (1970, 1, 1, 0, 0);
+    }
+    (
+        tm.tm_year + 1900,
+        (tm.tm_mon + 1).max(1) as u32,
+        tm.tm_mday.max(1) as u32,
+        tm.tm_hour.max(0) as u32,
+        tm.tm_min.max(0) as u32,
+    )
+}
+
+fn month_short(month: u32) -> &'static str {
+    match month {
+        1 => "Jan",
+        2 => "Feb",
+        3 => "Mar",
+        4 => "Apr",
+        5 => "May",
+        6 => "Jun",
+        7 => "Jul",
+        8 => "Aug",
+        9 => "Sep",
+        10 => "Oct",
+        11 => "Nov",
+        12 => "Dec",
+        _ => "",
+    }
+}
+
+/// Format a timestamp as `HH:MM` in local time for the fixed `48 px` row gutter.
+#[must_use]
+pub fn format_hhmm(timestamp_ms: Option<i64>) -> String {
+    let Some(ms) = timestamp_ms.filter(|&v| v > 0) else {
+        return String::new();
+    };
+    let (_, _, _, hh, mm) = local_ymd_hm(ms);
+    format!("{hh:02}:{mm:02}")
+}
+
+/// Format a day group header (e.g. `"Today · 17 Dec"`, `"Yesterday · 16 Dec"`, `"15 Dec"`).
+#[must_use]
+pub fn format_day_header(timestamp_ms: Option<i64>, now_ms: i64) -> String {
+    let Some(ms) = timestamp_ms.filter(|&v| v > 0) else {
+        return "Earlier".to_owned();
+    };
+    let (y, m, d, _, _) = local_ymd_hm(ms);
+    let (ny, nm, nd, _, _) = local_ymd_hm(now_ms);
+    let (yy, ym, yd, _, _) = local_ymd_hm(now_ms.saturating_sub(86_400_000));
+    let mon = month_short(m);
+    if (y, m, d) == (ny, nm, nd) {
+        format!("Today · {d} {mon}")
+    } else if (y, m, d) == (yy, ym, yd) {
+        format!("Yesterday · {d} {mon}")
+    } else if y == ny {
+        format!("{d} {mon}")
+    } else {
+        format!("{d} {mon} {y}")
+    }
+}
+
+fn current_wall_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn file_mtime_ms(path: &Path) -> Option<i64> {
+    fs::metadata(path)
+        .ok()?
+        .modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_millis() as i64)
+}
+
 /// Query unified Archive entries for `scope` and optional keyboard `raw_query`.
 ///
-/// In [`ArchiveScope::Downloads`], merges live in-progress [`LiveDownloadItem`]s from
-/// `ShellController::live_downloads()` ahead of persisted SQLite [`DownloadRecord`] rows
-/// (deduplicated by `store_id`).
+/// Deduplicates consecutive identical canonical URLs in [`ArchiveScope::Visited`],
+/// and in [`ArchiveScope::Downloads`] merges live in-progress [`LiveDownloadItem`]s
+/// ahead of persisted SQLite [`DownloadRecord`] rows (deduplicated by `store_id`).
 #[must_use]
 pub fn query_archive_entries(
     scope: ArchiveScope,
@@ -130,41 +265,61 @@ pub fn query_archive_entries(
         ArchiveScope::Visited => {
             if let Some(store) = store {
                 if let Some(ref fts) = fts_q
-                    && let Ok(hits) = store.search_visited(fts, None, 60)
+                    && let Ok(hits) = store.search_visited(fts, None, 80)
                     && !hits.is_empty()
                 {
-                    return hits
-                        .into_iter()
-                        .map(|hit| ArchiveEntry {
+                    let mut out = Vec::new();
+                    let mut last_canon: Option<String> = None;
+                    for hit in hits {
+                        let canon = canonical_url(&hit.url_or_scope);
+                        if last_canon.as_deref() == Some(canon.as_str()) {
+                            continue;
+                        }
+                        last_canon = Some(canon);
+                        let (ts_ms, host) = store
+                            .connection()
+                            .query_row(
+                                "SELECT visited_at_ms, host FROM visited_history WHERE id = ?1",
+                                [hit.id.to_string()],
+                                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+                            )
+                            .map(|(t, h)| (Some(t), h))
+                            .unwrap_or_else(|_| (None, host_from_url(&hit.url_or_scope)));
+                        out.push(ArchiveEntry {
                             id: Some(hit.id),
                             live_download_id: None,
                             download_state: None,
                             scope,
                             title: tab_display_label(&hit.title, &hit.url_or_scope),
-                            subtitle: hit.url_or_scope.clone(),
-                            meta: "FTS5 match".into(),
+                            subtitle: strip_url_scheme(&hit.url_or_scope),
+                            meta: host,
+                            url: Some(hit.url_or_scope.clone()),
+                            timestamp_ms: ts_ms,
                             file_path: None,
                             action: ArchiveAction::NavigateUrl(hit.url_or_scope),
-                        })
-                        .collect();
+                        });
+                    }
+                    return out;
                 }
 
-                // Direct non-deleted history query with stable ULID so `Shift+Delete` forgets accurately.
+                // Direct non-deleted history query with stable ULID so forget acts accurately.
                 let mut out = Vec::new();
+                let mut last_canon: Option<String> = None;
                 if let Ok(mut stmt) = store.connection().prepare(
-                    "SELECT id, url, title, host FROM visited_history
+                    "SELECT id, url, title, host, visited_at_ms FROM visited_history
                      WHERE deleted_at IS NULL
                      ORDER BY visited_at_ms DESC, id DESC
-                     LIMIT 80",
+                     LIMIT 120",
                 ) && let Ok(rows) = stmt.query_map([], |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
                         r.get::<_, String>(2)?,
                         r.get::<_, String>(3)?,
+                        r.get::<_, i64>(4)?,
                     ))
                 }) {
-                    for (id_str, url, title, host) in rows.flatten() {
+                    for (id_str, url, title, host, visited_at_ms) in rows.flatten() {
                         let label = tab_display_label(&title, &url);
                         if !lower_q.is_empty()
                             && !label.to_ascii_lowercase().contains(&lower_q)
@@ -173,14 +328,21 @@ pub fn query_archive_entries(
                         {
                             continue;
                         }
+                        let canon = canonical_url(&url);
+                        if last_canon.as_deref() == Some(canon.as_str()) {
+                            continue;
+                        }
+                        last_canon = Some(canon);
                         out.push(ArchiveEntry {
                             id: Ulid::from_str_checked(&id_str).ok(),
                             live_download_id: None,
                             download_state: None,
                             scope,
                             title: label,
-                            subtitle: url.clone(),
+                            subtitle: strip_url_scheme(&url),
                             meta: host,
+                            url: Some(url.clone()),
+                            timestamp_ms: Some(visited_at_ms),
                             file_path: None,
                             action: ArchiveAction::NavigateUrl(url),
                         });
@@ -189,26 +351,36 @@ pub fn query_archive_entries(
                 }
             }
 
-            fallback_visits
-                .iter()
-                .filter(|(url, title, host)| {
-                    lower_q.is_empty()
-                        || title.to_ascii_lowercase().contains(&lower_q)
-                        || url.to_ascii_lowercase().contains(&lower_q)
-                        || host.to_ascii_lowercase().contains(&lower_q)
-                })
-                .map(|(url, title, host)| ArchiveEntry {
+            let mut out = Vec::new();
+            let mut last_canon: Option<String> = None;
+            for (url, title, host) in fallback_visits {
+                if !lower_q.is_empty()
+                    && !title.to_ascii_lowercase().contains(&lower_q)
+                    && !url.to_ascii_lowercase().contains(&lower_q)
+                    && !host.to_ascii_lowercase().contains(&lower_q)
+                {
+                    continue;
+                }
+                let canon = canonical_url(url);
+                if last_canon.as_deref() == Some(canon.as_str()) {
+                    continue;
+                }
+                last_canon = Some(canon);
+                out.push(ArchiveEntry {
                     id: None,
                     live_download_id: None,
                     download_state: None,
                     scope,
                     title: tab_display_label(title, url),
-                    subtitle: url.clone(),
+                    subtitle: strip_url_scheme(url),
                     meta: host.clone(),
+                    url: Some(url.clone()),
+                    timestamp_ms: None,
                     file_path: None,
                     action: ArchiveAction::NavigateUrl(url.clone()),
-                })
-                .collect()
+                });
+            }
+            out
         }
 
         ArchiveScope::ReadingList => {
@@ -231,8 +403,10 @@ pub fn query_archive_entries(
                             download_state: None,
                             scope,
                             title: rec.title.clone(),
-                            subtitle: format!("{} · {}", rec.site, rec.url),
+                            subtitle: strip_url_scheme(&rec.url),
                             meta: format!("{} · {} words", rec.status.as_str(), rec.word_count),
+                            url: Some(rec.url.clone()),
+                            timestamp_ms: Some(rec.saved_at_ms),
                             file_path: Some(rec.file_path.clone()),
                             action: ArchiveAction::OpenReadingItem {
                                 id: rec.id,
@@ -263,8 +437,10 @@ pub fn query_archive_entries(
                     download_state: None,
                     scope,
                     title: rec.title.clone(),
-                    subtitle: format!("{} · {}", rec.site, rec.url),
+                    subtitle: strip_url_scheme(&rec.url),
                     meta: format!("{} · {} words", rec.status.as_str(), rec.word_count),
+                    url: Some(rec.url.clone()),
+                    timestamp_ms: Some(rec.saved_at_ms),
                     file_path: Some(rec.file_path.clone()),
                     action: ArchiveAction::OpenReadingItem {
                         id: rec.id,
@@ -297,12 +473,14 @@ pub fn query_archive_entries(
                     download_state: None,
                     scope,
                     title: bm.title,
-                    subtitle: bm.canonical_url,
+                    subtitle: strip_url_scheme(&bm.canonical_url),
                     meta: if bm.path_tags.is_empty() {
                         "Saved".into()
                     } else {
                         bm.path_tags
                     },
+                    url: Some(bm.url.clone()),
+                    timestamp_ms: Some(bm.created_at_ms),
                     file_path: None,
                     action: ArchiveAction::NavigateUrl(bm.url),
                 })
@@ -326,21 +504,21 @@ pub fn query_archive_entries(
                             && seen_paths.insert(rec.file_path.clone())
                         {
                             let is_ws = rec.scope_kind == NoteScopeKind::Workspace;
+                            let subtitle = rec
+                                .canonical_url
+                                .as_deref()
+                                .map(strip_url_scheme)
+                                .unwrap_or_else(|| rec.file_path.clone());
                             entries.push(ArchiveEntry {
                                 id: Some(rec.id),
                                 live_download_id: None,
                                 download_state: None,
                                 scope,
                                 title: rec.title.clone(),
-                                subtitle: rec
-                                    .canonical_url
-                                    .clone()
-                                    .unwrap_or_else(|| rec.file_path.clone()),
-                                meta: if is_ws {
-                                    "Workspace · FTS5".into()
-                                } else {
-                                    "Page · FTS5".into()
-                                },
+                                subtitle,
+                                meta: if is_ws { "Workspace" } else { "Page" }.into(),
+                                url: rec.canonical_url.clone(),
+                                timestamp_ms: Some(rec.updated_at_ms),
                                 file_path: Some(rec.file_path.clone()),
                                 action: ArchiveAction::OpenNote {
                                     file_path: rec.file_path.clone(),
@@ -352,19 +530,24 @@ pub fn query_archive_entries(
                     }
                 } else {
                     for rec in all_meta {
-                        let subtitle = rec
+                        let raw_sub = rec
                             .canonical_url
                             .clone()
                             .unwrap_or_else(|| rec.file_path.clone());
                         if !lower_q.is_empty()
                             && !rec.title.to_ascii_lowercase().contains(&lower_q)
-                            && !subtitle.to_ascii_lowercase().contains(&lower_q)
+                            && !raw_sub.to_ascii_lowercase().contains(&lower_q)
                             && !rec.file_path.to_ascii_lowercase().contains(&lower_q)
                         {
                             continue;
                         }
                         if seen_paths.insert(rec.file_path.clone()) {
                             let is_ws = rec.scope_kind == NoteScopeKind::Workspace;
+                            let subtitle = rec
+                                .canonical_url
+                                .as_deref()
+                                .map(strip_url_scheme)
+                                .unwrap_or_else(|| rec.file_path.clone());
                             entries.push(ArchiveEntry {
                                 id: Some(rec.id),
                                 live_download_id: None,
@@ -373,6 +556,8 @@ pub fn query_archive_entries(
                                 title: rec.title,
                                 subtitle,
                                 meta: if is_ws { "Workspace" } else { "Page" }.into(),
+                                url: rec.canonical_url.clone(),
+                                timestamp_ms: Some(rec.updated_at_ms),
                                 file_path: Some(rec.file_path.clone()),
                                 action: ArchiveAction::OpenNote {
                                     file_path: rec.file_path,
@@ -406,18 +591,17 @@ pub fn query_archive_entries(
                             continue;
                         }
                     }
+                    let mtime = file_mtime_ms(&summary.path);
                     entries.push(ArchiveEntry {
                         id: None,
                         live_download_id: None,
                         download_state: None,
                         scope,
                         title,
-                        subtitle: path_str.clone(),
-                        meta: if is_ws {
-                            format!("Workspace · {} B", summary.bytes_len)
-                        } else {
-                            format!("Page · {} B", summary.bytes_len)
-                        },
+                        subtitle: summary.file_name,
+                        meta: if is_ws { "Workspace" } else { "Page" }.into(),
+                        url: None,
+                        timestamp_ms: mtime,
                         file_path: Some(path_str.clone()),
                         action: ArchiveAction::OpenNote {
                             file_path: path_str,
@@ -490,6 +674,8 @@ pub fn query_archive_entries(
                     title: live.filename.clone(),
                     subtitle: live.full_path.clone(),
                     meta,
+                    url: Some(live.url.clone()),
+                    timestamp_ms: Some(live.started_at_ms),
                     file_path: (!live.full_path.is_empty()).then_some(live.full_path.clone()),
                     action: ArchiveAction::None,
                 });
@@ -526,6 +712,8 @@ pub fn query_archive_entries(
                     title: dl.filename,
                     subtitle: dl.target_path.clone(),
                     meta: format!("{state_label} · {size_label}"),
+                    url: Some(dl.url),
+                    timestamp_ms: Some(dl.started_at_ms),
                     file_path: (!dl.target_path.is_empty()).then_some(dl.target_path),
                     action: ArchiveAction::None,
                 });
@@ -535,7 +723,7 @@ pub fn query_archive_entries(
     }
 }
 
-/// Forget (soft-delete + remove FTS5 index) a selected Archive entry (`Shift+Delete`).
+/// Forget (soft-delete + remove search index) a selected Archive entry (`Shift+Delete` or click).
 pub fn forget_archive_entry(
     entry: &ArchiveEntry,
     store: Option<&mut Store>,
@@ -602,50 +790,423 @@ fn format_download_bytes(received: i64, total: Option<i64>) -> String {
     }
 }
 
-/// Render the unified full-width Archive modal (`Ctrl+H` / `Ctrl+J`).
+/// Render the full-page native GPUI Archive view (`Ctrl+H` / `Ctrl+J`, matching `mockups/history.html`).
+///
+/// Fills the entire main content viewport with canvas `theme.background` (zero modal box,
+/// zero scrim; 30 px top bar and left rail remain intact).
 #[allow(clippy::too_many_arguments)]
-pub fn render_archive_card(
+pub fn render_archive_page(
+    shell: &Shell,
     scope: ArchiveScope,
     entries: &[ArchiveEntry],
     selected_idx: usize,
     filter_entity: &Entity<InputState>,
+    filter_focused: bool,
+    scroll_handle: &ScrollHandle,
+    last_scrolled: &Cell<Option<(usize, usize)>>,
+    delete_confirm_id: Option<&str>,
     theme: &Theme,
     cx: &Context<Shell>,
-) -> impl IntoElement + use<> {
-    let active_idx = if entries.is_empty() {
+) -> AnyElement {
+    let total_count = entries.len();
+    let active_idx = if total_count == 0 {
         0
     } else {
-        selected_idx.min(entries.len() - 1)
+        selected_idx.min(total_count - 1)
     };
-    let rows = entries.to_vec();
+    let hover_bg = theme.hover_fill();
+    let now_ms = current_wall_ms();
+    let count_label = if total_count == 1 {
+        "1 item".to_owned()
+    } else {
+        format!("{total_count} items")
+    };
+
+    // Build flat scrollable child list interleaving day headers (`Today · 17 Dec`) with
+    // flat borderless `40 px` rows, tracking the exact child index of `active_idx` for `ScrollHandle`.
+    let mut list_children: Vec<AnyElement> = Vec::with_capacity(entries.len() + 8);
+    let mut target_scroll_child: Option<usize> = None;
+    let mut current_day: Option<String> = None;
+
+    if entries.is_empty() {
+        list_children.push(
+            div()
+                .py(px(36.))
+                .text_size(px(theme.text_ui()))
+                .text_color(rgb(theme.muted))
+                .child(format!(
+                    "No matching {} entries.",
+                    scope.label().to_lowercase()
+                ))
+                .into_any_element(),
+        );
+    } else {
+        for (i, entry) in entries.iter().enumerate() {
+            let day = format_day_header(entry.timestamp_ms, now_ms);
+            if current_day.as_deref() != Some(day.as_str()) {
+                let first_group = current_day.is_none();
+                current_day = Some(day.clone());
+                list_children.push(
+                    div()
+                        .id(("archive-day", i))
+                        .flex_none()
+                        .pt(px(if first_group { 10. } else { 20. }))
+                        .pb(px(6.))
+                        .px(px(6.))
+                        .text_size(px(theme.text_meta()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.muted))
+                        .child(day)
+                        .into_any_element(),
+                );
+            }
+
+            if i == active_idx {
+                target_scroll_child = Some(list_children.len());
+            }
+
+            let is_selected = i == active_idx;
+            let clickable = !matches!(entry.action, ArchiveAction::None);
+            let open_entry = entry.clone();
+            let forget_entry = entry.clone();
+            let live_dl_id = entry.live_download_id;
+            let dl_state = entry.download_state;
+            let copy_path = entry.file_path.clone();
+            let is_download = entry.scope == ArchiveScope::Downloads;
+            let is_notes = entry.scope == ArchiveScope::Notes;
+            let confirm_key = entry.confirm_key();
+            let awaiting_delete_confirm =
+                is_notes && delete_confirm_id == Some(confirm_key.as_str());
+            let hhmm = format_hhmm(entry.timestamp_ms);
+            let row_group: SharedString = format!("archive-row-group-{i}").into();
+            let actions_group = row_group.clone();
+            let favicon = entry
+                .url
+                .as_deref()
+                .and_then(|u| shell.favicon_for_url(u))
+                .cloned();
+            let lead_icon: AnyElement = if is_notes {
+                icon_svg(Icon::Note, 15., theme.muted).into_any_element()
+            } else if is_download {
+                icon_svg(Icon::Download, 15., theme.muted).into_any_element()
+            } else {
+                render_site_favicon(
+                    favicon.as_ref(),
+                    entry.url.as_deref().unwrap_or(""),
+                    16.,
+                    theme.muted,
+                    false,
+                )
+            };
+
+            let forget_label = if is_notes {
+                if awaiting_delete_confirm {
+                    "Confirm delete?"
+                } else {
+                    "Delete file…"
+                }
+            } else if is_download {
+                "Remove"
+            } else {
+                "Forget"
+            };
+            let forget_color = if awaiting_delete_confirm {
+                theme.danger
+            } else {
+                theme.muted
+            };
+
+            list_children.push(
+                div()
+                    .id(("archive-row", i))
+                    .group(row_group)
+                    .role(Role::Button)
+                    .flex_none()
+                    .h(px(40.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .when(is_selected, |r| r.bg(rgb(theme.selection)))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .when(clickable, |row| {
+                        row.cursor_pointer()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                                    cx.stop_propagation();
+                                    this.open_archive_entry(
+                                        open_entry.clone(),
+                                        Some(pointer_button(event.button)),
+                                        window,
+                                        cx,
+                                    );
+                                }),
+                            )
+                    })
+                    .when(!clickable, |row| row.hover(move |s| s.bg(rgb(hover_bg))))
+                    // Fixed 48 px HH:MM timestamp slot.
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(48.))
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .child(hhmm),
+                    )
+                    // 16×16 favicon preserving original curves.
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(16.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(lead_icon),
+                    )
+                    // Title + cleaned scheme-less URL.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_baseline()
+                            .gap(px(10.))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .flex_shrink(1.)
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme.text_ui()))
+                                    .when(is_selected, |t| t.font_weight(FontWeight::MEDIUM))
+                                    .text_color(rgb(theme.foreground))
+                                    .child(entry.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child(entry.subtitle.clone()),
+                            ),
+                    )
+                    // Quiet right actions (hover/selection-only Forget / Download controls).
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .when(
+                                is_download || is_notes || scope == ArchiveScope::ReadingList,
+                                |r| {
+                                    r.child(
+                                        div()
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .child(entry.meta.clone()),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                live_dl_id.filter(|_| dl_state == Some(DownloadState::InProgress)),
+                                |row, dl_id| {
+                                    row.child(
+                                        div()
+                                            .id(("archive-dl-pause", i))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .hover(move |s| {
+                                                s.bg(rgb(hover_bg))
+                                                    .text_color(rgb(theme.foreground))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.pause_download_by_id(dl_id, cx);
+                                                }),
+                                            )
+                                            .child("Pause"),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                live_dl_id.filter(|_| dl_state == Some(DownloadState::Paused)),
+                                |row, dl_id| {
+                                    row.child(
+                                        div()
+                                            .id(("archive-dl-resume", i))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.accent))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.resume_download_by_id(dl_id, cx);
+                                                }),
+                                            )
+                                            .child("Resume"),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                live_dl_id.filter(|_| {
+                                    matches!(
+                                        dl_state,
+                                        Some(DownloadState::InProgress | DownloadState::Paused)
+                                    )
+                                }),
+                                |row, dl_id| {
+                                    row.child(
+                                        div()
+                                            .id(("archive-dl-cancel", i))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .hover(move |s| {
+                                                s.bg(rgb(hover_bg)).text_color(rgb(theme.danger))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.cancel_download_by_id(dl_id, cx);
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                },
+                            )
+                            .when_some(
+                                copy_path.filter(|p| is_download && !p.is_empty()),
+                                |row, path| {
+                                    row.child(
+                                        div()
+                                            .id(("archive-dl-copy", i))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(2.))
+                                            .rounded(px(4.))
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .hover(move |s| {
+                                                s.bg(rgb(hover_bg))
+                                                    .text_color(rgb(theme.foreground))
+                                            })
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.copy_download_path(
+                                                        path.clone(),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child("Copy path"),
+                                    )
+                                },
+                            )
+                            .child(
+                                // Quiet hover/selection-only LEFT-CLICK-ONLY Forget / Delete file…
+                                div()
+                                    .id(("archive-forget", i))
+                                    .role(Role::Button)
+                                    .aria_label(forget_label)
+                                    .cursor_pointer()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(forget_color))
+                                    .when(!is_selected && !awaiting_delete_confirm, |el| {
+                                        el.opacity(0.).group_hover(actions_group, |s| s.opacity(1.))
+                                    })
+                                    .hover(move |s| {
+                                        s.bg(rgb(hover_bg)).text_color(rgb(if is_notes {
+                                            theme.danger
+                                        } else {
+                                            theme.foreground
+                                        }))
+                                    })
+                                    .tooltip(keybind_tooltip(
+                                        if is_notes {
+                                            "Delete note file"
+                                        } else {
+                                            "Forget entry"
+                                        },
+                                        Some("Shift Del"),
+                                        theme,
+                                    ))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.handle_archive_forget_click(
+                                                forget_entry.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(forget_label),
+                            ),
+                    )
+                    .into_any_element(),
+            );
+        }
+    }
+
+    let scroll_key = Some((active_idx, total_count));
+    if last_scrolled.get() != scroll_key {
+        last_scrolled.set(scroll_key);
+        if let Some(child_ix) = target_scroll_child {
+            scroll_handle.scroll_to_item(child_ix);
+        }
+    }
 
     div()
-        .id("browser-archive-card")
-        .role(Role::Dialog)
-        .aria_label("Archive")
-        .a11y_synthetic_children(|builder| {
-            builder.parent_node().set_modal();
-        })
-        .w(px(860.))
-        .max_w(px(940.))
-        .p(px(16.))
-        .rounded(px(8.))
+        .id("archive-full-page")
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+        .h_full()
+        .bg(rgb(theme.background))
         .flex()
         .flex_col()
-        .gap(px(10.))
-        .bg(rgb(theme.background))
-        .border_1()
-        .border_color(rgb(theme.accent))
-        .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             let ks = &event.keystroke;
             if ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform {
                 return;
             }
             match ks.key.as_str() {
+                "tab" => {
+                    this.step_archive_scope(ks.modifiers.shift, cx);
+                    cx.stop_propagation();
+                }
                 "up" => {
                     this.step_archive_selection(true, cx);
                     cx.stop_propagation();
@@ -654,11 +1215,7 @@ pub fn render_archive_card(
                     this.step_archive_selection(false, cx);
                     cx.stop_propagation();
                 }
-                "delete" if ks.modifiers.shift => {
-                    this.forget_selected_archive_entry(cx);
-                    cx.stop_propagation();
-                }
-                "backspace" if ks.modifiers.shift => {
+                "delete" | "backspace" if ks.modifiers.shift => {
                     this.forget_selected_archive_entry(cx);
                     cx.stop_propagation();
                 }
@@ -669,445 +1226,242 @@ pub fn render_archive_card(
                 _ => {}
             }
         }))
+        // Centered max-w(860) page header + borderless search + text-only scope tabs
         .child(
             div()
+                .flex_none()
+                .w_full()
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
+                .justify_center()
+                .px(px(28.))
+                .pt(px(28.))
                 .child(
                     div()
-                        .text_size(px(theme.size + 3.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("◷ Archive · {}", scope.label())),
-                )
-                .child(
-                    div()
+                        .w_full()
+                        .max_w(px(860.))
                         .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .when(scope == ArchiveScope::Saved, |bar| {
-                            bar.child(
-                                div()
-                                    .id("archive-import-html")
-                                    .role(Role::Button)
-                                    .aria_label("Import Bookmarks HTML")
-                                    .cursor_pointer()
-                                    .px(px(7.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme.field))
-                                    .border_1()
-                                    .border_color(rgb(theme.border))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme.secondary))
-                                    .hover(|s| {
-                                        s.border_color(rgb(theme.accent))
-                                            .text_color(rgb(theme.foreground))
-                                    })
-                                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.import_bookmarks_html_default(window, cx);
-                                    }))
-                                    .child("Import HTML"),
-                            )
-                            .child(
-                                div()
-                                    .id("archive-export-html")
-                                    .role(Role::Button)
-                                    .aria_label("Export Bookmarks HTML")
-                                    .cursor_pointer()
-                                    .px(px(7.))
-                                    .py(px(3.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(theme.field))
-                                    .border_1()
-                                    .border_color(rgb(theme.border))
-                                    .text_size(px(10.5))
-                                    .text_color(rgb(theme.secondary))
-                                    .hover(|s| {
-                                        s.border_color(rgb(theme.accent))
-                                            .text_color(rgb(theme.foreground))
-                                    })
-                                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.export_bookmarks_html_default(window, cx);
-                                    }))
-                                    .child("Export HTML"),
-                            )
-                        })
+                        .flex_col()
+                        .gap(px(16.))
+                        // Heading row
                         .child(
                             div()
-                                .id("archive-close")
-                                .role(Role::Button)
-                                .aria_label("Close archive")
-                                .cursor_pointer()
-                                .px(px(8.))
-                                .py(px(3.))
-                                .rounded(px(4.))
-                                .text_color(rgb(theme.secondary))
-                                .hover(|s| {
-                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
-                                })
-                                .on_any_mouse_down(cx.listener(
-                                    |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_overlay(
-                                            Some(pointer_button(event.button)),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child("Esc"),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
-                .child(div().flex().flex_wrap().gap(px(4.)).children(
-                    ArchiveScope::ALL.into_iter().map(|s| {
-                        let active = s == scope;
-                        div()
-                            .id(s.label())
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .px(px(9.))
-                            .py(px(4.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(if active { theme.accent } else { theme.border }))
-                            .bg(rgb(if active { theme.selection } else { theme.field }))
-                            .text_color(rgb(if active {
-                                theme.foreground
-                            } else {
-                                theme.secondary
-                            }))
-                            .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
-                            .on_any_mouse_down(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.set_archive_scope(s, cx);
-                            }))
-                            .child(s.label())
-                    }),
-                ))
-                .child(
-                    div()
-                        .w(px(280.))
-                        .px(px(8.))
-                        .py(px(4.))
-                        .rounded(px(4.))
-                        .bg(rgb(theme.field))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(div().text_color(rgb(theme.secondary)).child("⌕"))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(FilterInput::new(filter_entity)),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("archive-list")
-                .h(px(380.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .map(|list| {
-                    if rows.is_empty() {
-                        list.child(div().py(px(28.)).text_color(rgb(theme.secondary)).child(
-                            format!("No matching {} entries.", scope.label().to_lowercase()),
-                        ))
-                    } else {
-                        list.children(rows.into_iter().enumerate().map(|(i, entry)| {
-                            let is_selected = i == active_idx;
-                            let clickable = !matches!(entry.action, ArchiveAction::None);
-                            let open_entry = entry.clone();
-                            let forget_entry = entry.clone();
-                            let live_dl_id = entry.live_download_id;
-                            let dl_state = entry.download_state;
-                            let copy_path = entry.file_path.clone();
-                            let is_download = entry.scope == ArchiveScope::Downloads;
-                            let title = entry.title;
-                            let subtitle = entry.subtitle;
-                            let meta = entry.meta;
-                            div()
-                                .id(("archive-row", i))
-                                .role(Role::Button)
-                                .px(px(10.))
-                                .py(px(7.))
-                                .rounded(px(5.))
-                                .bg(rgb(if is_selected {
-                                    theme.selection
-                                } else {
-                                    theme.field
-                                }))
-                                .border_1()
-                                .border_color(rgb(if is_selected {
-                                    theme.accent
-                                } else {
-                                    theme.border
-                                }))
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.text_title() + 6.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.foreground))
+                                        .child("Archive"),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .when(scope == ArchiveScope::Saved, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .id("archive-import-html")
+                                                    .role(Role::Button)
+                                                    .aria_label("Import Bookmarks HTML")
+                                                    .cursor_pointer()
+                                                    .px(px(8.))
+                                                    .py(px(4.))
+                                                    .rounded(px(4.))
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
+                                                    .hover(move |s| {
+                                                        s.bg(rgb(hover_bg))
+                                                            .text_color(rgb(theme.foreground))
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.import_bookmarks_html_default(
+                                                            window, cx,
+                                                        );
+                                                    }))
+                                                    .child("Import HTML"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("archive-export-html")
+                                                    .role(Role::Button)
+                                                    .aria_label("Export Bookmarks HTML")
+                                                    .cursor_pointer()
+                                                    .px(px(8.))
+                                                    .py(px(4.))
+                                                    .rounded(px(4.))
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
+                                                    .hover(move |s| {
+                                                        s.bg(rgb(hover_bg))
+                                                            .text_color(rgb(theme.foreground))
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.export_bookmarks_html_default(
+                                                            window, cx,
+                                                        );
+                                                    }))
+                                                    .child("Export HTML"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("archive-close")
+                                                .role(Role::Button)
+                                                .aria_label("Close archive")
+                                                .cursor_pointer()
+                                                .w(px(26.))
+                                                .h(px(26.))
+                                                .rounded(px(5.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                                .tooltip(keybind_tooltip(
+                                                    "Close archive",
+                                                    Some("Esc"),
+                                                    theme,
+                                                ))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.dismiss_overlay(None, window, cx);
+                                                }))
+                                                .child(icon_svg(Icon::Close, 15., theme.muted)),
+                                        ),
+                                ),
+                        )
+                        // Full-width borderless search input with visible focus underline
+                        .child(
+                            div()
+                                .w_full()
+                                .pb(px(8.))
+                                .border_b_2()
+                                .border_color(rgb(if filter_focused {
+                                    theme.accent
+                                } else {
+                                    theme.hairline
+                                }))
+                                .flex()
+                                .items_center()
                                 .gap(px(10.))
-                                .when(clickable, |row| {
-                                    row.cursor_pointer()
-                                        .hover(|s| s.border_color(rgb(theme.accent)))
-                                        .on_any_mouse_down(cx.listener(
-                                            move |this, event: &MouseDownEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                if event.button != MouseButton::Left {
-                                                    return;
-                                                }
-                                                this.open_archive_entry(
-                                                    open_entry.clone(),
-                                                    Some(pointer_button(event.button)),
-                                                    window,
-                                                    cx,
-                                                );
-                                            },
-                                        ))
-                                })
+                                .child(icon_svg(
+                                    Icon::Search,
+                                    16.,
+                                    if filter_focused {
+                                        theme.accent
+                                    } else {
+                                        theme.muted
+                                    },
+                                ))
                                 .child(
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .flex()
-                                        .flex_col()
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .when(is_selected, |t| {
-                                                    t.font_weight(FontWeight::SEMIBOLD)
-                                                })
-                                                .text_color(rgb(theme.foreground))
-                                                .child(title),
-                                        )
-                                        .child(
-                                            div()
-                                                .truncate()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.secondary))
-                                                .child(subtitle),
-                                        ),
-                                )
+                                        .text_size(px(theme.text_title()))
+                                        .child(FilterInput::new(filter_entity)),
+                                ),
+                        )
+                        // Text-only scope tabs with 2 px accent bottom underline + right count
+                        .child(
+                            div()
+                                .w_full()
+                                .border_b_1()
+                                .border_color(rgb(theme.hairline))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(div().flex().items_center().gap(px(18.)).children(
+                                    ArchiveScope::ALL.into_iter().enumerate().map(|(s_idx, s)| {
+                                        let active = s == scope;
+                                        div()
+                                            .id(("archive-scope", s_idx))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .pb(px(8.))
+                                            .border_b_2()
+                                            .border_color(if active {
+                                                rgb(theme.accent)
+                                            } else {
+                                                gpui::rgba(0x00000000)
+                                            })
+                                            .text_size(px(theme.text_ui()))
+                                            .when(active, |t| t.font_weight(FontWeight::SEMIBOLD))
+                                            .text_color(rgb(if active {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted
+                                            }))
+                                            .hover(|st| st.text_color(rgb(theme.foreground)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_archive_scope(s, cx);
+                                            }))
+                                            .child(s.label())
+                                    }),
+                                ))
                                 .child(
                                     div()
-                                        .flex_none()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(8.))
-                                        .child(
-                                            div()
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.secondary))
-                                                .child(meta),
-                                        )
-                                        .when_some(
-                                            live_dl_id.filter(|_| {
-                                                dl_state == Some(DownloadState::InProgress)
-                                            }),
-                                            |row, dl_id| {
-                                                row.child(
-                                                    div()
-                                                        .id(("archive-dl-pause", i))
-                                                        .role(Role::Button)
-                                                        .cursor_pointer()
-                                                        .px(px(6.))
-                                                        .py(px(2.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.background))
-                                                        .border_1()
-                                                        .border_color(rgb(theme.border))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.foreground))
-                                                        .hover(|s| {
-                                                            s.border_color(rgb(theme.accent))
-                                                        })
-                                                        .on_any_mouse_down(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.pause_download_by_id(
-                                                                    dl_id, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("Pause"),
-                                                )
-                                            },
-                                        )
-                                        .when_some(
-                                            live_dl_id.filter(|_| {
-                                                dl_state == Some(DownloadState::Paused)
-                                            }),
-                                            |row, dl_id| {
-                                                row.child(
-                                                    div()
-                                                        .id(("archive-dl-resume", i))
-                                                        .role(Role::Button)
-                                                        .cursor_pointer()
-                                                        .px(px(6.))
-                                                        .py(px(2.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.selection))
-                                                        .border_1()
-                                                        .border_color(rgb(theme.accent))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.accent))
-                                                        .on_any_mouse_down(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.resume_download_by_id(
-                                                                    dl_id, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("Resume"),
-                                                )
-                                            },
-                                        )
-                                        .when_some(
-                                            live_dl_id.filter(|_| {
-                                                matches!(
-                                                    dl_state,
-                                                    Some(
-                                                        DownloadState::InProgress
-                                                            | DownloadState::Paused
-                                                    )
-                                                )
-                                            }),
-                                            |row, dl_id| {
-                                                row.child(
-                                                    div()
-                                                        .id(("archive-dl-cancel", i))
-                                                        .role(Role::Button)
-                                                        .cursor_pointer()
-                                                        .px(px(6.))
-                                                        .py(px(2.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.background))
-                                                        .border_1()
-                                                        .border_color(rgb(theme.border))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.secondary))
-                                                        .hover(|s| {
-                                                            s.border_color(rgb(theme.accent))
-                                                                .text_color(rgb(theme.foreground))
-                                                        })
-                                                        .on_any_mouse_down(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.cancel_download_by_id(
-                                                                    dl_id, cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("Cancel"),
-                                                )
-                                            },
-                                        )
-                                        .when_some(
-                                            copy_path.filter(|p| is_download && !p.is_empty()),
-                                            |row, path| {
-                                                row.child(
-                                                    div()
-                                                        .id(("archive-dl-copy", i))
-                                                        .role(Role::Button)
-                                                        .cursor_pointer()
-                                                        .px(px(6.))
-                                                        .py(px(2.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.background))
-                                                        .border_1()
-                                                        .border_color(rgb(theme.border))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.secondary))
-                                                        .hover(|s| {
-                                                            s.border_color(rgb(theme.accent))
-                                                                .text_color(rgb(theme.foreground))
-                                                        })
-                                                        .on_any_mouse_down(cx.listener(
-                                                            move |this, _, window, cx| {
-                                                                cx.stop_propagation();
-                                                                this.copy_download_path(
-                                                                    path.clone(),
-                                                                    window,
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        ))
-                                                        .child("Copy path"),
-                                                )
-                                            },
-                                        )
-                                        .child(
-                                            div()
-                                                .id(("archive-forget", i))
-                                                .role(Role::Button)
-                                                .aria_label(if is_download {
-                                                    "Remove download"
-                                                } else {
-                                                    "Forget item"
-                                                })
-                                                .cursor_pointer()
-                                                .px(px(6.))
-                                                .py(px(2.))
-                                                .rounded(px(3.))
-                                                .bg(rgb(theme.background))
-                                                .border_1()
-                                                .border_color(rgb(theme.border))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.secondary))
-                                                .hover(|s| {
-                                                    s.border_color(rgb(theme.accent))
-                                                        .text_color(rgb(theme.foreground))
-                                                })
-                                                .on_any_mouse_down(cx.listener(
-                                                    move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.forget_archive_item(
-                                                            forget_entry.clone(),
-                                                            cx,
-                                                        );
-                                                    },
-                                                ))
-                                                .child(if is_download {
-                                                    "Remove"
-                                                } else {
-                                                    "Forget"
-                                                }),
-                                        ),
-                                )
-                        }))
-                    }
-                }),
+                                        .pb(px(8.))
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
+                                        .child(count_label),
+                                ),
+                        ),
+                ),
         )
+        // Scrollable full-viewport list column
         .child(
             div()
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(rgb(theme.border))
+                .id("archive-list")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(scroll_handle)
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .w_full()
                 .flex()
+                .flex_col()
                 .items_center()
-                .justify_between()
-                .text_size(px(10.))
-                .text_color(rgb(theme.secondary))
-                .child("30-day local FTS5 archive · Private visits & downloads excluded")
-                .child("↑ ↓ select · Enter open · Shift+Delete forget · Esc close"),
+                .px(px(28.))
+                .pb(px(24.))
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(860.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .children(list_children),
+                ),
         )
+        // Quiet full-width bottom status footer (ZERO FTS5 jargon!)
+        .child(
+            div()
+                .flex_none()
+                .w_full()
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .px(px(28.))
+                .py(px(8.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(px(860.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child("Kept 30 days on this device · Private windows excluded")
+                        .child("Tab scope · ↑ ↓ select · Enter open · Esc close"),
+                ),
+        )
+        .into_any_element()
 }
 
 #[cfg(test)]
@@ -1121,7 +1475,21 @@ mod tests {
     };
 
     #[test]
-    fn archive_searches_all_five_scopes_via_fts5_and_forgets_cleanly() {
+    fn strip_url_scheme_and_scope_stepping_work_cleanly() {
+        assert_eq!(
+            strip_url_scheme("https://hyprland.org/"),
+            "hyprland.org".to_owned()
+        );
+        assert_eq!(
+            strip_url_scheme("http://localhost:8080/docs"),
+            "localhost:8080/docs".to_owned()
+        );
+        assert_eq!(ArchiveScope::Visited.step(false), ArchiveScope::ReadingList);
+        assert_eq!(ArchiveScope::Visited.step(true), ArchiveScope::Downloads);
+    }
+
+    #[test]
+    fn archive_searches_all_five_scopes_and_forgets_cleanly() {
         let dir = tempfile::tempdir().unwrap();
         let notes = NotesStore::new(dir.path().join("notes"));
         let mut store = Store::open_in_memory("test-archive").unwrap();
@@ -1140,7 +1508,7 @@ mod tests {
             )
             .unwrap();
 
-        // 1. Visited history
+        // 1. Visited history (including consecutive duplicate URL to verify dedup!)
         let visit_id = ulids.generate(now + 1);
         let hlc_visit = store.next_hlc(now + 1);
         store
@@ -1245,6 +1613,7 @@ mod tests {
         );
         assert_eq!(visited.len(), 1);
         assert_eq!(visited[0].id, Some(visit_id));
+        assert!(!visited[0].meta.contains("FTS5"));
 
         let reading = query_archive_entries(
             ArchiveScope::ReadingList,
@@ -1280,6 +1649,7 @@ mod tests {
             &[],
         );
         assert_eq!(note_rows.len(), 1);
+        assert!(!note_rows[0].meta.contains("FTS5"));
 
         let dls = query_archive_entries(
             ArchiveScope::Downloads,

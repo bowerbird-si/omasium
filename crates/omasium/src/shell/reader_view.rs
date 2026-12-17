@@ -32,6 +32,7 @@ use omasium_extract::{
 use crate::{Shell, Theme};
 
 use super::cef_engine::Page;
+use super::icons::keybind_tooltip;
 use super::origin::{canonical_url, host_from_url};
 
 /// Minimum and maximum adjustable Reader typography size (`[` / `]`).
@@ -142,6 +143,13 @@ impl ReaderTabState {
             ReaderFontFamily::Sans => ReaderFontFamily::Serif,
             ReaderFontFamily::Serif => ReaderFontFamily::Sans,
         };
+    }
+
+    /// Select a heading from the Outline TOC and force scrolling to it on next render.
+    pub fn select_heading(&mut self, heading_idx: usize) {
+        self.selected_heading = Some(heading_idx);
+        self.view_mode = ReaderViewMode::Rendered;
+        self.last_scrolled_heading.set(None);
     }
 
     /// Formatted Markdown payload honoring `reader.copy_format` for `Ctrl+Shift+M`.
@@ -1989,6 +1997,11 @@ impl RenderOnce for ReaderOutlineButton {
                 el.text_color(rgb(theme.muted))
                     .hover(|s| s.text_color(rgb(theme.foreground)))
             })
+            .tooltip(keybind_tooltip(
+                "Toggle outline",
+                Some("Ctrl Alt B"),
+                &theme,
+            ))
             .on_click(move |_, window, cx| {
                 let _ = shell_weak.update(cx, |shell, cx| {
                     if shell.right_panel.open && shell.right_panel.active_tab == PanelTab::About {
@@ -2028,6 +2041,7 @@ pub fn render_reader_viewport(
     let view_pill =
         |id: &'static str,
          label: &'static str,
+         shortcut: Option<&'static str>,
          active: bool,
          on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
             div()
@@ -2048,12 +2062,15 @@ pub fn render_reader_viewport(
                     el.text_color(rgb(theme.muted))
                         .hover(|st| st.text_color(rgb(theme.foreground)))
                 })
+                .tooltip(keybind_tooltip(label, shortcut, theme))
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .child(label)
         };
 
     let text_tab = |id: &'static str,
                     label: &'static str,
+                    tip_label: &'static str,
+                    shortcut: Option<&'static str>,
                     active: bool,
                     on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
         div()
@@ -2072,6 +2089,7 @@ pub fn render_reader_viewport(
             }))
             .when(active, |el| el.font_weight(FontWeight::MEDIUM))
             .hover(|st| st.text_color(rgb(theme.foreground)))
+            .tooltip(keybind_tooltip(tip_label, shortcut, theme))
             .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
             .child(label)
     };
@@ -2111,12 +2129,14 @@ pub fn render_reader_viewport(
                         .child(view_pill(
                             "reader-view-rendered",
                             "Reader",
+                            Some("Ctrl Alt M"),
                             state.view_mode == ReaderViewMode::Rendered,
                             |this, _, cx| this.set_reader_view_mode(ReaderViewMode::Rendered, cx),
                         ))
                         .child(view_pill(
                             "reader-view-markdown",
                             "Markdown",
+                            Some("Ctrl Alt M"),
                             state.view_mode == ReaderViewMode::RawMarkdown,
                             |this, _, cx| {
                                 this.set_reader_view_mode(ReaderViewMode::RawMarkdown, cx)
@@ -2125,6 +2145,7 @@ pub fn render_reader_viewport(
                         .child(view_pill(
                             "reader-view-live",
                             "Live page",
+                            Some("Ctrl Alt R"),
                             false,
                             |this, window, cx| this.exit_reader_mode(window, cx),
                         )),
@@ -2139,6 +2160,8 @@ pub fn render_reader_viewport(
                         .child(text_tab(
                             "reader-mode-article",
                             "Article",
+                            "Article extraction",
+                            None,
                             state.extract_mode == ExtractMode::Article,
                             |this, _, cx| this.set_reader_extract_mode(ExtractMode::Article, cx),
                         ))
@@ -2151,6 +2174,8 @@ pub fn render_reader_viewport(
                         .child(text_tab(
                             "reader-mode-full",
                             "Full",
+                            "Full document extraction",
+                            None,
                             state.extract_mode == ExtractMode::Full,
                             |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
                         )),
@@ -2166,6 +2191,8 @@ pub fn render_reader_viewport(
                 .child(text_tab(
                     "reader-font-dec",
                     "A\u{2212}",
+                    "Decrease font size",
+                    None,
                     false,
                     |this, _, cx| this.adjust_reader_font_size(-1.0, cx),
                 ))
@@ -2176,15 +2203,22 @@ pub fn render_reader_viewport(
                         .text_color(rgb(theme.muted))
                         .child(format!("{:.0}", s)),
                 )
-                .child(text_tab("reader-font-inc", "A+", false, |this, _, cx| {
-                    this.adjust_reader_font_size(1.0, cx)
-                }))
+                .child(text_tab(
+                    "reader-font-inc",
+                    "A+",
+                    "Increase font size",
+                    None,
+                    false,
+                    |this, _, cx| this.adjust_reader_font_size(1.0, cx),
+                ))
                 .child(text_tab(
                     "reader-font-family",
                     match state.font_family {
                         ReaderFontFamily::Sans => "Sans",
                         ReaderFontFamily::Serif => "Serif",
                     },
+                    "Toggle Sans / Serif font",
+                    None,
                     false,
                     |this, _, cx| this.toggle_reader_font_family(cx),
                 ))
@@ -2198,12 +2232,16 @@ pub fn render_reader_viewport(
                 .child(text_tab(
                     "reader-copy-md",
                     "Copy Markdown",
+                    "Copy as Markdown",
+                    Some("Ctrl ⇧ M"),
                     false,
                     |this, _, cx| this.copy_active_markdown(cx),
                 ))
                 .child(text_tab(
                     "reader-save-rl",
                     "Save to Reading List",
+                    "Save to Reading List",
+                    Some("Ctrl Alt D"),
                     false,
                     |this, window, cx| this.save_active_to_reading_list(false, window, cx),
                 ))
@@ -2288,6 +2326,8 @@ pub fn render_reader_viewport(
                         .child(text_tab(
                             "reader-low-conf-full",
                             "Try Full mode",
+                            "Switch to Full document extraction",
+                            None,
                             true,
                             |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
                         ))
@@ -2441,6 +2481,12 @@ pub fn render_reader_viewport(
         .bg(rgb(theme.background))
         .flex()
         .flex_col()
+        .on_mouse_down(
+            gpui::MouseButton::Left,
+            cx.listener(|this, _, window, cx| {
+                this.focus_page(window, cx);
+            }),
+        )
         .child(reader_strip)
         .child(
             div()

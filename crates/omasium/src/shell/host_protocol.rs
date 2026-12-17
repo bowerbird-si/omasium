@@ -265,6 +265,13 @@ pub enum HelperExtensionEvent {
         has_video_access: bool,
         has_audio_access: bool,
     },
+    /// Emitted when a view's site favicon is fetched and decoded (bounded ≤ 64 KiB).
+    FaviconUpdated {
+        view_id: u64,
+        page_url: String,
+        mime_type: String,
+        bytes: Vec<u8>,
+    },
 }
 
 /// Unified wire packet deserializing both core [`HelperMessage`] frames and
@@ -320,6 +327,16 @@ mod tests {
         .unwrap();
         send(
             &mut buf,
+            &HelperExtensionEvent::FaviconUpdated {
+                view_id: 9,
+                page_url: "https://example.com/".into(),
+                mime_type: "image/png".into(),
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
             &HelperExtensionEvent::AudioStateChanged {
                 view_id: 9,
                 audible: true,
@@ -350,6 +367,10 @@ mod tests {
                 origin_xattr_written: true,
                 ..
             })
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::FaviconUpdated { view_id: 9, .. })
         ));
         assert!(matches!(
             receive::<HelperPacket>(&mut slice).unwrap(),

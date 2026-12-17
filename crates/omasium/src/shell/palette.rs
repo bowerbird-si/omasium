@@ -32,6 +32,7 @@ use omasium_store::{BookmarkRecord, NoteMetaRecord, ReadingItemRecord, Store};
 use crate::{Shell, Theme};
 
 use super::cef_engine::{Page, ShellController};
+use super::icons::{Icon, icon_svg, render_site_favicon};
 use super::origin::{classify_origin, tab_display_label};
 use super::views::{palette_local_pages, pointer_button};
 
@@ -131,23 +132,6 @@ impl PaletteItemKind {
             | Self::Visited => Some("Tabs & memory"),
             Self::Command => Some("Commands"),
             Self::Agent => Some("Agents"),
-        }
-    }
-
-    #[must_use]
-    pub const fn lead_glyph(self) -> &'static str {
-        match self {
-            Self::NavigateUrl => "↗",
-            Self::WebSearch => "⌕",
-            Self::LocalFixture => "◎",
-            Self::OpenTab => "·",
-            Self::Pin => "◈",
-            Self::Bookmark => "☆",
-            Self::ReadingItem => "▤",
-            Self::Note => "✎",
-            Self::Visited => "◷",
-            Self::Command => ">",
-            Self::Agent => "@",
         }
     }
 }
@@ -630,6 +614,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
+        id: "shortcuts.guide",
+        title: "Keyboard shortcuts",
+        subtitle: "Show keyboard shortcuts and per-site Ctrl+K passthrough",
+        shortcut: Some("Ctrl+?"),
+    },
+    ShellCommandDef {
         id: "config.reload",
         title: "Reload configuration",
         subtitle: "Reload config.lua settings",
@@ -1106,23 +1096,24 @@ fn percent_encode_query(input: &str) -> String {
 }
 
 thread_local! {
-    static PALETTE_PLACEHOLDER_ENTITY: Cell<Option<gpui::EntityId>> = const { Cell::new(None) };
+    static PALETTE_PLACEHOLDER_STATE: Cell<Option<(gpui::EntityId, bool)>> = const { Cell::new(None) };
 }
 
 #[derive(IntoElement)]
 struct PaletteSearchInput {
     state: Entity<InputState>,
     placeholder: SharedString,
+    new_tab_mode: bool,
 }
 
 impl RenderOnce for PaletteSearchInput {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self.state.entity_id();
-        let needs_sync = PALETTE_PLACEHOLDER_ENTITY.with(|cell| {
-            if cell.get() == Some(id) {
+        let key = (self.state.entity_id(), self.new_tab_mode);
+        let needs_sync = PALETTE_PLACEHOLDER_STATE.with(|cell| {
+            if cell.get() == Some(key) {
                 false
             } else {
-                cell.set(Some(id));
+                cell.set(Some(key));
                 true
             }
         });
@@ -1149,12 +1140,14 @@ fn palette_keycap(label: &'static str, theme: &Theme) -> impl IntoElement + use<
         .child(label)
 }
 
-/// Render the `Ctrl+K` / `Ctrl+Shift+P` mixed search & command palette modal card.
+/// Render the `Ctrl+K` / `Ctrl+T` / `Ctrl+Shift+P` mixed search & command palette modal card.
 #[allow(clippy::too_many_arguments, dead_code)]
 pub fn render_palette_card(
+    shell: &Shell,
     query: &str,
     items: &[PaletteItem],
     selected_idx: usize,
+    new_tab_mode: bool,
     input_entity: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
@@ -1162,9 +1155,11 @@ pub fn render_palette_card(
     let ephemeral_scroll = ScrollHandle::new();
     let ephemeral_last = Cell::new(None);
     render_palette_card_with_scroll(
+        shell,
         query,
         items,
         selected_idx,
+        new_tab_mode,
         input_entity,
         &ephemeral_scroll,
         &ephemeral_last,
@@ -1173,12 +1168,76 @@ pub fn render_palette_card(
     )
 }
 
+fn palette_item_url<'a>(item: &'a PaletteItem, shell: &'a Shell) -> Option<String> {
+    match &item.action {
+        PaletteAction::Navigate(page) => Some(page.address().to_owned()),
+        PaletteAction::ActivateTab(tid) => shell.controller_tab_url(*tid),
+        PaletteAction::ActivatePin(pid) => shell.controller_pin_url(*pid),
+        PaletteAction::OpenReadingItem { url, .. } => Some(url.clone()),
+        PaletteAction::OpenNote { canonical_url, .. } => canonical_url.clone(),
+        PaletteAction::RunCommand(_) | PaletteAction::OpenAgentTab => None,
+    }
+}
+
+fn render_palette_lead(
+    shell: &Shell,
+    item: &PaletteItem,
+    is_selected: bool,
+    theme: &Theme,
+) -> AnyElement {
+    let color = if is_selected {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    if let Some(url) = palette_item_url(item, shell)
+        && matches!(
+            item.kind,
+            PaletteItemKind::OpenTab
+                | PaletteItemKind::Pin
+                | PaletteItemKind::Bookmark
+                | PaletteItemKind::Visited
+                | PaletteItemKind::ReadingItem
+        )
+        && let Some(favicon) = shell.favicon_for_url(&url)
+    {
+        return render_site_favicon(Some(favicon), &url, 16., color, false);
+    }
+    match item.kind {
+        PaletteItemKind::Command => div()
+            .font_family(theme.font_mono.clone())
+            .text_size(px(12.))
+            .text_color(rgb(color))
+            .child(">")
+            .into_any_element(),
+        PaletteItemKind::Agent => div()
+            .font_family(theme.font_mono.clone())
+            .text_size(px(12.))
+            .text_color(rgb(color))
+            .child("@")
+            .into_any_element(),
+        PaletteItemKind::NavigateUrl => icon_svg(Icon::ExternalLink, 14., color).into_any_element(),
+        PaletteItemKind::WebSearch => icon_svg(Icon::Search, 14., color).into_any_element(),
+        PaletteItemKind::LocalFixture => {
+            icon_svg(Icon::InternalPage, 14., color).into_any_element()
+        }
+        PaletteItemKind::OpenTab => icon_svg(Icon::Globe, 14., color).into_any_element(),
+        PaletteItemKind::Pin => icon_svg(Icon::Pin, 14., color).into_any_element(),
+        PaletteItemKind::Bookmark => icon_svg(Icon::Bookmark, 14., color).into_any_element(),
+        PaletteItemKind::ReadingItem => icon_svg(Icon::Reader, 14., color).into_any_element(),
+        PaletteItemKind::Note => icon_svg(Icon::Note, 14., color).into_any_element(),
+        PaletteItemKind::Visited => icon_svg(Icon::History, 14., color).into_any_element(),
+    }
+}
+
 /// Stateful-scroll palette card renderer used by [`super::views::render_overlay`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn render_palette_card_with_scroll(
+    shell: &Shell,
     query: &str,
     items: &[PaletteItem],
     selected_idx: usize,
+    new_tab_mode: bool,
     input_entity: &Entity<InputState>,
     scroll_handle: &ScrollHandle,
     last_scrolled: &Cell<Option<(usize, usize)>>,
@@ -1236,10 +1295,8 @@ pub(crate) fn render_palette_card_with_scroll(
                 active_child_ix = Some(if idx == 0 { 0 } else { list_children.len() });
             }
 
+            let lead_el = render_palette_lead(shell, &item, is_selected, theme);
             let action = item.action.clone();
-            let lead_glyph = item.kind.lead_glyph();
-            let is_mono_lead =
-                matches!(item.kind, PaletteItemKind::Command | PaletteItemKind::Agent);
             let title = item.title;
             let subtitle = item.subtitle;
             let cmd_id_suffix: Option<String> = if mode == PaletteMode::Commands {
@@ -1252,6 +1309,15 @@ pub(crate) fn render_palette_card_with_scroll(
             };
             let verb = match (&item.kind, &item.action) {
                 (PaletteItemKind::Agent, PaletteAction::ActivateTab(_)) => "Focus",
+                (PaletteItemKind::WebSearch, _) if new_tab_mode => "Search tab",
+                (
+                    PaletteItemKind::NavigateUrl
+                    | PaletteItemKind::LocalFixture
+                    | PaletteItemKind::Bookmark
+                    | PaletteItemKind::Visited
+                    | PaletteItemKind::ReadingItem,
+                    _,
+                ) if new_tab_mode => "New tab",
                 (kind, _) => kind.short_verb(),
             };
             let action_text = match item.shortcut.as_deref() {
@@ -1336,16 +1402,7 @@ pub(crate) fn render_palette_card_with_scroll(
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .when(is_mono_lead, |el| {
-                                        el.font_family(theme.font_mono.clone())
-                                    })
-                                    .text_size(px(12.))
-                                    .text_color(rgb(if is_selected {
-                                        theme.accent
-                                    } else {
-                                        theme.muted
-                                    }))
-                                    .child(lead_glyph),
+                                    .child(lead_el),
                             )
                             .child(
                                 div()
@@ -1483,10 +1540,32 @@ pub(crate) fn render_palette_card_with_scroll(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(theme.size + 3.))
-                        .text_color(rgb(theme.accent))
-                        .child("⌕"),
+                        .child(icon_svg(
+                            if new_tab_mode {
+                                Icon::Plus
+                            } else {
+                                Icon::Search
+                            },
+                            16.,
+                            theme.accent,
+                        )),
                 )
+                .when(new_tab_mode, |hdr| {
+                    hdr.child(
+                        div()
+                            .flex_none()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.wash))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.accent))
+                            .child("New tab"),
+                    )
+                })
                 .child(
                     div()
                         .flex_1()
@@ -1495,7 +1574,12 @@ pub(crate) fn render_palette_card_with_scroll(
                         .text_color(rgb(theme.foreground))
                         .child(PaletteSearchInput {
                             state: input_entity.clone(),
-                            placeholder: "Search or enter an address".into(),
+                            placeholder: if new_tab_mode {
+                                "Open a new tab, search, or browse history...".into()
+                            } else {
+                                "Search or enter an address".into()
+                            },
+                            new_tab_mode,
                         }),
                 )
                 .child(

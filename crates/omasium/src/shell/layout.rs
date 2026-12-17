@@ -72,6 +72,38 @@ pub struct ChromeRect {
     pub height: f32,
 }
 
+/// Configurable placement of the Vivaldi-style workspace switcher (`docs/right-panel.md`).
+///
+/// Defaults to [`Self::RailTop`] so the top-left 30 px chrome bar stays clean
+/// (`[◧]` alone when expanded, quiet `shell ▾` chip beside `[◧]` only while folded).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WorkspaceSwitcherPlacement {
+    #[default]
+    RailTop,
+    Topbar,
+    RailBottom,
+}
+
+impl WorkspaceSwitcherPlacement {
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "rail_top" | "rail-top" | "top" => Some(Self::RailTop),
+            "topbar" | "top_bar" | "top-bar" => Some(Self::Topbar),
+            "rail_bottom" | "rail-bottom" | "bottom" => Some(Self::RailBottom),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub fn from_env() -> Self {
+        std::env::var("OMASIUM_WORKSPACE_SWITCHER")
+            .ok()
+            .and_then(|v| Self::parse(&v))
+            .unwrap_or_default()
+    }
+}
+
 /// How a side surface (left rail or right panel) is currently presented.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PanelPresentation {

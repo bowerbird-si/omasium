@@ -389,6 +389,8 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
                     | "."
                     | ">"
                     | "+"
+                    | "/"
+                    | "?"
                     | "tab"
                     | "pageup"
                     | "pagedown"
@@ -405,6 +407,7 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
                     | "j"
                     | "d"
                     | "b"
+                    | "?"
                     | "1"
                     | "2"
                     | "3"
@@ -431,7 +434,10 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
         return matches!(key.as_str(), "m");
     }
     if alt && !control && !shift && !platform {
-        return matches!(key.as_str(), "left" | "right");
+        return matches!(
+            key.as_str(),
+            "left" | "right" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        );
     }
     if shift && !control && !alt && !platform {
         return matches!(key.as_str(), "f6");

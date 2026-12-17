@@ -9,12 +9,13 @@
 
 use std::time::Duration;
 
-use gpui::{Role, ScrollHandle, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Role, ScrollHandle, div, prelude::*, px, rgb};
 use omasium_core::TabId;
 
-use crate::Theme;
+use crate::{Shell, Theme};
 
 use super::cef_engine::ShellController;
+use super::icons::{Icon, icon_svg, render_site_favicon};
 use super::origin::{OriginSecurity, classify_origin, tab_display_label};
 
 thread_local! {
@@ -130,6 +131,7 @@ fn switcher_keycap(label: &'static str, theme: &Theme) -> impl IntoElement + use
 
 /// Render the compact single-column `Ctrl+Tab` recent-tab switcher overlay (no search box).
 pub fn render_mru_switcher(
+    shell: &Shell,
     controller: &ShellController,
     theme: &Theme,
 ) -> Option<impl IntoElement + use<>> {
@@ -195,6 +197,29 @@ pub fn render_mru_switcher(
                                 let is_selected =
                                     row.is_selected || selected_id == Some(row.tab_id);
                                 let has_host = !row.host.is_empty();
+                                let tab = controller.tab(row.tab_id);
+                                let tab_url = tab.map(|t| t.current_url.as_str()).unwrap_or("");
+                                let is_private = tab.is_some_and(|t| t.is_private);
+                                let view_id = tab.and_then(|t| t.view_id);
+                                let favicon = shell.favicon_for_tab(view_id, tab_url);
+                                let icon_color = if row.insecure {
+                                    theme.danger
+                                } else if is_selected {
+                                    theme.accent
+                                } else {
+                                    theme.muted
+                                };
+                                let lead_icon: AnyElement = if row.insecure {
+                                    icon_svg(Icon::Alert, 14., theme.danger).into_any_element()
+                                } else if favicon.is_some() {
+                                    render_site_favicon(
+                                        favicon, tab_url, 16., icon_color, is_private,
+                                    )
+                                } else if row.is_pinned {
+                                    icon_svg(Icon::Pin, 14., icon_color).into_any_element()
+                                } else {
+                                    render_site_favicon(None, tab_url, 15., icon_color, is_private)
+                                };
                                 div()
                                     .id(("mru-row", row.index))
                                     .flex_none()
@@ -238,19 +263,7 @@ pub fn render_mru_switcher(
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
-                                                    .text_size(px(11.))
-                                                    .text_color(rgb(if row.insecure {
-                                                        theme.danger
-                                                    } else if is_selected {
-                                                        theme.accent
-                                                    } else {
-                                                        theme.muted
-                                                    }))
-                                                    .child(if row.is_pinned {
-                                                        "◈"
-                                                    } else {
-                                                        row.badge_glyph
-                                                    }),
+                                                    .child(lead_icon),
                                             )
                                             .child(
                                                 div()
