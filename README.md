@@ -9,7 +9,7 @@
 <p>
   <a href="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
   <a href="https://github.com/bowerbird-si/omasium/actions/workflows/security.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/security.yml/badge.svg?branch=main" alt="Security status" /></a>
-  <a href="https://scorecard.dev/viewer/?uri=github.com/bowerbird-si/omasium"><img src="https://api.scorecard.dev/projects/github.com/bowerbird-si/omasium/badge" alt="OpenSSF Scorecard" /></a>
+  <a href="https://github.com/bowerbird-si/omasium/actions/workflows/cef-freshness.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/cef-freshness.yml/badge.svg?branch=main" alt="CEF Freshness status" /></a>
   <br />
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.100.1%20%C2%B7%20Edition%202024-88c0d0?style=flat-square&logo=rust&logoColor=e5e9f0&labelColor=111317" alt="Rust 1.100.1, Edition 2024" /></a>
   <a href="docs/phase-2-4-results.md"><img src="https://img.shields.io/badge/Engine-CEF%20158%20%C2%B7%20Wayland%20DMA--BUF-88c0d0?style=flat-square&labelColor=111317" alt="Engine: CEF 158, Wayland DMA-BUF" /></a>

@@ -12,12 +12,8 @@ Keywords=browser;web;internet;omarchy;wayland;
 MimeType=text/html;text/xml;application/xhtml+xml;x-scheme-handler/http;x-scheme-handler/https;
 StartupNotify=true
 StartupWMClass=omasium
-Actions=new-window;new-private-window;
+Actions=new-window;
 
 [Desktop Action new-window]
 Name=New Window
 Exec=/usr/bin/omasium
-
-[Desktop Action new-private-window]
-Name=New Private Window
-Exec=/usr/bin/omasium --private
