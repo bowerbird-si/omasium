@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Navigated Destination</title>
+  <style>
+    body {
+      margin: 0;
+      padding: 20px;
+      background: #f4f7f0;
+      color: #1f3322;
+      font: 15px/1.5 system-ui, sans-serif;
+    }
+  </style>
+</head>
+<body>
+  <h1>Navigated Destination</h1>
+  <p id="nav-status" role="status">Document 2 active</p>
+  <button id="doc2-sentinel-btn" type="button">Document 2 Sentinel</button>
+  <script>
+    window.__doc2Mutations = 0;
+    document.getElementById("doc2-sentinel-btn").addEventListener("click", () => {
+      window.__doc2Mutations += 1;
+    });
+  </script>
+</body>
+</html>

@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Omasium Phase 3 CLI Automation Fixture</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 16px;
+      background: #f5f2ea;
+      color: #1c2c27;
+      font: 14px/1.4 system-ui, sans-serif;
+    }
+    h1 { margin: 0 0 10px 0; font-size: 20px; }
+    .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-start; margin-bottom: 10px; }
+    .panel {
+      background: #fffdf8;
+      border: 1px solid #c9cec3;
+      border-radius: 6px;
+      padding: 10px 12px;
+    }
+    .frames-row { display: flex; gap: 12px; margin-top: 8px; }
+    iframe {
+      border: 2px solid #355c52;
+      border-radius: 4px;
+      background: #ffffff;
+    }
+    button {
+      padding: 6px 10px;
+      border: 1px solid #355c52;
+      background: #e6efe9;
+      color: #1c2c27;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+    input[type="text"] {
+      padding: 4px 6px;
+      border: 1px solid #7f8f88;
+      border-radius: 4px;
+    }
+    p.status { margin: 4px 0 0 0; font-family: monospace; font-size: 12px; color: #2b4c43; }
+  </style>
+</head>
+<body>
+  <header>
+    <h1>Phase 3 CLI Automation Fixture</h1>
+    <nav aria-label="Fixture Navigation">
+      <a id="nav-next-link" href="/navigated.html">Continue To Next Document</a>
+    </nav>
+  </header>
+
+  <main>
+    <div class="row">
+      <section class="panel" aria-label="Rerendered Form Section">
+        <div id="form-host"></div>
+        <p id="form-gen-status" class="status" role="status">Form generation 1 active</p>
+        <p id="form-result" class="status" role="status">Not submitted</p>
+      </section>
+
+      <section class="panel" aria-label="Popup And Async Section">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="open-popup-btn" type="button">Open Review Popup</button>
+          <button id="trigger-async-btn" type="button">Trigger Async Update</button>
+          <button id="start-slow-btn" type="button">Start Slow Job</button>
+          <button id="post-cancel-sentinel-btn" type="button">Post Cancel Sentinel</button>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:8px;">
+          <button id="dup-1" type="button">Duplicate Action</button>
+          <button id="dup-2" type="button">Duplicate Action</button>
+        </div>
+        <p id="popup-status" class="status" role="status">Popup not opened</p>
+        <p id="async-status" class="status" role="status">Async idle</p>
+        <p id="slow-status" class="status" role="status">Slow job idle</p>
+      </section>
+    </div>
+
+    <section class="panel" aria-label="Dynamic Frames Section">
+      <div class="frames-row" id="frames-host"></div>
+      <p id="same-frame-status" class="status" role="status">Same-origin frame idle</p>
+      <p id="cross-frame-status" class="status" role="status">Cross-origin frame idle</p>
+    </section>
+  </main>
+
+  <script>
+    window.__formGeneration = 0;
+    window.__submitCount = 0;
+    window.__lastSubmission = null;
+    window.__popupApprovedToken = null;
+    window.__asyncReady = false;
+    window.__slowJobStarted = false;
+    window.__slowJobDone = false;
+    window.__postCancelMutationCount = 0;
+    window.__sameOriginFrameClicks = 0;
+    window.__sameOriginFrameNote = "";
+    window.__crossOriginFrameClicks = 0;
+    window.__crossOriginFrameNote = "";
+    window.__framesMounted = false;
+    window.__crossOriginBase = "__CROSS_ORIGIN__";
+
+    function mountForm(generation) {
+      const host = document.getElementById("form-host");
+      host.innerHTML = "";
+      const form = document.createElement("form");
+      form.id = "review-form";
+      form.dataset.generation = String(generation);
+      form.setAttribute("aria-label", "Release Review Form");
+
+      const nameLabel = document.createElement("label");
+      nameLabel.htmlFor = "reviewer-name-g" + generation;
+      nameLabel.textContent = "Reviewer Name";
+
+      const nameInput = document.createElement("input");
+      nameInput.id = "reviewer-name-g" + generation;
+      nameInput.type = "text";
+      nameInput.name = "reviewer";
+      nameInput.placeholder = "Enter name";
+      nameInput.setAttribute("aria-label", "Reviewer Name");
+
+      const checkLabel = document.createElement("label");
+      checkLabel.style.marginLeft = "8px";
+      const checkInput = document.createElement("input");
+      checkInput.id = "approve-release-g" + generation;
+      checkInput.type = "checkbox";
+      checkInput.setAttribute("aria-label", "Approve Release");
+      checkLabel.appendChild(checkInput);
+      checkLabel.appendChild(document.createTextNode(" Approve Release"));
+
+      const submitBtn = document.createElement("button");
+      submitBtn.id = "submit-review-g" + generation;
+      submitBtn.type = "submit";
+      submitBtn.textContent = "Submit Review";
+      submitBtn.style.marginLeft = "8px";
+
+      form.appendChild(nameLabel);
+      form.appendChild(document.createTextNode(" "));
+      form.appendChild(nameInput);
+      form.appendChild(checkLabel);
+      form.appendChild(submitBtn);
+
+      form.addEventListener("submit", (ev) => {
+        ev.preventDefault();
+        window.__submitCount += 1;
+        window.__lastSubmission = {
+          generation,
+          reviewer: nameInput.value,
+          approved: Boolean(checkInput.checked),
+          submitCount: window.__submitCount,
+        };
+        document.getElementById("form-result").textContent =
+          "Submitted gen=" + generation +
+          " reviewer=" + nameInput.value +
+          " approved=" + Boolean(checkInput.checked);
+      });
+
+      host.appendChild(form);
+      window.__formGeneration = generation;
+      document.getElementById("form-gen-status").textContent =
+        "Form generation " + generation + " ready";
+    }
+
+    mountForm(1);
+    setTimeout(() => {
+      mountForm(2);
+    }, 250);
+
+    setTimeout(() => {
+      const framesHost = document.getElementById("frames-host");
+      const sameFrame = document.createElement("iframe");
+      sameFrame.id = "same-origin-frame";
+      sameFrame.name = "same-origin-frame";
+      sameFrame.title = "Same Origin Panel";
+      sameFrame.width = "460";
+      sameFrame.height = "160";
+      sameFrame.src = "/child-frame.html?origin=same";
+      framesHost.appendChild(sameFrame);
+
+      if (window.__crossOriginBase && window.__crossOriginBase.startsWith("http")) {
+        const crossFrame = document.createElement("iframe");
+        crossFrame.id = "cross-origin-frame";
+        crossFrame.name = "cross-origin-frame";
+        crossFrame.title = "Cross Origin Panel";
+        crossFrame.width = "460";
+        crossFrame.height = "160";
+        crossFrame.src = window.__crossOriginBase + "/child-frame.html?origin=cross";
+        framesHost.appendChild(crossFrame);
+      }
+      window.__framesMounted = true;
+    }, 150);
+
+    document.getElementById("open-popup-btn").addEventListener("click", () => {
+      document.getElementById("popup-status").textContent = "Popup requested";
+      window.__popupRef = window.open(
+        "/popup.html",
+        "omasium_compat_popup",
+        "width=480,height=360"
+      );
+    });
+
+    document.getElementById("trigger-async-btn").addEventListener("click", () => {
+      document.getElementById("async-status").textContent = "Async pending";
+      setTimeout(() => {
+        window.__asyncReady = true;
+        document.getElementById("async-status").textContent = "Async mutation observed";
+      }, 200);
+    });
+
+    document.getElementById("start-slow-btn").addEventListener("click", () => {
+      window.__slowJobStarted = true;
+      document.getElementById("slow-status").textContent = "Slow job running";
+      setTimeout(() => {
+        window.__slowJobDone = true;
+        document.getElementById("slow-status").textContent = "Slow job completed";
+      }, 1500);
+    });
+
+    document.getElementById("post-cancel-sentinel-btn").addEventListener("click", () => {
+      window.__postCancelMutationCount += 1;
+    });
+
+    window.addEventListener("message", (ev) => {
+      const data = ev.data || {};
+      if (data.type === "popup-approved") {
+        window.__popupApprovedToken = String(data.token || "");
+        document.getElementById("popup-status").textContent =
+          "Popup approved: " + window.__popupApprovedToken;
+      } else if (data.type === "frame-confirm" && data.origin === "same") {
+        window.__sameOriginFrameClicks = Number(data.count || 0);
+        window.__sameOriginFrameNote = String(data.note || "");
+        document.getElementById("same-frame-status").textContent =
+          "Same-origin confirmed: " + window.__sameOriginFrameClicks +
+          " (" + window.__sameOriginFrameNote + ")";
+      } else if (data.type === "frame-confirm" && data.origin === "cross") {
+        window.__crossOriginFrameClicks = Number(data.count || 0);
+        window.__crossOriginFrameNote = String(data.note || "");
+        document.getElementById("cross-frame-status").textContent =
+          "Cross-origin confirmed: " + window.__crossOriginFrameClicks +
+          " (" + window.__crossOriginFrameNote + ")";
+      }
+    });
+  </script>
+</body>
+</html>
