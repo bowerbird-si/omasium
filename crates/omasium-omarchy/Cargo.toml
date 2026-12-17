@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 async-channel = "2"
-notify = "8"
+notify = "9"
 omasium-config = { path = "../omasium-config" }
 omasium-core = { path = "../omasium-core" }
 omasium-routing = { path = "../omasium-routing" }
