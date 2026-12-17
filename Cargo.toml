@@ -8,6 +8,9 @@ members = [
     "crates/omasium-store",
     "crates/omasium-config",
     "crates/omasium-extract",
+    "crates/omasium-notes",
+    "crates/omasium-vault",
+    "crates/omasium-cli",
 ]
 resolver = "3"
 
