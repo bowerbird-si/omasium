@@ -1,6 +1,6 @@
 # Omasium Open Design & Functionality Backlog (Decide Later)
 
-17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
+17 December 2026 · [Product plan](plan.md) · [Decisions](decisions.md) · [Implementation plan](implementation.md) · [Feature tree](features.md) · [Memory](memory.md) · [Shield](shield.md) · [Auth & extensions](auth-extensions.md) · [Right panel](right-panel.md) · [Windows & splits](windows.md) · [Organization](organization.md) · [Reader](reader.md) · [Sync](sync.md)
 
 **Purpose.** Track high-leverage UX surfaces and daily-driver functionality that are intentionally parked for later design passes — so nothing gets forgotten, without stalling Phase 2–4 engineering.
 
@@ -15,7 +15,7 @@
 | 3 | [Downloads, Media Controls & Auto Picture-in-Picture](#3-downloads-media-controls--auto-picture-in-picture) | Phase 5 / 6 | High |
 | 4 | [DevTools, "Inspect → Agent" Bridge & Native Page Capture](#4-devtools-inspect--agent-bridge--native-page-capture) | Phase 5 / 9 | High |
 | 5 | [Omarchy Web-App / SSB Runtime (`omasium --app`)](#5-omarchy-web-app--ssb-runtime-omasium---app) | Phase 6 | Medium |
-| 6 | [Extensions, Password Managers & Autofill Chrome](#6-extensions-password-managers--autofill-chrome) | Phase 3 / 5 | High |
+| 6 | ~~Extensions, Password Managers & Autofill Chrome~~ → **Locked in [auth-extensions.md](auth-extensions.md)** | Locked | Done |
 | 7 | [New Tab (`Ctrl+T`), Omnibox Bangs & URL Cleaning](#7-new-tab-ctrlt-omnibox-bangs--url-cleaning) | Phase 5 | Medium |
 | 8 | [Arc-Style Site Boosts & Element Zapper (Plain CSS/Lua)](#8-arc-style-site-boosts--element-zapper-plain-csslua) | Phase 8 / Post-1.0 | Medium |
 | 9 | [Find-in-Page (`Ctrl+F`), PDF Viewer (+ PDF→Markdown) & Print](#9-find-in-page-ctrlf-pdf-viewer--pdfmarkdown--print) | Phase 5 / 8 | Medium |
@@ -58,9 +58,8 @@
 - **Why decide:** Omarchy's `omarchy-webapp-*` launchers currently spin up separate heavy Chromium instances for each web app.
 - **Options to decide later:** Chromeless `omasium --app=<url> [--profile=Main]` mode (no rail, no top bar, native Omarchy theme + window class) sharing the single human `omasium-cef` host and existing `Main`/`Studio` logins — saving hundreds of MiB across pinned Omarchy web apps.
 
-### 6. Extensions, Password Managers & Autofill Chrome
-- **Why decide:** Even once Phase 3 proves Chrome extensions and native messaging work in CEF, extension buttons must not turn the minimal 30 px top bar into icon clutter.
-- **Options to decide later:** Keep extensions tucked inside `About` / `Ctrl+K` by default, allowing at most 1–2 user-pinned action slots (e.g., Bitwarden/1Password) next to `◨•`; define native GPUI anchoring for extension action popups, autofill menus, and Linux passkey/WebAuthn prompts.
+### 6. Extensions, Password Managers & Autofill Chrome — **Locked**
+- **Decision:** Locked in [auth-extensions.md](auth-extensions.md) (lean GPUI Extension Host with OSR `default_popup` popovers & Linux `NativeMessagingHosts`, optional zero-storage `omasium-vault` CLI/socket bridge, 3-path Linux passkeys with conflict detection & automatic Private Step isolation, and `0` default / max `2` pinned top-bar slots with site permissions + extensions unified inside `About`). Kept here only as a breadcrumb.
 
 ### 7. New Tab (`Ctrl+T`), Omnibox Bangs & URL Cleaning
 - **Why decide:** Clicking the centered `+` under the tabs ([right-panel.md](right-panel.md)) or pressing `Ctrl+T` is one of the highest-frequency actions in any browser.
