@@ -30,10 +30,12 @@ This is a product specification. The first release is the design target. **Optio
 ## 2. Search and keyboard control
 
 - [One palette](../mockups/palette.html)
-  - Ctrl+L selects the full URL. Ctrl+K searches addresses, tabs, commands, history and connected clients.
-  - Ctrl+Shift+P or `>` narrows to commands. `@` finds [connected clients and their tabs](../mockups/palette.html?connected).
+  - `Ctrl+L` edits/navigates the current tab URL. **`Ctrl+T`** opens the floating Command Palette in **new-tab mode** (type a URL, search the web, or pick from visited history, bookmarks, reading list, and open tabs to open in a new tab; `Esc` cancels with zero stray empty tab). `Ctrl+K` opens the same palette for mixed switching, navigation, history, and commands.
+  - `Ctrl+Shift+P` or `>` narrows to commands. `@` finds [connected clients and their tabs](../mockups/palette.html?connected).
+  - Show real site **favicons** across the palette, left rail, switcher, and archive, **preserving each favicon's original silhouette and curves** (never forcing every favicon into a uniform circular/squircle clipping mask or artificial tile frame).
   - Label the Enter action on every result. Distinguish navigation from web search and keep destructive actions out of the default selection.
   - Keep local suggestions on the device.
+  - **`Ctrl+H` / `Ctrl+J` Archive** opens as a **full-page native GPUI view** in the main content area (centered calm column on the canvas background, leaving the 30 px top bar and left rail intact — never a cramped pop-up modal).
 - [Direct shortcuts](../mockups/keys.html)
   - Ctrl+1–9 selects a tab. Alt+1–9 selects a configured workspace. Super+1–9 stays with Hyprland.
   - Ctrl+Shift+B toggles the rail. Ctrl+Shift+. toggles details. Ctrl+Shift+O detaches the tab.
