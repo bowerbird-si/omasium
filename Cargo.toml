@@ -8,6 +8,9 @@ members = [
     "crates/omasium-store",
     "crates/omasium-config",
     "crates/omasium-extract",
+    "crates/omasium-notes",
+    "crates/omasium-vault",
+    "crates/omasium-cli",
     "crates/omasium-shield",
 ]
 resolver = "3"
@@ -24,7 +27,7 @@ debug = 0
 [profile.dev.package.libbz2-rs-sys]
 opt-level = 3
 
-# Keep adblock-rust matching within the < 0.15 ms IO-thread gate in dev builds.
+# Keep adblock-rust fast even in dev builds.
 [profile.dev.package.adblock]
 opt-level = 3
 

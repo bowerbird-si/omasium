@@ -4234,6 +4234,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "omasium-broker",
+ "omasium-config",
+ "omasium-core",
+ "omasium-engine",
+ "omasium-extract",
+ "omasium-notes",
+ "omasium-protocol",
+ "omasium-vault",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "omasium-config"
 version = "0.1.0"
 dependencies = [
@@ -4277,6 +4296,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "omasium-notes"
+version = "0.1.0"
+dependencies = [
+ "hex",
+ "omasium-broker",
+ "omasium-config",
+ "omasium-core",
+ "omasium-extract",
+ "omasium-protocol",
+ "serde",
+ "sha2",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
+]
+
+[[package]]
 name = "omasium-protocol"
 version = "0.1.0"
 dependencies = [
@@ -4313,6 +4349,21 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "omasium-vault"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "omasium-broker",
+ "omasium-config",
+ "omasium-protocol",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "url",
 ]
 
 [[package]]
