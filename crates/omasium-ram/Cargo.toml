@@ -1,0 +1,19 @@
+[package]
+name = "omasium-ram"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+libc = "0.2"
+omasium-config = { path = "../omasium-config" }
+omasium-core = { path = "../omasium-core" }
+omasium-engine = { path = "../omasium-engine" }
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+url = "2"
+
+[dev-dependencies]
+serde_json = "1"
+tempfile = "3"
