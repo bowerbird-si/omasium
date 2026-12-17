@@ -4287,6 +4287,7 @@ dependencies = [
  "omasium-shield",
  "omasium-store",
  "omasium-vault",
+ "omasium-webauthn",
  "serde",
  "serde_json",
  "sha2",

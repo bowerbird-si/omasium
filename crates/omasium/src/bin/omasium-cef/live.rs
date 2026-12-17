@@ -13,6 +13,8 @@ mod downloads_media;
 mod host_protocol;
 #[path = "shield_handler.rs"]
 mod shield_handler;
+#[path = "webauthn_bridge.rs"]
+mod webauthn_bridge;
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
@@ -2020,6 +2022,7 @@ struct LiveViewEntry {
     _cdp_observer: Option<Registration>,
     _shield_cdp_observer: Option<Registration>,
     _media_cdp_observer: Option<Registration>,
+    _webauthn_cdp_observer: Option<Registration>,
 }
 
 struct MultiTabRegistry {
@@ -2032,6 +2035,7 @@ struct MultiTabContext {
     extended_events: Arc<AtomicBool>,
     shield: Arc<shield_handler::ShieldRuntime>,
     downloads_media: Arc<downloads_media::DownloadMediaRuntime>,
+    webauthn: Arc<webauthn_bridge::WebAuthnRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     #[cfg(target_os = "linux")]
@@ -2163,6 +2167,7 @@ wrap_life_span_handler! {
                 .ctx
                 .downloads_media
                 .unregister_view(self.state.view_id);
+            self.state.ctx.webauthn.unregister_view(self.state.view_id);
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.ctx.accel {
                 accel.lock().unwrap().remove_view(self.state.view_id);
@@ -2331,6 +2336,10 @@ wrap_load_handler! {
                 .ctx
                 .downloads_media
                 .on_document_committed(self.state.view_id);
+            self.state
+                .ctx
+                .webauthn
+                .on_document_committed(self.state.view_id, &url);
             self.state
                 .ctx
                 .shield
@@ -2957,40 +2966,46 @@ wrap_task! {
                     ) {
                         Some(browser) => {
                             let bid = browser.identifier();
-                            let (cdp_observer, shield_cdp_observer, media_cdp_observer) =
-                                match browser.host() {
-                                    Some(host) => {
-                                        let obs = bridge.a11y.attach_observer(&host);
-                                        let shield_obs = self
-                                            .ctx
-                                            .shield
-                                            .attach_cdp_observer(view_id, &host);
-                                        let media_obs = self
-                                            .ctx
-                                            .downloads_media
-                                            .attach_media_observer(view_id, &host);
-                                        self.ctx.shield.register_view(
-                                            view_id,
-                                            route.url(),
-                                            Some(&host),
-                                        );
-                                        if *a11y_enabled {
-                                            bridge.a11y.set_enabled(&host, true);
-                                        }
-                                        host.notify_screen_info_changed();
-                                        if *initially_hidden {
-                                            host.was_hidden(1);
-                                            host.set_focus(0);
-                                        } else {
-                                            host.set_focus(1);
-                                        }
-                                        (obs, shield_obs, media_obs)
+                            let (
+                                cdp_observer,
+                                shield_cdp_observer,
+                                media_cdp_observer,
+                                webauthn_cdp_observer,
+                            ) = match browser.host() {
+                                Some(host) => {
+                                    let obs = bridge.a11y.attach_observer(&host);
+                                    let shield_obs =
+                                        self.ctx.shield.attach_cdp_observer(view_id, &host);
+                                    let media_obs = self
+                                        .ctx
+                                        .downloads_media
+                                        .attach_media_observer(view_id, &host);
+                                    let webauthn_obs = self
+                                        .ctx
+                                        .webauthn
+                                        .attach_observer(view_id, route.url(), &host);
+                                    self.ctx.shield.register_view(
+                                        view_id,
+                                        route.url(),
+                                        Some(&host),
+                                    );
+                                    if *a11y_enabled {
+                                        bridge.a11y.set_enabled(&host, true);
                                     }
-                                    None => {
-                                        self.ctx.shield.register_view(view_id, route.url(), None);
-                                        (None, None, None)
+                                    host.notify_screen_info_changed();
+                                    if *initially_hidden {
+                                        host.was_hidden(1);
+                                        host.set_focus(0);
+                                    } else {
+                                        host.set_focus(1);
                                     }
-                                };
+                                    (obs, shield_obs, media_obs, webauthn_obs)
+                                }
+                                None => {
+                                    self.ctx.shield.register_view(view_id, route.url(), None);
+                                    (None, None, None, None)
+                                }
+                            };
                             bridge.schedule_fallback_check(bid, *layout);
                             self.ctx.registry.lock().unwrap().views.insert(
                                 view_id,
@@ -3000,6 +3015,7 @@ wrap_task! {
                                     _cdp_observer: cdp_observer,
                                     _shield_cdp_observer: shield_cdp_observer,
                                     _media_cdp_observer: media_cdp_observer,
+                                    _webauthn_cdp_observer: webauthn_cdp_observer,
                                 },
                             );
                             write_helper_message(
@@ -3299,6 +3315,79 @@ wrap_task! {
                             .set_tab_muted(*view_id, &host, *muted);
                     }
                 }
+                HostCommand::WebAuthnResolve {
+                    request_id,
+                    view_id,
+                    response_json,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        self.ctx.webauthn.deliver_resolve(
+                            *view_id,
+                            request_id,
+                            response_json,
+                            &host,
+                        );
+                    }
+                }
+                HostCommand::WebAuthnReject {
+                    request_id,
+                    view_id,
+                    dom_error_name,
+                    message,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        self.ctx.webauthn.deliver_reject(
+                            *view_id,
+                            request_id,
+                            dom_error_name,
+                            message,
+                            &host,
+                        );
+                    }
+                }
+                HostCommand::WebAuthnFallbackToChromium {
+                    request_id,
+                    view_id,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        self.ctx
+                            .webauthn
+                            .deliver_fallback_to_chromium(*view_id, request_id, &host);
+                    }
+                }
             }
         }
     }
@@ -3346,13 +3435,15 @@ fn run_multi_tab() -> Result<()> {
         write_extension_event(&emit_socket, &emit_flag, &event);
     });
     let shield = shield_handler::ShieldRuntime::from_env(Arc::clone(&emitter));
-    let downloads_media = downloads_media::DownloadMediaRuntime::from_env(emitter);
+    let downloads_media = downloads_media::DownloadMediaRuntime::from_env(Arc::clone(&emitter));
+    let webauthn = webauthn_bridge::WebAuthnRuntime::new(emitter);
 
     let ctx = Arc::new(MultiTabContext {
         socket,
         extended_events,
         shield,
         downloads_media,
+        webauthn,
         registry: Arc::new(Mutex::new(MultiTabRegistry {
             views: HashMap::new(),
             shutting_down: false,

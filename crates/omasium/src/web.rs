@@ -358,6 +358,41 @@ impl LiveHost {
             is_private,
         });
     }
+
+    pub(super) fn webauthn_resolve(
+        &self,
+        view_id: ViewId,
+        request_id: String,
+        response_json: String,
+    ) {
+        self.session.send(&HostCommand::WebAuthnResolve {
+            request_id,
+            view_id: view_id.raw(),
+            response_json,
+        });
+    }
+
+    pub(super) fn webauthn_reject(
+        &self,
+        view_id: ViewId,
+        request_id: String,
+        dom_error_name: String,
+        message: String,
+    ) {
+        self.session.send(&HostCommand::WebAuthnReject {
+            request_id,
+            view_id: view_id.raw(),
+            dom_error_name,
+            message,
+        });
+    }
+
+    pub(super) fn webauthn_fallback_to_chromium(&self, view_id: ViewId, request_id: String) {
+        self.session.send(&HostCommand::WebAuthnFallbackToChromium {
+            request_id,
+            view_id: view_id.raw(),
+        });
+    }
 }
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
@@ -1381,6 +1416,7 @@ impl Shell {
                         view.clear_popup(window);
                         view.clear_surface(self.host.as_ref(), window);
                     }
+                    self.abort_passkey_for_view(view_id, window, cx);
                     self.remove_mpris_for_view(view_id);
                 }
             }
@@ -1401,6 +1437,7 @@ impl Shell {
         self.host.take();
         self.last_disconnect_error = Some("Browser engine disconnected".into());
 
+        self.abort_live_passkey_on_disconnect(window, cx);
         let affected: Vec<ViewId> = self.views.keys().copied().collect();
         self.clear_all_mpris();
         for (vid, mut view) in std::mem::take(&mut self.views) {
@@ -1418,6 +1455,7 @@ impl Shell {
 
     fn reload_all_in_software_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.render_preference = RenderPreference::Software;
+        self.abort_live_passkey_on_disconnect(window, cx);
         let affected: Vec<ViewId> = self.views.keys().copied().collect();
         self.shutdown_all_views(window, cx);
         self.controller.on_cef_host_disconnected(affected);
@@ -1818,6 +1856,7 @@ impl Shell {
             HelperMessage::ViewCreated { .. } => return false,
             HelperMessage::ViewClosed { view_id } => {
                 let vid = ViewId::new(view_id);
+                self.abort_passkey_for_view(vid, window, cx);
                 self.remove_mpris_for_view(vid);
                 self.favicons_by_view.remove(&vid);
                 if let Some(mut view) = self.views.remove(&vid) {
@@ -2234,45 +2273,73 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if let HelperExtensionEvent::FaviconUpdated {
-            view_id,
-            page_url,
-            mime_type,
-            bytes,
-        } = event
-        {
-            return self.store_favicon(ViewId::new(view_id), &page_url, &mime_type, &bytes);
-        }
-
-        let mut toast_msg: Option<String> = None;
-        let mut schedule_pill_linger = false;
-        let mut sync_mpris_view: Option<ViewId> = None;
-
-        match &event {
-            HelperExtensionEvent::ShieldCustomRuleApplied { host, selector, .. } => {
-                toast_msg = Some(format!("Zapped `{selector}` on {host}"));
+        match event {
+            HelperExtensionEvent::FaviconUpdated {
+                view_id,
+                page_url,
+                mime_type,
+                bytes,
+            } => self.store_favicon(ViewId::new(view_id), &page_url, &mime_type, &bytes),
+            HelperExtensionEvent::WebAuthnRequest {
+                request_id,
+                view_id,
+                frame_url,
+                cross_origin,
+                permissions_policy_allowed,
+                request_json,
+            } => {
+                self.handle_webauthn_request(
+                    ViewId::new(view_id),
+                    request_id,
+                    frame_url,
+                    cross_origin,
+                    permissions_policy_allowed,
+                    request_json,
+                    window,
+                    cx,
+                );
+                true
             }
-            HelperExtensionEvent::DownloadCompleted { .. } => {
-                schedule_pill_linger = true;
+            HelperExtensionEvent::WebAuthnAborted {
+                request_id,
+                view_id,
+            } => {
+                self.handle_webauthn_aborted(ViewId::new(view_id), &request_id, window, cx);
+                true
             }
-            HelperExtensionEvent::AudioStateChanged { view_id, .. } => {
-                sync_mpris_view = Some(ViewId::new(*view_id));
+            other => {
+                let event = other;
+                let mut toast_msg: Option<String> = None;
+                let mut schedule_pill_linger = false;
+                let mut sync_mpris_view: Option<ViewId> = None;
+
+                match &event {
+                    HelperExtensionEvent::ShieldCustomRuleApplied { host, selector, .. } => {
+                        toast_msg = Some(format!("Zapped `{selector}` on {host}"));
+                    }
+                    HelperExtensionEvent::DownloadCompleted { .. } => {
+                        schedule_pill_linger = true;
+                    }
+                    HelperExtensionEvent::AudioStateChanged { view_id, .. } => {
+                        sync_mpris_view = Some(ViewId::new(*view_id));
+                    }
+                    _ => {}
+                }
+
+                self.controller.on_helper_extension_event(event);
+
+                if let Some(vid) = sync_mpris_view {
+                    self.sync_mpris_for_view(vid);
+                }
+                if schedule_pill_linger {
+                    self.schedule_download_pill_expiry(window, cx);
+                }
+                if let Some(msg) = toast_msg {
+                    self.show_toast(msg, window, cx);
+                }
+                true
             }
-            _ => {}
         }
-
-        self.controller.on_helper_extension_event(event);
-
-        if let Some(vid) = sync_mpris_view {
-            self.sync_mpris_for_view(vid);
-        }
-        if schedule_pill_linger {
-            self.schedule_download_pill_expiry(window, cx);
-        }
-        if let Some(msg) = toast_msg {
-            self.show_toast(msg, window, cx);
-        }
-        true
     }
 
     pub(super) fn send_to_view(&self, view_id: ViewId, command: Control) {

@@ -102,6 +102,7 @@ pub struct BrokerBridgeServer {
     owner_token: PairingToken,
     request_rx: Option<async_channel::Receiver<BrokerRequestEnvelope>>,
     shutdown: Arc<AtomicBool>,
+    private_step_suspended: Arc<AtomicBool>,
     active_streams: Arc<Mutex<Vec<UnixStream>>>,
     accept_thread: Option<JoinHandle<()>>,
 }
@@ -153,6 +154,7 @@ impl BrokerBridgeServer {
 
         let (request_tx, request_rx) = async_channel::bounded::<BrokerRequestEnvelope>(64);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let private_step_suspended = Arc::new(AtomicBool::new(false));
         let active_streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
 
         let accept_shutdown = Arc::clone(&shutdown);
@@ -213,9 +215,24 @@ impl BrokerBridgeServer {
             owner_token,
             request_rx: Some(request_rx),
             shutdown,
+            private_step_suspended,
             active_streams,
             accept_thread: Some(accept_thread),
         })
+    }
+
+    /// Activate or lift Private Step suspension (e.g. while the GPUI Passkey Modal
+    /// is open, `docs/auth-extensions.md` §4.3).
+    pub fn set_private_step_suspended(&self, suspended: bool) {
+        self.private_step_suspended
+            .store(suspended, Ordering::SeqCst);
+    }
+
+    /// True when Private Step suspension is currently active on this broker server.
+    #[cfg(test)]
+    #[must_use]
+    pub fn is_private_step_suspended(&self) -> bool {
+        self.private_step_suspended.load(Ordering::SeqCst)
     }
 
     /// Return the bound Unix domain socket path.
@@ -457,6 +474,7 @@ fn authenticate_handshake(
 /// Execute a single authenticated [`ActionRequest`] against live `ShellController`,
 /// `RightPanelState`, `MprisController`, and configuration, returning both the
 /// wire [`ActionResponse`] and [`BrokerUiEffects`] for GPUI / `omasium-cef`.
+#[cfg(test)]
 pub fn dispatch_broker_action(
     caller: &CallerIdentity,
     req: &ActionRequest,
@@ -465,6 +483,30 @@ pub fn dispatch_broker_action(
     mpris: Option<&MprisController>,
     config: &OmasiumConfig,
     config_dir: &Path,
+) -> (ActionResponse, BrokerUiEffects) {
+    dispatch_broker_action_with_private_step(
+        caller, req, controller, panel, mpris, config, config_dir, false,
+    )
+}
+
+/// Execute an authenticated [`ActionRequest`] with explicit Private Step suspension
+/// enforcement (`docs/auth-extensions.md` §4.3).
+///
+/// While `private_step_suspended` is `true` (for example while the GPUI Passkey
+/// Modal is active), ALL external CLI / MCP / Agent actions other than
+/// `capabilities` are halted immediately with `ActionStatus::Denied`
+/// (`"private_step_suspended"`), and any attempt to drive or invoke passkey
+/// modals over the broker socket is unconditionally denied.
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_broker_action_with_private_step(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    panel: &mut RightPanelState,
+    mpris: Option<&MprisController>,
+    config: &OmasiumConfig,
+    config_dir: &Path,
+    private_step_suspended: bool,
 ) -> (ActionResponse, BrokerUiEffects) {
     let mut effects = BrokerUiEffects::default();
 
@@ -485,7 +527,79 @@ pub fn dispatch_broker_action(
 
     let action = req.action.as_str();
 
-    // 1. Public discovery actions are callable by any authenticated caller.
+    // 0. Unconditionally refuse any external/IPC attempt to drive the human-only Passkey Modal.
+    if is_forbidden_passkey_ipc_action(action) {
+        return (
+            ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "human_only_passkey",
+                format!(
+                    "action '{action}' is strictly human-owner UI only and cannot be driven over IPC"
+                ),
+            ),
+            effects,
+        );
+    }
+
+    // 1. `capabilities` is always inspectable so clients can observe Private Step suspension.
+    if action == "capabilities" {
+        let session = if caller.is_owner() && !private_step_suspended {
+            SessionCapabilities {
+                caller_kind: "owner".into(),
+                can_access_private_windows: true,
+                can_mutate_organization: true,
+                can_mutate_tabs: true,
+                can_access_owner_only: true,
+                private_step_suspended: false,
+                granted_actions: Vec::new(),
+            }
+        } else {
+            SessionCapabilities {
+                caller_kind: caller.summary().kind,
+                can_access_private_windows: false,
+                can_mutate_organization: false,
+                can_mutate_tabs: false,
+                can_access_owner_only: false,
+                private_step_suspended,
+                granted_actions: Vec::new(),
+            }
+        };
+        let report = CapabilitiesReport {
+            protocol_version: PROTOCOL_VERSION,
+            engine: EngineCapabilities {
+                supports_web_lifecycle_freeze: true,
+                supports_cooperative_close: true,
+                supports_accessibility_tree: true,
+                supports_accelerated_surfaces: true,
+                supports_isolated_workers: false,
+            },
+            session,
+        };
+        return (
+            ActionResponse::ok(
+                req,
+                serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+            ),
+            effects,
+        );
+    }
+
+    // 2. Active Private Step (Passkey Modal open) halts ALL external CLI / MCP / Agent
+    //    requests immediately (`docs/auth-extensions.md` §4.3).
+    if private_step_suspended {
+        return (
+            ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "private_step_suspended",
+                "external CLI/MCP/Agent access is suspended during an active Private Step (Passkey Modal open)",
+            ),
+            effects,
+        );
+    }
+
+    // 3. Public discovery actions are callable by any authenticated caller outside Private Step.
     match action {
         "commands" => {
             let catalog = ActionCatalog::standard();
@@ -537,47 +651,6 @@ pub fn dispatch_broker_action(
                     effects,
                 ),
             };
-        }
-        "capabilities" => {
-            let session = if caller.is_owner() {
-                SessionCapabilities {
-                    caller_kind: "owner".into(),
-                    can_access_private_windows: true,
-                    can_mutate_organization: true,
-                    can_mutate_tabs: true,
-                    can_access_owner_only: true,
-                    private_step_suspended: false,
-                    granted_actions: Vec::new(),
-                }
-            } else {
-                SessionCapabilities {
-                    caller_kind: caller.summary().kind,
-                    can_access_private_windows: false,
-                    can_mutate_organization: false,
-                    can_mutate_tabs: false,
-                    can_access_owner_only: false,
-                    private_step_suspended: false,
-                    granted_actions: Vec::new(),
-                }
-            };
-            let report = CapabilitiesReport {
-                protocol_version: PROTOCOL_VERSION,
-                engine: EngineCapabilities {
-                    supports_web_lifecycle_freeze: true,
-                    supports_cooperative_close: true,
-                    supports_accessibility_tree: true,
-                    supports_accelerated_surfaces: true,
-                    supports_isolated_workers: false,
-                },
-                session,
-            };
-            return (
-                ActionResponse::ok(
-                    req,
-                    serde_json::to_value(report).unwrap_or_else(|_| json!({})),
-                ),
-                effects,
-            );
         }
         _ => {}
     }
@@ -1483,6 +1556,10 @@ pub fn dispatch_broker_action(
                 json!({ "rules": serde_json::to_value(rules).unwrap_or_else(|_| json!([])) }),
             )
         }
+        "auth.passkey_check" => {
+            let env = omasium_webauthn::check_linux_passkey_environment();
+            ActionResponse::ok(req, serde_json::to_value(env).unwrap_or_else(|_| json!({})))
+        }
 
         other => ActionResponse::err(
             req,
@@ -1493,6 +1570,16 @@ pub fn dispatch_broker_action(
     };
 
     (resp, effects)
+}
+
+fn is_forbidden_passkey_ipc_action(action: &str) -> bool {
+    let lower = action.trim().to_ascii_lowercase();
+    if lower == "auth.passkey_check" {
+        return false;
+    }
+    lower.starts_with("passkey.")
+        || lower.starts_with("webauthn.")
+        || lower.starts_with("auth.passkey")
 }
 
 fn panel_tab_key(tab: PanelTab) -> &'static str {
@@ -1934,5 +2021,117 @@ mod tests {
             !sock_path.exists(),
             "broker Unix socket file must be cleanly removed on shutdown"
         );
+    }
+
+    #[test]
+    fn private_step_suspends_all_cli_mcp_agent_access_and_blocks_passkey_ipc_control() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("omasium-passkey.sock");
+        let mut server = BrokerBridgeServer::bind(&sock_path).unwrap();
+        assert!(!server.is_private_step_suspended());
+
+        let private_step_flag = Arc::new(AtomicBool::new(false));
+        let ui_flag = Arc::clone(&private_step_flag);
+        let req_rx = server.take_request_rx().unwrap();
+        let cfg_dir = dir.path().to_path_buf();
+
+        let ui_thread = thread::spawn(move || {
+            let store = Store::open_in_memory("passkey-private-step").unwrap();
+            let (mut ctrl, _) = ShellController::new_with_initial_page(
+                Page::Web(Route::Web("https://github.com/login".into())),
+                Some(store),
+            );
+            let mut panel = RightPanelState::default();
+            let cfg = OmasiumConfig::default();
+
+            while let Ok(env) = req_rx.recv_blocking() {
+                let suspended = ui_flag.load(Ordering::SeqCst);
+                let (resp, _) = dispatch_broker_action_with_private_step(
+                    &env.caller,
+                    &env.request,
+                    &mut ctrl,
+                    &mut panel,
+                    None,
+                    &cfg,
+                    &cfg_dir,
+                    suspended,
+                );
+                let _ = env.reply_tx.send(resp);
+            }
+        });
+
+        let mut owner =
+            BrokerClient::connect_owner(&sock_path, server.owner_token().clone()).unwrap();
+        let mut ext = BrokerClient::connect_external(&sock_path, "external-mcp-agent").unwrap();
+
+        // 1. Even outside Private Step, driving Passkey Modal over IPC is strictly forbidden!
+        for forbidden in [
+            "passkey.preview",
+            "passkey.submit_pin",
+            "webauthn.resolve",
+            "auth.passkey.approve",
+        ] {
+            let r_owner = owner.send(&req("f_o", forbidden)).unwrap();
+            assert_eq!(r_owner.status, ActionStatus::Denied);
+            assert_eq!(
+                r_owner.error.as_ref().map(|e| e.code.as_str()),
+                Some("human_only_passkey")
+            );
+            let r_ext = ext.send(&req("f_e", forbidden)).unwrap();
+            assert_eq!(r_ext.status, ActionStatus::Denied);
+            assert_eq!(
+                r_ext.error.as_ref().map(|e| e.code.as_str()),
+                Some("human_only_passkey")
+            );
+        }
+
+        // Owner diagnostic check succeeds outside Private Step, denied for external clients.
+        let diag_ok = owner.send(&req("d1", "auth.passkey_check")).unwrap();
+        assert_eq!(diag_ok.status, ActionStatus::Ok);
+        let diag_ext = ext.send(&req("d2", "auth.passkey_check")).unwrap();
+        assert_eq!(diag_ext.status, ActionStatus::Denied);
+
+        // 2. Activate Private Step (Passkey Modal opens!) -> BOTH owner-token Agent & external CLI are paused!
+        server.set_private_step_suspended(true);
+        private_step_flag.store(true, Ordering::SeqCst);
+        assert!(server.is_private_step_suspended());
+
+        let cap_owner = owner.send(&req("c1", "capabilities")).unwrap();
+        assert_eq!(cap_owner.status, ActionStatus::Ok);
+        assert_eq!(
+            cap_owner.result.as_ref().unwrap()["session"]["private_step_suspended"],
+            json!(true)
+        );
+        assert_eq!(
+            cap_owner.result.as_ref().unwrap()["session"]["can_mutate_tabs"],
+            json!(false)
+        );
+
+        let paused_owner = owner.send(&req("p1", "tabs.list")).unwrap();
+        assert_eq!(paused_owner.status, ActionStatus::Denied);
+        assert_eq!(
+            paused_owner.error.as_ref().map(|e| e.code.as_str()),
+            Some("private_step_suspended")
+        );
+
+        let paused_ext = ext.send(&req("p2", "commands")).unwrap();
+        assert_eq!(paused_ext.status, ActionStatus::Denied);
+        assert_eq!(
+            paused_ext.error.as_ref().map(|e| e.code.as_str()),
+            Some("private_step_suspended")
+        );
+
+        // 3. Lift Private Step (Passkey Modal dismissed!) -> owner access resumes cleanly.
+        server.set_private_step_suspended(false);
+        private_step_flag.store(false, Ordering::SeqCst);
+        assert!(!server.is_private_step_suspended());
+
+        let resumed_owner = owner.send(&req("r1", "tabs.list")).unwrap();
+        assert_eq!(resumed_owner.status, ActionStatus::Ok);
+
+        drop(owner);
+        drop(ext);
+        server.shutdown();
+        ui_thread.join().unwrap();
     }
 }

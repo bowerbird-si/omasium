@@ -38,6 +38,7 @@ use omasium_omarchy::MprisCommand;
 use omasium_store::{
     BookmarkRecord, NoteMetaRecord, NoteScopeKind, ReadingItemRecord, ReadingStatus, ShieldMode,
 };
+use omasium_webauthn::{CeremonyContext, TrustedFrameContext, WebAuthnRequest};
 
 use page_input::PageInput;
 use shell::agent_tab::{
@@ -49,7 +50,8 @@ use shell::archive::{
     render_archive_page,
 };
 use shell::broker_bridge::{
-    BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects, dispatch_broker_action,
+    BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects,
+    dispatch_broker_action_with_private_step,
 };
 use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
 use shell::host_protocol::HostCommand;
@@ -66,6 +68,9 @@ use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_r
 use shell::panel::{
     RightPanelState, open_note_in_external_editor, page_has_note, render_right_panel,
     resolve_active_note_key, save_note_with_privacy_guard,
+};
+use shell::passkey_modal::{
+    PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
 };
 use shell::rail::render_left_rail;
 use shell::reader_view::{
@@ -173,6 +178,7 @@ pub(crate) struct Shell {
     right_panel_focus: FocusHandle,
     agent_focus: FocusHandle,
     dialog_close_focus: FocusHandle,
+    passkey_modal_focus: FocusHandle,
     focus_region: FocusRegion,
     address: Entity<InputState>,
     address_editing: bool,
@@ -199,6 +205,8 @@ pub(crate) struct Shell {
     _mpris_cmd_task: Option<Task<()>>,
     broker_server: Option<BrokerBridgeServer>,
     _broker_task: Option<Task<()>>,
+    passkey_session: Option<PasskeyModalSession>,
+    passkey_poll_task: Option<Task<()>>,
     host: Option<LiveHost>,
     views: BTreeMap<ViewId, TabSurface>,
     favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
@@ -233,6 +241,7 @@ impl Shell {
         page: Page,
         allow_restore: bool,
         render_preference: RenderPreference,
+        preview_passkey: Option<PasskeyPreviewStage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -241,6 +250,7 @@ impl Shell {
         let right_panel_focus = cx.focus_handle();
         let agent_focus = cx.focus_handle();
         let dialog_close_focus = cx.focus_handle();
+        let passkey_modal_focus = cx.focus_handle();
         focus.focus(window, cx);
 
         // Load Lua configuration cleanly (falls back to built-in defaults if no config.lua exists).
@@ -617,6 +627,7 @@ impl Shell {
             right_panel_focus,
             agent_focus,
             dialog_close_focus,
+            passkey_modal_focus,
             focus_region: FocusRegion::Page,
             address,
             address_editing: false,
@@ -643,6 +654,8 @@ impl Shell {
             _mpris_cmd_task: mpris_cmd_task,
             broker_server,
             _broker_task: broker_task,
+            passkey_session: None,
+            passkey_poll_task: None,
             host: None,
             views: BTreeMap::new(),
             favicons_by_view: BTreeMap::new(),
@@ -655,6 +668,9 @@ impl Shell {
         shell.sync_active_native_page(window, cx);
         shell.sync_note_editor_for_active_tab(window, cx);
         shell.focus_page(window, cx);
+        if let Some(stage) = preview_passkey {
+            shell.open_passkey_preview(stage, window, cx);
+        }
         shell
     }
 
@@ -859,7 +875,8 @@ impl Shell {
     ) {
         let cfg = self.config_manager.config().clone();
         let cfg_dir = self.config_manager.config_dir().to_path_buf();
-        let (resp, ui_fx) = dispatch_broker_action(
+        let private_step_suspended = self.is_private_step_active();
+        let (resp, ui_fx) = dispatch_broker_action_with_private_step(
             &envelope.caller,
             &envelope.request,
             &mut self.controller,
@@ -867,9 +884,450 @@ impl Shell {
             Some(self.mpris.controller().as_ref()),
             &cfg,
             &cfg_dir,
+            private_step_suspended,
         );
         self.apply_broker_ui_effects(ui_fx, window, cx);
         let _ = envelope.reply_tx.send(resp);
+        cx.notify();
+    }
+
+    // -------------------------------------------------------------------------
+    // Native Omarchy-Themed GPUI Passkey Modal & Private Step (`BWB-1691`)
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub(crate) fn active_passkey_session(&self) -> Option<&PasskeyModalSession> {
+        self.passkey_session.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn passkey_modal_focus(&self) -> &FocusHandle {
+        &self.passkey_modal_focus
+    }
+
+    #[must_use]
+    pub(crate) fn is_private_step_active(&self) -> bool {
+        self.passkey_session
+            .as_ref()
+            .is_some_and(PasskeyModalSession::is_private_step_active)
+            || self.chrome.overlay == Some(OverlayKind::PasskeyModal)
+    }
+
+    fn sync_broker_private_step(&self) {
+        if let Some(ref server) = self.broker_server {
+            server.set_private_step_suspended(self.is_private_step_active());
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_webauthn_request(
+        &mut self,
+        view_id: ViewId,
+        request_id: String,
+        frame_url: String,
+        cross_origin: bool,
+        permissions_policy_allowed: bool,
+        request_json: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let request = match WebAuthnRequest::from_envelope_json(&request_json) {
+            Ok(req) => req,
+            Err(err) => {
+                self.send_host_command(HostCommand::WebAuthnReject {
+                    request_id,
+                    view_id: view_id.raw(),
+                    dom_error_name: err.dom_exception_name().to_owned(),
+                    message: err.to_string(),
+                });
+                return;
+            }
+        };
+
+        // W3C WebAuthn allows only one active ceremony per user agent at a time;
+        // if only a dev preview is open, replace it cleanly.
+        if let Some(existing) = self.passkey_session.as_ref() {
+            if !existing.is_preview() {
+                self.send_host_command(HostCommand::WebAuthnReject {
+                    request_id,
+                    view_id: view_id.raw(),
+                    dom_error_name: "InvalidStateError".to_owned(),
+                    message: "Another passkey ceremony is already in progress.".to_owned(),
+                });
+                return;
+            }
+            self.finish_passkey_modal(None, window, cx);
+        }
+
+        let tab = self.controller.tab_by_view(view_id);
+        let profile_name = self.controller.active_profile_name();
+        let is_private_window =
+            self.controller.view_is_private(view_id) || tab.is_some_and(|t| t.is_private);
+        let top_level_url = tab.map(|t| t.current_url.clone()).filter(|u| !u.is_empty());
+
+        let frame = if cross_origin {
+            let top = top_level_url.unwrap_or_else(|| frame_url.clone());
+            TrustedFrameContext::iframe(
+                top,
+                frame_url,
+                permissions_policy_allowed,
+                permissions_policy_allowed,
+            )
+        } else {
+            TrustedFrameContext {
+                frame_url,
+                top_level_url: None,
+                permissions_policy_create: permissions_policy_allowed,
+                permissions_policy_get: permissions_policy_allowed,
+            }
+        };
+
+        let ctx = CeremonyContext::owner_top_level(profile_name, "")
+            .with_frame(frame)
+            .with_private_window(is_private_window);
+
+        match PasskeyModalSession::start_live(request_id.clone(), view_id, ctx, request) {
+            Ok(session) => {
+                self.present_passkey_session(session, window, cx);
+            }
+            Err(err) => {
+                self.send_host_command(HostCommand::WebAuthnReject {
+                    request_id,
+                    view_id: view_id.raw(),
+                    dom_error_name: err.dom_exception_name().to_owned(),
+                    message: err.to_string(),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn handle_webauthn_aborted(
+        &mut self,
+        view_id: ViewId,
+        request_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .passkey_session
+            .as_ref()
+            .is_some_and(|s| s.matches_request(view_id, request_id));
+        if matches {
+            if let Some(session) = self.passkey_session.as_mut() {
+                session.abort_by_page();
+            }
+            self.finish_passkey_modal(None, window, cx);
+        }
+    }
+
+    pub(crate) fn abort_passkey_for_view(
+        &mut self,
+        view_id: ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let matches = self
+            .passkey_session
+            .as_ref()
+            .is_some_and(|s| s.view_id() == Some(view_id));
+        if matches {
+            if let Some(session) = self.passkey_session.as_mut() {
+                session.abort_by_page();
+            }
+            self.finish_passkey_modal(None, window, cx);
+        }
+    }
+
+    pub(crate) fn abort_live_passkey_on_disconnect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .passkey_session
+            .as_ref()
+            .is_some_and(|s| !s.is_preview())
+        {
+            if let Some(session) = self.passkey_session.as_mut() {
+                session.abort_by_page();
+            }
+            self.finish_passkey_modal(None, window, cx);
+        }
+    }
+
+    pub(crate) fn open_passkey_preview(
+        &mut self,
+        stage: PasskeyPreviewStage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let profile = self.controller.active_profile_name();
+        let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
+        match PasskeyModalSession::start_preview(profile, is_private, stage) {
+            Ok(session) => {
+                self.present_passkey_session(session, window, cx);
+            }
+            Err(err) => {
+                self.show_toast(format!("Passkey preview error: {err}"), window, cx);
+            }
+        }
+    }
+
+    fn present_passkey_session(
+        &mut self,
+        session: PasskeyModalSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        self.address_editing = false;
+        self.passkey_session = Some(session);
+        self.chrome.open_overlay(OverlayKind::PasskeyModal);
+        self.sync_broker_private_step();
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.passkey_modal_focus.focus(window, cx);
+        self.start_passkey_poll_loop(window, cx);
+        cx.notify();
+    }
+
+    fn start_passkey_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.passkey_poll_task = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_running = this.update_in(cx, |shell, window, cx| {
+                    let Some(session) = shell.passkey_session.as_mut() else {
+                        return false;
+                    };
+                    if session.is_preview() {
+                        return true;
+                    }
+                    let prev_phase = session.phase().clone();
+                    let (should_close, cmd) = session.poll();
+                    if should_close {
+                        if let Some(s) = shell.passkey_session.as_mut() {
+                            s.acknowledge_private_step_resume();
+                        }
+                        shell.finish_passkey_modal(cmd, window, cx);
+                        return false;
+                    }
+                    if let Some(s) = shell.passkey_session.as_ref()
+                        && s.phase() != &prev_phase
+                    {
+                        cx.notify();
+                    }
+                    true
+                });
+                if !matches!(keep_running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(crate) fn handle_passkey_modal_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(phase) = self.passkey_session.as_ref().map(|s| s.phase().clone()) else {
+            return false;
+        };
+        let ks = &event.keystroke;
+        match classify_passkey_key(&phase, &ks.key, ks.key_char.as_deref(), ks.modifiers) {
+            PasskeyKeyAction::Cancel => {
+                self.cancel_passkey_modal(window, cx);
+                true
+            }
+            PasskeyKeyAction::SubmitPin => {
+                self.submit_passkey_pin(window, cx);
+                true
+            }
+            PasskeyKeyAction::PinBackspace => {
+                if let Some(session) = self.passkey_session.as_mut()
+                    && session.pop_pin_char()
+                {
+                    cx.notify();
+                }
+                true
+            }
+            PasskeyKeyAction::PinClear => {
+                if let Some(session) = self.passkey_session.as_mut() {
+                    session.clear_pin();
+                    cx.notify();
+                }
+                true
+            }
+            PasskeyKeyAction::PinAppend(text) => {
+                if let Some(session) = self.passkey_session.as_mut()
+                    && session.push_pin_text(&text)
+                {
+                    cx.notify();
+                }
+                true
+            }
+            PasskeyKeyAction::AccountPrev => {
+                if let Some(session) = self.passkey_session.as_mut()
+                    && session.step_account(true)
+                {
+                    cx.notify();
+                }
+                true
+            }
+            PasskeyKeyAction::AccountNext => {
+                if let Some(session) = self.passkey_session.as_mut()
+                    && session.step_account(false)
+                {
+                    cx.notify();
+                }
+                true
+            }
+            PasskeyKeyAction::AccountConfirm => {
+                self.confirm_passkey_account(window, cx);
+                true
+            }
+            PasskeyKeyAction::Retry => {
+                self.retry_passkey_modal(window, cx);
+                true
+            }
+            PasskeyKeyAction::Ignored => false,
+        }
+    }
+
+    pub(crate) fn submit_passkey_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.passkey_session.as_mut() else {
+            return;
+        };
+        let (should_close, cmd) = session.submit_pin();
+        if should_close {
+            session.acknowledge_private_step_resume();
+            self.finish_passkey_modal(cmd, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn select_passkey_account(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.passkey_session.as_mut() else {
+            return;
+        };
+        let (should_close, cmd) = session.select_account_index(index);
+        if should_close {
+            session.acknowledge_private_step_resume();
+            self.finish_passkey_modal(cmd, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_passkey_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.passkey_session.as_mut() else {
+            return;
+        };
+        let (should_close, cmd) = session.confirm_selected_account();
+        if should_close {
+            session.acknowledge_private_step_resume();
+            self.finish_passkey_modal(cmd, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn retry_passkey_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(session) = self.passkey_session.as_mut() else {
+            return;
+        };
+        match session.retry() {
+            Ok(()) => {
+                self.passkey_modal_focus.focus(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(format!("Unable to retry passkey: {err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn cancel_passkey_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cmd = self
+            .passkey_session
+            .as_mut()
+            .and_then(PasskeyModalSession::cancel_by_user);
+        self.finish_passkey_modal(cmd, window, cx);
+    }
+
+    pub(crate) fn fallback_passkey_to_chromium(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_preview = self
+            .passkey_session
+            .as_ref()
+            .is_some_and(PasskeyModalSession::is_preview);
+        let cmd = self
+            .passkey_session
+            .as_mut()
+            .and_then(PasskeyModalSession::request_chromium_fallback);
+        self.finish_passkey_modal(cmd, window, cx);
+        if was_preview {
+            self.show_toast("Fallback to Chromium WebAuthn dialog requested", window, cx);
+        }
+    }
+
+    fn cancel_passkey_if_active(&mut self) {
+        if self.passkey_session.is_some() {
+            let cmd = self
+                .passkey_session
+                .as_mut()
+                .and_then(PasskeyModalSession::cancel_by_user);
+            self.passkey_poll_task = None;
+            self.passkey_session = None;
+            if let Some(cmd) = cmd {
+                self.send_host_command(cmd);
+            }
+            if self.chrome.overlay == Some(OverlayKind::PasskeyModal) {
+                self.chrome.overlay = None;
+            }
+            self.sync_broker_private_step();
+        }
+    }
+
+    fn finish_passkey_modal(
+        &mut self,
+        cmd: Option<HostCommand>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.passkey_poll_task = None;
+        self.passkey_session = None;
+        if let Some(cmd) = cmd {
+            self.send_host_command(cmd);
+        }
+        if self.chrome.overlay == Some(OverlayKind::PasskeyModal) {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        if self.active_view().is_some() && !self.is_active_tab_in_reader() {
+            if !self
+                .page_input
+                .update(cx, |p, cx| p.resume_from_overlay(window, cx))
+            {
+                self.focus_page(window, cx);
+            }
+        } else {
+            self.focus_page(window, cx);
+        }
         cx.notify();
     }
 
@@ -1734,6 +2192,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.open_archive_at_scope(scope, window, cx);
     }
@@ -2172,6 +2631,7 @@ impl Shell {
             return;
         }
         self.address_editing = false;
+        self.cancel_passkey_if_active();
         self.chrome.palette_new_tab_mode = new_tab_mode;
         self.chrome.open_overlay(OverlayKind::Palette);
         self.suspend_page_interaction(window, cx);
@@ -2200,6 +2660,7 @@ impl Shell {
             return;
         }
         self.address_editing = false;
+        self.cancel_passkey_if_active();
         self.chrome.palette_new_tab_mode = false;
         self.chrome.open_overlay(OverlayKind::Palette);
         self.suspend_page_interaction(window, cx);
@@ -2248,6 +2709,7 @@ impl Shell {
 
     fn open_page_in_new_tab(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.address_editing = false;
         self.chrome.fullscreen_bar_revealed = false;
@@ -2372,6 +2834,9 @@ impl Shell {
                 self.export_bookmarks_html_default(window, cx);
             }
             "config.reload" => self.reload_lua_config(window, cx),
+            "passkey.preview" => {
+                self.open_passkey_preview(PasskeyPreviewStage::ChoosingTransport, window, cx);
+            }
             other => {
                 self.show_toast(
                     format!("Action `{other}` ready via CLI catalog"),
@@ -2420,6 +2885,7 @@ impl Shell {
             return;
         }
         self.address_editing = false;
+        self.cancel_passkey_if_active();
         self.chrome.archive_scope = scope;
         self.chrome.archive_delete_confirm_id = None;
         self.chrome.archive_last_scrolled.set(None);
@@ -2732,6 +3198,7 @@ impl Shell {
     pub(crate) fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         self.page_input
@@ -2943,6 +3410,7 @@ impl Shell {
 
     pub(crate) fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.address_editing = false;
         self.chrome.fullscreen_bar_revealed = false;
@@ -2967,6 +3435,7 @@ impl Shell {
 
     pub(crate) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_back_active() {
@@ -2979,6 +3448,7 @@ impl Shell {
 
     pub(crate) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_forward_active() {
@@ -2991,6 +3461,7 @@ impl Shell {
 
     pub(crate) fn reload_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.reload_active() {
@@ -3004,6 +3475,7 @@ impl Shell {
 
     pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         let opener = self.controller.active_tab_id();
@@ -3183,6 +3655,7 @@ impl Shell {
 
     fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        self.cancel_passkey_if_active();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         if let Ok(Some((_, effects))) = self.controller.reopen_closed_tab() {
@@ -3254,6 +3727,9 @@ impl Shell {
             return;
         }
         self.address_editing = false;
+        if kind != OverlayKind::PasskeyModal {
+            self.cancel_passkey_if_active();
+        }
         self.chrome.workspace_dropdown_hovered = None;
         self.chrome.open_overlay(kind);
         self.suspend_page_interaction(window, cx);
@@ -3265,6 +3741,8 @@ impl Shell {
                 input.set_value(String::new(), window, cx);
                 input.focus(window, cx);
             });
+        } else if kind == OverlayKind::PasskeyModal {
+            self.passkey_modal_focus.focus(window, cx);
         } else if kind.is_decision_sheet() {
             self.dialog_close_focus.focus(window, cx);
         } else {
@@ -3282,8 +3760,20 @@ impl Shell {
         self.chrome.palette_new_tab_mode = false;
         self.chrome.archive_delete_confirm_id = None;
         self.chrome.workspace_dropdown_hovered = None;
-        if self.chrome.overlay.take().is_none() {
+        let Some(previous) = self.chrome.overlay.take() else {
             return;
+        };
+        if previous == OverlayKind::PasskeyModal {
+            let cmd = self
+                .passkey_session
+                .as_mut()
+                .and_then(PasskeyModalSession::cancel_by_user);
+            self.passkey_poll_task = None;
+            self.passkey_session = None;
+            if let Some(cmd) = cmd {
+                self.send_host_command(cmd);
+            }
+            self.sync_broker_private_step();
         }
         if let (Some(btn), Some(view)) = (button, self.active_view_mut()) {
             view.suppress_pointer_until_release(btn);
@@ -3993,6 +4483,12 @@ impl Render for Shell {
                 let Some(kind) = this.chrome.overlay else {
                     return;
                 };
+                if kind == OverlayKind::PasskeyModal {
+                    if this.handle_passkey_modal_key_down(event, window, cx) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if key.modifiers != Modifiers::default() {
                     return;
                 }
@@ -4473,6 +4969,17 @@ fn main() {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
     }
     let mut render_preference = parse_render_preference_env();
+    let mut preview_passkey: Option<PasskeyPreviewStage> =
+        std::env::var("OMASIUM_PREVIEW_PASSKEY").ok().and_then(|v| {
+            let trimmed = v.trim();
+            if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false") {
+                None
+            } else if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") {
+                Some(PasskeyPreviewStage::ChoosingTransport)
+            } else {
+                PasskeyPreviewStage::parse(trimmed)
+            }
+        });
     let mut positional = Vec::new();
     for arg in raw_args {
         if arg == "--help" || arg == "-h" {
@@ -4482,13 +4989,28 @@ fn main() {
             render_preference = RenderPreference::Accelerated;
         } else if arg == "--software" {
             render_preference = RenderPreference::Software;
+        } else if arg == "--preview-passkey" {
+            preview_passkey = Some(PasskeyPreviewStage::ChoosingTransport);
+        } else if let Some(raw_stage) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--preview-passkey="))
+        {
+            match PasskeyPreviewStage::parse(raw_stage) {
+                Some(stage) => preview_passkey = Some(stage),
+                None => {
+                    eprintln!(
+                        "omasium: unknown --preview-passkey stage '{raw_stage}' (expected qr|connecting|confirm|touch|pin|accounts|failed)"
+                    );
+                    std::process::exit(2);
+                }
+            }
         } else {
             positional.push(arg);
         }
     }
     let (page, allow_restore) = match positional.as_slice() {
-        [] if engine::installed() => (Some(Page::Web(Route::Journal)), true),
-        [] => (Some(Page::Start), true),
+        [] if engine::installed() => (Some(Page::Web(Route::Journal)), preview_passkey.is_none()),
+        [] => (Some(Page::Start), preview_passkey.is_none()),
         [arg] if arg == "--check-engine" || arg == "--check-fixture" => {
             if let Err(error) = engine::check(arg == "--check-fixture") {
                 eprintln!("omasium: {error}");
@@ -4624,8 +5146,16 @@ fn main() {
             };
             let opening = cx.open_window(options, move |window, cx| {
                 window.set_window_title("omasium");
-                let shell =
-                    cx.new(|cx| Shell::new(page, allow_restore, render_preference, window, cx));
+                let shell = cx.new(|cx| {
+                    Shell::new(
+                        page,
+                        allow_restore,
+                        render_preference,
+                        preview_passkey,
+                        window,
+                        cx,
+                    )
+                });
                 cx.new(|cx| gpui_base::Root::new(shell, window, cx))
             });
             cx.spawn(async move |_| {

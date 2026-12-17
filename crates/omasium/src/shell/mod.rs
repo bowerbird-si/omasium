@@ -27,6 +27,7 @@ pub mod origin;
 pub mod overview;
 pub mod palette;
 pub mod panel;
+pub mod passkey_modal;
 pub mod rail;
 pub mod reader_view;
 pub mod shortcut_guide;
