@@ -115,6 +115,7 @@ jobs:
             libfontconfig1-dev \
             libfreetype-dev \
             libvulkan-dev \
+            mesa-vulkan-drivers \
             libasound2-dev \
             libdbus-1-dev \
             cmake \
