@@ -1,10 +1,20 @@
 mod a11y_view;
 mod adapter;
 mod engine;
-mod overlay;
 mod page_input;
+mod shell;
 mod theme;
 mod web;
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use gpui::{
+    AnyElement, App, Bounds, Context, Entity, FocusHandle, Focusable, FontWeight, KeyBinding,
+    KeyDownEvent, Modifiers, ModifiersChangedEvent, Role, Task, Window, WindowBounds,
+    WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
+};
+use gpui_base::input::{InputAccessibility, InputEvent, InputState};
 use omasium::diagnostics::{
     CHECK_FRAMES_USAGE, CheckFramesOptions, FrameMode, ReportInputs, build_report,
     cef_to_vk_format_name, evaluate_case, format_summary, parse_modifier, skipped_case,
@@ -12,24 +22,34 @@ use omasium::diagnostics::{
 use omasium::gpu_surface::{
     GpuSurfaceToken, create_synthetic_checkerboard_surface, to_consumer_capabilities,
 };
+use omasium::pointer::PointerButton;
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
-use overlay::ChromeState;
-use page_input::PageInput;
-use web::Live;
+use omasium_core::{PinId, RailEntry, TabId};
+use omasium_engine::ViewId;
 
-use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyBinding, Role, Window, WindowBounds,
-    WindowOptions, actions, canvas, div, prelude::*, px, rgb, size,
+use page_input::PageInput;
+use shell::cef_engine::{Page, ShellController, open_default_store};
+use shell::layout::PanelPresentation;
+use shell::origin::tab_display_label;
+use shell::panel::render_right_panel;
+use shell::rail::render_left_rail;
+use shell::shortcuts::{HELD_CTRL_HINT_DELAY, HeldCtrlHints, HeldCtrlTransition};
+use shell::topbar::render_top_bar;
+use shell::views::{
+    ArchiveScope, OverlayKind, ShellChromeState, render_mru_switcher, render_overlay,
 };
-use gpui_base::input::{Input, InputAccessibility, InputEvent, InputState};
 use theme::Theme;
+use web::{LiveHost, TabSurface};
 
 actions!(
     omasium,
     [
         FocusAddress,
         Cancel,
-        Close,
+        Quit,
+        NewTab,
+        CloseTab,
+        ReopenTab,
         Back,
         Forward,
         Reload,
@@ -39,44 +59,28 @@ actions!(
         ZoomOut,
         ZoomReset,
         ToggleRail,
-        ToggleInspector,
+        ToggleRightPanel,
+        ToggleArchive,
+        ToggleTabOverview,
         TogglePalette,
         ToggleDialog,
-        ToggleFullscreen
+        ToggleBookmark,
+        ToggleFullscreen,
+        PrevTab,
+        NextTab,
+        MruNextTab,
+        MruPrevTab,
+        SelectTab1,
+        SelectTab2,
+        SelectTab3,
+        SelectTab4,
+        SelectTab5,
+        SelectTab6,
+        SelectTab7,
+        SelectTab8,
+        SelectTab9
     ]
 );
-
-/// Built-in browser pages plus navigable local (`omasium://`) and web (`http(s)://`) documents.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum Page {
-    #[default]
-    Start,
-    About,
-    SurfaceTest,
-    Web(Route),
-}
-
-impl Page {
-    fn address(&self) -> &str {
-        match self {
-            Self::Start => "omasium://start",
-            Self::About => "omasium://about",
-            Self::SurfaceTest => "omasium://surface-test",
-            Self::Web(route) => route.url(),
-        }
-    }
-
-    fn resolve(text: &str) -> Option<Self> {
-        let trimmed = text.trim();
-        for builtin in [Self::Start, Self::About, Self::SurfaceTest] {
-            let address = builtin.address();
-            if trimmed == address || address.strip_suffix('/') == Some(trimmed) {
-                return Some(builtin);
-            }
-        }
-        Route::from_address_input(trimmed).map(Self::Web)
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RenderPreference {
@@ -93,17 +97,23 @@ struct SyntheticSurfaceState {
     error: Option<String>,
 }
 
-struct Shell {
-    page: Page,
+pub(crate) struct Shell {
+    controller: ShellController,
     render_preference: RenderPreference,
     focus: FocusHandle,
     dialog_close_focus: FocusHandle,
     address: Entity<InputState>,
+    address_editing: bool,
     page_input: Entity<PageInput>,
     invalid: bool,
     engine: Option<String>,
-    chrome: ChromeState,
-    live: Option<Live>,
+    chrome: ShellChromeState,
+    held_ctrl: HeldCtrlHints,
+    ctrl_hint_task: Option<Task<()>>,
+    host: Option<LiveHost>,
+    views: BTreeMap<ViewId, TabSurface>,
+    bound_input_view: Option<ViewId>,
+    last_disconnect_error: Option<String>,
     synthetic_surface: Option<SyntheticSurfaceState>,
 }
 
@@ -130,6 +140,7 @@ impl Shell {
 
     fn new(
         page: Page,
+        allow_restore: bool,
         render_preference: RenderPreference,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -138,8 +149,16 @@ impl Shell {
         let dialog_close_focus = cx.focus_handle();
         focus.focus(window, cx);
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
+        let store = open_default_store();
+        let (controller, initial_effects) =
+            ShellController::new_restoring_or_default(page, store, allow_restore);
+        let initial_address = controller
+            .active_tab()
+            .map(|t| t.current_url.clone())
+            .unwrap_or_else(|| "omasium://start".to_owned());
+
         let address = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).default_value(page.address().to_owned());
+            let mut field = InputState::new(window, cx).default_value(initial_address);
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput)).with_label(Some("Address".into())),
             );
@@ -154,18 +173,23 @@ impl Shell {
                     InputEvent::PressEnter { .. } => {
                         let value = input.read(cx).value();
                         if let Some(page) = Page::resolve(&value) {
-                            this.show(page, window, cx);
+                            this.address_editing = false;
+                            this.chrome.fullscreen_bar_revealed = false;
+                            this.navigate_to(page, window, cx);
                         } else {
                             this.invalid = true;
                         }
                     }
                     InputEvent::Change => this.invalid = false,
                     InputEvent::Focus => {
+                        this.address_editing = true;
                         this.suspend_page_interaction(window, cx);
                         this.page_input
                             .update(cx, |p, cx| p.suspend_for_address(cx));
                     }
                     InputEvent::Blur => {
+                        this.address_editing = false;
+                        this.chrome.fullscreen_bar_revealed = false;
                         this.restore_address(window, cx);
                         this.page_input.update(cx, |p, cx| {
                             let _ = p.resume_from_address(window, cx);
@@ -181,6 +205,8 @@ impl Shell {
             let active = window.is_window_active();
             if !active {
                 this.suspend_page_interaction(window, cx);
+                this.cancel_held_ctrl_hints(cx);
+                this.controller.cancel_mru();
             }
             this.page_input
                 .update(cx, |p, cx| p.set_window_active(active, cx));
@@ -193,35 +219,44 @@ impl Shell {
         })
         .detach();
         cx.observe_window_visibility(window, |this, visibility, _, _| {
-            this.set_view_visible(visibility != gpui::WindowVisibility::Hidden);
+            this.set_window_visible(visibility != gpui::WindowVisibility::Hidden);
         })
         .detach();
         cx.on_app_quit(|this, _| {
-            this.live.take();
+            this.controller.save_session_snapshot();
+            this.host.take();
             this.synthetic_surface.take();
             async {}
         })
         .detach();
 
         let mut shell = Self {
-            page: page.clone(),
+            controller,
             render_preference,
             focus,
             dialog_close_focus,
             address,
+            address_editing: false,
             page_input,
             invalid: false,
             engine: None,
-            chrome: ChromeState::default(),
-            live: None,
+            chrome: ShellChromeState::default(),
+            held_ctrl: HeldCtrlHints::new(),
+            ctrl_hint_task: None,
+            host: None,
+            views: BTreeMap::new(),
+            bound_input_view: None,
+            last_disconnect_error: None,
             synthetic_surface: None,
         };
-        shell.show(page, window, cx);
+        shell.apply_engine_effects(initial_effects, window, cx);
+        shell.sync_active_native_page(window, cx);
+        shell.focus_page(window, cx);
         shell
     }
 
     fn load_details(&mut self, cx: &mut Context<Self>) {
-        if self.page != Page::About || self.engine.is_some() {
+        if self.controller.active_page() != Page::About || self.engine.is_some() {
             return;
         }
         self.engine = Some("Checking…".into());
@@ -243,75 +278,158 @@ impl Shell {
         }
     }
 
-    fn show(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.overlay = None;
-        if page != Page::SurfaceTest {
+    fn sync_active_native_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_page = self.controller.active_page();
+        if active_page != Page::SurfaceTest {
             self.clear_synthetic_surface(window);
-        }
-        if let Page::Web(route) = page {
-            if self.live.as_ref().is_some_and(|l| l.connected()) {
-                self.send(Control::Navigate(route));
-            } else {
-                self.page = Page::Web(route.clone());
-                self.start_browser(route, window, cx);
-            }
-            self.restore_address(window, cx);
-            self.focus_page(window, cx);
-        } else {
-            self.close_browser(window, cx);
-            let is_surface_test = page == Page::SurfaceTest;
-            self.page = page;
-            window.set_window_title(if is_surface_test {
-                "GPU Surface Test — omasium"
-            } else {
-                "omasium"
+        } else if self.synthetic_surface.is_none() {
+            self.synthetic_surface = Some(SyntheticSurfaceState {
+                token: None,
+                device_generation: 0,
+                size: (0, 0),
+                overlay_visible: true,
+                error: None,
             });
-            if is_surface_test && self.synthetic_surface.is_none() {
-                self.synthetic_surface = Some(SyntheticSurfaceState {
-                    token: None,
-                    device_generation: 0,
-                    size: (0, 0),
-                    overlay_visible: true,
-                    error: None,
-                });
-            }
-            self.load_details(cx);
-            self.restore_address(window, cx);
-            self.focus.focus(window, cx);
         }
-        cx.notify();
+        if active_page == Page::About {
+            self.load_details(cx);
+        }
+        self.sync_window_title(window);
     }
 
-    fn editing(&self, window: &Window, cx: &App) -> bool {
-        self.address.focus_handle(cx).is_focused(window)
+    pub(crate) fn editing(&self, window: &Window, cx: &App) -> bool {
+        self.address_editing || self.address.focus_handle(cx).is_focused(window)
     }
 
-    fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn restore_address(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.invalid = false;
         let address = self.committed_address().to_owned();
         self.address
             .update(cx, |input, cx| input.set_value(address, window, cx));
     }
 
-    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_address(cx));
-        self.chrome.overlay = None;
         if self.chrome.fullscreen {
-            self.chrome.fullscreen = false;
-            if window.is_fullscreen() {
-                window.toggle_fullscreen();
-            }
+            // Reveal the fixed 30 px top bar cleanly without leaving fullscreen.
+            self.chrome.fullscreen_bar_revealed = true;
         }
+        self.address_editing = true;
+        let current = self.committed_address().to_owned();
         self.address.update(cx, |input, cx| {
+            input.set_value(current, window, cx);
             input.focus(window, cx);
             input.select_all(window, cx);
         });
+        cx.notify();
+    }
+
+    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+        self.begin_address_edit(window, cx);
+    }
+
+    fn cancel_held_ctrl_hints(&mut self, cx: &mut Context<Self>) {
+        self.ctrl_hint_task = None;
+        if self.held_ctrl.cancel_or_hide() {
+            cx.notify();
+        }
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let m = event.modifiers;
+
+        // Commit frozen Ctrl+Tab MRU cycle cleanly when Ctrl is released.
+        if !m.control
+            && self.controller.mru_cycle().is_some()
+            && let Ok(effects) = self.controller.commit_mru()
+        {
+            self.apply_engine_effects(effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+
+        // Suppress held-Ctrl index badges while editing text or inside a modal/MRU cycle.
+        if self.editing(window, cx)
+            || self.chrome.overlay.is_some()
+            || self.controller.mru_cycle().is_some()
+        {
+            self.cancel_held_ctrl_hints(cx);
+            return;
+        }
+
+        match self.held_ctrl.on_modifiers_changed(
+            m.control,
+            m.shift,
+            m.alt,
+            m.platform,
+            Instant::now(),
+        ) {
+            HeldCtrlTransition::NoChange => {}
+            HeldCtrlTransition::Hide => {
+                self.ctrl_hint_task = None;
+                cx.notify();
+            }
+            HeldCtrlTransition::StartTimer(generation) => {
+                self.ctrl_hint_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor().timer(HELD_CTRL_HINT_DELAY).await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.held_ctrl.on_timer_fired(generation, Instant::now()) {
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
+        }
     }
 
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        if self.controller.mru_cycle().is_some() {
+            self.controller.cancel_mru();
+            cx.notify();
+            return;
+        }
         if self.chrome.overlay.is_some() {
             self.dismiss_overlay(None, window, cx);
+            return;
+        }
+        if self.editing(window, cx) {
+            self.address_editing = false;
+            self.chrome.fullscreen_bar_revealed = false;
+            self.restore_address(window, cx);
+            if self.active_view().is_some() {
+                let restored = self
+                    .page_input
+                    .update(cx, |p, cx| p.resume_from_address(window, cx));
+                if !restored {
+                    self.focus_page(window, cx);
+                }
+            } else {
+                self.focus.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
+        let layout = self.chrome_layout(window);
+        if layout.right_panel_presentation == PanelPresentation::Overlay {
+            self.chrome.right_panel_open = false;
+            cx.notify();
+            return;
+        }
+        if layout.rail_presentation == PanelPresentation::Overlay {
+            self.controller.set_rail_folded(true);
+            cx.notify();
             return;
         }
         if self.chrome.fullscreen {
@@ -319,21 +437,296 @@ impl Shell {
             return;
         }
         self.cancel_page_capture();
-        self.send(Control::DismissPopup);
-        if self.live.is_some() && !self.editing(window, cx) {
+        self.send_active(Control::DismissPopup);
+        if self.active_view().is_some() {
             cx.propagate();
             return;
         }
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.controller.save_session_snapshot();
+        self.shutdown_all_views(window, cx);
+        self.clear_synthetic_surface(window);
+        window.remove_window();
+    }
+
+    pub(crate) fn navigate_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.address_editing = false;
+        self.chrome.fullscreen_bar_revealed = false;
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.navigate_active(page) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
         self.restore_address(window, cx);
-        if self.live.is_some() {
-            let restored = self
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn navigate_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.go_back_active() {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn navigate_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.go_forward_active() {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn reload_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.reload_active() {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
+        let opener = self.controller.active_tab_id();
+        if let Ok((_, effects)) = self.controller.open_new_tab(Page::Start, opener, true) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
+        // Immediately select the address bar so the user can type a URL or search right away.
+        self.begin_address_edit(window, cx);
+    }
+
+    pub(crate) fn activate_tab_by_id(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.activate_tab(tab_id) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn activate_pin(
+        &mut self,
+        pin_id: PinId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.activate_rail_entry(RailEntry::Pin(pin_id)) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn activate_rail_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.activate_rail_slot(slot) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn step_rail_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.suspend_page_interaction(window, cx);
+        if let Ok(effects) = self.controller.step_rail_tab(forward) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.controller.save_session_snapshot();
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    fn step_mru(&mut self, forward: bool, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        if self.controller.begin_or_step_mru(forward).is_some() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn close_tab_by_id(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        self.suspend_page_interaction(window, cx);
+        match self.controller.close_tab(tab_id) {
+            Ok((next_tab, effects)) => {
+                self.apply_engine_effects(effects, window, cx);
+                if next_tab.is_none() && self.controller.tab_count() == 0 {
+                    self.quit_window(window, cx);
+                    return;
+                }
+                self.sync_active_native_page(window, cx);
+                self.controller.save_session_snapshot();
+                self.focus_page(window, cx);
+                cx.notify();
+            }
+            Err(_) => {
+                if self.controller.tab_count() == 0 {
+                    self.quit_window(window, cx);
+                }
+            }
+        }
+    }
+
+    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(active_id) = self.controller.active_tab_id() {
+            self.close_tab_by_id(active_id, window, cx);
+        } else {
+            self.quit_window(window, cx);
+        }
+    }
+
+    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.suspend_page_interaction(window, cx);
+        if let Ok(Some((_, effects))) = self.controller.reopen_closed_tab() {
+            self.apply_engine_effects(effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.controller.save_session_snapshot();
+            self.focus_page(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.toggle_rail_folded();
+        self.controller.save_session_snapshot();
+        self.suspend_page_interaction(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.right_panel_open = !self.chrome.right_panel_open;
+        self.suspend_page_interaction(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_pin_active(&mut self, cx: &mut Context<Self>) {
+        let _ = self.controller.toggle_pin_active();
+        self.controller.save_session_snapshot();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_bookmark_active(&mut self, cx: &mut Context<Self>) {
+        let _ = self.controller.toggle_bookmark_active();
+        cx.notify();
+    }
+
+    pub(crate) fn set_archive_scope(&mut self, scope: ArchiveScope, cx: &mut Context<Self>) {
+        self.chrome.archive_scope = scope;
+        cx.notify();
+    }
+
+    pub(crate) fn open_overlay(
+        &mut self,
+        kind: OverlayKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.controller.cancel_mru();
+        if self.chrome.overlay == Some(kind) {
+            self.dismiss_overlay(None, window, cx);
+            return;
+        }
+        self.address_editing = false;
+        self.chrome.open_overlay(kind);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        if kind == OverlayKind::Dialog {
+            self.dialog_close_focus.focus(window, cx);
+        } else {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn dismiss_overlay(
+        &mut self,
+        button: Option<PointerButton>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.overlay.take().is_none() {
+            return;
+        }
+        if let (Some(btn), Some(view)) = (button, self.active_view_mut()) {
+            view.suppress_pointer_until_release(btn);
+        }
+        if self.active_view().is_some() {
+            if !self
                 .page_input
-                .update(cx, |p, cx| p.resume_from_address(window, cx));
-            if !restored {
-                self.focus.focus(window, cx);
+                .update(cx, |p, cx| p.resume_from_overlay(window, cx))
+            {
+                self.focus_page(window, cx);
             }
         } else {
             self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.fullscreen = !self.chrome.fullscreen;
+        self.chrome.fullscreen_bar_revealed = false;
+        self.suspend_page_interaction(window, cx);
+        if window.is_fullscreen() != self.chrome.fullscreen {
+            window.toggle_fullscreen();
         }
         cx.notify();
     }
@@ -348,7 +741,6 @@ impl Shell {
                 } else {
                     "GPU"
                 };
-                // Leave out driver details when they crowd out the other rows.
                 let mut name = gpu.device_name.as_str();
                 if viewport.width < px(32. * theme.size)
                     && let Some((device, _)) = name.split_once(" (")
@@ -418,17 +810,18 @@ impl Shell {
                     .child(div().flex_1().min_w_0().child(value))
             }))
     }
-    fn render_surface_test(
+
+    fn render_surface_test_viewport(
         &mut self,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let viewport = window.viewport_size();
+    ) -> AnyElement {
+        let layout = self.chrome_layout(window);
         let scale = window.scale_factor().max(1.0);
-        let target_w = ((f32::from(viewport.width) * scale).round() as u32).max(64);
+        let target_w = ((layout.page_bounds.width * scale).round() as u32).max(64);
         let target_h =
-            (((f32::from(viewport.height) - 42.0).max(64.0) * scale).round() as u32).max(64);
+            (((layout.page_bounds.height - 34.0).max(64.0) * scale).round() as u32).max(64);
 
         let mut counters_text = String::from("No wgpu registry");
         if let Some(state) = &mut self.synthetic_surface {
@@ -480,69 +873,62 @@ impl Shell {
         let overlay_visible = state.overlay_visible;
         let error = state.error.clone();
 
-        let bar =
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .justify_between()
-                .w_full()
-                .h(px(42.))
-                .px(px(12.))
-                .border_b_1()
-                .border_color(rgb(theme.border))
-                .child(div().child("omasium://surface-test · Synthetic GPU Checkerboard"))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(12.))
-                        .child(
-                            div()
-                                .id("toggle-overlay")
-                                .role(Role::Button)
-                                .cursor_pointer()
-                                .text_color(rgb(theme.accent))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(s) = &mut this.synthetic_surface {
-                                        s.overlay_visible = !s.overlay_visible;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(if overlay_visible {
-                                    "Hide overlay"
-                                } else {
-                                    "Show overlay"
-                                }),
-                        )
-                        .child(
-                            div()
-                                .id("back-start")
-                                .role(Role::Button)
-                                .cursor_pointer()
-                                .text_color(rgb(theme.secondary))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.show(Page::Start, window, cx)
-                                }))
-                                .child("Start"),
-                        ),
-                );
+        let subbar = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(34.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme.border))
+            .child(div().child("omasium://surface-test · Synthetic GPU Checkerboard"))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .id("toggle-overlay")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .text_color(rgb(theme.accent))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(s) = &mut this.synthetic_surface {
+                                    s.overlay_visible = !s.overlay_visible;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(if overlay_visible {
+                                "Hide overlay"
+                            } else {
+                                "Show overlay"
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("back-start")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .text_color(rgb(theme.secondary))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate_to(Page::Start, window, cx)
+                            }))
+                            .child("Start"),
+                    ),
+            );
 
         div()
-            .id("surface-test-root")
-            .size_full()
+            .id("surface-test-viewport")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
             .flex()
             .flex_col()
-            .track_focus(&self.focus)
-            .key_context("Omasium")
-            .font_family(theme.font.clone())
-            .text_size(px(theme.size.max(13.)))
-            .text_color(rgb(theme.foreground))
-            .bg(rgb(theme.background))
-            .on_action(cx.listener(Self::focus_address))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(|_: &Close, window, _| window.remove_window())
-            .child(bar)
+            .child(subbar)
             .child(
                 div()
                     .relative()
@@ -590,149 +976,184 @@ impl Shell {
                                 .gap(px(6.))
                                 .child(
                                     div()
-                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .child("GPUI Overlay Above GPU Surface"),
                                 )
                                 .child(div().text_color(rgb(theme.secondary)).child(counters_text)),
                         )
                     }),
             )
+            .into_any_element()
     }
-}
 
-impl Render for Shell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.global::<Theme>().clone();
-        if self.live.is_some() {
-            return self.render_browser(&theme, window, cx).into_any_element();
-        }
-        if self.page == Page::SurfaceTest {
-            return self
-                .render_surface_test(&theme, window, cx)
-                .into_any_element();
-        }
-        let editing = self.editing(window, cx);
+    fn render_native_start_or_about(
+        &self,
+        page: &Page,
+        theme: &Theme,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let font = theme.size;
         let compact = window.viewport_size().width < px(37. * font);
-        let short = self.page == Page::About && window.viewport_size().height < px(27. * font);
-        let (target, link) = match self.page {
+        let short = *page == Page::About && window.viewport_size().height < px(27. * font);
+        let (target, link_label) = match page {
             Page::Start => (Page::About, "Window details"),
             Page::About => (Page::Start, "Start page"),
-            Page::SurfaceTest | Page::Web(_) => unreachable!(),
+            _ => unreachable!(),
         };
-        let status = if self.invalid {
-            if compact {
-                "Unsupported address"
-            } else {
-                "Enter an https:// URL, domain, or search"
-            }
-        } else if editing {
-            if compact {
-                "Esc to cancel"
-            } else {
-                "Enter to open · Esc to cancel"
-            }
-        } else {
-            "Enter URL or search"
-        };
+        let recent = self.controller.recent_visits(6);
 
-        let field = div()
+        let prompt = div()
+            .id("start-url-prompt")
+            .role(Role::Button)
+            .aria_label("Focus address bar")
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(10.))
             .w_full()
-            .py(px(font * 0.9))
+            .py(px(font * 0.85))
             .px(px(font))
+            .rounded(px(6.))
             .bg(rgb(theme.field))
             .border_1()
-            .border_color(rgb(if editing { theme.accent } else { theme.border }))
-            .child(div().text_color(rgb(theme.accent)).child("›"))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(font + 2.))
-                    .child(Input::new(&self.address)),
-            )
-            .when(!compact, |bar| {
-                bar.child(div().text_color(rgb(theme.secondary)).child(if editing {
-                    "↵"
-                } else {
-                    "Ctrl L"
-                }))
-            });
-
-        let link = div()
-            .id("page-link")
-            .role(Role::Link)
-            .aria_label(link)
-            .focusable()
-            .tab_stop(true)
-            .focus_visible(|style| style.underline())
-            .cursor_pointer()
-            .text_color(rgb(theme.accent))
-            .hover(|style| style.underline())
-            .on_click(cx.listener(move |this, _, window, cx| this.show(target.clone(), window, cx)))
-            .child(link);
-        let hint = div()
-            .text_color(rgb(if self.invalid {
-                theme.foreground
-            } else {
-                theme.secondary
-            }))
-            .child(status);
-
-        let content = div()
-            .w_full()
-            .max_w(px(font * 42.))
-            .flex()
-            .flex_col()
-            .flex_none()
-            .when(!short, |content| content.child(heading(&theme)))
-            .child(field)
+            .border_color(rgb(theme.border))
+            .cursor_text()
+            .hover(|s| s.border_color(rgb(theme.accent)))
+            .on_click(cx.listener(|this, _, window, cx| this.begin_address_edit(window, cx)))
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
-                    .justify_between()
-                    .gap_x(px(12.))
-                    .gap_y(px(4.))
-                    .mt(px(10.))
-                    .child(hint)
-                    .child(link),
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().text_color(rgb(theme.accent)).child("›"))
+                    .child(
+                        div()
+                            .text_color(rgb(theme.secondary))
+                            .child("Enter URL or search…"),
+                    ),
             )
-            .when(engine::installed(), |content| {
-                content.child(
-                    div()
-                        .id("journal")
-                        .role(Role::Link)
-                        .mt(px(12.))
-                        .cursor_pointer()
-                        .text_color(rgb(theme.accent))
-                        .hover(|style| style.underline())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show(Page::Web(Route::Journal), window, cx)
-                        }))
-                        .child("Read the journal →"),
-                )
-            })
-            .when(self.page == Page::About, |el| {
-                el.child(self.details(&theme, window, cx))
+            .when(!compact, |bar| {
+                bar.child(div().text_color(rgb(theme.secondary)).child("Ctrl L"))
             });
 
+        let link =
+            div()
+                .id("page-link")
+                .role(Role::Link)
+                .aria_label(link_label)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|style| style.underline())
+                .cursor_pointer()
+                .text_color(rgb(theme.accent))
+                .hover(|style| style.underline())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.navigate_to(target.clone(), window, cx)
+                }))
+                .child(link_label);
+
+        let content =
+            div()
+                .w_full()
+                .max_w(px(font * 42.))
+                .flex()
+                .flex_col()
+                .flex_none()
+                .when(!short, |content| content.child(heading(theme)))
+                .child(prompt)
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .justify_between()
+                        .gap_x(px(12.))
+                        .gap_y(px(4.))
+                        .mt(px(10.))
+                        .child(
+                            div()
+                                .text_color(rgb(theme.secondary))
+                                .child("Ctrl T new tab · Ctrl Shift B rail · Ctrl K palette"),
+                        )
+                        .child(link),
+                )
+                .when(engine::installed(), |content| {
+                    content.child(
+                        div()
+                            .id("journal")
+                            .role(Role::Link)
+                            .mt(px(12.))
+                            .cursor_pointer()
+                            .text_color(rgb(theme.accent))
+                            .hover(|style| style.underline())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.navigate_to(Page::Web(Route::Journal), window, cx)
+                            }))
+                            .child("Read the journal →"),
+                    )
+                })
+                .when(*page == Page::Start && !recent.is_empty(), |content| {
+                    content.child(
+                        div()
+                            .mt(px(20.))
+                            .pt(px(12.))
+                            .border_t_1()
+                            .border_color(rgb(theme.border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px((font - 1.5).max(11.)))
+                                    .text_color(rgb(theme.secondary))
+                                    .child("Recent"),
+                            )
+                            .children(recent.into_iter().enumerate().map(
+                                |(i, (url, title, host))| {
+                                    let label = tab_display_label(&title, &url);
+                                    div()
+                                        .id(("start-recent", i))
+                                        .role(Role::Link)
+                                        .px(px(8.))
+                                        .py(px(5.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme.field))
+                                        .cursor_pointer()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(10.))
+                                        .hover(|s| s.bg(rgb(theme.selection)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.navigate_to(
+                                                Page::from_stored_url(&url),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child(div().flex_1().min_w_0().truncate().child(label))
+                                        .child(
+                                            div()
+                                                .flex_none()
+                                                .text_size(px(11.))
+                                                .text_color(rgb(theme.secondary))
+                                                .child(host),
+                                        )
+                                },
+                            )),
+                    )
+                })
+                .when(*page == Page::About, |el| {
+                    el.child(self.details(theme, window, cx))
+                });
+
         div()
-            .id("page")
-            .track_focus(&self.focus)
-            .key_context("Omasium")
-            .on_action(cx.listener(Self::focus_address))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(|_: &Close, window, _| window.remove_window())
-            .size_full()
+            .id("native-page")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
             .overflow_y_scroll()
-            .font_family(theme.font.clone())
-            .text_size(px(font))
-            .text_color(rgb(theme.foreground))
-            .bg(rgb(theme.background))
             .child(
                 div()
                     .min_h_full()
@@ -743,6 +1164,254 @@ impl Render for Shell {
                     .p(px(16.))
                     .child(content),
             )
+            .into_any_element()
+    }
+}
+
+impl Render for Shell {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.global::<Theme>().clone();
+        let layout = self.chrome_layout(window);
+        let editing = self.editing(window, cx);
+        let active_page = self.controller.active_page();
+        let committed_url = self.committed_address().to_owned();
+        let workspace_label = self.controller.workspace_chip_label();
+        let rail_open = !self.controller.rail_folded();
+        let has_note = self.controller.active_has_note();
+        let busy = self.active_busy();
+        let palette_open = self.chrome.overlay == Some(OverlayKind::Palette);
+        let (doc_id, a11y_nodes) = self.active_a11y_snapshot();
+
+        let viewport_content = if self.active_view().is_some() || self.active_view_error().is_some()
+        {
+            self.render_active_web_viewport(&theme, window, cx)
+        } else {
+            match active_page {
+                Page::SurfaceTest => self.render_surface_test_viewport(&theme, window, cx),
+                Page::Start | Page::About => {
+                    self.render_native_start_or_about(&active_page, &theme, window, cx)
+                }
+                Page::Web(_) => self.render_active_web_viewport(&theme, window, cx),
+            }
+        };
+
+        let right_panel_info = if layout.right_panel_presentation != PanelPresentation::Closed {
+            Some(self.active_right_panel_info())
+        } else {
+            None
+        };
+
+        let workspace = div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .flex()
+            .flex_row()
+            .when(
+                layout.rail_presentation == PanelPresentation::Docked,
+                |row| {
+                    row.child(render_left_rail(
+                        &self.controller,
+                        PanelPresentation::Docked,
+                        self.held_ctrl.is_visible(),
+                        self.chrome.overlay,
+                        &theme,
+                        cx,
+                    ))
+                },
+            )
+            .child(viewport_content)
+            .when(
+                layout.right_panel_presentation == PanelPresentation::Docked,
+                |row| {
+                    row.child(render_right_panel(
+                        right_panel_info.clone().expect("panel info built"),
+                        PanelPresentation::Docked,
+                        &theme,
+                        cx,
+                    ))
+                },
+            )
+            // Narrow-tile overlay panels (0 px page reflow).
+            .when(
+                layout.rail_presentation == PanelPresentation::Overlay,
+                |row| {
+                    row.child(render_left_rail(
+                        &self.controller,
+                        PanelPresentation::Overlay,
+                        self.held_ctrl.is_visible(),
+                        self.chrome.overlay,
+                        &theme,
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                layout.right_panel_presentation == PanelPresentation::Overlay,
+                |row| {
+                    row.child(render_right_panel(
+                        right_panel_info.expect("panel info built"),
+                        PanelPresentation::Overlay,
+                        &theme,
+                        cx,
+                    ))
+                },
+            );
+
+        div()
+            .id("omasium-shell")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .track_focus(&self.focus)
+            .key_context("Browser")
+            .font_family(theme.font.clone())
+            .text_size(px(theme.size.max(13.)))
+            .text_color(rgb(theme.foreground))
+            .bg(rgb(theme.background))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let Some(kind) = this.chrome.overlay else {
+                    return;
+                };
+                let key = &event.keystroke;
+                if key.modifiers != Modifiers::default() {
+                    return;
+                }
+                match key.key.as_str() {
+                    "up" | "down" if kind == OverlayKind::Palette => {
+                        this.chrome.step_palette(key.key == "up");
+                        cx.notify();
+                    }
+                    "enter" => {
+                        this.dismiss_overlay(None, window, cx);
+                        if kind == OverlayKind::Palette {
+                            this.navigate_to(
+                                Page::Web(this.chrome.palette_selection()),
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(Self::focus_address))
+            .on_action(cx.listener(Self::cancel))
+            .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit_window(window, cx)))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &CloseTab, window, cx| this.close_active_tab(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &ReopenTab, window, cx| this.reopen_closed_tab(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Back, window, cx| this.navigate_back(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Forward, window, cx| this.navigate_forward(window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &Reload, window, cx| this.reload_active_tab(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &PageTab, window, cx| this.tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &PageBackTab, window, cx| this.tab(true, window, cx)))
+            .on_action(cx.listener(|this, _: &ZoomIn, _, _| this.zoom(Some(0.5))))
+            .on_action(cx.listener(|this, _: &ZoomOut, _, _| this.zoom(Some(-0.5))))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, _| this.zoom(None)))
+            .on_action(cx.listener(|this, _: &ToggleRail, window, cx| this.toggle_rail(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
+                this.toggle_right_panel(window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleArchive, window, cx| {
+                this.open_overlay(OverlayKind::Archive, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTabOverview, window, cx| {
+                this.open_overlay(OverlayKind::TabOverview, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
+                this.open_overlay(OverlayKind::Palette, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDialog, window, cx| {
+                this.open_overlay(OverlayKind::Dialog, window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &ToggleBookmark, _, cx| this.toggle_bookmark_active(cx)),
+            )
+            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
+                this.toggle_fullscreen(window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &PrevTab, window, cx| this.step_rail_tab(false, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextTab, window, cx| this.step_rail_tab(true, window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &MruNextTab, _, cx| this.step_mru(true, cx)))
+            .on_action(cx.listener(|this, _: &MruPrevTab, _, cx| this.step_mru(false, cx)))
+            .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
+                this.activate_rail_slot(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab2, window, cx| {
+                this.activate_rail_slot(2, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab3, window, cx| {
+                this.activate_rail_slot(3, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab4, window, cx| {
+                this.activate_rail_slot(4, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab5, window, cx| {
+                this.activate_rail_slot(5, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab6, window, cx| {
+                this.activate_rail_slot(6, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab7, window, cx| {
+                this.activate_rail_slot(7, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab8, window, cx| {
+                this.activate_rail_slot(8, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
+                this.activate_rail_slot(9, window, cx)
+            }))
+            .when(layout.top_bar_visible, |root| {
+                root.child(render_top_bar(
+                    &committed_url,
+                    &workspace_label,
+                    &self.address,
+                    rail_open,
+                    self.chrome.right_panel_open,
+                    has_note,
+                    editing,
+                    self.invalid,
+                    busy,
+                    palette_open,
+                    &theme,
+                    cx,
+                ))
+            })
+            .child(workspace)
+            .when_some(
+                render_mru_switcher(&self.controller, &theme),
+                |root, mru| root.child(mru),
+            )
+            .when_some(self.chrome.overlay, |root, kind| {
+                root.child(render_overlay(
+                    kind,
+                    &self.chrome,
+                    &self.controller,
+                    &committed_url,
+                    doc_id,
+                    a11y_nodes,
+                    &self.dialog_close_focus,
+                    &theme,
+                    cx,
+                ))
+            })
             .into_any_element()
     }
 }
@@ -758,7 +1427,7 @@ fn heading(theme: &Theme) -> impl IntoElement + use<> {
         .child(
             div()
                 .text_size(px(theme.size * 2.4))
-                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .font_weight(FontWeight::SEMIBOLD)
                 .child("omasium"),
         )
 }
@@ -952,9 +1621,9 @@ fn main() {
             positional.push(arg);
         }
     }
-    let page = match positional.as_slice() {
-        [] if engine::installed() => Some(Page::Web(Route::Journal)),
-        [] => Some(Page::Start),
+    let (page, allow_restore) = match positional.as_slice() {
+        [] if engine::installed() => (Some(Page::Web(Route::Journal)), true),
+        [] => (Some(Page::Start), true),
         [arg] if arg == "--check-engine" || arg == "--check-fixture" => {
             if let Err(error) = engine::check(arg == "--check-fixture") {
                 eprintln!("omasium: {error}");
@@ -977,11 +1646,14 @@ fn main() {
                 }
             }
         }
-        [address] => address
-            .to_str()
-            .filter(|s| !s.starts_with('-'))
-            .and_then(Page::resolve),
-        _ => None,
+        [address] => (
+            address
+                .to_str()
+                .filter(|s| !s.starts_with('-'))
+                .and_then(Page::resolve),
+            false,
+        ),
+        _ => (None, false),
     };
     let Some(page) = page else {
         eprintln!("{usage}");
@@ -994,8 +1666,14 @@ fn main() {
         }
         gpui_base::init(cx);
         theme::init(cx);
+        // Note: `ctrl-space` is deliberately left unbound for Wayland IME (Mozc).
         cx.bind_keys([
             KeyBinding::new("ctrl-l", FocusAddress, None),
+            KeyBinding::new("ctrl-t", NewTab, None),
+            KeyBinding::new("ctrl-w", CloseTab, None),
+            KeyBinding::new("ctrl-shift-t", ReopenTab, None),
+            KeyBinding::new("ctrl-q", Quit, None),
+            KeyBinding::new("escape", Cancel, None),
             KeyBinding::new("alt-left", Back, Some("Browser")),
             KeyBinding::new("alt-right", Forward, Some("Browser")),
             KeyBinding::new("tab", PageTab, Some("Browser")),
@@ -1006,14 +1684,31 @@ fn main() {
             KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
             KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
             KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
+            KeyBinding::new("ctrl-shift-b", ToggleRail, Some("Browser")),
             KeyBinding::new("ctrl-b", ToggleRail, Some("Browser")),
-            KeyBinding::new("ctrl-shift-i", ToggleInspector, Some("Browser")),
+            KeyBinding::new("ctrl-alt-b", ToggleRightPanel, Some("Browser")),
+            KeyBinding::new("ctrl-shift-.", ToggleRightPanel, Some("Browser")),
+            KeyBinding::new("ctrl-shift->", ToggleRightPanel, Some("Browser")),
+            KeyBinding::new("ctrl-shift-i", ToggleRightPanel, Some("Browser")),
+            KeyBinding::new("ctrl-h", ToggleArchive, Some("Browser")),
+            KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
             KeyBinding::new("ctrl-k", TogglePalette, Some("Browser")),
             KeyBinding::new("ctrl-shift-d", ToggleDialog, Some("Browser")),
+            KeyBinding::new("ctrl-d", ToggleBookmark, Some("Browser")),
             KeyBinding::new("f11", ToggleFullscreen, Some("Browser")),
-            KeyBinding::new("escape", Cancel, None),
-            KeyBinding::new("ctrl-q", Close, None),
-            KeyBinding::new("ctrl-w", Close, None),
+            KeyBinding::new("ctrl-pageup", PrevTab, Some("Browser")),
+            KeyBinding::new("ctrl-pagedown", NextTab, Some("Browser")),
+            KeyBinding::new("ctrl-tab", MruNextTab, Some("Browser")),
+            KeyBinding::new("ctrl-shift-tab", MruPrevTab, Some("Browser")),
+            KeyBinding::new("ctrl-1", SelectTab1, Some("Browser")),
+            KeyBinding::new("ctrl-2", SelectTab2, Some("Browser")),
+            KeyBinding::new("ctrl-3", SelectTab3, Some("Browser")),
+            KeyBinding::new("ctrl-4", SelectTab4, Some("Browser")),
+            KeyBinding::new("ctrl-5", SelectTab5, Some("Browser")),
+            KeyBinding::new("ctrl-6", SelectTab6, Some("Browser")),
+            KeyBinding::new("ctrl-7", SelectTab7, Some("Browser")),
+            KeyBinding::new("ctrl-8", SelectTab8, Some("Browser")),
+            KeyBinding::new("ctrl-9", SelectTab9, Some("Browser")),
         ]);
         page_input::bind_page_keys(cx);
         cx.on_window_closed(|cx, _| {
@@ -1028,7 +1723,7 @@ fn main() {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                 None,
-                size(px(960.), px(640.)),
+                size(px(1160.), px(720.)),
                 cx,
             ))),
             window_min_size: Some(size(px(320.), px(280.))),
@@ -1036,7 +1731,7 @@ fn main() {
         };
         let opening = cx.open_window(options, move |window, cx| {
             window.set_window_title("omasium");
-            let shell = cx.new(|cx| Shell::new(page, render_preference, window, cx));
+            let shell = cx.new(|cx| Shell::new(page, allow_restore, render_preference, window, cx));
             cx.new(|cx| gpui_base::Root::new(shell, window, cx))
         });
         cx.spawn(async move |_| {
