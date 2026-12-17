@@ -1,0 +1,309 @@
+#!/usr/bin/env python3
+"""Run the Omasium Phase 3 Passkeys & Extensions compatibility probe suite."""
+import argparse
+import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import tomllib
+
+ROOT = Path(__file__).resolve().parents[1]
+FIXTURES_DIR = ROOT / "fixtures/auth-probe"
+BIN_PATH = ROOT / "target/debug/omasium-cef"
+SHARED_CEF_CANDIDATES = (
+    ROOT / "target/cef",
+    Path("/home/ruttydm/Projects/omarchy-browser/target/cef"),
+)
+
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def resolve_cef_path(env: dict) -> str | None:
+    if env.get("CEF_PATH"):
+        return env["CEF_PATH"]
+    for candidate in SHARED_CEF_CANDIDATES:
+        if (candidate / "158.0.7/cef_linux_aarch64/archive.json").is_file() or (
+            candidate / "158.0.7/cef_linux_x86_64/archive.json"
+        ).is_file():
+            return str(candidate)
+    return None
+
+
+def fixture_hashes() -> dict[str, str]:
+    out = {}
+    for path in sorted(FIXTURES_DIR.rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".pyc":
+            out[str(path.relative_to(ROOT))] = sha256(path)
+    return out
+
+
+def run_probe_cmd(
+    name: str,
+    args: list[str],
+    log_dir: Path,
+    env: dict,
+    timeout_s: int = 35,
+) -> dict:
+    cmd = ["timeout", "-k", "3s", f"{timeout_s}s", str(BIN_PATH), "--probe-auth", *args]
+    stdout_path = log_dir / f"{name}.stdout.json"
+    stderr_path = log_dir / f"{name}.stderr.log"
+    started = time.monotonic()
+    with stdout_path.open("wb") as out_f, stderr_path.open("wb") as err_f:
+        with subprocess.Popen(cmd, cwd=ROOT, stdout=out_f, stderr=err_f, env=env) as proc:
+            _, status, usage = os.wait4(proc.pid, 0)
+            rc = os.waitstatus_to_exitcode(status)
+    wall_ms = round((time.monotonic() - started) * 1000)
+    raw_stdout = stdout_path.read_text(errors="replace").strip()
+    raw_stderr = stderr_path.read_text(errors="replace").strip()
+
+    parsed = None
+    parse_error = None
+    if raw_stdout:
+        try:
+            parsed = json.loads(raw_stdout)
+        except json.JSONDecodeError as exc:
+            # CEF/Chromium occasionally writes a stray line before JSON; try parsing
+            # from the first '{' to the last '}' while recording the raw prefix.
+            first = raw_stdout.find("{")
+            last = raw_stdout.rfind("}")
+            if first != -1 and last > first:
+                try:
+                    parsed = json.loads(raw_stdout[first : last + 1])
+                    parse_error = f"stripped_prefix_bytes={first}"
+                except json.JSONDecodeError:
+                    parse_error = str(exc)
+            else:
+                parse_error = str(exc)
+
+    entry = {
+        "exit_code": rc,
+        "wall_ms": wall_ms,
+        "max_rss_kib": usage.ru_maxrss,
+        "data": parsed,
+    }
+    if parse_error:
+        entry["parse_note"] = parse_error
+    if rc != 0 or parsed is None:
+        entry["stderr_tail"] = raw_stderr.splitlines()[-25:]
+        if parsed is None and raw_stdout:
+            entry["stdout_tail"] = raw_stdout.splitlines()[-25:]
+    return entry
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--no-build", action="store_true", help="skip cargo build")
+    parser.add_argument("-j", "--jobs", type=int, default=1, help="cargo build parallelism (default 1)")
+    parser.add_argument("--out", type=Path, help="explicit output JSON report path")
+    parser.add_argument("--json", action="store_true", help="print full JSON report to stdout")
+    args = parser.parse_args()
+
+    env = os.environ.copy()
+    cef_path = resolve_cef_path(env)
+    if cef_path:
+        env["CEF_PATH"] = cef_path
+
+    if not args.no_build:
+        build_cmd = [
+            "cargo",
+            "build",
+            "--locked",
+            "--features",
+            "cef",
+            "--bin",
+            "omasium-cef",
+            "-j",
+            str(args.jobs),
+        ]
+        print(f"building omasium-cef (CEF_PATH={env.get('CEF_PATH', '<default>')}, -j {args.jobs}) …", file=sys.stderr, flush=True)
+        subprocess.run(build_cmd, cwd=ROOT, env=env, check=True)
+
+    if not BIN_PATH.is_file():
+        print(f"error: missing binary {BIN_PATH}", file=sys.stderr)
+        return 1
+
+    out_root = ROOT / "target/auth-probe"
+    out_root.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix=f"{platform.machine()}-", dir=out_root))
+
+    lock = tomllib.loads((ROOT / "Cargo.lock").read_text())
+    revision = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()
+    if subprocess.check_output(["git", "status", "--porcelain"], cwd=ROOT):
+        revision += "-dirty"
+
+    report = {
+        "utc": datetime.datetime.now(datetime.UTC).isoformat(),
+        "revision": revision,
+        "arch": platform.machine(),
+        "os": platform.freedesktop_os_release().get("PRETTY_NAME"),
+        "kernel": platform.release(),
+        "page_bytes": os.sysconf("SC_PAGE_SIZE"),
+        "wayland_display": env.get("WAYLAND_DISPLAY"),
+        "display": env.get("DISPLAY"),
+        "desktop": env.get("XDG_CURRENT_DESKTOP"),
+        "rustc": subprocess.check_output(["rustc", "-V"], cwd=ROOT, text=True).strip(),
+        "dependencies": {
+            p["name"]: p["version"]
+            for p in lock["package"]
+            if p["name"] in ("gpui", "cef", "cef-dll-sys")
+        },
+        "lock_sha256": sha256(ROOT / "Cargo.lock"),
+        "fixture_sha256": fixture_hashes(),
+        "cases": {},
+    }
+
+    fixtures_arg = ["--fixtures-dir", str(FIXTURES_DIR), "--json"]
+
+    def run_case(name: str, extra_args: list[str], case_env: dict | None = None, timeout_s: int = 35):
+        print(f"running {name} …", file=sys.stderr, flush=True)
+        report["cases"][name] = run_probe_cmd(
+            name,
+            [*extra_args, *fixtures_arg],
+            run_dir,
+            case_env or env,
+            timeout_s=timeout_s,
+        )
+
+    # 1. Host audit (read-only)
+    run_case("host_audit", ["host-audit"], timeout_s=15)
+
+    # 2. Extension lifecycle in CEF 158 Alloy OSR
+    run_case("ext_lifecycle", ["ext-lifecycle", "--nonce", "phase3-lifecycle-01"])
+
+    # 3. Extension chrome.storage.local persistence across helper restart
+    persist_dir = Path(tempfile.mkdtemp(prefix="om-auth-persist-", dir="/tmp"))
+    try:
+        nonce = "persist-nonce-42"
+        run_case(
+            "ext_storage_persist_write",
+            ["ext-storage-persist", "--profile-dir", str(persist_dir), "--phase", "write", "--nonce", nonce],
+        )
+        run_case(
+            "ext_storage_persist_verify",
+            ["ext-storage-persist", "--profile-dir", str(persist_dir), "--phase", "verify", "--nonce", nonce],
+        )
+    finally:
+        shutil.rmtree(persist_dir, ignore_errors=True)
+
+    # 4. Empirical Linux NativeMessagingHosts path resolution (fully isolated XDG_CONFIG_HOME/HOME)
+    for placement in ("root_cache", "profile_cache", "xdg_chromium", "none"):
+        iso_xdg = Path(tempfile.mkdtemp(prefix="om-auth-xdg-", dir="/tmp"))
+        iso_home = Path(tempfile.mkdtemp(prefix="om-auth-home-", dir="/tmp"))
+        iso_env = env.copy()
+        iso_env["XDG_CONFIG_HOME"] = str(iso_xdg)
+        iso_env["HOME"] = str(iso_home)
+        try:
+            run_case(
+                f"ext_native_msg_{placement}",
+                ["ext-native-msg-path", "--nm-placement", placement, "--nonce", f"nm-{placement}"],
+                case_env=iso_env,
+            )
+        finally:
+            shutil.rmtree(iso_xdg, ignore_errors=True)
+            shutil.rmtree(iso_home, ignore_errors=True)
+
+    # 5. Dual passkey extension world:MAIN conflict tests (both load orders)
+    run_case("passkey_conflict_vault_first", ["passkey-conflict", "--order", "vault-first"])
+    run_case("passkey_conflict_conflict_first", ["passkey-conflict", "--order", "conflict-first"])
+
+    # 6. Native Chromium WebAuthn in Alloy OSR (Path 2 baseline: desktop & headless)
+    run_case("passkey_native_alloy", ["passkey-native-alloy", "--abort-ms", "2500"])
+    headless_env = {k: v for k, v in env.items() if k not in ("WAYLAND_DISPLAY", "DISPLAY", "WAYLAND_SOCKET")}
+    run_case(
+        "passkey_native_alloy_headless",
+        [
+            "passkey-native-alloy",
+            "--abort-ms",
+            "2500",
+            "--ozone-platform",
+            "headless",
+            "--disable-gpu",
+        ],
+        case_env=headless_env,
+    )
+
+    # 7. Native Chromium WebAuthn in transient CEF_RUNTIME_STYLE_CHROME popup (+ Alloy OSR coexistence)
+    if env.get("WAYLAND_DISPLAY") or env.get("DISPLAY"):
+        run_case("passkey_native_chrome_default", ["passkey-native-chrome", "--abort-ms", "2500"])
+    else:
+        report["cases"]["passkey_native_chrome_default"] = {
+            "status": "untested",
+            "reason": "neither WAYLAND_DISPLAY nor DISPLAY is set",
+        }
+
+    if env.get("WAYLAND_DISPLAY"):
+        run_case(
+            "passkey_native_chrome_wayland",
+            ["passkey-native-chrome", "--ozone-platform", "wayland", "--abort-ms", "2500"],
+        )
+    else:
+        report["cases"]["passkey_native_chrome_wayland"] = {
+            "status": "untested",
+            "reason": "WAYLAND_DISPLAY is not set",
+        }
+
+    # 8. Isolation checks (G6)
+    run_case(
+        "isolation_incognito",
+        ["isolation", "--subcase", "incognito-context", "--nonce", "human-secret-99"],
+    )
+    run_case(
+        "isolation_second_profile",
+        ["isolation", "--subcase", "second-profile-context", "--nonce", "human-secret-99"],
+    )
+    run_case(
+        "isolation_agent_worker",
+        ["isolation", "--subcase", "agent-worker", "--nonce", "human-secret-99"],
+    )
+
+    # 9. Dynamic loading check via in-process CDP Extensions.loadUnpacked
+    run_case("cdp_load_unpacked", ["cdp-load-unpacked"])
+
+    report_path = args.out or (run_dir / "report.json")
+    report_path.parent.mkdir(parents=True, exist_ok=True)
+    report_text = json.dumps(report, indent=2) + "\n"
+    report_path.write_text(report_text)
+
+    if args.json:
+        print(report_text, end="")
+    else:
+        for name, res in report["cases"].items():
+            rc = res.get("exit_code")
+            wall = res.get("wall_ms")
+            status = res.get("status")
+            if status == "untested":
+                print(f"  {name:34s} UNTESTED ({res.get('reason')})")
+            else:
+                data = res.get("data") or {}
+                summary = (
+                    f"ok={data['ok']}"
+                    if "ok" in data
+                    else f"connected={data['connected']}"
+                    if "connected" in data
+                    else f"race={data['hook_race_observed']}"
+                    if "hook_race_observed" in data
+                    else f"zero_ext={data['zero_extensions_injected']}"
+                    if "zero_extensions_injected" in data
+                    else f"supported={data['supported']}"
+                    if "supported" in data
+                    else f"chrome_created={data['chrome_popup_created']}"
+                    if "chrome_popup_created" in data
+                    else f"style={data.get('browser_runtime_style')}"
+                )
+                print(f"  {name:34s} exit={rc} {summary} wall={wall}ms")
+        print(f"report: {report_path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

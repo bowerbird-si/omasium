@@ -1,0 +1,46 @@
+{
+  "manifest_version": 3,
+  "name": "Omasium Vault Sim (Phase 3 Probe)",
+  "version": "0.1.0",
+  "description": "Synthetic MV3 password manager and passkey simulator for Omasium Phase 3 CEF 158 compatibility probes.",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmUx2NhRJfdmFBU75nel7Qrc+z6z07Ak4ZZYY+ZzIEoX6ValgEaG1EvzVWtNywrG4d6yB+43EETq4zccuO54ziO+Dlo2s035W/obhbjz2TTDZMRoKOOA5v5NJEsNPbH4eNL5jMFBZR2zfHvuC3usMkVh8rYVfim/kmGryv/U5sr7iz7H5Krv9sfEOMDDa5r2mkJQV5OmHvl5bzflHyWnT2ekKrGdYyUFJu2VX4h01bnDJR0zL3GASuMCYGhmyPAs0y5du2c4f4cd+w2ary9RpNnwfdWPNyaDv8AG94AHe6gi9ANccJsP9EWzcm2EAUUi2GJwG4o0LP+JadTufn9rtLwIDAQAB",
+  "permissions": [
+    "storage",
+    "nativeMessaging",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://localhost/*",
+    "http://127.0.0.1/*",
+    "https://localhost/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Omasium Vault Sim",
+    "default_popup": "popup.html"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://localhost/*"
+      ],
+      "js": ["main_world.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": [
+        "http://localhost/*",
+        "http://127.0.0.1/*",
+        "https://localhost/*"
+      ],
+      "js": ["isolated_bridge.js"],
+      "run_at": "document_start",
+      "world": "ISOLATED"
+    }
+  ]
+}

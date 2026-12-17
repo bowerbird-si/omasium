@@ -5,6 +5,8 @@
 mod accelerated;
 #[path = "omasium-cef/accessibility.rs"]
 mod accessibility;
+#[path = "omasium-cef/auth_probe.rs"]
+mod auth_probe;
 #[path = "omasium-cef/fixture.rs"]
 mod fixture;
 #[path = "omasium-cef/frames.rs"]
@@ -168,6 +170,9 @@ fn main() -> Result<()> {
         std::process::exit(code);
     }
     let mode = env::args().nth(1).context("missing helper mode")?;
+    if mode == "--probe-auth" {
+        return auth_probe::run(&version, args);
+    }
     ensure!(
         matches!(
             mode.as_str(),
