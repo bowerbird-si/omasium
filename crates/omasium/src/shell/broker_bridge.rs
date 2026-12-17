@@ -1,0 +1,1938 @@
+//! Live `omasium-broker` Unix-socket IPC listener (`BWB-1476`–`1486`, `BWB-1522`).
+//!
+//! Binds a local owner-only `0600` Unix domain socket (`OMASIUM_SOCKET` env override
+//! or `omasium_broker::default_socket_path()`), enforces Linux `SO_PEERCRED` same-UID
+//! checks and constant-time `PairingToken` authentication using the exact wire
+//! protocol of `omasium-broker` (`WireClientMessage` / `WireServerMessage`), and
+//! forwards requests to the foreground GPUI `Shell` window via a non-blocking
+//! `async_channel` so `omasium-ctl`, `BrokerClient`, and the embedded `Agent` tab
+//! can drive the live browser safely.
+
+use std::env;
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::net::Shutdown;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use omasium_broker::{
+    BrokerError, CallerIdentity, ClientHandshake, MAX_FRAME_BYTES, PairingToken, WireClientMessage,
+    WireServerMessage, default_socket_path,
+};
+use omasium_config::{OmasiumConfig, PanelTab};
+use omasium_core::TabId;
+use omasium_engine::{EngineCapabilities, ViewId};
+use omasium_library::ReadingListFilter;
+use omasium_omarchy::{HyprlandClient, MprisController};
+use omasium_protocol::{
+    ActionCatalog, ActionRequest, ActionResponse, ActionStatus, CapabilitiesReport,
+    PROTOCOL_VERSION, SessionCapabilities,
+};
+use omasium_routing::ExternalLinkRequest;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use super::archive::ArchiveScope;
+use super::cef_engine::{EngineEffect, Page, ShellController};
+use super::host_protocol::{HostCommand, ShieldMode as WireShieldMode};
+use super::omarchy_bridge::{build_routing_engine, evaluate_external_url_live};
+use super::origin::host_from_url;
+use super::panel::RightPanelState;
+
+/// Environment override for the local broker Unix socket path.
+pub const SOCKET_ENV: &str = "OMASIUM_SOCKET";
+
+/// Environment flag disabling the local broker Unix socket listener (useful in
+/// isolated smoke harnesses when socket binding is undesired).
+pub const DISABLE_BROKER_ENV: &str = "OMASIUM_DISABLE_BROKER";
+
+const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolve the broker Unix socket path, honoring `OMASIUM_SOCKET` if set and non-empty.
+#[must_use]
+pub fn resolve_broker_socket_path() -> PathBuf {
+    if let Some(raw) = env::var_os(SOCKET_ENV)
+        && !raw.is_empty()
+    {
+        return PathBuf::from(raw);
+    }
+    default_socket_path()
+}
+
+/// True when `OMASIUM_DISABLE_BROKER` explicitly disables broker socket binding.
+#[must_use]
+pub fn is_broker_disabled_by_env() -> bool {
+    env::var(DISABLE_BROKER_ENV)
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Request delivered from a broker socket worker thread to the foreground GPUI `Shell`.
+pub struct BrokerRequestEnvelope {
+    pub caller: CallerIdentity,
+    pub request: ActionRequest,
+    pub reply_tx: mpsc::SyncSender<ActionResponse>,
+}
+
+/// Side effects emitted when dispatching a broker action against `ShellController`
+/// + `RightPanelState`, applied cleanly by the foreground GPUI `Shell`.
+#[derive(Debug, Default)]
+pub struct BrokerUiEffects {
+    pub engine_effects: Vec<EngineEffect>,
+    pub host_commands: Vec<HostCommand>,
+    pub sync_mpris_views: Vec<ViewId>,
+    pub panel_changed: bool,
+    pub save_session: bool,
+    pub toast: Option<String>,
+    pub open_archive_scope: Option<ArchiveScope>,
+}
+
+/// Live local owner-only `0600` Unix socket server speaking the exact
+/// `omasium-broker` JSON Lines protocol.
+pub struct BrokerBridgeServer {
+    socket_path: PathBuf,
+    owner_token: PairingToken,
+    request_rx: Option<async_channel::Receiver<BrokerRequestEnvelope>>,
+    shutdown: Arc<AtomicBool>,
+    active_streams: Arc<Mutex<Vec<UnixStream>>>,
+    accept_thread: Option<JoinHandle<()>>,
+}
+
+impl BrokerBridgeServer {
+    /// Start the default broker listener using `OMASIUM_SOCKET` or
+    /// `omasium_broker::default_socket_path()`.
+    ///
+    /// Returns `None` gracefully when `OMASIUM_DISABLE_BROKER=1` is set or if
+    /// binding fails (never preventing the browser window from launching).
+    #[must_use]
+    pub fn try_start_from_env() -> Option<Self> {
+        if is_broker_disabled_by_env() {
+            return None;
+        }
+        let path = resolve_broker_socket_path();
+        match Self::bind(&path) {
+            Ok(server) => Some(server),
+            Err(err) => {
+                eprintln!(
+                    "omasium: broker socket unavailable at {} ({err}); continuing without IPC",
+                    path.display()
+                );
+                None
+            }
+        }
+    }
+
+    /// Bind a private per-user `0600` Unix domain socket at `socket_path` with a
+    /// freshly minted cryptographically random owner [`PairingToken`].
+    pub fn bind(socket_path: impl AsRef<Path>) -> Result<Self, BrokerError> {
+        let socket_path = socket_path.as_ref().to_path_buf();
+        if let Some(parent) = socket_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !parent.exists()
+        {
+            fs::create_dir_all(parent)?;
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&socket_path)
+            && meta.file_type().is_socket()
+        {
+            let _ = fs::remove_file(&socket_path);
+        }
+
+        let owner_token = PairingToken::generate()?;
+        let listener = UnixListener::bind(&socket_path)?;
+        fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+
+        let (request_tx, request_rx) = async_channel::bounded::<BrokerRequestEnvelope>(64);
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let active_streams: Arc<Mutex<Vec<UnixStream>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let accept_shutdown = Arc::clone(&shutdown);
+        let accept_streams = Arc::clone(&active_streams);
+        let accept_token = owner_token.clone();
+
+        let accept_thread = thread::Builder::new()
+            .name("omasium-shell-broker".into())
+            .spawn(move || {
+                let mut workers: Vec<JoinHandle<()>> = Vec::new();
+                for incoming in listener.incoming() {
+                    if accept_shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(stream) = incoming else {
+                        if accept_shutdown.load(Ordering::SeqCst) {
+                            break;
+                        }
+                        continue;
+                    };
+                    if accept_shutdown.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let mut stream_id = None;
+                    if let Ok(cloned) = stream.try_clone()
+                        && let Ok(mut list) = accept_streams.lock()
+                    {
+                        let fd = cloned.as_raw_fd();
+                        list.push(cloned);
+                        stream_id = Some(fd);
+                    }
+                    let conn_token = accept_token.clone();
+                    let conn_tx = request_tx.clone();
+                    let conn_shutdown = Arc::clone(&accept_shutdown);
+                    let conn_streams = Arc::clone(&accept_streams);
+                    if let Ok(handle) = thread::Builder::new()
+                        .name("omasium-shell-broker-conn".into())
+                        .spawn(move || {
+                            handle_connection(stream, conn_token, conn_tx, conn_shutdown);
+                            if let Some(fd) = stream_id
+                                && let Ok(mut list) = conn_streams.lock()
+                            {
+                                list.retain(|s| s.as_raw_fd() != fd);
+                            }
+                        })
+                    {
+                        workers.push(handle);
+                    }
+                    workers.retain(|h| !h.is_finished());
+                }
+                for handle in workers {
+                    let _ = handle.join();
+                }
+            })?;
+
+        Ok(Self {
+            socket_path,
+            owner_token,
+            request_rx: Some(request_rx),
+            shutdown,
+            active_streams,
+            accept_thread: Some(accept_thread),
+        })
+    }
+
+    /// Return the bound Unix domain socket path.
+    #[must_use]
+    pub fn socket_path(&self) -> &Path {
+        &self.socket_path
+    }
+
+    /// Return the minted owner [`PairingToken`] injected into the embedded `Agent`
+    /// tab (strictly stripped on Private tabs).
+    #[must_use]
+    pub fn owner_token(&self) -> &PairingToken {
+        &self.owner_token
+    }
+
+    /// Take the non-blocking request receiver to drive on the foreground GPUI task.
+    pub fn take_request_rx(&mut self) -> Option<async_channel::Receiver<BrokerRequestEnvelope>> {
+        self.request_rx.take()
+    }
+
+    /// Gracefully stop accepting connections, close active client sockets, join
+    /// worker threads, and remove the Unix socket file cleanly.
+    pub fn shutdown(mut self) {
+        self.shutdown_inner();
+    }
+
+    fn shutdown_inner(&mut self) {
+        if self.shutdown.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.request_rx.take();
+        if let Ok(mut list) = self.active_streams.lock() {
+            for s in list.drain(..) {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        // Wake blocking `UnixListener::incoming()` cleanly without sleeps or polling.
+        let _ = UnixStream::connect(&self.socket_path);
+        if let Some(handle) = self.accept_thread.take() {
+            let _ = handle.join();
+        }
+        let _ = fs::remove_file(&self.socket_path);
+    }
+}
+
+impl Drop for BrokerBridgeServer {
+    fn drop(&mut self) {
+        self.shutdown_inner();
+    }
+}
+
+fn handle_connection(
+    stream: UnixStream,
+    owner_token: PairingToken,
+    request_tx: async_channel::Sender<BrokerRequestEnvelope>,
+    shutdown: Arc<AtomicBool>,
+) {
+    if verify_peer_same_uid(&stream).is_err() {
+        return;
+    }
+    let Ok(mut writer) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+
+    // 1. Authenticate handshake must be the very first wire frame.
+    let first_msg: WireClientMessage = match read_json_line(&mut reader) {
+        Ok(Some(msg)) => msg,
+        _ => return,
+    };
+
+    let caller = match first_msg {
+        WireClientMessage::Authenticate {
+            protocol_version,
+            handshake,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                let _ = write_json_line(
+                    &mut writer,
+                    &WireServerMessage::AuthRejected {
+                        protocol_version: PROTOCOL_VERSION,
+                        status: ActionStatus::Unsupported,
+                        exit_code: ActionStatus::Unsupported.exit_code(),
+                        reason: format!(
+                            "unsupported protocol version {protocol_version} (expected {PROTOCOL_VERSION})"
+                        ),
+                    },
+                );
+                return;
+            }
+            match authenticate_handshake(&owner_token, &handshake) {
+                Ok(identity) => {
+                    if write_json_line(
+                        &mut writer,
+                        &WireServerMessage::Authenticated {
+                            protocol_version: PROTOCOL_VERSION,
+                            caller: identity.summary(),
+                        },
+                    )
+                    .is_err()
+                    {
+                        return;
+                    }
+                    identity
+                }
+                Err(reason) => {
+                    let _ = write_json_line(
+                        &mut writer,
+                        &WireServerMessage::AuthRejected {
+                            protocol_version: PROTOCOL_VERSION,
+                            status: ActionStatus::Denied,
+                            exit_code: ActionStatus::Denied.exit_code(),
+                            reason,
+                        },
+                    );
+                    return;
+                }
+            }
+        }
+        _ => {
+            let _ = write_json_line(
+                &mut writer,
+                &WireServerMessage::AuthRejected {
+                    protocol_version: PROTOCOL_VERSION,
+                    status: ActionStatus::Denied,
+                    exit_code: ActionStatus::Denied.exit_code(),
+                    reason: "first wire message must be Authenticate".into(),
+                },
+            );
+            return;
+        }
+    };
+
+    // 2. Dispatch framed ActionRequests to the foreground GPUI shell cleanly.
+    loop {
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let msg: WireClientMessage = match read_json_line(&mut reader) {
+            Ok(Some(m)) => m,
+            Ok(None) | Err(_) => break,
+        };
+        match msg {
+            WireClientMessage::Request(req) => {
+                let timeout = req
+                    .timeout_ms
+                    .map(Duration::from_millis)
+                    .unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
+                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                let envelope = BrokerRequestEnvelope {
+                    caller: caller.clone(),
+                    request: *req.clone(),
+                    reply_tx,
+                };
+                let resp = if request_tx.send_blocking(envelope).is_err() {
+                    ActionResponse::err(
+                        &req,
+                        ActionStatus::Disconnected,
+                        "shell_disconnected",
+                        "Omasium browser window is shutting down",
+                    )
+                } else {
+                    match reply_rx.recv_timeout(timeout) {
+                        Ok(r) => r,
+                        Err(mpsc::RecvTimeoutError::Timeout) => ActionResponse::err(
+                            &req,
+                            ActionStatus::Timeout,
+                            "dispatch_timeout",
+                            "browser UI did not reply before request timeout",
+                        ),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => ActionResponse::err(
+                            &req,
+                            ActionStatus::Disconnected,
+                            "shell_disconnected",
+                            "browser UI closed before completing request",
+                        ),
+                    }
+                };
+                if write_json_line(&mut writer, &WireServerMessage::Response(Box::new(resp)))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            WireClientMessage::Cancel { .. } => {}
+            WireClientMessage::Authenticate { .. } => {
+                let _ = write_json_line(
+                    &mut writer,
+                    &WireServerMessage::AuthRejected {
+                        protocol_version: PROTOCOL_VERSION,
+                        status: ActionStatus::Denied,
+                        exit_code: ActionStatus::Denied.exit_code(),
+                        reason:
+                            "connection is already authenticated; re-authentication is forbidden"
+                                .into(),
+                    },
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn authenticate_handshake(
+    owner_token: &PairingToken,
+    handshake: &ClientHandshake,
+) -> Result<CallerIdentity, String> {
+    match handshake {
+        ClientHandshake::Owner { token } => {
+            if token.as_str().is_empty() || !owner_token.matches(token.as_str()) {
+                return Err("invalid or revoked owner pairing token".into());
+            }
+            Ok(CallerIdentity::Owner {
+                pairing_id: "pair_local_owner".into(),
+                label: "omasium-owner".into(),
+            })
+        }
+        ClientHandshake::External { client_id } => {
+            let clean = client_id.trim();
+            if clean.is_empty() {
+                return Err("external client handshake requires a non-empty client_id".into());
+            }
+            Ok(CallerIdentity::ExternalClient {
+                session_id: format!("ext_{clean}"),
+                client_id: clean.to_owned(),
+            })
+        }
+        ClientHandshake::OrganizeGrant { .. } => {
+            Err("invalid or unrecognized organize grant token".into())
+        }
+        ClientHandshake::Loan { .. } => Err("invalid or unrecognized loan token".into()),
+    }
+}
+
+// ============================================================================
+// Foreground Action Dispatch Against Live Shell State
+// ============================================================================
+
+/// Execute a single authenticated [`ActionRequest`] against live `ShellController`,
+/// `RightPanelState`, `MprisController`, and configuration, returning both the
+/// wire [`ActionResponse`] and [`BrokerUiEffects`] for GPUI / `omasium-cef`.
+pub fn dispatch_broker_action(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    panel: &mut RightPanelState,
+    mpris: Option<&MprisController>,
+    config: &OmasiumConfig,
+    config_dir: &Path,
+) -> (ActionResponse, BrokerUiEffects) {
+    let mut effects = BrokerUiEffects::default();
+
+    if req.protocol_version != PROTOCOL_VERSION {
+        return (
+            ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "protocol_version_mismatch",
+                format!(
+                    "unsupported protocol version {} (expected {})",
+                    req.protocol_version, PROTOCOL_VERSION
+                ),
+            ),
+            effects,
+        );
+    }
+
+    let action = req.action.as_str();
+
+    // 1. Public discovery actions are callable by any authenticated caller.
+    match action {
+        "commands" => {
+            let catalog = ActionCatalog::standard();
+            let domain_filter = req.args.get("domain").and_then(Value::as_str);
+            let actions: Vec<_> = catalog
+                .list()
+                .into_iter()
+                .filter(|spec| match domain_filter {
+                    Some(d) => serde_json::to_value(spec.domain)
+                        .ok()
+                        .and_then(|v| v.as_str().map(|s| s.eq_ignore_ascii_case(d)))
+                        .unwrap_or(false),
+                    None => true,
+                })
+                .collect();
+            return (
+                ActionResponse::ok(
+                    req,
+                    json!({
+                        "protocol_version": PROTOCOL_VERSION,
+                        "count": actions.len(),
+                        "actions": actions,
+                    }),
+                ),
+                effects,
+            );
+        }
+        "describe" => {
+            let Some(name) = req.args.get("action").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "describe requires string parameter 'action'",
+                    ),
+                    effects,
+                );
+            };
+            return match ActionCatalog::standard().describe(name) {
+                Some(spec) => (ActionResponse::ok(req, json!({ "spec": spec })), effects),
+                None => (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "unknown_action",
+                        format!("unknown action '{name}'"),
+                    ),
+                    effects,
+                ),
+            };
+        }
+        "capabilities" => {
+            let session = if caller.is_owner() {
+                SessionCapabilities {
+                    caller_kind: "owner".into(),
+                    can_access_private_windows: true,
+                    can_mutate_organization: true,
+                    can_mutate_tabs: true,
+                    can_access_owner_only: true,
+                    private_step_suspended: false,
+                    granted_actions: Vec::new(),
+                }
+            } else {
+                SessionCapabilities {
+                    caller_kind: caller.summary().kind,
+                    can_access_private_windows: false,
+                    can_mutate_organization: false,
+                    can_mutate_tabs: false,
+                    can_access_owner_only: false,
+                    private_step_suspended: false,
+                    granted_actions: Vec::new(),
+                }
+            };
+            let report = CapabilitiesReport {
+                protocol_version: PROTOCOL_VERSION,
+                engine: EngineCapabilities {
+                    supports_web_lifecycle_freeze: true,
+                    supports_cooperative_close: true,
+                    supports_accessibility_tree: true,
+                    supports_accelerated_surfaces: true,
+                    supports_isolated_workers: false,
+                },
+                session,
+            };
+            return (
+                ActionResponse::ok(
+                    req,
+                    serde_json::to_value(report).unwrap_or_else(|_| json!({})),
+                ),
+                effects,
+            );
+        }
+        _ => {}
+    }
+
+    // 2. Enforce strict authority boundary: non-owner external clients cannot mutate
+    //    or inspect owner tabs, notes, extensions, vault, shield, or Private windows.
+    if !caller.is_owner() {
+        return (
+            ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "owner_authority_required",
+                format!(
+                    "action '{}' requires owner authority or an approved grant (caller: {})",
+                    action,
+                    caller.summary().kind
+                ),
+            ),
+            effects,
+        );
+    }
+
+    // 3. Execute live owner actions against `ShellController` & `RightPanelState`.
+    let resp = match action {
+        "window.list" => {
+            let wid = controller.window_id();
+            ActionResponse::ok(
+                req,
+                json!({
+                    "windows": [{
+                        "window_id": wid.to_string(),
+                        "tab_count": controller.tab_count(),
+                        "active_tab_id": controller.active_tab_id().map(|t| t.to_string()),
+                        "rail_folded": controller.rail_folded(),
+                        "workspace": controller.workspace_chip_label(),
+                        "right_panel_open": panel.open,
+                        "right_panel_tab": panel_tab_key(panel.active_tab),
+                    }]
+                }),
+            )
+        }
+        "rail.toggle" => {
+            let folded = match req.args.get("folded").and_then(Value::as_bool) {
+                Some(explicit) => {
+                    controller.set_rail_folded(explicit);
+                    explicit
+                }
+                None => controller.toggle_rail_folded(),
+            };
+            effects.save_session = true;
+            ActionResponse::ok(req, json!({ "rail_folded": folded }))
+        }
+        "tab.list" | "tabs.list" => {
+            let active_id = controller.active_tab_id();
+            let tabs: Vec<Value> = controller
+                .state()
+                .window(controller.window_id())
+                .map(|w| {
+                    w.tabs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, &tid)| {
+                            let tab = controller.tab(tid)?;
+                            let audio = tab
+                                .view_id
+                                .map(|vid| controller.view_audio_state(vid))
+                                .unwrap_or_default();
+                            let shield = tab
+                                .view_id
+                                .and_then(|vid| controller.view_shield_status(vid));
+                            Some(json!({
+                                "index": idx,
+                                "tab_id": tid.to_string(),
+                                "window_id": tab.window_id.to_string(),
+                                "url": tab.current_url,
+                                "title": tab.title,
+                                "is_active": active_id == Some(tid),
+                                "is_private": tab.is_private,
+                                "is_pinned": tab.is_pinned(),
+                                "is_loading": tab.is_loading,
+                                "audible": audio.audible,
+                                "muted": audio.muted,
+                                "view_id": tab.view_id.map(ViewId::raw),
+                                "shield_mode": shield.map(|s| s.mode.as_str()),
+                                "shield_blocked_count": shield.map_or(0, |s| s.blocked_count),
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            ActionResponse::ok(
+                req,
+                json!({
+                    "window_id": controller.window_id().to_string(),
+                    "active_tab_id": active_id.map(|t| t.to_string()),
+                    "tabs": tabs,
+                }),
+            )
+        }
+        "tab.open" => {
+            let url = req
+                .args
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or("omasium://start");
+            let background = req
+                .args
+                .get("background")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let activate = req
+                .args
+                .get("activate")
+                .and_then(Value::as_bool)
+                .unwrap_or(!background);
+            let use_routing = req
+                .args
+                .get("route")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            if use_routing && (url.starts_with("http://") || url.starts_with("https://")) {
+                match evaluate_external_url_live(url, None, config, config_dir, controller.state())
+                {
+                    Ok(explanation) => {
+                        match super::omarchy_bridge::apply_route_explanation(
+                            controller,
+                            &explanation,
+                        ) {
+                            Ok((outcome, fx)) => {
+                                effects.engine_effects.extend(fx);
+                                effects.save_session = true;
+                                effects.toast = outcome.toast.clone();
+                                ActionResponse::ok(
+                                    req,
+                                    json!({
+                                        "tab_id": outcome.tab_id.map(|t| t.to_string()),
+                                        "window_id": controller.window_id().to_string(),
+                                        "url": outcome.cleaned_url,
+                                        "reused": outcome.reused_existing,
+                                    }),
+                                )
+                            }
+                            Err(err) => ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "tab_open_failed",
+                                err.to_string(),
+                            ),
+                        }
+                    }
+                    Err(err) => ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "invalid_url",
+                        err.to_string(),
+                    ),
+                }
+            } else {
+                let Some(page) = Page::resolve(url) else {
+                    return (
+                        ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "invalid_url",
+                            format!("unnavigable URL '{url}'"),
+                        ),
+                        effects,
+                    );
+                };
+                let opener = controller.active_tab_id();
+                match controller.open_new_tab(page.clone(), opener, activate) {
+                    Ok((tab_id, fx)) => {
+                        effects.engine_effects.extend(fx);
+                        effects.save_session = true;
+                        ActionResponse::ok(
+                            req,
+                            json!({
+                                "tab_id": tab_id.to_string(),
+                                "window_id": controller.window_id().to_string(),
+                                "url": page.address(),
+                                "activated": activate,
+                            }),
+                        )
+                    }
+                    Err(err) => ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "tab_open_failed",
+                        err.to_string(),
+                    ),
+                }
+            }
+        }
+        "tab.activate" | "tab.focus" => match resolve_target_tab_id(controller, req, false) {
+            Ok(tab_id) => match controller.activate_tab(tab_id) {
+                Ok(fx) => {
+                    effects.engine_effects.extend(fx);
+                    effects.save_session = true;
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "tab_id": tab_id.to_string(),
+                            "window_id": controller.window_id().to_string(),
+                        }),
+                    )
+                }
+                Err(err) => ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "tab_not_found",
+                    err.to_string(),
+                ),
+            },
+            Err(resp) => *resp,
+        },
+        "tab.close" => match resolve_target_tab_id(controller, req, true) {
+            Ok(tab_id) => match controller.close_tab(tab_id) {
+                Ok((next_tab, fx)) => {
+                    if let Some(m) = mpris {
+                        let _ = m.remove_tab(tab_id);
+                    }
+                    effects.engine_effects.extend(fx);
+                    effects.save_session = true;
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "closed_tab_id": tab_id.to_string(),
+                            "next_focused_tab_id": next_tab.map(|t| t.to_string()),
+                        }),
+                    )
+                }
+                Err(err) => ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "tab_close_failed",
+                    err.to_string(),
+                ),
+            },
+            Err(resp) => *resp,
+        },
+        "tab.navigate" => {
+            let Some(url) = req.args.get("url").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "tab.navigate requires string parameter 'url'",
+                    ),
+                    effects,
+                );
+            };
+            let Some(page) = Page::resolve(url) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "invalid_url",
+                        format!("unnavigable URL '{url}'"),
+                    ),
+                    effects,
+                );
+            };
+            if let Ok(target_tid) = resolve_target_tab_id(controller, req, false)
+                && controller.active_tab_id() != Some(target_tid)
+                && let Ok(fx) = controller.activate_tab(target_tid)
+            {
+                effects.engine_effects.extend(fx);
+            }
+            match controller.navigate_active(page.clone()) {
+                Ok(fx) => {
+                    effects.engine_effects.extend(fx);
+                    effects.save_session = true;
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "tab_id": controller.active_tab_id().map(|t| t.to_string()),
+                            "url": page.address(),
+                        }),
+                    )
+                }
+                Err(err) => ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "navigate_failed",
+                    err.to_string(),
+                ),
+            }
+        }
+        "tab.reload" => match controller.reload_active() {
+            Ok(fx) => {
+                effects.engine_effects.extend(fx);
+                ActionResponse::ok(
+                    req,
+                    json!({ "tab_id": controller.active_tab_id().map(|t| t.to_string()) }),
+                )
+            }
+            Err(err) => ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "reload_failed",
+                err.to_string(),
+            ),
+        },
+        "tab.back" => match controller.go_back_active() {
+            Ok(fx) => {
+                effects.engine_effects.extend(fx);
+                ActionResponse::ok(req, json!({ "ok": true }))
+            }
+            Err(err) => ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "back_failed",
+                err.to_string(),
+            ),
+        },
+        "tab.forward" => match controller.go_forward_active() {
+            Ok(fx) => {
+                effects.engine_effects.extend(fx);
+                ActionResponse::ok(req, json!({ "ok": true }))
+            }
+            Err(err) => ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "forward_failed",
+                err.to_string(),
+            ),
+        },
+
+        // --- Right Panel (`panel.open`, `panel.close`, `panel.toggle`, `panel.maximize`, `panel.restore`) ---
+        "panel.open" => {
+            let tab = req
+                .args
+                .get("tab")
+                .and_then(Value::as_str)
+                .map(parse_panel_tab)
+                .transpose();
+            match tab {
+                Ok(Some(t)) => {
+                    panel.open_tab(t);
+                    effects.panel_changed = true;
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "open": panel.open,
+                            "tab": panel_tab_key(panel.active_tab),
+                            "maximized": panel.maximized,
+                        }),
+                    )
+                }
+                Ok(None) => {
+                    panel.open = true;
+                    effects.panel_changed = true;
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "open": panel.open,
+                            "tab": panel_tab_key(panel.active_tab),
+                            "maximized": panel.maximized,
+                        }),
+                    )
+                }
+                Err(bad) => ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_panel_tab",
+                    format!("unknown panel tab '{bad}' (expected about|note|read|saved|agent)"),
+                ),
+            }
+        }
+        "panel.close" => {
+            panel.close();
+            effects.panel_changed = true;
+            ActionResponse::ok(req, json!({ "open": false }))
+        }
+        "panel.toggle" => {
+            let open = panel.toggle();
+            effects.panel_changed = true;
+            ActionResponse::ok(
+                req,
+                json!({
+                    "open": open,
+                    "tab": panel_tab_key(panel.active_tab),
+                }),
+            )
+        }
+        "panel.maximize" => {
+            panel.open = true;
+            panel.maximized = true;
+            effects.panel_changed = true;
+            ActionResponse::ok(
+                req,
+                json!({
+                    "open": true,
+                    "maximized": true,
+                    "tab": panel_tab_key(panel.active_tab),
+                }),
+            )
+        }
+        "panel.restore" => {
+            panel.restore_from_maximize();
+            effects.panel_changed = true;
+            ActionResponse::ok(
+                req,
+                json!({
+                    "open": panel.open,
+                    "maximized": panel.maximized,
+                    "tab": panel_tab_key(panel.active_tab),
+                }),
+            )
+        }
+
+        // --- Shield (`shield.status`, `shield.set` / `shield.set_mode`, `shield.allow`, `shield.zap`) ---
+        "shield.status" => {
+            let target_tid = resolve_target_tab_id(controller, req, true).ok();
+            let tab = target_tid.and_then(|tid| controller.tab(tid));
+            let view_id = tab.and_then(|t| t.view_id);
+            let live = view_id.and_then(|vid| controller.view_shield_status(vid));
+            let host = req
+                .target
+                .host
+                .clone()
+                .or_else(|| {
+                    req.args
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| live.map(|s| s.host.clone()).filter(|h| !h.is_empty()))
+                .or_else(|| tab.map(|t| host_from_url(&t.current_url)))
+                .unwrap_or_default();
+            let persisted = (!host.is_empty())
+                .then(|| controller.persisted_shield_override(&host))
+                .flatten();
+            let mode = live
+                .map(|s| s.mode.as_str())
+                .or_else(|| persisted.as_ref().map(|p| p.mode.as_str()))
+                .unwrap_or("standard");
+            let show_lowered = live
+                .map(|s| s.show_lowered_indicator)
+                .unwrap_or(mode == "off");
+            ActionResponse::ok(
+                req,
+                json!({
+                    "host": host,
+                    "mode": mode,
+                    "blocked_count": live.map_or(0, |s| s.blocked_count),
+                    "show_lowered_indicator": show_lowered,
+                    "has_override": persisted.is_some(),
+                    "allowed_hosts": persisted.map(|p| p.allowed_hosts).unwrap_or_default(),
+                    "recent_blocks": live.map(|s| s.recent_blocks.clone()).unwrap_or_default(),
+                }),
+            )
+        }
+        "shield.set" | "shield.set_mode" => {
+            let host = req
+                .target
+                .host
+                .clone()
+                .or_else(|| {
+                    req.args
+                        .get("host")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .or_else(|| {
+                    controller
+                        .active_tab()
+                        .map(|t| host_from_url(&t.current_url))
+                })
+                .unwrap_or_default();
+            let Some(mode_raw) = req.args.get("mode").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "shield.set_mode requires string parameter 'mode' (off|standard|strict)",
+                    ),
+                    effects,
+                );
+            };
+            let Some(mode) = WireShieldMode::parse(mode_raw) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "invalid_mode",
+                        format!("invalid shield mode '{mode_raw}' (expected off|standard|strict)"),
+                    ),
+                    effects,
+                );
+            };
+            if host.is_empty() {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_host",
+                        "shield.set_mode requires a target host or active web tab",
+                    ),
+                    effects,
+                );
+            }
+            let cmd = controller.set_host_shield_mode(&host, mode);
+            effects.host_commands.push(cmd);
+            effects.toast = Some(format!("Shield for {host}: {}", mode.as_str()));
+            ActionResponse::ok(
+                req,
+                json!({
+                    "host": host.to_ascii_lowercase(),
+                    "mode": mode.as_str(),
+                    "show_lowered_indicator": mode == WireShieldMode::Off,
+                }),
+            )
+        }
+        "shield.allow" => {
+            let Some(blocked_host) = req.args.get("host").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "shield.allow requires string parameter 'host'",
+                    ),
+                    effects,
+                );
+            };
+            let on_site = req
+                .args
+                .get("on")
+                .or_else(|| req.args.get("on_site"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| {
+                    controller
+                        .active_tab()
+                        .map(|t| host_from_url(&t.current_url))
+                })
+                .unwrap_or_default();
+            if on_site.is_empty() {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "shield.allow requires 'on' first-party host",
+                    ),
+                    effects,
+                );
+            }
+            let cmd = controller.allow_shield_host(blocked_host, &on_site);
+            effects.host_commands.push(cmd);
+            effects.toast = Some(format!("Allowed {blocked_host} on {on_site}"));
+            ActionResponse::ok(
+                req,
+                json!({
+                    "host": blocked_host.trim().to_ascii_lowercase(),
+                    "on_site": on_site.trim().to_ascii_lowercase(),
+                }),
+            )
+        }
+        "shield.zap" => {
+            let Some(selector) = req.args.get("selector").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "shield.zap requires string parameter 'selector'",
+                    ),
+                    effects,
+                );
+            };
+            if let Some(cmd) = controller.zap_selector_active(selector) {
+                effects.host_commands.push(cmd);
+                effects.toast = Some(format!("Zapped `{selector}`"));
+                ActionResponse::ok(req, json!({ "selector": selector.trim() }))
+            } else {
+                ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "no_active_web_tab",
+                    "shield.zap requires an active web tab with a valid host",
+                )
+            }
+        }
+
+        // --- Downloads (`downloads.list`, `downloads.pause`, `downloads.resume`, `downloads.cancel`) ---
+        "downloads.list" => {
+            let mut items = Vec::new();
+            let mut seen_store_ids = std::collections::BTreeSet::new();
+            for live in controller.live_downloads() {
+                if let Some(sid) = live.store_id {
+                    seen_store_ids.insert(sid);
+                }
+                items.push(json!({
+                    "download_id": live.download_id,
+                    "store_id": live.store_id.map(|id| id.to_string()),
+                    "filename": live.filename,
+                    "url": live.url,
+                    "full_path": live.full_path,
+                    "received_bytes": live.received_bytes,
+                    "total_bytes": live.total_bytes,
+                    "percent_complete": live.percent_complete,
+                    "current_speed": live.current_speed,
+                    "state": format!("{:?}", live.state).to_ascii_lowercase(),
+                    "is_private": live.is_private,
+                    "live": true,
+                }));
+            }
+            for rec in controller.downloads() {
+                if seen_store_ids.contains(&rec.id) {
+                    continue;
+                }
+                items.push(json!({
+                    "store_id": rec.id.to_string(),
+                    "filename": rec.filename,
+                    "url": rec.url,
+                    "full_path": rec.target_path,
+                    "received_bytes": rec.received_bytes,
+                    "total_bytes": rec.total_bytes,
+                    "state": format!("{:?}", rec.state).to_ascii_lowercase(),
+                    "is_private": false,
+                    "live": false,
+                }));
+            }
+            ActionResponse::ok(req, json!({ "downloads": items }))
+        }
+        "downloads.pause" => match parse_download_id_arg(req) {
+            Ok(download_id) => {
+                let filename = controller
+                    .live_download(download_id)
+                    .map(|d| d.filename.clone());
+                effects
+                    .host_commands
+                    .push(controller.pause_download(download_id));
+                ActionResponse::ok(
+                    req,
+                    json!({ "download_id": download_id, "paused": true, "filename": filename }),
+                )
+            }
+            Err(resp) => *resp,
+        },
+        "downloads.resume" => match parse_download_id_arg(req) {
+            Ok(download_id) => {
+                effects
+                    .host_commands
+                    .push(controller.resume_download(download_id));
+                ActionResponse::ok(req, json!({ "download_id": download_id, "resumed": true }))
+            }
+            Err(resp) => *resp,
+        },
+        "downloads.cancel" => match parse_download_id_arg(req) {
+            Ok(download_id) => {
+                effects
+                    .host_commands
+                    .push(controller.cancel_download(download_id));
+                ActionResponse::ok(
+                    req,
+                    json!({ "download_id": download_id, "cancelled": true }),
+                )
+            }
+            Err(resp) => *resp,
+        },
+        "archive.downloads" => {
+            effects.open_archive_scope = Some(ArchiveScope::Downloads);
+            ActionResponse::ok(req, json!({ "scope": "downloads" }))
+        }
+
+        // --- Media (`media.list`, `media.mute` / `media.toggle_mute`) ---
+        "media.list" => {
+            let views: Vec<Value> = controller
+                .audible_views()
+                .into_iter()
+                .map(|(vid, audio)| {
+                    let tab = controller.state().tab_by_view(vid);
+                    json!({
+                        "view_id": vid.raw(),
+                        "tab_id": tab.map(|t| t.id.to_string()),
+                        "title": tab.map(|t| if t.is_private {
+                            omasium_omarchy::PRIVATE_PLAYBACK_TITLE.to_owned()
+                        } else {
+                            t.title.clone()
+                        }),
+                        "audible": audio.audible,
+                        "muted": audio.muted,
+                        "is_private": tab.is_some_and(|t| t.is_private),
+                    })
+                })
+                .collect();
+            let mpris_snap = mpris.map(MprisController::snapshot);
+            ActionResponse::ok(
+                req,
+                json!({
+                    "audible_tabs": views,
+                    "mpris": mpris_snap,
+                }),
+            )
+        }
+        "media.mute" | "media.toggle_mute" => {
+            let target_tid = match resolve_target_tab_id(controller, req, true) {
+                Ok(tid) => tid,
+                Err(resp) => return (*resp, effects),
+            };
+            let Some(view_id) = controller.tab(target_tid).and_then(|t| t.view_id) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::StaleTarget,
+                        "tab_has_no_live_view",
+                        format!("tab {target_tid} does not have an active web view"),
+                    ),
+                    effects,
+                );
+            };
+            let next_muted = req
+                .args
+                .get("muted")
+                .and_then(Value::as_bool)
+                .unwrap_or_else(|| !controller.view_audio_state(view_id).muted);
+            let cmd = controller.set_view_muted(view_id, next_muted);
+            effects.host_commands.push(cmd);
+            effects.sync_mpris_views.push(view_id);
+            ActionResponse::ok(
+                req,
+                json!({
+                    "tab_id": target_tid.to_string(),
+                    "view_id": view_id.raw(),
+                    "muted": next_muted,
+                }),
+            )
+        }
+
+        // --- Library (`bookmark.*`, `bookmarks.*`, `reading_list.*`) ---
+        "bookmark.list" => {
+            let query = req.args.get("query").and_then(Value::as_str).unwrap_or("");
+            let list: Vec<Value> = controller
+                .saved_bookmarks()
+                .into_iter()
+                .filter(|bm| {
+                    query.is_empty()
+                        || bm
+                            .title
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())
+                        || bm
+                            .url
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())
+                        || bm
+                            .path_tags
+                            .to_ascii_lowercase()
+                            .contains(&query.to_ascii_lowercase())
+                })
+                .map(|bm| {
+                    json!({
+                        "id": bm.id.to_string(),
+                        "url": bm.url,
+                        "canonical_url": bm.canonical_url,
+                        "title": bm.title,
+                        "path_tags": bm.path_tags,
+                    })
+                })
+                .collect();
+            ActionResponse::ok(req, json!({ "bookmarks": list }))
+        }
+        "bookmark.import" | "bookmarks.import_html" => {
+            let res = if let Some(html) = req.args.get("html").and_then(Value::as_str) {
+                controller.import_bookmarks_html(html)
+            } else if let Some(path) = req.args.get("path").and_then(Value::as_str) {
+                controller.import_bookmarks_html_from_path(Path::new(path))
+            } else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "bookmarks.import_html requires 'path' or 'html'",
+                    ),
+                    effects,
+                );
+            };
+            match res {
+                Ok(outcome) => {
+                    effects.toast = Some(format!(
+                        "Imported {} bookmarks ({} updated)",
+                        outcome.inserted_count, outcome.updated_count
+                    ));
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "inserted": outcome.inserted_count,
+                            "updated": outcome.updated_count,
+                            "skipped": outcome.skipped.len(),
+                        }),
+                    )
+                }
+                Err(err) => ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "bookmark_import_failed",
+                    err.to_string(),
+                ),
+            }
+        }
+        "bookmark.export" | "bookmarks.export_html" => {
+            if let Some(out_path) = req
+                .args
+                .get("out")
+                .or_else(|| req.args.get("path"))
+                .and_then(Value::as_str)
+            {
+                match controller.export_bookmarks_html_to_path(Path::new(out_path)) {
+                    Ok(bytes) => {
+                        effects.toast = Some(format!("Exported bookmarks to {out_path}"));
+                        ActionResponse::ok(req, json!({ "path": out_path, "bytes": bytes }))
+                    }
+                    Err(err) => ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "bookmark_export_failed",
+                        err.to_string(),
+                    ),
+                }
+            } else {
+                match controller.export_bookmarks_html() {
+                    Ok(html) => ActionResponse::ok(req, json!({ "html": html })),
+                    Err(err) => ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "bookmark_export_failed",
+                        err.to_string(),
+                    ),
+                }
+            }
+        }
+        "reading_list.list" => {
+            let items: Vec<Value> = controller
+                .list_reading_list_entries(&ReadingListFilter::default())
+                .into_iter()
+                .map(|entry| {
+                    json!({
+                        "id": entry.id.to_string(),
+                        "title": entry.title,
+                        "url": entry.url,
+                        "site": entry.site,
+                        "status": entry.status.as_str(),
+                        "word_count": entry.word_count,
+                        "reading_minutes": entry.reading_minutes,
+                        "file_path": entry.file_path.display().to_string(),
+                    })
+                })
+                .collect();
+            ActionResponse::ok(req, json!({ "items": items }))
+        }
+
+        // --- Routing (`route.test`, `route.list`) ---
+        "route.test" => {
+            let Some(url) = req.args.get("url").and_then(Value::as_str) else {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "route.test requires string parameter 'url'",
+                    ),
+                    effects,
+                );
+            };
+            let source_app = req
+                .args
+                .get("source_app")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let engine = build_routing_engine(config, config_dir);
+            let mut ext_req = ExternalLinkRequest::new(url);
+            if let Some(app) = source_app {
+                ext_req = ext_req.with_source_app(app);
+            } else {
+                ext_req = HyprlandClient::discover().enrich_external_link_request(ext_req);
+            }
+            let ctx = omasium_routing::RoutingContext::from_browser_state(controller.state());
+            match engine.evaluate_external_link(&ext_req, &ctx) {
+                Ok(expl) => ActionResponse::ok(
+                    req,
+                    serde_json::to_value(&expl).unwrap_or_else(|_| json!({})),
+                ),
+                Err(err) => ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "route_test_failed",
+                    err.to_string(),
+                ),
+            }
+        }
+        "route.list" => {
+            let engine = build_routing_engine(config, config_dir);
+            let rules = engine.effective_rules();
+            ActionResponse::ok(
+                req,
+                json!({ "rules": serde_json::to_value(rules).unwrap_or_else(|_| json!([])) }),
+            )
+        }
+
+        other => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "unknown_or_unwired_action",
+            format!("action '{other}' is not wired in this build"),
+        ),
+    };
+
+    (resp, effects)
+}
+
+fn panel_tab_key(tab: PanelTab) -> &'static str {
+    match tab {
+        PanelTab::About => "about",
+        PanelTab::Note => "note",
+        PanelTab::Read => "read",
+        PanelTab::Saved => "saved",
+        PanelTab::Agent => "agent",
+    }
+}
+
+fn parse_panel_tab(raw: &str) -> Result<PanelTab, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "about" => Ok(PanelTab::About),
+        "note" => Ok(PanelTab::Note),
+        "read" | "reading" => Ok(PanelTab::Read),
+        "saved" | "bookmarks" => Ok(PanelTab::Saved),
+        "agent" => Ok(PanelTab::Agent),
+        other => Err(other.to_owned()),
+    }
+}
+
+fn parse_download_id_arg(req: &ActionRequest) -> Result<u32, Box<ActionResponse>> {
+    let id = req
+        .args
+        .get("download_id")
+        .or_else(|| req.args.get("id"))
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    id.ok_or_else(|| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "missing_parameter",
+            "requires integer parameter 'download_id'",
+        ))
+    })
+}
+
+fn resolve_target_tab_id(
+    controller: &ShellController,
+    req: &ActionRequest,
+    default_to_active: bool,
+) -> Result<TabId, Box<ActionResponse>> {
+    if let Some(raw) = req
+        .target
+        .tab_id
+        .as_deref()
+        .or_else(|| req.args.get("tab_id").and_then(Value::as_str))
+    {
+        return TabId::from_str(raw).map_err(|_| {
+            Box::new(ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "invalid_tab_id",
+                format!("malformed tab_id '{raw}'"),
+            ))
+        });
+    }
+    if let Some(index) = req.args.get("index").and_then(Value::as_u64) {
+        let idx = index as usize;
+        if let Some(tid) = controller
+            .state()
+            .window(controller.window_id())
+            .and_then(|w| w.tabs.get(idx).copied())
+        {
+            return Ok(tid);
+        }
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "tab_index_out_of_range",
+            format!("no tab at index {idx}"),
+        )));
+    }
+    if default_to_active || req.target.use_focused {
+        return controller.active_tab_id().ok_or_else(|| {
+            Box::new(ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "no_active_tab",
+                "no active tab in window",
+            ))
+        });
+    }
+    Err(Box::new(ActionResponse::err(
+        req,
+        ActionStatus::Unsupported,
+        "missing_target",
+        "requires target tab_id (or index)",
+    )))
+}
+
+// ============================================================================
+// Wire Framing & Linux `SO_PEERCRED` Helpers (exact `omasium-broker` parity)
+// ============================================================================
+
+fn write_json_line<W: Write, T: Serialize>(writer: &mut W, msg: &T) -> Result<(), BrokerError> {
+    let encoded = serde_json::to_string(msg)?;
+    if encoded.len() + 1 > MAX_FRAME_BYTES {
+        return Err(BrokerError::FrameTooLarge {
+            max: MAX_FRAME_BYTES,
+        });
+    }
+    writer.write_all(encoded.as_bytes())?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+fn read_json_line<R: BufRead, T: DeserializeOwned>(
+    reader: &mut R,
+) -> Result<Option<T>, BrokerError> {
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(BrokerError::Timeout);
+            }
+            Err(e) => return Err(BrokerError::Io(e)),
+        };
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(None);
+            }
+            return Err(BrokerError::Disconnected);
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if total + pos + 1 > MAX_FRAME_BYTES {
+                return Err(BrokerError::FrameTooLarge {
+                    max: MAX_FRAME_BYTES,
+                });
+            }
+            buf.extend_from_slice(&available[..pos]);
+            reader.consume(pos + 1);
+            break;
+        }
+        let chunk_len = available.len();
+        if total + chunk_len > MAX_FRAME_BYTES {
+            return Err(BrokerError::FrameTooLarge {
+                max: MAX_FRAME_BYTES,
+            });
+        }
+        buf.extend_from_slice(available);
+        total += chunk_len;
+        reader.consume(chunk_len);
+    }
+
+    if buf.ends_with(b"\r") {
+        buf.pop();
+    }
+    let decoded = serde_json::from_slice(&buf)?;
+    Ok(Some(decoded))
+}
+
+#[cfg(target_os = "linux")]
+fn verify_peer_same_uid(stream: &UnixStream) -> Result<(), BrokerError> {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream.as_raw_fd()` is a valid Unix domain socket fd and `cred` has exact size `len`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&raw mut cred).cast::<libc::c_void>(),
+            &raw mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(BrokerError::PeerAuthFailed(
+            io::Error::last_os_error().to_string(),
+        ));
+    }
+    // SAFETY: `geteuid` is always safe to call.
+    let expected_uid = unsafe { libc::geteuid() };
+    if cred.uid != expected_uid {
+        return Err(BrokerError::PeerAuthFailed(format!(
+            "peer UID {} does not match broker UID {expected_uid}",
+            cred.uid
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn verify_peer_same_uid(_stream: &UnixStream) -> Result<(), BrokerError> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::agent_tab::AgentLaunchContext;
+    use crate::shell::host_protocol::HelperExtensionEvent;
+    use omasium::Route;
+    use omasium_broker::BrokerClient;
+    use omasium_config::MediaConfig;
+    use omasium_protocol::{ActionId, TargetRef};
+    use omasium_store::Store;
+
+    fn req(id: &str, action: &str) -> ActionRequest {
+        ActionRequest::new(id, ActionId::new(action))
+    }
+
+    #[test]
+    fn live_broker_server_client_roundtrip_drives_shell_and_enforces_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("omasium.sock");
+        let mut server = BrokerBridgeServer::bind(&sock_path).unwrap();
+
+        // 1. Socket permissions MUST be strictly owner-only `0600`.
+        let mode = fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "broker Unix socket must have 0600 permissions");
+
+        // 2. AgentLaunchContext carries real socket + token on ordinary tabs, strips token on Private!
+        let ordinary_ctx = AgentLaunchContext {
+            socket_path: server.socket_path().to_path_buf(),
+            session_token: Some(server.owner_token().as_str().to_owned()),
+            tab_id: "tab_1".into(),
+            workspace: "Main".into(),
+            project_dir: dir.path().to_path_buf(),
+            is_private: false,
+        };
+        let ord_env = ordinary_ctx.env_pairs();
+        assert!(
+            ord_env
+                .iter()
+                .any(|(k, v)| k == "OMASIUM_SOCKET" && v == &sock_path.display().to_string())
+        );
+        assert!(
+            ord_env
+                .iter()
+                .any(|(k, v)| k == "OMASIUM_SESSION_TOKEN" && v == server.owner_token().as_str())
+        );
+
+        let private_ctx = AgentLaunchContext {
+            socket_path: server.socket_path().to_path_buf(),
+            session_token: Some(server.owner_token().as_str().to_owned()),
+            tab_id: "tab_priv".into(),
+            workspace: "Private".into(),
+            project_dir: dir.path().to_path_buf(),
+            is_private: true,
+        };
+        let priv_env = private_ctx.env_pairs();
+        assert!(
+            !priv_env.iter().any(|(k, _)| k == "OMASIUM_SESSION_TOKEN"),
+            "Private tab MUST strictly strip OMASIUM_SESSION_TOKEN"
+        );
+
+        // 3. Invalid owner token is rejected immediately during handshake.
+        let bad_token = PairingToken::from_raw("wrong-token");
+        assert!(matches!(
+            BrokerClient::connect_owner(&sock_path, bad_token),
+            Err(BrokerError::AuthDenied(_))
+        ));
+
+        // 4. Spawn foreground dispatcher thread simulating the GPUI main loop!
+        let req_rx = server.take_request_rx().unwrap();
+        let cfg_dir = dir.path().to_path_buf();
+        let captured_commands: Arc<Mutex<Vec<HostCommand>>> = Arc::new(Mutex::new(Vec::new()));
+        let captured_cmds_bg = Arc::clone(&captured_commands);
+
+        let ui_thread = thread::spawn(move || {
+            let store = Store::open_in_memory("phase53-broker").unwrap();
+            let (mut ctrl, _) = ShellController::new_with_initial_page(
+                Page::Web(Route::Web("https://docs.example.com/start".into())),
+                Some(store),
+            );
+            let vid = ctrl.active_view_id().unwrap();
+            ctrl.on_helper_extension_event(HelperExtensionEvent::DownloadStarted {
+                download_id: 42,
+                view_id: vid.raw(),
+                url: "https://docs.example.com/pkg.tar.zst".into(),
+                original_url: "https://docs.example.com/pkg.tar.zst".into(),
+                suggested_name: "pkg.tar.zst".into(),
+                full_path: "/tmp/pkg.tar.zst".into(),
+                mime_type: "application/zstd".into(),
+                total_bytes: 2048,
+                is_private: false,
+            });
+            ctrl.on_helper_extension_event(HelperExtensionEvent::AudioStateChanged {
+                view_id: vid.raw(),
+                audible: true,
+                muted: false,
+                has_video_access: false,
+                has_audio_access: false,
+            });
+            let mut panel = RightPanelState::default();
+            let mpris = MprisController::new(MediaConfig::default());
+            let cfg = OmasiumConfig::default();
+
+            while let Ok(env) = req_rx.recv_blocking() {
+                let (resp, fx) = dispatch_broker_action(
+                    &env.caller,
+                    &env.request,
+                    &mut ctrl,
+                    &mut panel,
+                    Some(&mpris),
+                    &cfg,
+                    &cfg_dir,
+                );
+                if let Ok(mut guard) = captured_cmds_bg.lock() {
+                    guard.extend(fx.host_commands);
+                }
+                let _ = env.reply_tx.send(resp);
+            }
+        });
+
+        // 5. External unprivileged client can query capabilities/commands, but mutations are Denied.
+        let mut ext = BrokerClient::connect_external(&sock_path, "untrusted-agent").unwrap();
+        let cap_resp = ext.send(&req("req_cap", "capabilities")).unwrap();
+        assert_eq!(cap_resp.status, ActionStatus::Ok);
+        let denied_resp = ext.send(&req("req_deny", "tab.open")).unwrap();
+        assert_eq!(denied_resp.status, ActionStatus::Denied);
+        drop(ext);
+
+        // 6. Authenticated Owner client exercises full Phase 5.3 action surface end-to-end!
+        let mut owner =
+            BrokerClient::connect_owner(&sock_path, server.owner_token().clone()).unwrap();
+
+        let list1 = owner.send(&req("r1", "tabs.list")).unwrap();
+        assert_eq!(list1.status, ActionStatus::Ok);
+        let list1_res = list1.result.as_ref().unwrap();
+        assert_eq!(list1_res["tabs"].as_array().unwrap().len(), 1);
+        let first_tab_id = list1_res["tabs"][0]["tab_id"].as_str().unwrap().to_owned();
+
+        // Open a second tab, focus back to first, then close the second!
+        let open_resp = owner
+            .send(&req("r2", "tab.open").with_args(json!({ "url": "omasium://draft/" })))
+            .unwrap();
+        assert_eq!(open_resp.status, ActionStatus::Ok);
+        let second_tab_id = open_resp.result.as_ref().unwrap()["tab_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let focus_resp = owner
+            .send(&req("r3", "tab.focus").with_target(TargetRef {
+                tab_id: Some(first_tab_id.clone()),
+                ..TargetRef::default()
+            }))
+            .unwrap();
+        assert_eq!(focus_resp.status, ActionStatus::Ok);
+
+        let close_resp = owner
+            .send(&req("r4", "tab.close").with_target(TargetRef {
+                tab_id: Some(second_tab_id),
+                ..TargetRef::default()
+            }))
+            .unwrap();
+        assert_eq!(close_resp.status, ActionStatus::Ok);
+
+        // Panel open / close.
+        let p_open = owner
+            .send(&req("r5", "panel.open").with_args(json!({ "tab": "about" })))
+            .unwrap();
+        assert_eq!(p_open.status, ActionStatus::Ok);
+        let p_open_res = p_open.result.as_ref().unwrap();
+        assert_eq!(p_open_res["open"], json!(true));
+        assert_eq!(p_open_res["tab"], json!("about"));
+
+        let p_close = owner.send(&req("r6", "panel.close")).unwrap();
+        assert_eq!(p_close.status, ActionStatus::Ok);
+        assert_eq!(p_close.result.as_ref().unwrap()["open"], json!(false));
+
+        // Shield set_mode -> Off sets lowered indicator & emits HostCommand::SetHostShieldMode.
+        let sh_set = owner
+            .send(
+                &req("r7", "shield.set_mode")
+                    .with_args(json!({ "host": "docs.example.com", "mode": "off" })),
+            )
+            .unwrap();
+        assert_eq!(sh_set.status, ActionStatus::Ok);
+        assert_eq!(
+            sh_set.result.as_ref().unwrap()["show_lowered_indicator"],
+            json!(true)
+        );
+
+        let sh_status = owner.send(&req("r8", "shield.status")).unwrap();
+        assert_eq!(sh_status.status, ActionStatus::Ok);
+        let sh_res = sh_status.result.as_ref().unwrap();
+        assert_eq!(sh_res["mode"], json!("off"));
+        assert_eq!(sh_res["show_lowered_indicator"], json!(true));
+
+        // Downloads list & pause.
+        let dl_list = owner.send(&req("r9", "downloads.list")).unwrap();
+        assert_eq!(dl_list.status, ActionStatus::Ok);
+        let dl_res = dl_list.result.as_ref().unwrap();
+        assert_eq!(dl_res["downloads"].as_array().unwrap().len(), 1);
+        assert_eq!(dl_res["downloads"][0]["filename"], json!("pkg.tar.zst"));
+
+        let dl_pause = owner
+            .send(&req("r10", "downloads.pause").with_args(json!({ "download_id": 42 })))
+            .unwrap();
+        assert_eq!(dl_pause.status, ActionStatus::Ok);
+        assert_eq!(
+            dl_pause.result.as_ref().unwrap()["filename"],
+            json!("pkg.tar.zst")
+        );
+
+        // Media toggle mute emits HostCommand::SetTabMuted.
+        let mute_resp = owner.send(&req("r11", "media.toggle_mute")).unwrap();
+        assert_eq!(mute_resp.status, ActionStatus::Ok);
+        assert_eq!(mute_resp.result.as_ref().unwrap()["muted"], json!(true));
+
+        // Verify CEF HostCommands were produced for Shield, Downloads, and Mute!
+        {
+            let cmds = captured_commands.lock().unwrap();
+            assert!(cmds.iter().any(|c| matches!(
+                c,
+                HostCommand::SetHostShieldMode { host, mode: WireShieldMode::Off }
+                if host == "docs.example.com"
+            )));
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, HostCommand::PauseDownload { download_id: 42 }))
+            );
+            assert!(
+                cmds.iter()
+                    .any(|c| matches!(c, HostCommand::SetTabMuted { muted: true, .. }))
+            );
+        }
+
+        // Clean shutdown drops client, stops server, joins UI thread, and removes socket file!
+        drop(owner);
+        server.shutdown();
+        ui_thread.join().unwrap();
+        assert!(
+            !sock_path.exists(),
+            "broker Unix socket file must be cleanly removed on shutdown"
+        );
+    }
+}

@@ -427,6 +427,9 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
     if control && alt && !shift && !platform {
         return matches!(key.as_str(), "b" | "e" | "n" | "a" | "r" | "m" | "d");
     }
+    if alt && shift && !control && !platform {
+        return matches!(key.as_str(), "m");
+    }
     if alt && !control && !shift && !platform {
         return matches!(key.as_str(), "left" | "right");
     }
@@ -687,6 +690,7 @@ mod tests {
             ("f6", false, true, false),
             ("pageup", true, false, false),
             ("pagedown", true, false, false),
+            ("m", false, true, true),
         ] {
             assert!(
                 is_shell_shortcut(key, ctrl, shift, alt, false),

@@ -34,6 +34,7 @@ use omasium_vault::registrable_domain_for_host;
 use crate::{Shell, Theme};
 
 use super::agent_tab::{AgentTabController, render_agent_tab};
+use super::cef_engine::ViewShieldSnapshot;
 use super::layout::{
     PanelPresentation, RIGHT_PANEL_AGENT_WIDTH, RIGHT_PANEL_WIDTH, clamp_right_panel_width,
 };
@@ -398,6 +399,7 @@ pub struct RightPanelInfo {
     pub captured: bool,
     pub shield_mode: ShieldMode,
     pub shield_has_override: bool,
+    pub shield_snapshot: Option<ViewShieldSnapshot>,
     pub vault_backend_label: String,
     pub site_passthrough_summary: String,
     pub reader_outline: Option<ReaderOutlineSummary>,
@@ -428,6 +430,7 @@ pub fn render_right_panel(
     panel_focus: &FocusHandle,
     note_textarea: &Entity<TextareaState>,
     saved_filter: &Entity<InputState>,
+    zap_selector_input: &Entity<InputState>,
     agent: &AgentTabController,
     agent_focus: &FocusHandle,
     theme: &Theme,
@@ -549,7 +552,14 @@ pub fn render_right_panel(
         );
 
     let body: AnyElement = match active_tab {
-        PanelTab::About => render_about_tab(info, presentation, is_maximized, theme, cx),
+        PanelTab::About => render_about_tab(
+            info,
+            presentation,
+            is_maximized,
+            zap_selector_input,
+            theme,
+            cx,
+        ),
         PanelTab::Note => render_note_tab(info, panel, is_maximized, note_textarea, theme, cx),
         PanelTab::Read => render_read_tab(info, panel, is_maximized, theme, cx),
         PanelTab::Saved => render_saved_tab(info, panel, is_maximized, saved_filter, theme, cx),
@@ -635,6 +645,7 @@ fn render_about_tab(
     info: RightPanelInfo,
     presentation: PanelPresentation,
     is_maximized: bool,
+    zap_selector_input: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
@@ -804,9 +815,29 @@ fn render_about_tab(
             .into_any_element()
     });
 
-    // Shield posture interactive slot (`Off · Standard · Strict`)
+    // Quiet Shield UI (`BWB-1663`, `docs/shield.md` §3): live blocked count,
+    // Off/Standard/Strict posture, Element Zapper, and per-host "Allow on this site" log.
     let shield_section = {
         let mode = info.shield_mode;
+        let blocked_count = info.shield_snapshot.as_ref().map_or(0, |s| s.blocked_count);
+        let lowered = info
+            .shield_snapshot
+            .as_ref()
+            .map_or(mode == ShieldMode::Off, |s| s.show_lowered_indicator);
+        let recent_blocks: Vec<_> = info
+            .shield_snapshot
+            .as_ref()
+            .map(|s| {
+                let mut dedup_seen = BTreeSet::new();
+                s.recent_blocks
+                    .iter()
+                    .rev()
+                    .filter(|e| dedup_seen.insert(e.host.clone()))
+                    .take(12)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
         let host_label = if host.is_empty() {
             "Default posture".to_owned()
         } else if info.shield_has_override {
@@ -837,8 +868,8 @@ fn render_about_tab(
                     theme.secondary
                 }))
                 .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.set_active_shield_mode(target, cx);
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_active_shield_mode(target, window, cx);
                 }))
                 .child(label)
         };
@@ -848,23 +879,73 @@ fn render_about_tab(
             .border_color(rgb(theme.border))
             .flex()
             .flex_col()
-            .gap(px(5.))
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .child("Shield posture"),
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(if lowered {
+                                        theme.sun
+                                    } else {
+                                        theme.foreground
+                                    }))
+                                    .child(format!("Shield · {blocked_count} blocked")),
+                            )
+                            .when(lowered, |row| {
+                                row.child(
+                                    div()
+                                        .px(px(4.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(rgb(theme.selection))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(theme.sun))
+                                        .child("Lowered"),
+                                )
+                            }),
                     )
                     .child(
                         div()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .child(host_label),
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme.secondary))
+                                    .truncate()
+                                    .child(host_label),
+                            )
+                            .child(
+                                div()
+                                    .id("shield-refresh-log")
+                                    .role(Role::Button)
+                                    .aria_label("Refresh Shield log")
+                                    .cursor_pointer()
+                                    .px(px(4.))
+                                    .py(px(1.))
+                                    .rounded(px(3.))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(theme.secondary))
+                                    .hover(|s| {
+                                        s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.query_active_shield_log(cx);
+                                    }))
+                                    .child("↻"),
+                            ),
                     ),
             )
             .child(
@@ -880,6 +961,148 @@ fn render_about_tab(
                     ))
                     .child(mode_btn("shield-mode-strict", ShieldMode::Strict, "Strict")),
             )
+            // Element Zapper (`host##selector` persisted to `custom-filters.txt`)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.background))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .child(FilterInput::new(zap_selector_input)),
+                    )
+                    .child(
+                        div()
+                            .id("shield-zap-apply")
+                            .role(Role::Button)
+                            .aria_label("Zap CSS selector")
+                            .cursor_pointer()
+                            .px(px(6.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.background))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.accent))
+                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.zap_selector_on_active(window, cx);
+                            }))
+                            .child("Zap"),
+                    )
+                    .child(
+                        div()
+                            .id("shield-zap-undo")
+                            .role(Role::Button)
+                            .aria_label("Undo last Element Zapper rule")
+                            .cursor_pointer()
+                            .px(px(5.))
+                            .py(px(3.))
+                            .rounded(px(4.))
+                            .bg(rgb(theme.background))
+                            .border_1()
+                            .border_color(rgb(theme.border))
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.secondary))
+                            .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.undo_zap_on_active(window, cx);
+                            }))
+                            .child("Undo"),
+                    ),
+            )
+            // Recent blocked hosts log with 1-click "Allow on this site"
+            .when(!recent_blocks.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(
+                            div()
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.secondary))
+                                .child("Recent blocked hosts"),
+                        )
+                        .children(recent_blocks.into_iter().enumerate().map(|(idx, entry)| {
+                            let blocked_host = entry.host.clone();
+                            let detail = if entry.resource_type.is_empty() {
+                                entry.layer.clone()
+                            } else {
+                                format!("{} · {}", entry.resource_type, entry.layer)
+                            };
+                            div()
+                                .id(("shield-blocked-row", idx))
+                                .px(px(6.))
+                                .py(px(4.))
+                                .rounded(px(4.))
+                                .bg(rgb(theme.background))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(10.5))
+                                                .text_color(rgb(theme.foreground))
+                                                .child(blocked_host.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .truncate()
+                                                .text_size(px(9.5))
+                                                .text_color(rgb(theme.secondary))
+                                                .child(detail),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(("shield-allow-host", idx))
+                                        .role(Role::Button)
+                                        .aria_label(format!("Allow {blocked_host} on this site"))
+                                        .flex_none()
+                                        .cursor_pointer()
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .rounded(px(3.))
+                                        .border_1()
+                                        .border_color(rgb(theme.border))
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(theme.accent))
+                                        .hover(|s| {
+                                            s.bg(rgb(theme.selection))
+                                                .border_color(rgb(theme.accent))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.allow_shield_host_on_active(
+                                                blocked_host.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        }))
+                                        .child("Allow on this site"),
+                                )
+                        })),
+                )
+            })
     };
 
     let mut rows: Vec<(&'static str, String)> = vec![
@@ -1806,6 +2029,69 @@ fn render_saved_tab(
                         } else {
                             "+ Save"
                         }),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(rgb(theme.secondary))
+                        .child(format!("{} bookmarks", filtered.len())),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .id("saved-import-html")
+                                .role(Role::Button)
+                                .aria_label("Import Netscape Bookmarks HTML")
+                                .cursor_pointer()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .bg(rgb(theme.background))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.secondary))
+                                .hover(|s| {
+                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_bookmarks_html_default(window, cx);
+                                }))
+                                .child("Import HTML"),
+                        )
+                        .child(
+                            div()
+                                .id("saved-export-html")
+                                .role(Role::Button)
+                                .aria_label("Export Netscape Bookmarks HTML")
+                                .cursor_pointer()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(3.))
+                                .bg(rgb(theme.background))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.secondary))
+                                .hover(|s| {
+                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.export_bookmarks_html_default(window, cx);
+                                }))
+                                .child("Export HTML"),
+                        ),
                 ),
         )
         .when(!chips.is_empty(), |col| {

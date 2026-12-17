@@ -3,7 +3,7 @@
 //! immediate GPU pool retirement on tab hide, layered CEF popup composition,
 //! cursor updates, and top-down pointer routing. View code never touches Vulkan
 //! handles or raw descriptors.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -41,8 +41,12 @@ use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
-use super::shell::cef_engine::EngineEffect;
-use super::shell::host_protocol::{HelperMessage, HostCommand};
+use super::shell::cef_engine::{
+    EngineEffect, store_to_wire_shield_mode, wire_to_store_shield_mode,
+};
+use super::shell::host_protocol::{
+    HelperExtensionEvent, HelperMessage, HelperPacket, HostCommand, ShieldMode as WireShieldMode,
+};
 use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layout};
 use super::shell::origin::host_from_url;
 use super::shell::panel::{ReaderOutlineSummary, RightPanelInfo, config_shield_to_store};
@@ -257,6 +261,103 @@ pub(super) struct LiveHost {
     mode: RenderMode,
     target_fps: u32,
     accelerated_unavailable: Option<(String, Vec<String>)>,
+    synced_shield_hosts: BTreeSet<String>,
+}
+
+/// Typed alias for the live `omasium-cef` helper host bridge.
+#[allow(dead_code)]
+pub(super) type WebHost = LiveHost;
+
+#[allow(dead_code)]
+impl LiveHost {
+    pub(super) fn send_command(&self, command: &HostCommand) {
+        self.session.send(command);
+    }
+
+    pub(super) fn set_host_shield_mode(&mut self, host: impl Into<String>, mode: WireShieldMode) {
+        let host = host.into().trim().to_ascii_lowercase();
+        if host.is_empty() {
+            return;
+        }
+        self.synced_shield_hosts.insert(host.clone());
+        self.session
+            .send(&HostCommand::SetHostShieldMode { host, mode });
+    }
+
+    pub(super) fn allow_shield_host(&self, host: impl Into<String>, on_site: impl Into<String>) {
+        let host = host.into().trim().to_ascii_lowercase();
+        let on_site = on_site.into().trim().to_ascii_lowercase();
+        if host.is_empty() || on_site.is_empty() {
+            return;
+        }
+        self.session
+            .send(&HostCommand::AllowShieldHost { host, on_site });
+    }
+
+    pub(super) fn zap_selector(
+        &self,
+        view_id: ViewId,
+        host: impl Into<String>,
+        selector: impl Into<String>,
+    ) {
+        self.session.send(&HostCommand::ZapSelector {
+            view_id: view_id.raw(),
+            host: host.into(),
+            selector: selector.into(),
+        });
+    }
+
+    pub(super) fn undo_zap_selector(&self, view_id: ViewId) {
+        self.session.send(&HostCommand::UndoZapSelector {
+            view_id: view_id.raw(),
+        });
+    }
+
+    pub(super) fn query_shield_log(&self, view_id: ViewId) {
+        self.session.send(&HostCommand::QueryShieldLog {
+            view_id: view_id.raw(),
+        });
+    }
+
+    pub(super) fn configure_downloads(
+        &self,
+        download_dir: impl Into<String>,
+        write_origin_xattr: bool,
+    ) {
+        self.session.send(&HostCommand::ConfigureDownloads {
+            download_dir: download_dir.into(),
+            write_origin_xattr,
+        });
+    }
+
+    pub(super) fn pause_download(&self, download_id: u32) {
+        self.session
+            .send(&HostCommand::PauseDownload { download_id });
+    }
+
+    pub(super) fn resume_download(&self, download_id: u32) {
+        self.session
+            .send(&HostCommand::ResumeDownload { download_id });
+    }
+
+    pub(super) fn cancel_download(&self, download_id: u32) {
+        self.session
+            .send(&HostCommand::CancelDownload { download_id });
+    }
+
+    pub(super) fn set_tab_muted(&self, view_id: ViewId, muted: bool) {
+        self.session.send(&HostCommand::SetTabMuted {
+            view_id: view_id.raw(),
+            muted,
+        });
+    }
+
+    pub(super) fn set_view_privacy(&self, view_id: ViewId, is_private: bool) {
+        self.session.send(&HostCommand::SetViewPrivacy {
+            view_id: view_id.raw(),
+            is_private,
+        });
+    }
 }
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
@@ -611,15 +712,17 @@ impl Shell {
         let url = self.committed_address().to_owned();
         let host = host_from_url(&url);
         let cfg = self.config_manager.config();
+        let live_shield = self.controller.active_shield_snapshot().cloned();
         let (shield_mode, shield_has_override) = if !host.is_empty()
-            && let Some(store) = &self.aux_store
-            && let Ok(Some(rec)) = store.get_shield_override(&host)
+            && let Some(rec) = self.controller.persisted_shield_override(&host)
         {
             (rec.mode, true)
         } else if let Some(rule) = cfg.sites.get(&host)
             && let Some(site_mode) = rule.shield
         {
             (config_shield_to_store(site_mode), true)
+        } else if let Some(ref snap) = live_shield {
+            (wire_to_store_shield_mode(snap.mode), false)
         } else {
             (config_shield_to_store(cfg.shield.mode), false)
         };
@@ -676,6 +779,7 @@ impl Shell {
             captured: view.is_some_and(|v| v.pointer.is_captured()),
             shield_mode,
             shield_has_override,
+            shield_snapshot: live_shield,
             vault_backend_label,
             site_passthrough_summary,
             reader_outline,
@@ -943,8 +1047,119 @@ impl Shell {
             mode,
             target_fps,
             accelerated_unavailable,
+            synced_shield_hosts: BTreeSet::new(),
         });
+        self.replay_host_startup_state();
         Ok(())
+    }
+
+    /// Forward a typed [`HostCommand`] to the live `omasium-cef` helper if running.
+    pub(super) fn send_host_command(&mut self, command: HostCommand) {
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        match command {
+            HostCommand::SetHostShieldMode {
+                host: site_host,
+                mode,
+            } => host.set_host_shield_mode(site_host, mode),
+            HostCommand::AllowShieldHost {
+                host: blocked,
+                on_site,
+            } => host.allow_shield_host(blocked, on_site),
+            HostCommand::ZapSelector {
+                view_id,
+                host: site_host,
+                selector,
+            } => host.zap_selector(ViewId::new(view_id), site_host, selector),
+            HostCommand::UndoZapSelector { view_id } => {
+                host.undo_zap_selector(ViewId::new(view_id))
+            }
+            HostCommand::QueryShieldLog { view_id } => host.query_shield_log(ViewId::new(view_id)),
+            HostCommand::ConfigureDownloads {
+                download_dir,
+                write_origin_xattr,
+            } => host.configure_downloads(download_dir, write_origin_xattr),
+            HostCommand::PauseDownload { download_id } => host.pause_download(download_id),
+            HostCommand::ResumeDownload { download_id } => host.resume_download(download_id),
+            HostCommand::CancelDownload { download_id } => host.cancel_download(download_id),
+            HostCommand::SetTabMuted { view_id, muted } => {
+                host.set_tab_muted(ViewId::new(view_id), muted)
+            }
+            HostCommand::SetViewPrivacy {
+                view_id,
+                is_private,
+            } => host.set_view_privacy(ViewId::new(view_id), is_private),
+            other => host.send_command(&other),
+        }
+    }
+
+    /// Replay download directory config and persisted Shield overrides into a freshly
+    /// spawned `omasium-cef` helper BEFORE any views exist (avoiding extra reloads).
+    fn replay_host_startup_state(&mut self) {
+        let cfg = self.config_manager.config().clone();
+        let download_dir = omasium_library::expand_tilde(&cfg.downloads.dir)
+            .display()
+            .to_string();
+        let write_origin_xattr = cfg.downloads.write_origin_xattr;
+        let persisted = self.controller.all_persisted_shield_overrides();
+
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        host.configure_downloads(download_dir, write_origin_xattr);
+
+        // 1. Apply declarative `config.lua` per-site Shield rules first.
+        for (site_host, rule) in &cfg.sites {
+            if let Some(site_mode) = rule.shield {
+                let wire = store_to_wire_shield_mode(config_shield_to_store(site_mode));
+                host.set_host_shield_mode(site_host.clone(), wire);
+            }
+        }
+        // 2. Apply SQLite `shield_overrides` (runtime overrides win over config defaults).
+        for (site_host, mode, allowed_hosts) in persisted {
+            host.set_host_shield_mode(site_host.clone(), mode);
+            for allowed in allowed_hosts {
+                host.allow_shield_host(allowed, site_host.clone());
+            }
+        }
+    }
+
+    /// Ensure any persisted SQLite or `config.lua` Shield override for `host` has been
+    /// pushed to `omasium-cef` BEFORE creating or navigating a view (never on commit,
+    /// because `SetHostShieldMode` triggers a reload on already-committed views).
+    fn ensure_shield_override_synced_for_host(&mut self, raw_host: &str) {
+        let host_key = raw_host.trim().to_ascii_lowercase();
+        if host_key.is_empty() {
+            return;
+        }
+        let already_synced = self
+            .host
+            .as_ref()
+            .is_some_and(|h| h.synced_shield_hosts.contains(&host_key));
+        if already_synced {
+            return;
+        }
+        let persisted = self.controller.persisted_shield_override(&host_key);
+        let config_mode = self
+            .config_manager
+            .config()
+            .sites
+            .get(&host_key)
+            .and_then(|r| r.shield)
+            .map(|m| store_to_wire_shield_mode(config_shield_to_store(m)));
+
+        let Some(host) = &mut self.host else {
+            return;
+        };
+        if let Some(ov) = persisted {
+            host.set_host_shield_mode(host_key.clone(), store_to_wire_shield_mode(ov.mode));
+            for allowed in ov.allowed_hosts {
+                host.allow_shield_host(allowed, host_key.clone());
+            }
+        } else if let Some(wire) = config_mode {
+            host.set_host_shield_mode(host_key, wire);
+        }
     }
 
     fn bind_page_input_for_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1018,6 +1233,9 @@ impl Shell {
                                 host_unavail,
                             );
                             let _ = surface.a11y.sync_active(a11y_enabled);
+                            let route_host = host_from_url(route.url());
+                            self.ensure_shield_override_synced_for_host(&route_host);
+                            let is_private = self.controller.view_is_private(view_id);
                             if let Some(host) = &self.host {
                                 host.session.send(&HostCommand::CreateView {
                                     view_id: view_id.raw(),
@@ -1027,6 +1245,9 @@ impl Shell {
                                     initially_hidden,
                                     a11y_enabled,
                                 });
+                                if is_private {
+                                    host.set_view_privacy(view_id, true);
+                                }
                             }
                             self.views.insert(view_id, surface);
                         }
@@ -1046,6 +1267,8 @@ impl Shell {
                     }
                 }
                 EngineEffect::NavigateCefView { view_id, route } => {
+                    let route_host = host_from_url(route.url());
+                    self.ensure_shield_override_synced_for_host(&route_host);
                     self.send_to_view(view_id, Control::Navigate(route));
                 }
                 EngineEffect::ReloadCefView { view_id } => {
@@ -1147,6 +1370,7 @@ impl Shell {
                         view.clear_popup(window);
                         view.clear_surface(self.host.as_ref(), window);
                     }
+                    self.remove_mpris_for_view(view_id);
                 }
             }
         }
@@ -1167,6 +1391,7 @@ impl Shell {
         self.last_disconnect_error = Some("Browser engine disconnected".into());
 
         let affected: Vec<ViewId> = self.views.keys().copied().collect();
+        self.clear_all_mpris();
         for (vid, mut view) in std::mem::take(&mut self.views) {
             let tab_num = self.controller.tab_number_for_view(vid);
             view.a11y.reset_sync_for_new_session();
@@ -1572,10 +1797,17 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let (view_id, event, pixels) = match host_msg.message {
+        let core_message = match host_msg.packet {
+            HelperPacket::Core(msg) => msg,
+            HelperPacket::Extended(ext) => {
+                return self.handle_helper_extension_event(ext, window, cx);
+            }
+        };
+        let (view_id, event, pixels) = match core_message {
             HelperMessage::ViewCreated { .. } => return false,
             HelperMessage::ViewClosed { view_id } => {
                 let vid = ViewId::new(view_id);
+                self.remove_mpris_for_view(vid);
                 if let Some(mut view) = self.views.remove(&vid) {
                     view.a11y.clear();
                     view.clear_popup(window);
@@ -1743,6 +1975,9 @@ impl Shell {
                 }
                 self.controller
                     .on_cef_title(view_id, event.document, &title);
+                if self.controller.view_audio_state(view_id).audible {
+                    self.sync_mpris_for_view(view_id);
+                }
                 if is_active {
                     window.set_window_title(&format!("{title} — omasium"));
                 }
@@ -1968,6 +2203,43 @@ impl Shell {
                 view.a11y.on_action_outcome(outcome);
                 return is_active;
             }
+        }
+        true
+    }
+
+    fn handle_helper_extension_event(
+        &mut self,
+        event: HelperExtensionEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut toast_msg: Option<String> = None;
+        let mut schedule_pill_linger = false;
+        let mut sync_mpris_view: Option<ViewId> = None;
+
+        match &event {
+            HelperExtensionEvent::ShieldCustomRuleApplied { host, selector, .. } => {
+                toast_msg = Some(format!("Zapped `{selector}` on {host}"));
+            }
+            HelperExtensionEvent::DownloadCompleted { .. } => {
+                schedule_pill_linger = true;
+            }
+            HelperExtensionEvent::AudioStateChanged { view_id, .. } => {
+                sync_mpris_view = Some(ViewId::new(*view_id));
+            }
+            _ => {}
+        }
+
+        self.controller.on_helper_extension_event(event);
+
+        if let Some(vid) = sync_mpris_view {
+            self.sync_mpris_for_view(vid);
+        }
+        if schedule_pill_linger {
+            self.schedule_download_pill_expiry(window, cx);
+        }
+        if let Some(msg) = toast_msg {
+            self.show_toast(msg, window, cx);
         }
         true
     }

@@ -553,6 +553,30 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+R"),
     },
     ShellCommandDef {
+        id: "media.mute",
+        title: "Mute / Unmute active tab",
+        subtitle: "Toggle live audio mute on the focused tab",
+        shortcut: Some("Alt+Shift+M"),
+    },
+    ShellCommandDef {
+        id: "shield.zap",
+        title: "Element Zapper (Shield)",
+        subtitle: "Open About tab Element Zapper to hide CSS selectors permanently",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "bookmarks.import_html",
+        title: "Import Bookmarks HTML (Netscape)",
+        subtitle: "Import Netscape Bookmark HTML file into Saved bookmarks",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "bookmarks.export_html",
+        title: "Export Bookmarks HTML (Netscape)",
+        subtitle: "Export Saved bookmarks and pins to Netscape Bookmark HTML",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "config.reload",
         title: "Reload Lua configuration",
         subtitle: "Validate and atomically reload ~/.config/omasium/config.lua",

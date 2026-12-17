@@ -12,12 +12,17 @@
 //! - Right cluster: `◨` Right Panel toggle pinned alone on the far right with a
 //!   reserved quiet `•` accent-dot slot and 0 px right chrome when closed.
 
+use std::time::{Duration, Instant};
+
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{Context, Entity, FontWeight, MouseButton, Role, div, prelude::*, px, rgb, rgba};
 use gpui_base::input::{Input as AddressInput, InputState};
+use omasium_config::PanelTab;
+use omasium_store::DownloadState;
 
 use crate::{Shell, Theme};
 
+use super::cef_engine::ShellController;
 use super::layout::{
     TOP_BAR_BUTTON_HEIGHT, TOP_BAR_BUTTON_WIDTH, TOP_BAR_GAP, TOP_BAR_HEIGHT, TOP_BAR_PADDING_X,
 };
@@ -27,6 +32,136 @@ use super::views::OverlayKind;
 /// Warning accent color (Gruvbox warm red) for conspicuous insecure non-localhost HTTP.
 const INSECURE_RED: u32 = 0xea6962;
 const INSECURE_TINT_RGBA: u32 = 0xea696226;
+/// Subtle amber tint for lowered Shield (`ShieldMode::Off`, `docs/shield.md` §3).
+const LOWERED_SHIELD_TINT_RGBA: u32 = 0xd8a65726;
+
+/// Pure testable snapshot for the transient Top Bar Download Pill (`docs/downloads-media.md` §1).
+///
+/// Rendered ONLY while at least one download is active (`InProgress`/`Paused`) OR within
+/// `linger` (default 15 s) after completion; occupies **0 px** when idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadPillSnapshot {
+    pub active_count: usize,
+    pub completed_count: usize,
+    pub aggregate_percent: Option<i32>,
+    pub label: String,
+}
+
+/// Pure testable snapshot for the transient Folded-Rail Audio Pill (`docs/downloads-media.md` §2).
+///
+/// Rendered ONLY when the left rail is folded AND at least one tab is audible;
+/// occupies **0 px** when the rail is open or no tabs are audible.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioPillSnapshot {
+    pub audible_count: usize,
+    pub any_unmuted: bool,
+    pub label: String,
+}
+
+/// Compute whether the transient Top Bar Download Pill should appear at `now`.
+/// Returns `None` (0 px) when idle or past the 15 s post-completion linger window.
+#[must_use]
+pub fn compute_download_pill(
+    controller: &ShellController,
+    now: Instant,
+    linger: Duration,
+) -> Option<DownloadPillSnapshot> {
+    let live = controller.live_downloads();
+    let mut active_count = 0usize;
+    let mut completed_count = 0usize;
+    let mut total_received: i64 = 0;
+    let mut total_expected: i64 = 0;
+    let mut known_total = false;
+    let mut fallback_pct_sum: i64 = 0;
+    let mut fallback_pct_cnt: i64 = 0;
+
+    for item in &live {
+        match item.state {
+            DownloadState::InProgress | DownloadState::Paused => {
+                active_count += 1;
+                if item.total_bytes > 0 {
+                    known_total = true;
+                    total_received = total_received.saturating_add(item.received_bytes.max(0));
+                    total_expected = total_expected.saturating_add(item.total_bytes);
+                } else if item.percent_complete >= 0 {
+                    fallback_pct_sum += i64::from(item.percent_complete.clamp(0, 100));
+                    fallback_pct_cnt += 1;
+                }
+            }
+            DownloadState::Completed => {
+                completed_count += 1;
+            }
+            DownloadState::Cancelled | DownloadState::Failed => {}
+        }
+    }
+
+    if active_count > 0 {
+        let pct = if known_total && total_expected > 0 {
+            Some(((total_received.saturating_mul(100)) / total_expected).clamp(0, 100) as i32)
+        } else if fallback_pct_cnt > 0 {
+            Some((fallback_pct_sum / fallback_pct_cnt).clamp(0, 100) as i32)
+        } else {
+            None
+        };
+        let label = match pct {
+            Some(p) if active_count == 1 => format!("↓ {p}%"),
+            Some(p) => format!("↓ {active_count} · {p}%"),
+            None if active_count == 1 => "↓".to_owned(),
+            None => format!("↓ {active_count}"),
+        };
+        return Some(DownloadPillSnapshot {
+            active_count,
+            completed_count,
+            aggregate_percent: pct,
+            label,
+        });
+    }
+
+    if !controller.download_pill_dismissed()
+        && completed_count > 0
+        && let Some(completed_at) = controller.last_download_completed_at()
+        && now.saturating_duration_since(completed_at) < linger
+    {
+        let label = if completed_count == 1 {
+            "↓ ✓".to_owned()
+        } else {
+            format!("↓ ✓ {completed_count}")
+        };
+        return Some(DownloadPillSnapshot {
+            active_count: 0,
+            completed_count,
+            aggregate_percent: Some(100),
+            label,
+        });
+    }
+
+    None
+}
+
+/// Compute whether the transient Folded-Rail Audio Pill should appear.
+/// Returns `None` (0 px) unless the left rail is folded AND `>= 1` tab is audible.
+#[must_use]
+pub fn compute_folded_audio_pill(controller: &ShellController) -> Option<AudioPillSnapshot> {
+    if !controller.rail_folded() {
+        return None;
+    }
+    let audible = controller.audible_views();
+    if audible.is_empty() {
+        return None;
+    }
+    let any_unmuted = audible.iter().any(|(_, st)| !st.muted);
+    let glyph = if any_unmuted { "🔊" } else { "🔇" };
+    let label = if audible.len() == 1 {
+        glyph.to_owned()
+    } else {
+        format!("{glyph} {}", audible.len())
+    };
+    Some(AudioPillSnapshot {
+        audible_count: audible.len(),
+        any_unmuted,
+        label,
+    })
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_top_bar(
@@ -36,6 +171,11 @@ pub fn render_top_bar(
     rail_open: bool,
     right_panel_open: bool,
     has_note: bool,
+    show_lowered_shield: bool,
+    download_pill: Option<DownloadPillSnapshot>,
+    audio_pill: Option<AudioPillSnapshot>,
+    downloads_popover_open: bool,
+    media_popover_open: bool,
     reader_active: bool,
     editing: bool,
     invalid: bool,
@@ -258,6 +398,34 @@ pub fn render_top_bar(
                             )
                         }),
                 )
+                .when(show_lowered_shield, |pill| {
+                    // Subtle lowered-shield indicator ONLY when `ShieldMode::Off` (`docs/shield.md` §3).
+                    pill.child(
+                        div()
+                            .id("origin-shield-lowered")
+                            .role(Role::Button)
+                            .aria_label("Shield lowered on this site")
+                            .flex_none()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .cursor_pointer()
+                            .bg(rgba(LOWERED_SHIELD_TINT_RGBA))
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.sun))
+                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_right_panel_tab(PanelTab::About, window, cx);
+                            }))
+                            .child(div().size(px(5.)).rounded_full().bg(rgb(theme.sun))),
+                    )
+                })
                 .when(busy, |pill| {
                     pill.child(
                         div()
@@ -381,6 +549,92 @@ pub fn render_top_bar(
                 .when(has_note, |dot| dot.bg(rgb(theme.accent))),
         );
 
+    // Transient right-cluster pills (0 px when idle) beside far-right `◨•` toggle.
+    let right_cluster = div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(TOP_BAR_GAP))
+        .when_some(audio_pill, |cluster, pill| {
+            cluster.child(
+                div()
+                    .id("top-bar-audio-pill")
+                    .role(Role::Button)
+                    .aria_label(format!("Audible tabs ({})", pill.audible_count))
+                    .flex_none()
+                    .h(px(TOP_BAR_BUTTON_HEIGHT))
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .bg(rgb(if media_popover_open {
+                        theme.selection
+                    } else {
+                        theme.background
+                    }))
+                    .border_1()
+                    .border_color(rgb(if media_popover_open {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
+                    .text_color(rgb(if pill.any_unmuted {
+                        theme.accent
+                    } else {
+                        theme.secondary
+                    }))
+                    .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_overlay(OverlayKind::MediaPopover, window, cx);
+                    }))
+                    .child(pill.label),
+            )
+        })
+        .when_some(download_pill, |cluster, pill| {
+            let is_active_dl = pill.active_count > 0;
+            cluster.child(
+                div()
+                    .id("top-bar-download-pill")
+                    .role(Role::Button)
+                    .aria_label("Downloads")
+                    .flex_none()
+                    .h(px(TOP_BAR_BUTTON_HEIGHT))
+                    .px(px(7.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .bg(rgb(if downloads_popover_open {
+                        theme.selection
+                    } else {
+                        theme.background
+                    }))
+                    .border_1()
+                    .border_color(rgb(if downloads_popover_open || is_active_dl {
+                        theme.accent
+                    } else {
+                        theme.border
+                    }))
+                    .text_color(rgb(if is_active_dl {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    }))
+                    .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_overlay(OverlayKind::DownloadPopover, window, cx);
+                    }))
+                    .child(pill.label),
+            )
+        })
+        .child(right_panel_toggle);
+
     div()
         .id("top-chrome-bar")
         .flex_none()
@@ -395,5 +649,152 @@ pub fn render_top_bar(
         .border_color(rgb(theme.border))
         .child(left_cluster)
         .child(center_cluster)
-        .child(right_panel_toggle)
+        .child(right_cluster)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::cef_engine::{DOWNLOAD_PILL_LINGER, Page, ShellController};
+    use crate::shell::host_protocol::HelperExtensionEvent;
+    use omasium::Route;
+    use omasium_store::Store;
+
+    #[test]
+    fn download_pill_is_zero_px_when_idle_lingers_for_15s_and_dismisses_cleanly() {
+        let store = Store::open_in_memory("topbar-dl-pill").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let vid = ctrl.active_view_id().unwrap();
+        let t0 = Instant::now();
+
+        // 0 px when completely idle.
+        assert_eq!(compute_download_pill(&ctrl, t0, DOWNLOAD_PILL_LINGER), None);
+
+        // Active download -> visible with live progress percentage.
+        ctrl.on_helper_extension_event_at(
+            HelperExtensionEvent::DownloadStarted {
+                download_id: 1,
+                view_id: vid.raw(),
+                url: "https://example.com/app.tar.zst".into(),
+                original_url: "https://example.com/app.tar.zst".into(),
+                suggested_name: "app.tar.zst".into(),
+                full_path: "/tmp/app.tar.zst".into(),
+                mime_type: "application/zstd".into(),
+                total_bytes: 1000,
+                is_private: false,
+            },
+            t0,
+        );
+        ctrl.on_helper_extension_event_at(
+            HelperExtensionEvent::DownloadProgress {
+                download_id: 1,
+                view_id: vid.raw(),
+                full_path: "/tmp/app.tar.zst".into(),
+                received_bytes: 400,
+                total_bytes: 1000,
+                percent_complete: 40,
+                current_speed: 500,
+                is_paused: false,
+                is_private: false,
+            },
+            t0 + Duration::from_secs(1),
+        );
+        let active_pill =
+            compute_download_pill(&ctrl, t0 + Duration::from_secs(1), DOWNLOAD_PILL_LINGER)
+                .expect("pill visible during active download");
+        assert_eq!(active_pill.active_count, 1);
+        assert_eq!(active_pill.aggregate_percent, Some(40));
+        assert_eq!(active_pill.label, "↓ 40%");
+
+        // Completion -> lingers for 15 s, then drops back to 0 px (`None`).
+        let done_at = t0 + Duration::from_secs(2);
+        ctrl.on_helper_extension_event_at(
+            HelperExtensionEvent::DownloadCompleted {
+                download_id: 1,
+                view_id: vid.raw(),
+                url: "https://example.com/app.tar.zst".into(),
+                full_path: "/tmp/app.tar.zst".into(),
+                mime_type: "application/zstd".into(),
+                received_bytes: 1000,
+                total_bytes: 1000,
+                is_private: false,
+                origin_xattr_written: true,
+            },
+            done_at,
+        );
+        let done_pill = compute_download_pill(
+            &ctrl,
+            done_at + Duration::from_secs(14),
+            DOWNLOAD_PILL_LINGER,
+        )
+        .expect("pill lingers within 15s after completion");
+        assert_eq!(done_pill.active_count, 0);
+        assert_eq!(done_pill.label, "↓ ✓");
+
+        assert_eq!(
+            compute_download_pill(
+                &ctrl,
+                done_at + Duration::from_secs(15),
+                DOWNLOAD_PILL_LINGER
+            ),
+            None,
+            "pill MUST disappear to 0 px once 15s linger expires"
+        );
+
+        // Explicit dismiss immediately hides lingering pill while a new download re-shows it.
+        ctrl.dismiss_download_pill();
+        assert_eq!(
+            compute_download_pill(
+                &ctrl,
+                done_at + Duration::from_secs(3),
+                DOWNLOAD_PILL_LINGER
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn folded_rail_audio_pill_appears_only_when_rail_folded_and_audible() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let vid = ctrl.active_view_id().unwrap();
+
+        // Silent + rail open -> 0 px.
+        assert_eq!(compute_folded_audio_pill(&ctrl), None);
+
+        // Audible + rail OPEN -> 0 px (rail itself shows per-tab speaker glyph).
+        ctrl.on_helper_extension_event(HelperExtensionEvent::AudioStateChanged {
+            view_id: vid.raw(),
+            audible: true,
+            muted: false,
+            has_video_access: false,
+            has_audio_access: false,
+        });
+        assert!(!ctrl.rail_folded());
+        assert_eq!(compute_folded_audio_pill(&ctrl), None);
+
+        // Fold rail -> Audio Pill appears!
+        ctrl.set_rail_folded(true);
+        let pill =
+            compute_folded_audio_pill(&ctrl).expect("folded rail + audible shows Audio Pill");
+        assert_eq!(pill.audible_count, 1);
+        assert!(pill.any_unmuted);
+        assert_eq!(pill.label, "🔊");
+
+        // Toggle mute via `Alt+Shift+M` controller path -> switches glyph to muted.
+        let _ = ctrl.toggle_active_tab_mute();
+        let muted_pill = compute_folded_audio_pill(&ctrl).unwrap();
+        assert!(!muted_pill.any_unmuted);
+        assert_eq!(muted_pill.label, "🔇");
+
+        // Audio stops -> back to 0 px.
+        ctrl.on_helper_extension_event(HelperExtensionEvent::AudioStateChanged {
+            view_id: vid.raw(),
+            audible: false,
+            muted: true,
+            has_video_access: false,
+            has_audio_access: false,
+        });
+        assert_eq!(compute_folded_audio_pill(&ctrl), None);
+    }
 }

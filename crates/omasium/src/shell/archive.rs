@@ -23,6 +23,7 @@ use omasium_store::{DownloadRecord, DownloadState, NoteScopeKind, Store};
 
 use crate::{Shell, Theme};
 
+use super::cef_engine::LiveDownloadItem;
 use super::origin::tab_display_label;
 use super::views::pointer_button;
 
@@ -80,6 +81,8 @@ pub enum ArchiveAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArchiveEntry {
     pub id: Option<Ulid>,
+    pub live_download_id: Option<u32>,
+    pub download_state: Option<DownloadState>,
     pub scope: ArchiveScope,
     pub title: String,
     pub subtitle: String,
@@ -105,6 +108,10 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
 }
 
 /// Query unified Archive entries for `scope` and optional keyboard `raw_query`.
+///
+/// In [`ArchiveScope::Downloads`], merges live in-progress [`LiveDownloadItem`]s from
+/// `ShellController::live_downloads()` ahead of persisted SQLite [`DownloadRecord`] rows
+/// (deduplicated by `store_id`).
 #[must_use]
 pub fn query_archive_entries(
     scope: ArchiveScope,
@@ -113,6 +120,7 @@ pub fn query_archive_entries(
     notes_store: &NotesStore,
     fallback_visits: &[(String, String, String)],
     fallback_downloads: &[DownloadRecord],
+    live_downloads: &[LiveDownloadItem],
 ) -> Vec<ArchiveEntry> {
     let query = raw_query.trim();
     let lower_q = query.to_ascii_lowercase();
@@ -129,6 +137,8 @@ pub fn query_archive_entries(
                         .into_iter()
                         .map(|hit| ArchiveEntry {
                             id: Some(hit.id),
+                            live_download_id: None,
+                            download_state: None,
                             scope,
                             title: tab_display_label(&hit.title, &hit.url_or_scope),
                             subtitle: hit.url_or_scope.clone(),
@@ -165,6 +175,8 @@ pub fn query_archive_entries(
                         }
                         out.push(ArchiveEntry {
                             id: Ulid::from_str_checked(&id_str).ok(),
+                            live_download_id: None,
+                            download_state: None,
                             scope,
                             title: label,
                             subtitle: url.clone(),
@@ -187,6 +199,8 @@ pub fn query_archive_entries(
                 })
                 .map(|(url, title, host)| ArchiveEntry {
                     id: None,
+                    live_download_id: None,
+                    download_state: None,
                     scope,
                     title: tab_display_label(title, url),
                     subtitle: url.clone(),
@@ -213,6 +227,8 @@ pub fn query_archive_entries(
                         let rec = by_id.get(&hit.id)?;
                         Some(ArchiveEntry {
                             id: Some(rec.id),
+                            live_download_id: None,
+                            download_state: None,
                             scope,
                             title: rec.title.clone(),
                             subtitle: format!("{} · {}", rec.site, rec.url),
@@ -243,6 +259,8 @@ pub fn query_archive_entries(
                 })
                 .map(|rec| ArchiveEntry {
                     id: Some(rec.id),
+                    live_download_id: None,
+                    download_state: None,
                     scope,
                     title: rec.title.clone(),
                     subtitle: format!("{} · {}", rec.site, rec.url),
@@ -275,6 +293,8 @@ pub fn query_archive_entries(
                 })
                 .map(|bm| ArchiveEntry {
                     id: Some(bm.id),
+                    live_download_id: None,
+                    download_state: None,
                     scope,
                     title: bm.title,
                     subtitle: bm.canonical_url,
@@ -308,6 +328,8 @@ pub fn query_archive_entries(
                             let is_ws = rec.scope_kind == NoteScopeKind::Workspace;
                             entries.push(ArchiveEntry {
                                 id: Some(rec.id),
+                                live_download_id: None,
+                                download_state: None,
                                 scope,
                                 title: rec.title.clone(),
                                 subtitle: rec
@@ -345,6 +367,8 @@ pub fn query_archive_entries(
                             let is_ws = rec.scope_kind == NoteScopeKind::Workspace;
                             entries.push(ArchiveEntry {
                                 id: Some(rec.id),
+                                live_download_id: None,
+                                download_state: None,
                                 scope,
                                 title: rec.title,
                                 subtitle,
@@ -384,6 +408,8 @@ pub fn query_archive_entries(
                     }
                     entries.push(ArchiveEntry {
                         id: None,
+                        live_download_id: None,
+                        download_state: None,
                         scope,
                         title,
                         subtitle: path_str.clone(),
@@ -406,37 +432,105 @@ pub fn query_archive_entries(
         }
 
         ArchiveScope::Downloads => {
+            let mut entries = Vec::new();
+            let mut seen_store_ids = BTreeSet::new();
+
+            // 1. Live in-progress / recent session downloads first (newest first).
+            let mut sorted_live: Vec<&LiveDownloadItem> = live_downloads.iter().collect();
+            sorted_live.sort_by(|a, b| {
+                b.started_at_ms
+                    .cmp(&a.started_at_ms)
+                    .then_with(|| b.download_id.cmp(&a.download_id))
+            });
+            for live in sorted_live {
+                if let Some(sid) = live.store_id {
+                    seen_store_ids.insert(sid);
+                }
+                if !lower_q.is_empty()
+                    && !live.filename.to_ascii_lowercase().contains(&lower_q)
+                    && !live.url.to_ascii_lowercase().contains(&lower_q)
+                    && !live.full_path.to_ascii_lowercase().contains(&lower_q)
+                {
+                    continue;
+                }
+                let total_opt = (live.total_bytes > 0).then_some(live.total_bytes);
+                let size_label = format_download_bytes(live.received_bytes, total_opt);
+                let state_label = match live.state {
+                    DownloadState::Completed => "Completed".to_owned(),
+                    DownloadState::InProgress => {
+                        let pct = if live.total_bytes > 0 {
+                            ((live.received_bytes.max(0).saturating_mul(100)) / live.total_bytes)
+                                .clamp(0, 100)
+                        } else {
+                            i64::from(live.percent_complete.clamp(0, 100))
+                        };
+                        if live.current_speed > 0 {
+                            format!(
+                                "Downloading {pct}% · {}/s",
+                                format_download_bytes(live.current_speed, None)
+                            )
+                        } else {
+                            format!("Downloading {pct}%")
+                        }
+                    }
+                    DownloadState::Paused => "Paused".to_owned(),
+                    DownloadState::Cancelled => "Cancelled".to_owned(),
+                    DownloadState::Failed => "Failed".to_owned(),
+                };
+                let meta = if live.is_private {
+                    format!("Private · {state_label} · {size_label}")
+                } else {
+                    format!("{state_label} · {size_label}")
+                };
+                entries.push(ArchiveEntry {
+                    id: live.store_id,
+                    live_download_id: Some(live.download_id),
+                    download_state: Some(live.state),
+                    scope,
+                    title: live.filename.clone(),
+                    subtitle: live.full_path.clone(),
+                    meta,
+                    file_path: (!live.full_path.is_empty()).then_some(live.full_path.clone()),
+                    action: ArchiveAction::None,
+                });
+            }
+
+            // 2. Persisted SQLite download rows (deduplicated against live items).
             let downloads = store
                 .and_then(|s| s.list_downloads().ok())
                 .unwrap_or_else(|| fallback_downloads.to_vec());
-            downloads
-                .into_iter()
-                .filter(|dl| {
-                    lower_q.is_empty()
-                        || dl.filename.to_ascii_lowercase().contains(&lower_q)
-                        || dl.url.to_ascii_lowercase().contains(&lower_q)
-                        || dl.target_path.to_ascii_lowercase().contains(&lower_q)
-                })
-                .map(|dl| {
-                    let size_label = format_download_bytes(dl.received_bytes, dl.total_bytes);
-                    let state_label = match dl.state {
-                        DownloadState::Completed => "Completed",
-                        DownloadState::InProgress => "Downloading",
-                        DownloadState::Paused => "Paused",
-                        DownloadState::Cancelled => "Cancelled",
-                        DownloadState::Failed => "Failed",
-                    };
-                    ArchiveEntry {
-                        id: Some(dl.id),
-                        scope,
-                        title: dl.filename,
-                        subtitle: dl.target_path.clone(),
-                        meta: format!("{state_label} · {size_label}"),
-                        file_path: Some(dl.target_path),
-                        action: ArchiveAction::None,
-                    }
-                })
-                .collect()
+            for dl in downloads {
+                if seen_store_ids.contains(&dl.id) {
+                    continue;
+                }
+                if !lower_q.is_empty()
+                    && !dl.filename.to_ascii_lowercase().contains(&lower_q)
+                    && !dl.url.to_ascii_lowercase().contains(&lower_q)
+                    && !dl.target_path.to_ascii_lowercase().contains(&lower_q)
+                {
+                    continue;
+                }
+                let size_label = format_download_bytes(dl.received_bytes, dl.total_bytes);
+                let state_label = match dl.state {
+                    DownloadState::Completed => "Completed",
+                    DownloadState::InProgress => "Downloading",
+                    DownloadState::Paused => "Paused",
+                    DownloadState::Cancelled => "Cancelled",
+                    DownloadState::Failed => "Failed",
+                };
+                entries.push(ArchiveEntry {
+                    id: Some(dl.id),
+                    live_download_id: None,
+                    download_state: Some(dl.state),
+                    scope,
+                    title: dl.filename,
+                    subtitle: dl.target_path.clone(),
+                    meta: format!("{state_label} · {size_label}"),
+                    file_path: (!dl.target_path.is_empty()).then_some(dl.target_path),
+                    action: ArchiveAction::None,
+                });
+            }
+            entries
         }
     }
 }
@@ -589,26 +683,84 @@ pub fn render_archive_card(
                 )
                 .child(
                     div()
-                        .id("archive-close")
-                        .role(Role::Button)
-                        .aria_label("Close archive")
-                        .cursor_pointer()
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .text_color(rgb(theme.secondary))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
-                        .on_any_mouse_down(cx.listener(
-                            |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                this.dismiss_overlay(
-                                    Some(pointer_button(event.button)),
-                                    window,
-                                    cx,
-                                );
-                            },
-                        ))
-                        .child("Esc"),
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .when(scope == ArchiveScope::Saved, |bar| {
+                            bar.child(
+                                div()
+                                    .id("archive-import-html")
+                                    .role(Role::Button)
+                                    .aria_label("Import Bookmarks HTML")
+                                    .cursor_pointer()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.field))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.secondary))
+                                    .hover(|s| {
+                                        s.border_color(rgb(theme.accent))
+                                            .text_color(rgb(theme.foreground))
+                                    })
+                                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.import_bookmarks_html_default(window, cx);
+                                    }))
+                                    .child("Import HTML"),
+                            )
+                            .child(
+                                div()
+                                    .id("archive-export-html")
+                                    .role(Role::Button)
+                                    .aria_label("Export Bookmarks HTML")
+                                    .cursor_pointer()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.field))
+                                    .border_1()
+                                    .border_color(rgb(theme.border))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.secondary))
+                                    .hover(|s| {
+                                        s.border_color(rgb(theme.accent))
+                                            .text_color(rgb(theme.foreground))
+                                    })
+                                    .on_any_mouse_down(cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.export_bookmarks_html_default(window, cx);
+                                    }))
+                                    .child("Export HTML"),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("archive-close")
+                                .role(Role::Button)
+                                .aria_label("Close archive")
+                                .cursor_pointer()
+                                .px(px(8.))
+                                .py(px(3.))
+                                .rounded(px(4.))
+                                .text_color(rgb(theme.secondary))
+                                .hover(|s| {
+                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                })
+                                .on_any_mouse_down(cx.listener(
+                                    |this, event: &MouseDownEvent, window, cx| {
+                                        cx.stop_propagation();
+                                        this.dismiss_overlay(
+                                            Some(pointer_button(event.button)),
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                ))
+                                .child("Esc"),
+                        ),
                 ),
         )
         .child(
@@ -683,6 +835,10 @@ pub fn render_archive_card(
                             let clickable = !matches!(entry.action, ArchiveAction::None);
                             let open_entry = entry.clone();
                             let forget_entry = entry.clone();
+                            let live_dl_id = entry.live_download_id;
+                            let dl_state = entry.download_state;
+                            let copy_path = entry.file_path.clone();
+                            let is_download = entry.scope == ArchiveScope::Downloads;
                             let title = entry.title;
                             let subtitle = entry.subtitle;
                             let meta = entry.meta;
@@ -760,11 +916,152 @@ pub fn render_archive_card(
                                                 .text_color(rgb(theme.secondary))
                                                 .child(meta),
                                         )
+                                        .when_some(
+                                            live_dl_id.filter(|_| {
+                                                dl_state == Some(DownloadState::InProgress)
+                                            }),
+                                            |row, dl_id| {
+                                                row.child(
+                                                    div()
+                                                        .id(("archive-dl-pause", i))
+                                                        .role(Role::Button)
+                                                        .cursor_pointer()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(theme.background))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.border))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme.foreground))
+                                                        .hover(|s| {
+                                                            s.border_color(rgb(theme.accent))
+                                                        })
+                                                        .on_any_mouse_down(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.pause_download_by_id(
+                                                                    dl_id, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Pause"),
+                                                )
+                                            },
+                                        )
+                                        .when_some(
+                                            live_dl_id.filter(|_| {
+                                                dl_state == Some(DownloadState::Paused)
+                                            }),
+                                            |row, dl_id| {
+                                                row.child(
+                                                    div()
+                                                        .id(("archive-dl-resume", i))
+                                                        .role(Role::Button)
+                                                        .cursor_pointer()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(theme.selection))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.accent))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme.accent))
+                                                        .on_any_mouse_down(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.resume_download_by_id(
+                                                                    dl_id, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Resume"),
+                                                )
+                                            },
+                                        )
+                                        .when_some(
+                                            live_dl_id.filter(|_| {
+                                                matches!(
+                                                    dl_state,
+                                                    Some(
+                                                        DownloadState::InProgress
+                                                            | DownloadState::Paused
+                                                    )
+                                                )
+                                            }),
+                                            |row, dl_id| {
+                                                row.child(
+                                                    div()
+                                                        .id(("archive-dl-cancel", i))
+                                                        .role(Role::Button)
+                                                        .cursor_pointer()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(theme.background))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.border))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme.secondary))
+                                                        .hover(|s| {
+                                                            s.border_color(rgb(theme.accent))
+                                                                .text_color(rgb(theme.foreground))
+                                                        })
+                                                        .on_any_mouse_down(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                cx.stop_propagation();
+                                                                this.cancel_download_by_id(
+                                                                    dl_id, cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Cancel"),
+                                                )
+                                            },
+                                        )
+                                        .when_some(
+                                            copy_path.filter(|p| is_download && !p.is_empty()),
+                                            |row, path| {
+                                                row.child(
+                                                    div()
+                                                        .id(("archive-dl-copy", i))
+                                                        .role(Role::Button)
+                                                        .cursor_pointer()
+                                                        .px(px(6.))
+                                                        .py(px(2.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(theme.background))
+                                                        .border_1()
+                                                        .border_color(rgb(theme.border))
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme.secondary))
+                                                        .hover(|s| {
+                                                            s.border_color(rgb(theme.accent))
+                                                                .text_color(rgb(theme.foreground))
+                                                        })
+                                                        .on_any_mouse_down(cx.listener(
+                                                            move |this, _, window, cx| {
+                                                                cx.stop_propagation();
+                                                                this.copy_download_path(
+                                                                    path.clone(),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Copy path"),
+                                                )
+                                            },
+                                        )
                                         .child(
                                             div()
                                                 .id(("archive-forget", i))
                                                 .role(Role::Button)
-                                                .aria_label("Forget item")
+                                                .aria_label(if is_download {
+                                                    "Remove download"
+                                                } else {
+                                                    "Forget item"
+                                                })
                                                 .cursor_pointer()
                                                 .px(px(6.))
                                                 .py(px(2.))
@@ -787,7 +1084,11 @@ pub fn render_archive_card(
                                                         );
                                                     },
                                                 ))
-                                                .child("Forget"),
+                                                .child(if is_download {
+                                                    "Remove"
+                                                } else {
+                                                    "Forget"
+                                                }),
                                         ),
                                 )
                         }))
@@ -940,6 +1241,7 @@ mod tests {
             &notes,
             &[],
             &[],
+            &[],
         );
         assert_eq!(visited.len(), 1);
         assert_eq!(visited[0].id, Some(visit_id));
@@ -949,6 +1251,7 @@ mod tests {
             "Vulkan",
             Some(&store),
             &notes,
+            &[],
             &[],
             &[],
         );
@@ -962,12 +1265,20 @@ mod tests {
             &notes,
             &[],
             &[],
+            &[],
         );
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].id, Some(bm_id));
 
-        let note_rows =
-            query_archive_entries(ArchiveScope::Notes, "EDID", Some(&store), &notes, &[], &[]);
+        let note_rows = query_archive_entries(
+            ArchiveScope::Notes,
+            "EDID",
+            Some(&store),
+            &notes,
+            &[],
+            &[],
+            &[],
+        );
         assert_eq!(note_rows.len(), 1);
 
         let dls = query_archive_entries(
@@ -975,6 +1286,7 @@ mod tests {
             "tar.zst",
             Some(&store),
             &notes,
+            &[],
             &[],
             &[],
         );
@@ -989,8 +1301,16 @@ mod tests {
             now + 10
         ));
         assert!(
-            query_archive_entries(ArchiveScope::Visited, "", Some(&store), &notes, &[], &[])
-                .is_empty()
+            query_archive_entries(
+                ArchiveScope::Visited,
+                "",
+                Some(&store),
+                &notes,
+                &[],
+                &[],
+                &[],
+            )
+            .is_empty()
         );
         assert!(
             query_archive_entries(
@@ -999,7 +1319,8 @@ mod tests {
                 Some(&store),
                 &notes,
                 &[],
-                &[]
+                &[],
+                &[],
             )
             .is_empty()
         );

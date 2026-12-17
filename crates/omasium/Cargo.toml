@@ -30,12 +30,16 @@ tempfile = "3"
 image = { version = "0.25", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+omasium-broker = { path = "../omasium-broker" }
 omasium-config = { path = "../omasium-config" }
 omasium-core = { path = "../omasium-core" }
 omasium-engine = { path = "../omasium-engine" }
 omasium-extract = { path = "../omasium-extract" }
+omasium-library = { path = "../omasium-library" }
 omasium-notes = { path = "../omasium-notes" }
+omasium-omarchy = { path = "../omasium-omarchy" }
 omasium-protocol = { path = "../omasium-protocol" }
+omasium-routing = { path = "../omasium-routing" }
 omasium-shield = { path = "../omasium-shield", optional = true }
 omasium-store = { path = "../omasium-store" }
 omasium-vault = { path = "../omasium-vault" }
