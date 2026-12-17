@@ -618,12 +618,16 @@ impl PointerRouter {
 pub const FINGER_LIFT_TIMEOUT: Duration = Duration::from_millis(26);
 const VELOCITY_WINDOW: Duration = Duration::from_millis(75);
 const MAX_SAMPLE_GAP: Duration = Duration::from_millis(55);
-const BOOST_WINDOW: Duration = Duration::from_millis(320);
-const BOOST_FACTOR: f32 = 0.45;
+const BOOST_WINDOW: Duration = Duration::from_millis(450);
+const BOOST_FACTOR: f32 = 0.85;
 const MIN_FLING_SPEED: f32 = 110.0;
-const MAX_FLING_SPEED: f32 = 9500.0;
+const MAX_FLING_SPEED: f32 = 45_000.0;
 const STOP_SPEED: f32 = 14.0;
-const FRICTION_TAU: f32 = 0.34;
+const FRICTION_TAU_BASE: f32 = 0.34;
+const FRICTION_TAU_FAST: f32 = 0.56;
+const HIGH_SPEED_GAIN_START: f32 = 2400.0;
+const HIGH_SPEED_GAIN_SPAN: f32 = 4500.0;
+const HIGH_SPEED_GAIN_MAX: f32 = 0.90;
 const AXIS_LOCK_RATIO: f32 = 0.14;
 
 #[derive(Clone, Copy, Debug)]
@@ -1026,20 +1030,61 @@ impl KineticScroller {
                 let tail_vy = (s1.dy + s2.dy) / tail_dt;
                 let avg_speed = avg_vx.hypot(avg_vy);
                 let tail_speed = tail_vx.hypot(tail_vy);
-                // If fingers clearly decelerated right before lifting, honor the
-                // braking stop instead of shooting forward at earlier speed.
-                if tail_speed < avg_speed * 0.45 {
+                let s1_speed = s1.dx.hypot(s1.dy) / avg_step;
+                let s2_speed = s2.dx.hypot(s2.dy) / avg_step;
+                // Compute peak recent 2-sample velocity so fast accelerating
+                // flicks (or a single soft glass-liftoff sample) keep full speed.
+                let mut peak_vx = avg_vx;
+                let mut peak_vy = avg_vy;
+                let mut peak_speed = avg_speed;
+                for w in 0..(n - 1) {
+                    let a = self.samples[w];
+                    let b = self.samples[w + 1];
+                    let w_dt =
+                        (b.at.saturating_duration_since(a.at).as_secs_f32() + avg_step).max(0.012);
+                    let w_vx = (a.dx + b.dx) / w_dt;
+                    let w_vy = (a.dy + b.dy) / w_dt;
+                    let w_speed = w_vx.hypot(w_vy);
+                    if w_speed > peak_speed {
+                        peak_speed = w_speed;
+                        peak_vx = w_vx;
+                        peak_vy = w_vy;
+                    }
+                }
+                // Genuine deliberate braking (both trailing samples slow) stops
+                // cleanly; a single trailing liftoff dip preserves peak fling speed.
+                if tail_speed < avg_speed * 0.45 && s1_speed < avg_speed * 0.65 {
                     (tail_vx, tail_vy)
+                } else if s2_speed < s1_speed * 0.35 && peak_speed > avg_speed {
+                    (
+                        0.35 * avg_vx + 0.65 * peak_vx,
+                        0.35 * avg_vy + 0.65 * peak_vy,
+                    )
+                } else if tail_speed > avg_speed {
+                    (
+                        0.25 * avg_vx + 0.75 * tail_vx,
+                        0.25 * avg_vy + 0.75 * tail_vy,
+                    )
                 } else {
-                    (0.6 * avg_vx + 0.4 * tail_vx, 0.6 * avg_vy + 0.4 * tail_vy)
+                    (0.5 * avg_vx + 0.5 * tail_vx, 0.5 * avg_vy + 0.5 * tail_vy)
                 }
             } else {
                 (avg_vx, avg_vy)
             }
         };
 
-        // Consecutive rapid flicks in the same direction carry over partial
-        // momentum (matching macOS/Chrome/Firefox long-page scrolling).
+        // Smooth non-linear fling boost for fast touchpad flicks (matching
+        // macOS / libinput long-document scrolling while keeping slow scrolls 1:1).
+        let base_speed = vx.hypot(vy);
+        if base_speed > HIGH_SPEED_GAIN_START {
+            let t = ((base_speed - HIGH_SPEED_GAIN_START) / HIGH_SPEED_GAIN_SPAN).clamp(0.0, 2.0);
+            let gain = 1.0 + (HIGH_SPEED_GAIN_MAX * 0.5 * t);
+            vx *= gain;
+            vy *= gain;
+        }
+
+        // Consecutive rapid flicks in the same direction carry over momentum
+        // so double/triple flicks rocket cleanly down long pages.
         if let Some((at, prev_vx, prev_vy)) = self.carryover.take()
             && now.saturating_duration_since(at) <= BOOST_WINDOW
             && vx * prev_vx + vy * prev_vy > 0.0
@@ -1072,8 +1117,11 @@ impl KineticScroller {
     }
 
     fn step_momentum(&mut self, dt: f32, events: &mut Vec<KineticWheelEvent>) {
-        let decay = (-dt / FRICTION_TAU).exp();
-        let displacement_scale = FRICTION_TAU * (1.0 - decay);
+        let speed = self.vx.hypot(self.vy);
+        let fast_blend = ((speed - HIGH_SPEED_GAIN_START) / 7000.0).clamp(0.0, 1.0);
+        let tau = FRICTION_TAU_BASE + (FRICTION_TAU_FAST - FRICTION_TAU_BASE) * fast_blend;
+        let decay = (-dt / tau).exp();
+        let displacement_scale = tau * (1.0 - decay);
         let dx = self.vx * displacement_scale;
         let dy = self.vy * displacement_scale;
         self.vx *= decay;
@@ -1525,5 +1573,86 @@ mod tests {
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].wheel.momentum, GesturePhase::Cancelled);
         assert!(!scroller.is_active());
+    }
+
+    #[test]
+    fn kinetic_scroller_scales_fast_flicks_and_rapid_double_flicks_without_artificial_wall() {
+        let mut scroller = KineticScroller::default();
+        let t0 = Instant::now();
+        let frame = Duration::from_micros(8333);
+
+        // Fast flick: 5 samples accelerating up to -140 px / 8 ms (~17,500 px/s)
+        // followed by a tiny glass-liftoff trailing sample (-12 px).
+        for (i, dy) in [-40.0f32, -80.0, -120.0, -140.0, -12.0]
+            .into_iter()
+            .enumerate()
+        {
+            let _ = scroller.on_pixel_scroll(
+                t0 + Duration::from_millis(i as u64 * 8),
+                400.0,
+                300.0,
+                0.0,
+                dy,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        let mut now = t0 + Duration::from_millis(64);
+        let (launch, mut next) = scroller.tick(now, frame);
+        assert!(scroller.is_coasting());
+        let mut single_fast_travel = launch[1].wheel.dy;
+        let mut frames = 0usize;
+        while let KineticNext::Wait(wait) = next {
+            now += wait;
+            let (ev, n) = scroller.tick(now, frame);
+            next = n;
+            for item in ev {
+                single_fast_travel += item.wheel.dy;
+            }
+            frames += 1;
+            assert!(frames < 900);
+        }
+        // Previously capped near ~3,230 px; fast flick must glide dramatically further.
+        assert!(
+            single_fast_travel < -6500.0,
+            "fast flick should exceed old 9500 px/s cap: got {single_fast_travel}"
+        );
+
+        // Rapid double flick within BOOST_WINDOW compounds speed further.
+        let t2 = now + Duration::from_millis(200);
+        for (i, dy) in [-50.0f32, -90.0, -130.0, -140.0].into_iter().enumerate() {
+            let _ = scroller.on_pixel_scroll(
+                t2 + Duration::from_millis(i as u64 * 8),
+                400.0,
+                300.0,
+                0.0,
+                dy,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        let mut now2 = t2 + Duration::from_millis(56);
+        let (_, _) = scroller.tick(now2, frame);
+        // Second flick 60 ms into coasting should carry over and boost velocity.
+        let t3 = now2 + Duration::from_millis(60);
+        for (i, dy) in [-50.0f32, -90.0, -130.0, -140.0].into_iter().enumerate() {
+            let _ = scroller.on_pixel_scroll(
+                t3 + Duration::from_millis(i as u64 * 8),
+                400.0,
+                300.0,
+                0.0,
+                dy,
+                GesturePhase::Changed,
+                0,
+            );
+        }
+        now2 = t3 + Duration::from_millis(56);
+        let (launch2, _) = scroller.tick(now2, frame);
+        assert!(
+            launch2[1].wheel.dy < launch[1].wheel.dy * 1.25,
+            "rapid consecutive flick must compound velocity cleanly: {} vs {}",
+            launch2[1].wheel.dy,
+            launch[1].wheel.dy
+        );
     }
 }
