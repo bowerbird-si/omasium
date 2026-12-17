@@ -84,11 +84,25 @@ If the chart exposes no useful elements, the same workflow can use pointer coord
 
 The browser checks each operation, including calls inside scripts, macros and batches. Ending access cancels pending operations and streams. A page script can have effects beyond a single click, so treat evaluation as a separate, broad grant and discard its development context on revocation. Never translate a narrow read or interaction grant into a script grant. If a target cannot be controlled safely, report the reason.
 
-## Playwright as the benchmark
+## Playwright as the benchmark & 3-layer automation architecture (`omasium-automation`)
 
 Use the [Playwright CLI](https://github.com/microsoft/playwright-cli) as a reference for everyday commands, recording and running code. Compare deeper behavior against the library's [locators](https://playwright.dev/docs/locators), [actionability checks](https://playwright.dev/docs/actionability), [Page](https://playwright.dev/docs/api/class-page), [BrowserContext](https://playwright.dev/docs/api/class-browsercontext) and [network fixtures](https://playwright.dev/docs/network).
 
-The primary target is the **actual omasium tab** the user can watch. Start with the [CEF browser host](https://cef-builds.spotifycdn.com/docs/148.0/classCefBrowserHost.html) for page input, browser operations and DevTools events. Check [accessibility updates](https://cef-builds.spotifycdn.com/docs/148.0/classCefAccessibilityHandler.html) against the current document. Keep engine calls behind typed Rust actions and the browser’s permission checks. Expose no raw debugging endpoint to clients. A different engine implements the same actions or reports a missing capability.
+One shared Rust automation engine (`crates/omasium-automation`, running over the in-process CEF 158 CDP bridge with zero open debug ports by default) drives **three complementary surfaces**:
+
+1. **Direct CLI (`omasium` / `omasium-ctl`) with Snapshot Refs + Composable Locators + Race-Free Compound Waits:**
+   - Supports both compact ARIA snapshot refs (`omasium snapshot` → `@e14`) and chained Playwright-style locators (`role=dialog >> role=button[name="Save"]`, `text=`, `label=`, `placeholder=`, `testid=`, `css=`, `.filter()`, `.nth()`, Shadow DOM piercing, and cross-origin OOPIF frame targeting via `Target.setAutoAttach(flatten: true)`).
+   - Enforces full **5-step actionability** before pointer/input actions: `attached` → `visible` → `2-frame stable bounding box` → `enabled` → `unoccluded hit-test`.
+   - Arms event listeners *before* firing triggering actions via race-free compound flags (`--wait-download`, `--wait-popup`, `--wait-response`, `--wait-url`), plus live `console`, `network`, `trace`, and `video` streams.
+2. **Playwright-Shaped Embedded Lua 5.4 Runtime (`omasium run script.lua` / `omasium run -`):**
+   - Starts in `< 5 ms` with **zero Node.js / npm dependency**, inherits the caller's exact `omasium-broker` authority, and executes atomic multi-step loops, conditionals, retries, and assertions in one session.
+   - Exposes a 1:1 Playwright-shaped API (`page:goto`, `page:locator`, `page:get_by_role`, `page:get_by_text`, `page:get_by_label`, `page:get_by_test_id`, `page:frame_locator`, `page:expect_download(fn)`, `page:expect_popup(fn)`, `page:expect_response(pattern, fn)`, `page:route(glob, handler)`, `page:wait_for_url`, `page:eval` [dev-profile gated], `page:screenshot`, `page:read_markdown`) alongside browser-shell primitives (`workspace`, `folder:sync_items`, `tab:split`, `shield`, `panel`).
+   - User scripts in `~/.config/omasium/workflows/*.lua` register automatically as `user.<name>` in `Ctrl+K`, CLI, and Lua keybindings.
+3. **Optional Gated Dev-Profile CDP Bridge (`omasium dev cdp-session --profile <dev-profile>`):**
+   - Strictly restricted to an explicitly created, disposable development profile — **never** exposed on the user's signed-in `Main` profile, never bound to a public port, and terminated immediately on session revocation.
+   - Allows existing Playwright (`chromium.connectOverCDP(...)`) / TypeScript / Python test suites to execute verbatim against Omasium's real CEF 158 engine when needed, without requiring Node.js for Omasium's own CLI or Lua automation.
+
+The primary target remains the **actual omasium tab** the user can watch (with `Alt+T` human takeover and automatic Private Step suspension on passwords/passkeys/2FA). Start with the [CEF browser host](https://cef-builds.spotifycdn.com/docs/148.0/classCefBrowserHost.html) for page input, browser operations and in-process DevTools events. Check [accessibility updates](https://cef-builds.spotifycdn.com/docs/148.0/classCefAccessibilityHandler.html) against the current document. Keep engine calls behind typed Rust actions and the browser’s permission checks. Expose no raw debugging endpoint to ordinary clients. A different engine implements the same actions or reports a missing capability.
 
 Verify response mocking, reliable frame targeting, actionability and tracing independently. Playwright documents [lower fidelity over CDP](https://playwright.dev/docs/api/class-browsertype#browser-type-connect-over-cdp) than its own protocol. A DevTools call alone cannot establish parity.
 
