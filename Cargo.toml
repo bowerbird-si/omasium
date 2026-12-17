@@ -18,6 +18,7 @@ members = [
     "crates/omasium-omarchy",
     "crates/omasium-ram",
     "crates/omasium-sync",
+    "crates/omasium-mcp",
 ]
 resolver = "3"
 
