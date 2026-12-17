@@ -11,6 +11,8 @@
 mod downloads_media;
 #[path = "../../shell/host_protocol.rs"]
 mod host_protocol;
+#[path = "reader_bridge.rs"]
+mod reader_bridge;
 #[path = "shield_handler.rs"]
 mod shield_handler;
 #[path = "webauthn_bridge.rs"]
@@ -2150,6 +2152,7 @@ struct LiveViewEntry {
     _shield_cdp_observer: Option<Registration>,
     _media_cdp_observer: Option<Registration>,
     _webauthn_cdp_observer: Option<Registration>,
+    _reader_cdp_observer: Option<Registration>,
 }
 
 struct MultiTabRegistry {
@@ -2163,6 +2166,7 @@ struct MultiTabContext {
     shield: Arc<shield_handler::ShieldRuntime>,
     downloads_media: Arc<downloads_media::DownloadMediaRuntime>,
     webauthn: Arc<webauthn_bridge::WebAuthnRuntime>,
+    reader: Arc<reader_bridge::ReaderBridgeRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     color_scheme: Mutex<(bool, u32)>,
@@ -2429,6 +2433,10 @@ wrap_life_span_handler! {
                 .downloads_media
                 .unregister_view(self.state.view_id);
             self.state.ctx.webauthn.unregister_view(self.state.view_id);
+            self.state
+                .ctx
+                .reader
+                .fail_pending_for_view(self.state.view_id, "view closed");
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.ctx.accel {
                 accel.lock().unwrap().remove_view(self.state.view_id);
@@ -2541,6 +2549,10 @@ wrap_request_handler! {
         ) {
             self.state.reset_document_state();
             self.state.a11y.on_renderer_exited();
+            self.state
+                .ctx
+                .reader
+                .fail_pending_for_view(self.state.view_id, "renderer process terminated");
             self.state.report(Update::RendererExited(code), &[]);
         }
     }
@@ -3239,6 +3251,7 @@ wrap_task! {
                                 shield_cdp_observer,
                                 media_cdp_observer,
                                 webauthn_cdp_observer,
+                                reader_cdp_observer,
                             ) = match browser.host() {
                                 Some(host) => {
                                     apply_color_scheme_cdp(
@@ -3258,6 +3271,8 @@ wrap_task! {
                                         .ctx
                                         .webauthn
                                         .attach_observer(view_id, route.url(), &host);
+                                    let reader_obs =
+                                        self.ctx.reader.attach_observer(view_id, &host);
                                     self.ctx.shield.register_view(
                                         view_id,
                                         route.url(),
@@ -3273,11 +3288,11 @@ wrap_task! {
                                     } else {
                                         host.set_focus(1);
                                     }
-                                    (obs, shield_obs, media_obs, webauthn_obs)
+                                    (obs, shield_obs, media_obs, webauthn_obs, reader_obs)
                                 }
                                 None => {
                                     self.ctx.shield.register_view(view_id, route.url(), None);
-                                    (None, None, None, None)
+                                    (None, None, None, None, None)
                                 }
                             };
                             bridge.schedule_fallback_check(bid, *layout);
@@ -3290,6 +3305,7 @@ wrap_task! {
                                     _shield_cdp_observer: shield_cdp_observer,
                                     _media_cdp_observer: media_cdp_observer,
                                     _webauthn_cdp_observer: webauthn_cdp_observer,
+                                    _reader_cdp_observer: reader_cdp_observer,
                                 },
                             );
                             write_helper_message(
@@ -3728,6 +3744,47 @@ wrap_task! {
                         }
                     }
                 }
+                HostCommand::ExtractDomSnapshot {
+                    view_id,
+                    request_id,
+                } => {
+                    let browser = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id)
+                        .and_then(browser_host_get_browser_by_identifier);
+                    self.ctx
+                        .reader
+                        .request_dom_snapshot(*view_id, *request_id, browser.as_ref());
+                }
+                HostCommand::FetchReaderImage {
+                    view_id,
+                    request_id,
+                    url,
+                } => {
+                    let browser = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id)
+                        .and_then(browser_host_get_browser_by_identifier);
+                    let is_private = self.ctx.downloads_media.is_view_private(*view_id);
+                    self.ctx.reader.fetch_reader_image(
+                        *view_id,
+                        *request_id,
+                        url,
+                        is_private,
+                        &self.ctx.shield,
+                        browser.as_ref(),
+                    );
+                }
             }
         }
     }
@@ -3777,6 +3834,11 @@ fn run_multi_tab() -> Result<()> {
     let shield = shield_handler::ShieldRuntime::from_env(Arc::clone(&emitter));
     let downloads_media = downloads_media::DownloadMediaRuntime::from_env(Arc::clone(&emitter));
     let webauthn = webauthn_bridge::WebAuthnRuntime::new(emitter);
+    let reader_socket = Arc::clone(&socket);
+    let reader_emitter: reader_bridge::ReaderEmitter = Arc::new(move |event| {
+        write_extension_event_force(&reader_socket, &event);
+    });
+    let reader = reader_bridge::ReaderBridgeRuntime::new(reader_emitter);
 
     let initial_dark = std::env::var(INITIAL_DARK_MODE_ENV)
         .ok()
@@ -3794,6 +3856,7 @@ fn run_multi_tab() -> Result<()> {
         shield,
         downloads_media,
         webauthn,
+        reader,
         registry: Arc::new(Mutex::new(MultiTabRegistry {
             views: HashMap::new(),
             shutting_down: false,

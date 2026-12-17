@@ -7,8 +7,14 @@
 //! and keeping [`HelperMessage`] strictly backward compatible with existing
 //! exhaustive callers in `web.rs`.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 use omasium::{Control, Event, PageLayout, Route};
 use serde::{Deserialize, Serialize};
+
+/// Maximum accepted raw Reader Mode figure image payload (8 MiB).
+#[allow(dead_code)]
+pub const MAX_READER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Environment flag set by the GPUI multi-tab shell when spawning `omasium-cef --live`.
 /// When unset, `omasium-cef --live` runs the legacy single-tab handshake.
@@ -239,6 +245,18 @@ pub enum HostCommand {
     /// Synchronize the live Omarchy system color scheme (`prefers-color-scheme`) and
     /// default background color across all current and future CEF views without reload.
     SetColorScheme { dark: bool, background_rgb: u32 },
+
+    // --- Additive Live Reader Mode DOM Snapshot & Figure Image Bridge (`BWB-1578`) ---
+    /// Capture a live, post-JS DOM + `getComputedStyle` snapshot from `view_id`'s main
+    /// frame via in-process CDP `Runtime.evaluate` (`omasium_extract::live_dom_snapshot_js`).
+    ExtractDomSnapshot { view_id: u64, request_id: u64 },
+    /// Fetch a bounded, cookieless, Shield-checked Reader Mode figure image through
+    /// `view_id`'s CEF context (reusing Chromium's HTTP cache & TLS stack).
+    FetchReaderImage {
+        view_id: u64,
+        request_id: u64,
+        url: String,
+    },
 }
 
 /// Core view lifecycle and paint events emitted by `omasium-cef` back to the GPUI shell host.
@@ -371,6 +389,290 @@ pub enum HelperExtensionEvent {
     /// Emitted when the user right-clicks inside a CEF web view, suppressing Chromium's
     /// unstyled popup so GPUI renders an Omarchy-themed context menu instead.
     ContextMenuRequested(ContextMenuRequest),
+    /// Reply to [`HostCommand::ExtractDomSnapshot`] with the live rendered DOM snapshot
+    /// (bounded `<= 4 MiB` HTML) or an explicit error so GPUI can fall back cleanly.
+    DomSnapshotReady {
+        view_id: u64,
+        request_id: u64,
+        url: String,
+        title: String,
+        html: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selection_html: Option<String>,
+        #[serde(default)]
+        truncated: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// Reply to [`HostCommand::FetchReaderImage`] with base64-encoded image bytes and
+    /// intrinsic pixel dimensions, or an error for graceful alt-text fallback.
+    ReaderImageReady {
+        view_id: u64,
+        request_id: u64,
+        url: String,
+        mime_type: String,
+        data_b64: String,
+        width: u32,
+        height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+}
+
+/// Validate a remote Reader Mode figure image URL against scheme and SSRF rules:
+/// allows `https://` public hosts and `http(s)://localhost` / loopback only,
+/// rejecting `file://`, dangerous schemes, and RFC1918/link-local/CGNAT private targets.
+#[allow(dead_code)]
+pub fn validate_reader_image_url(raw: &str) -> Result<(), &'static str> {
+    let url = raw.trim();
+    if url.is_empty() {
+        return Err("empty image URL");
+    }
+    if url.len() > 8192 {
+        return Err("image URL too long");
+    }
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("image URL contains invalid characters");
+    }
+    let (is_https, rest) = if let Some(r) = url.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = url.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("unsupported image URL scheme");
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return Err("missing image URL host");
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return Err("missing image URL host");
+    }
+
+    let (host, is_ipv6_literal) = if let Some(after_open) = host_port.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("invalid IPv6 image host");
+        };
+        if ipv6.is_empty()
+            || (!tail.is_empty()
+                && !tail
+                    .strip_prefix(':')
+                    .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok()))
+        {
+            return Err("invalid IPv6 image host");
+        }
+        (ipv6, true)
+    } else {
+        let (h, port) = match host_port.rsplit_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if let Some(p) = port
+            && (p.is_empty() || p.parse::<u16>().is_err())
+        {
+            return Err("invalid image URL port");
+        }
+        if h.is_empty() || h.starts_with('.') || h.ends_with('.') || h.contains("..") {
+            return Err("invalid image URL host");
+        }
+        (h, false)
+    };
+
+    let lower = host.to_ascii_lowercase();
+    if is_ipv6_literal {
+        let ip: Ipv6Addr = host.parse().map_err(|_| "invalid IPv6 address")?;
+        if ip.is_loopback() {
+            return Ok(());
+        }
+        if !is_https {
+            return Err("http image URLs are restricted to localhost");
+        }
+        if is_blocked_ipv6(ip) {
+            return Err("private-network IPv6 image target blocked");
+        }
+        return Ok(());
+    }
+
+    if let Ok(ip) = host.parse::<Ipv4Addr>() {
+        if ip.is_loopback() {
+            return Ok(());
+        }
+        if !is_https {
+            return Err("http image URLs are restricted to localhost");
+        }
+        if is_blocked_ipv4(ip) {
+            return Err("private-network IPv4 image target blocked");
+        }
+        return Ok(());
+    }
+
+    if lower == "localhost" {
+        return Ok(());
+    }
+    if !is_https {
+        return Err("http image URLs are restricted to localhost");
+    }
+    if lower == "metadata.google.internal"
+        || lower.ends_with(".local")
+        || lower.ends_with(".internal")
+    {
+        return Err("internal image host blocked");
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+    {
+        return Err("invalid hostname characters");
+    }
+    Ok(())
+}
+
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    let is_cgnat = a == 100 && (64..=127).contains(&b);
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        || is_cgnat
+}
+
+fn is_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return !v4.is_loopback() && is_blocked_ipv4(v4);
+    }
+    let seg0 = ip.segments()[0];
+    let is_unique_local = (seg0 & 0xfe00) == 0xfc00;
+    let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+    ip.is_unspecified() || ip.is_multicast() || is_unique_local || is_link_local
+}
+
+/// Encode raw bytes as standard RFC 4648 base64 (zero external crate dependencies).
+#[allow(dead_code)]
+#[must_use]
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        out.push(TABLE[(n & 0x3f) as usize] as char);
+    }
+    match rem.len() {
+        1 => {
+            let n = u32::from(rem[0]) << 16;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push('=');
+            out.push('=');
+        }
+        2 => {
+            let n = (u32::from(rem[0]) << 16) | (u32::from(rem[1]) << 8);
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
+    }
+    out
+}
+
+/// Decode standard/URL-safe base64 ignoring ASCII whitespace, enforcing `max_bytes`.
+#[allow(dead_code)]
+#[must_use]
+pub fn base64_decode(input: &str, max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(((input.len() / 4) * 3).min(max_bytes));
+    let mut buf = [0u8; 4];
+    let mut buf_len = 0usize;
+    let mut pad_in_quad = 0usize;
+    let mut finished = false;
+
+    for &b in input.as_bytes() {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if finished {
+            return None;
+        }
+        if b == b'=' {
+            if buf_len < 2 {
+                return None;
+            }
+            pad_in_quad += 1;
+            buf[buf_len] = 0;
+            buf_len += 1;
+        } else {
+            if pad_in_quad > 0 {
+                return None;
+            }
+            let val = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' | b'-' => 62,
+                b'/' | b'_' => 63,
+                _ => return None,
+            };
+            buf[buf_len] = val;
+            buf_len += 1;
+        }
+        if buf_len == 4 {
+            let emit = match pad_in_quad {
+                0 => 3,
+                1 => 2,
+                2 => 1,
+                _ => return None,
+            };
+            if out.len().saturating_add(emit) > max_bytes {
+                return None;
+            }
+            let n = (u32::from(buf[0]) << 18)
+                | (u32::from(buf[1]) << 12)
+                | (u32::from(buf[2]) << 6)
+                | u32::from(buf[3]);
+            out.push(((n >> 16) & 0xff) as u8);
+            if emit >= 2 {
+                out.push(((n >> 8) & 0xff) as u8);
+            }
+            if emit >= 3 {
+                out.push((n & 0xff) as u8);
+            }
+            if pad_in_quad > 0 {
+                finished = true;
+            }
+            buf_len = 0;
+            pad_in_quad = 0;
+        }
+    }
+
+    if pad_in_quad > 0 || buf_len == 1 {
+        return None;
+    }
+    if buf_len == 2 {
+        if out.len().saturating_add(1) > max_bytes {
+            return None;
+        }
+        let n = (u32::from(buf[0]) << 18) | (u32::from(buf[1]) << 12);
+        out.push(((n >> 16) & 0xff) as u8);
+    } else if buf_len == 3 {
+        if out.len().saturating_add(2) > max_bytes {
+            return None;
+        }
+        let n = (u32::from(buf[0]) << 18) | (u32::from(buf[1]) << 12) | (u32::from(buf[2]) << 6);
+        out.push(((n >> 16) & 0xff) as u8);
+        out.push(((n >> 8) & 0xff) as u8);
+    }
+    Some(out)
 }
 
 /// Unified wire packet deserializing both core [`HelperMessage`] frames and
@@ -612,6 +914,15 @@ mod tests {
                 dark: true,
                 background_rgb: 0x282828,
             },
+            HostCommand::ExtractDomSnapshot {
+                view_id: 7,
+                request_id: 19,
+            },
+            HostCommand::FetchReaderImage {
+                view_id: 7,
+                request_id: 20,
+                url: "https://upload.wikimedia.org/wikipedia/commons/d/d5/Rust_programming_language_black_logo.svg".into(),
+            },
         ];
         let mut buf = Vec::new();
         for cmd in &cmds {
@@ -621,5 +932,160 @@ mod tests {
         for _ in &cmds {
             let _: HostCommand = receive(&mut slice).unwrap();
         }
+    }
+
+    #[test]
+    fn dom_snapshot_and_reader_image_events_roundtrip_via_helper_packet() {
+        let mut buf = Vec::new();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::DomSnapshotReady {
+                view_id: 11,
+                request_id: 77,
+                url: "https://en.wikipedia.org/wiki/Rust".into(),
+                title: "Rust - Wikipedia".into(),
+                html: "<!doctype html><html><body><article><h1>Rust</h1></article></body></html>"
+                    .into(),
+                selection_html: Some("<p>Ownership model</p>".into()),
+                truncated: false,
+                error: None,
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::DomSnapshotReady {
+                view_id: 11,
+                request_id: 78,
+                url: "https://example.com/".into(),
+                title: String::new(),
+                html: String::new(),
+                selection_html: None,
+                truncated: false,
+                error: Some("DOM snapshot evaluation timed out".into()),
+            },
+        )
+        .unwrap();
+        let raw_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR";
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ReaderImageReady {
+                view_id: 11,
+                request_id: 99,
+                url: "https://upload.wikimedia.org/wiki/diagram.png".into(),
+                mime_type: "image/png".into(),
+                data_b64: base64_encode(raw_png),
+                width: 640,
+                height: 360,
+                error: None,
+            },
+        )
+        .unwrap();
+
+        let mut slice = buf.as_slice();
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::DomSnapshotReady {
+                view_id: 11,
+                request_id: 77,
+                ref url,
+                ref title,
+                ref html,
+                selection_html: Some(ref sel),
+                truncated: false,
+                error: None,
+            }) if url == "https://en.wikipedia.org/wiki/Rust"
+                && title == "Rust - Wikipedia"
+                && html.contains("<h1>Rust</h1>")
+                && sel == "<p>Ownership model</p>"
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::DomSnapshotReady {
+                view_id: 11,
+                request_id: 78,
+                error: Some(ref err),
+                ..
+            }) if err.contains("timed out")
+        ));
+        match receive::<HelperPacket>(&mut slice).unwrap() {
+            HelperPacket::Extended(HelperExtensionEvent::ReaderImageReady {
+                view_id,
+                request_id,
+                mime_type,
+                data_b64,
+                width,
+                height,
+                error,
+                ..
+            }) => {
+                assert_eq!(view_id, 11);
+                assert_eq!(request_id, 99);
+                assert_eq!(mime_type, "image/png");
+                assert_eq!(width, 640);
+                assert_eq!(height, 360);
+                assert!(error.is_none());
+                assert_eq!(
+                    base64_decode(&data_b64, 1024).as_deref(),
+                    Some(raw_png.as_slice())
+                );
+            }
+            other => panic!("unexpected packet: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reader_image_url_validator_and_base64_enforce_security_bounds() {
+        for allowed in [
+            "https://upload.wikimedia.org/wikipedia/commons/thumb/a/a0/Test.png",
+            "https://example.com:8443/img.webp?w=800",
+            "http://localhost:3000/figure.svg",
+            "http://127.0.0.1:8080/chart.png",
+            "http://[::1]:8000/diagram.jpg",
+            "https://localhost/secure.png",
+        ] {
+            assert!(
+                validate_reader_image_url(allowed).is_ok(),
+                "expected {allowed} to be allowed"
+            );
+        }
+
+        for blocked in [
+            "",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:image/png;base64,AAAA",
+            "http://example.com/unencrypted.png",
+            "https://10.0.0.1/internal.png",
+            "https://192.168.1.42/router.png",
+            "https://172.16.0.5/private.png",
+            "https://169.254.169.254/latest/meta-data",
+            "https://100.64.0.1/cgnat.png",
+            "https://[fe80::1]/link-local.png",
+            "https://[fc00::1]/ula.png",
+            "https://[::ffff:10.0.0.2]/mapped.png",
+            "https://metadata.google.internal/computeMetadata/v1/",
+            "https://printer.local/logo.png",
+        ] {
+            assert!(
+                validate_reader_image_url(blocked).is_err(),
+                "expected {blocked} to be rejected"
+            );
+        }
+
+        for sample in [
+            b"".as_slice(),
+            b"a",
+            b"ab",
+            b"abc",
+            b"abcd",
+            &[0u8, 1, 2, 127, 128, 254, 255],
+        ] {
+            let enc = base64_encode(sample);
+            assert_eq!(base64_decode(&enc, 64).as_deref(), Some(sample));
+        }
+        assert!(base64_decode("AAAA", 2).is_none());
+        assert!(base64_decode("AA==extra", 64).is_none());
+        assert!(base64_decode("!!!", 64).is_none());
     }
 }
