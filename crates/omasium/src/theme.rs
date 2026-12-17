@@ -4,7 +4,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use gpui::{App, AppContext, Global, SharedString, rgb};
+use gpui::{App, AppContext, BoxShadow, Global, Rgba, SharedString, point, px, rgb, rgba};
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use toml::Table;
 
@@ -20,6 +20,17 @@ pub struct Theme {
     pub sun: u32,
     pub font: SharedString,
     pub size: f32,
+    pub font_sans: SharedString,
+    pub font_serif: SharedString,
+    pub font_mono: SharedString,
+    pub wash: u32,
+    pub hairline: u32,
+    pub muted: u32,
+    pub danger: u32,
+    pub warning: u32,
+    pub success: u32,
+    pub info: u32,
+    pub ansi: [u32; 16],
 }
 
 impl Global for Theme {}
@@ -27,24 +38,128 @@ impl Global for Theme {}
 impl Default for Theme {
     // Gruvbox is also the fallback outside Omarchy.
     fn default() -> Self {
+        let background = 0x282828;
+        let field = 0x1e1e1e;
+        let foreground = 0xd4be98;
+        let secondary = 0xbdae93;
+        let border = 0x665c54;
+        let accent = 0x7daea3;
+        let selection = 0x504945;
+        let sun = 0xd8a657;
+        let danger = 0xea6962;
+        let warning = 0xd8a657;
+        let success = 0xa9b665;
+        let info = 0x7daea3;
+        let ansi = [
+            0x161616, // 0: black
+            danger,   // 1: red
+            success,  // 2: green
+            warning,  // 3: yellow
+            info,     // 4: blue
+            0xd3869b, // 5: magenta
+            0x89b482, // 6: cyan
+            secondary, border, // 8: bright black
+            danger, success, warning, info, 0xd3869b, 0x89b482,
+            foreground, // 15: bright white
+        ];
         Self {
-            background: 0x282828,
-            field: 0x1e1e1e,
-            foreground: 0xd4be98,
-            secondary: 0xbdae93,
-            border: 0x665c54,
-            accent: 0x7daea3,
-            selection: 0x504945,
-            sun: 0xd8a657,
-            font: "monospace".into(),
+            background,
+            field,
+            foreground,
+            secondary,
+            border,
+            accent,
+            selection,
+            sun,
+            font: "sans-serif".into(),
             size: 12.,
+            font_sans: "sans-serif".into(),
+            font_serif: "serif".into(),
+            font_mono: "monospace".into(),
+            wash: Self::mix_rgb(background, accent, 0.14),
+            hairline: Self::mix_rgb(field, border, 0.50),
+            muted: Self::mix_rgb(secondary, field, 0.25),
+            danger,
+            warning,
+            success,
+            info,
+            ansi,
         }
     }
 }
 
 impl Theme {
+    /// Linearly mix `tint` into `base` in RGB space (`ratio = 0.0` -> `base`, `1.0` -> `tint`).
+    #[must_use]
+    pub fn mix_rgb(base: u32, tint: u32, ratio: f32) -> u32 {
+        let t = ratio.clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        let blend = |shift: u32| -> u32 {
+            let a = ((base >> shift) & 0xff) as f32;
+            let b = ((tint >> shift) & 0xff) as f32;
+            (a * inv + b * t).round().clamp(0.0, 255.0) as u32
+        };
+        (blend(16) << 16) | (blend(8) << 8) | blend(0)
+    }
+
+    /// True when the active palette background has light luminance (e.g. Flexoki Light, Catppuccin Latte).
+    #[must_use]
+    pub fn is_light(&self) -> bool {
+        rgb_luminance(self.background) > 0.5
+    }
+
+    /// Warm backdrop scrim tuned for dark and light themes (`#100e0c99` dark / `#1c1b1a2e` light).
+    #[must_use]
+    pub fn scrim_warm(&self) -> Rgba {
+        if self.is_light() {
+            rgba(0x1c1b1a2e)
+        } else {
+            rgba(0x100e0c99)
+        }
+    }
+
+    /// Subtle hover fill for unselected list rows, distinct from the selected `wash` + accent bar.
+    #[must_use]
+    pub fn hover_fill(&self) -> u32 {
+        Self::mix_rgb(self.background, self.selection, 0.45)
+    }
+
+    /// Quiet floating elevation shadow matching `0 22px 65px` (~40% black dark / warm light).
+    #[must_use]
+    pub fn card_shadow(&self) -> Vec<BoxShadow> {
+        vec![BoxShadow {
+            color: if self.is_light() {
+                rgba(0x312f293d).into()
+            } else {
+                rgba(0x00000066).into()
+            },
+            offset: point(px(0.), px(22.)),
+            blur_radius: px(65.),
+            spread_radius: px(0.),
+            inset: false,
+        }]
+    }
+
+    /// Quiet label / metadata / section-header size (`>= 11 px`).
+    #[must_use]
+    pub fn text_meta(&self) -> f32 {
+        (self.size - 1.0).max(11.0)
+    }
+
+    /// Standard UI control and row body size.
+    #[must_use]
+    pub fn text_ui(&self) -> f32 {
+        self.size
+    }
+
+    /// Slightly emphasized panel/card title size.
+    #[must_use]
+    pub fn text_title(&self) -> f32 {
+        self.size + 1.0
+    }
+
     fn from_palette(palette: &Table) -> Option<Self> {
-        let color = |key| {
+        let color = |key: &str| {
             let hex = palette.get(key)?.as_str()?.strip_prefix('#')?;
             if hex.len() != 6 || !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
                 return None;
@@ -54,15 +169,95 @@ impl Theme {
         let background = color("background")?;
         let foreground = color("foreground")?;
         let accent = color("accent")?;
+        let field = color("dark_background").unwrap_or(background);
+        let secondary = color("light_foreground").unwrap_or(foreground);
+        let border = color("muted").unwrap_or(accent);
+        let selection = color("selection").unwrap_or(accent);
+        let sun = color("yellow")
+            .or_else(|| color("color3"))
+            .unwrap_or(accent);
+
+        let is_light = palette
+            .get("mode")
+            .and_then(|v| v.as_str())
+            .map(|m| m.eq_ignore_ascii_case("light"))
+            .unwrap_or_else(|| rgb_luminance(background) > 0.5);
+
+        let (fb_danger, fb_warning, fb_success, fb_magenta, fb_cyan) = if is_light {
+            (0xac3029, 0x855200, 0x526715, 0x953865, 0x11675f)
+        } else {
+            (0xea6962, 0xd8a657, 0xa9b665, 0xd3869b, 0x89b482)
+        };
+
+        let danger = color("color1")
+            .or_else(|| color("red"))
+            .unwrap_or(fb_danger);
+        let success = color("color2")
+            .or_else(|| color("green"))
+            .unwrap_or(fb_success);
+        let warning = color("color3")
+            .or_else(|| color("yellow"))
+            .unwrap_or(fb_warning);
+        let info = color("color4").or_else(|| color("blue")).unwrap_or(accent);
+        let magenta = color("color5")
+            .or_else(|| color("magenta"))
+            .unwrap_or(fb_magenta);
+        let cyan = color("color6").or_else(|| color("cyan")).unwrap_or(fb_cyan);
+
+        let ansi = [
+            color("color0")
+                .or_else(|| color("darker_background"))
+                .unwrap_or(field),
+            danger,
+            success,
+            warning,
+            info,
+            magenta,
+            cyan,
+            color("color7").unwrap_or(secondary),
+            color("color8")
+                .or_else(|| color("dark_foreground"))
+                .unwrap_or(border),
+            color("color9")
+                .or_else(|| color("bright_red"))
+                .unwrap_or(danger),
+            color("color10")
+                .or_else(|| color("bright_green"))
+                .unwrap_or(success),
+            color("color11")
+                .or_else(|| color("bright_yellow"))
+                .unwrap_or(warning),
+            color("color12")
+                .or_else(|| color("bright_blue"))
+                .unwrap_or(info),
+            color("color13")
+                .or_else(|| color("bright_magenta"))
+                .unwrap_or(magenta),
+            color("color14")
+                .or_else(|| color("bright_cyan"))
+                .unwrap_or(cyan),
+            color("color15")
+                .or_else(|| color("bright_foreground"))
+                .unwrap_or(foreground),
+        ];
+
         Some(Self {
             background,
             foreground,
             accent,
-            field: color("dark_background").unwrap_or(background),
-            secondary: color("light_foreground").unwrap_or(foreground),
-            border: color("muted").unwrap_or(accent),
-            selection: color("selection").unwrap_or(accent),
-            sun: color("yellow").unwrap_or(accent),
+            field,
+            secondary,
+            border,
+            selection,
+            sun,
+            wash: Self::mix_rgb(background, accent, 0.14),
+            hairline: Self::mix_rgb(field, border, 0.50),
+            muted: Self::mix_rgb(secondary, field, 0.25),
+            danger,
+            warning,
+            success,
+            info,
+            ansi,
             ..Self::default()
         })
     }
@@ -83,10 +278,36 @@ impl Theme {
         colors.foreground = rgb(self.foreground).into();
         colors.surface = rgb(self.field).into();
         colors.selection = rgb(self.selection).into();
-        colors.muted_foreground = rgb(self.secondary).into();
+        colors.muted_foreground = rgb(self.muted).into();
         cx.set_global(self);
         cx.refresh_windows();
     }
+}
+
+fn rgb_luminance(hex: u32) -> f32 {
+    let channel = |shift: u32| -> f32 {
+        let s = (((hex >> shift) & 0xff) as f32) / 255.0;
+        if s <= 0.03928 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
+
+fn resolve_fc_family(generic: &str, fallback: &'static str) -> SharedString {
+    if let Ok(output) = Command::new("fc-match")
+        .args(["-f", "%{family[0]}", generic])
+        .output()
+        && output.status.success()
+    {
+        let resolved = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if !resolved.is_empty() {
+            return resolved.into();
+        }
+    }
+    fallback.into()
 }
 
 struct Paths {
@@ -123,14 +344,10 @@ impl Paths {
                 Err(_) => return None,
             }
         }
-        if let Ok(output) = Command::new("fc-match")
-            .args(["-f", "%{family[0]}", "monospace"])
-            .output()
-            && output.status.success()
-            && !output.stdout.is_empty()
-        {
-            theme.font = String::from_utf8_lossy(&output.stdout).into_owned().into();
-        }
+        theme.font_sans = resolve_fc_family("sans-serif", "sans-serif");
+        theme.font_serif = resolve_fc_family("serif", "serif");
+        theme.font_mono = resolve_fc_family("monospace", "monospace");
+        theme.font = theme.font_sans.clone();
         Some(theme)
     }
 
@@ -217,5 +434,78 @@ mod tests {
         ] {
             assert!(Theme::from_palette(&palette.parse().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn derived_tokens_ansi_palette_and_type_scale_helpers() {
+        let palette = r##"
+            mode = "dark"
+            background = "#282828"
+            dark_background = "#1e1e1e"
+            darker_background = "#161616"
+            foreground = "#d4be98"
+            light_foreground = "#bdae93"
+            muted = "#665c54"
+            accent = "#7daea3"
+            selection = "#504945"
+            red = "#ea6962"
+            green = "#a9b665"
+            yellow = "#d8a657"
+            blue = "#7daea3"
+            magenta = "#d3869b"
+            cyan = "#89b482"
+        "##;
+        let theme = Theme::from_palette(&palette.parse().unwrap()).unwrap();
+        assert!(!theme.is_light());
+        assert_eq!(theme.wash, Theme::mix_rgb(0x282828, 0x7daea3, 0.14));
+        assert_eq!(theme.hairline, Theme::mix_rgb(0x1e1e1e, 0x665c54, 0.50));
+        assert_eq!(theme.muted, Theme::mix_rgb(0xbdae93, 0x1e1e1e, 0.25));
+        assert_eq!(theme.danger, 0xea6962);
+        assert_eq!(theme.success, 0xa9b665);
+        assert_eq!(theme.warning, 0xd8a657);
+        assert_eq!(theme.info, 0x7daea3);
+        assert_eq!(theme.ansi[0], 0x161616);
+        assert_eq!(theme.ansi[1], 0xea6962);
+        assert_eq!(theme.ansi[2], 0xa9b665);
+        assert_eq!(theme.ansi[3], 0xd8a657);
+        assert_eq!(theme.ansi[4], 0x7daea3);
+        assert_eq!(theme.ansi[5], 0xd3869b);
+        assert_eq!(theme.ansi[6], 0x89b482);
+        assert_eq!(theme.ansi[15], 0xd4be98);
+        assert_eq!(theme.scrim_warm(), rgba(0x100e0c99));
+        assert_eq!(theme.text_meta(), 11.0);
+        assert_eq!(theme.text_ui(), 12.0);
+        assert_eq!(theme.text_title(), 13.0);
+
+        // Explicit color0..color15 ANSI keys override named fallbacks.
+        let ansi_palette = r##"
+            background = "#fffcf0"
+            foreground = "#100f0f"
+            accent = "#205ea6"
+            color0 = "#f2efe4"
+            color1 = "#af3029"
+            color2 = "#66800b"
+            color3 = "#ad8301"
+            color4 = "#205ea6"
+            color15 = "#100f0f"
+        "##;
+        let light = Theme::from_palette(&ansi_palette.parse().unwrap()).unwrap();
+        assert!(light.is_light());
+        assert_eq!(light.scrim_warm(), rgba(0x1c1b1a2e));
+        assert_eq!(light.danger, 0xaf3029);
+        assert_eq!(light.success, 0x66800b);
+        assert_eq!(light.warning, 0xad8301);
+        assert_eq!(light.info, 0x205ea6);
+        assert_eq!(light.ansi[0], 0xf2efe4);
+        assert_eq!(light.ansi[15], 0x100f0f);
+    }
+
+    #[test]
+    fn mix_rgb_clamps_and_blends_channels_linearly() {
+        assert_eq!(Theme::mix_rgb(0x000000, 0xffffff, 0.0), 0x000000);
+        assert_eq!(Theme::mix_rgb(0x000000, 0xffffff, 1.0), 0xffffff);
+        assert_eq!(Theme::mix_rgb(0x000000, 0xffffff, 0.5), 0x808080);
+        assert_eq!(Theme::mix_rgb(0x102030, 0xf0e0d0, -0.5), 0x102030);
+        assert_eq!(Theme::mix_rgb(0x102030, 0xf0e0d0, 2.0), 0xf0e0d0);
     }
 }

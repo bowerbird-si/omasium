@@ -7,13 +7,22 @@
 //! and Live Page (`Ctrl+Alt+R`). Also powers live split Markdown preview inside the
 //! Maximized `Note` tab (`Ctrl+Alt+E`).
 
+use std::cell::Cell;
 use std::fs;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
-use gpui::{AnyElement, Context, FontWeight, Role, div, prelude::*, px, rgb};
+use gpui::{
+    AnyElement, App, Context, Entity, FontStyle, FontWeight, HighlightStyle, InteractiveText,
+    RenderOnce, Role, ScrollHandle, SharedString, StrikethroughStyle, StyledText, UnderlineStyle,
+    Window, div, point, prelude::*, px, relative, rgb,
+};
 use omasium::Route;
 use omasium::accessibility::{A11yDocumentState, A11yRole};
-use omasium_config::{ReaderConfig, ReaderCopyFormat, ReaderDefaultMode, ReaderFontFamily};
+use omasium_config::{
+    PanelTab, ReaderConfig, ReaderCopyFormat, ReaderDefaultMode, ReaderFontFamily,
+};
 use omasium_extract::{
     AdapterKind, AlertKind, Block, Confidence, DocumentAst, DocumentMetadata, ExtractMode,
     ExtractOptions, ExtractResult, ExtractionReport, HeaderFormat, HeadingOutlineEntry, Inline,
@@ -22,13 +31,8 @@ use omasium_extract::{
 
 use crate::{Shell, Theme};
 
+use super::cef_engine::Page;
 use super::origin::{canonical_url, host_from_url};
-
-const ALERT_BLUE: u32 = 0x7daea3;
-const ALERT_GREEN: u32 = 0xa9b665;
-const ALERT_PURPLE: u32 = 0xd3869b;
-const ALERT_YELLOW: u32 = 0xd8a657;
-const ALERT_RED: u32 = 0xea6962;
 
 /// Minimum and maximum adjustable Reader typography size (`[` / `]`).
 pub const READER_MIN_FONT_SIZE: f32 = 12.0;
@@ -75,6 +79,8 @@ pub struct ReaderTabState {
     pub selected_heading: Option<usize>,
     /// True when the tab's backing Chromium CEF view is hidden (`WasHidden(true)`).
     pub cef_hidden: bool,
+    pub(crate) scroll_handle: ScrollHandle,
+    last_scrolled_heading: Cell<Option<usize>>,
 }
 
 impl ReaderTabState {
@@ -96,6 +102,8 @@ impl ReaderTabState {
             font_family: config.font_family,
             selected_heading: None,
             cef_hidden,
+            scroll_handle: ScrollHandle::new(),
+            last_scrolled_heading: Cell::new(None),
         }
     }
 
@@ -107,6 +115,8 @@ impl ReaderTabState {
         self.extract_mode = mode;
         self.result = extract_from_source(&self.source, mode, config);
         self.selected_heading = None;
+        self.last_scrolled_heading.set(None);
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
     }
 
     /// Toggle cleanly between Rendered AST view and Raw Markdown view (`Ctrl+Alt+M`).
@@ -115,6 +125,8 @@ impl ReaderTabState {
             ReaderViewMode::Rendered => ReaderViewMode::RawMarkdown,
             ReaderViewMode::RawMarkdown => ReaderViewMode::Rendered,
         };
+        self.last_scrolled_heading.set(None);
+        self.scroll_handle.set_offset(point(px(0.), px(0.)));
         self.view_mode
     }
 
@@ -737,6 +749,33 @@ fn parse_markdown_blocks(md: &str) -> Vec<Block> {
             continue;
         }
 
+        // Standalone Markdown figure (`![alt](src)` with optional italicized caption next line).
+        if let Some((alt, src)) = parse_standalone_markdown_image(trimmed) {
+            i += 1;
+            let caption = if i < lines.len() {
+                let next = lines[i].trim();
+                if let Some(inner) = next
+                    .strip_prefix('*')
+                    .and_then(|s| s.strip_suffix('*'))
+                    .filter(|s| !s.is_empty() && !s.starts_with('*'))
+                {
+                    i += 1;
+                    Some(parse_inline_markdown(inner))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            blocks.push(Block::Figure {
+                src,
+                alt,
+                title: None,
+                caption,
+            });
+            continue;
+        }
+
         // Paragraph (accumulates contiguous non-block lines).
         let mut para_lines = Vec::new();
         while i < lines.len() {
@@ -762,6 +801,19 @@ fn parse_markdown_blocks(md: &str) -> Vec<Block> {
     }
 
     blocks
+}
+
+fn parse_standalone_markdown_image(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix("![")?;
+    let close_bracket = rest.find("](")?;
+    let after_open = &rest[close_bracket + 2..];
+    let close_paren = after_open.find(')')?;
+    if close_paren + 1 != after_open.len() {
+        return None;
+    }
+    let alt = rest[..close_bracket].trim().to_owned();
+    let src = after_open[..close_paren].trim().to_owned();
+    (!src.is_empty()).then_some((alt, src))
 }
 
 fn parse_gfm_alert_tag(line: &str) -> Option<AlertKind> {
@@ -1021,6 +1073,303 @@ fn escape_html(text: &str) -> String {
 // Native GPUI DocumentAst Renderer (shared by Reader Mode & Maximized Note preview)
 // ---------------------------------------------------------------------------
 
+type LinkClickHandler = Rc<dyn Fn(String, &mut Window, &mut App)>;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HeaderPresentation {
+    title: Option<String>,
+    kickers: Vec<String>,
+    skipped_h1_block: Option<usize>,
+    skipped_kicker_blocks: std::collections::BTreeSet<usize>,
+}
+
+fn normalize_title_for_match(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase()
+}
+
+fn titles_match_normalized(meta_title: &str, h1_text: &str) -> bool {
+    let meta = normalize_title_for_match(meta_title);
+    let h1 = normalize_title_for_match(h1_text);
+    if meta.is_empty() || h1.is_empty() {
+        return false;
+    }
+    if meta == h1 {
+        return true;
+    }
+    for sep in [" · ", " - ", " | ", " — ", " – ", " : "] {
+        if let Some(rest) = meta.strip_prefix(&h1)
+            && rest.starts_with(sep)
+        {
+            return true;
+        }
+        if let Some(rest) = h1.strip_prefix(&meta)
+            && rest.starts_with(sep)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Search the first 3 blocks for an H1 matching `meta.title` (normalized) so the
+/// Reader header never duplicates the article H1, lifting any preceding kicker
+/// paragraph(s) into a quiet eyebrow above the title.
+fn extract_header_presentation(doc: &DocumentAst) -> HeaderPresentation {
+    let meta_title = doc
+        .metadata
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let search_limit = doc.blocks.len().min(3);
+    for (idx, block) in doc.blocks.iter().take(search_limit).enumerate() {
+        if let Block::Heading {
+            level: 1, content, ..
+        } = block
+        {
+            let h1_text = inlines_to_plain_text(content).trim().to_owned();
+            if h1_text.is_empty() {
+                continue;
+            }
+            let matches = match meta_title {
+                Some(mt) => titles_match_normalized(mt, &h1_text),
+                None => true,
+            };
+            if matches {
+                let mut kickers = Vec::new();
+                let mut skipped_kicker_blocks = std::collections::BTreeSet::new();
+                for (k_idx, prev) in doc.blocks.iter().take(idx).enumerate() {
+                    if let Block::Paragraph(inlines) = prev {
+                        let text = inlines_to_plain_text(inlines).trim().to_owned();
+                        if !text.is_empty() && text.len() <= 160 {
+                            kickers.push(text);
+                            skipped_kicker_blocks.insert(k_idx);
+                        }
+                    }
+                }
+                return HeaderPresentation {
+                    title: Some(h1_text),
+                    kickers,
+                    skipped_h1_block: Some(idx),
+                    skipped_kicker_blocks,
+                };
+            }
+        }
+    }
+
+    HeaderPresentation {
+        title: meta_title.map(str::to_owned),
+        kickers: Vec::new(),
+        skipped_h1_block: None,
+        skipped_kicker_blocks: std::collections::BTreeSet::new(),
+    }
+}
+
+/// Format clean editorial meta for the Reader eyebrow (`Site · N min read`).
+#[must_use]
+fn format_reader_eyebrow(meta: &DocumentMetadata, report: &ExtractionReport) -> String {
+    let mut parts = Vec::new();
+    if let Some(site) = meta
+        .site
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(site.to_owned());
+    } else if let Some(url) = meta.url.as_deref() {
+        let host = host_from_url(url);
+        if !host.is_empty() {
+            parts.push(host);
+        }
+    }
+    if let Some(author) = meta
+        .author
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(author.to_owned());
+    }
+    if let Some(published) = meta
+        .published
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(published.to_owned());
+    }
+    parts.push(format!("{} min read", report.reading_time_min.max(1)));
+    parts.join(" · ")
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ActiveInlineFlags {
+    bold: bool,
+    italic: bool,
+    strike: bool,
+    link: bool,
+}
+
+#[derive(Debug, Default)]
+struct FlattenedInlines {
+    text: String,
+    highlights: Vec<(Range<usize>, HighlightStyle)>,
+    font_overrides: Vec<(Range<usize>, SharedString)>,
+    links: Vec<(Range<usize>, String)>,
+}
+
+fn build_highlight_style(flags: ActiveInlineFlags, theme: &Theme) -> Option<HighlightStyle> {
+    if !flags.bold && !flags.italic && !flags.strike && !flags.link {
+        return None;
+    }
+    let mut style = HighlightStyle::default();
+    if flags.bold {
+        style.font_weight = Some(FontWeight::BOLD);
+    }
+    if flags.italic {
+        // Keep italic prose in `foreground` (never dimmed to `secondary`).
+        style.font_style = Some(FontStyle::Italic);
+    }
+    if flags.strike {
+        style.color = Some(rgb(theme.muted).into());
+        style.strikethrough = Some(StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(rgb(theme.muted).into()),
+        });
+    }
+    if flags.link {
+        style.color = Some(rgb(theme.accent).into());
+        style.underline = Some(UnderlineStyle {
+            thickness: px(1.),
+            color: Some(rgb(theme.accent).into()),
+            wavy: false,
+        });
+    }
+    Some(style)
+}
+
+fn flatten_inlines_into(
+    inlines: &[Inline],
+    flags: ActiveInlineFlags,
+    theme: &Theme,
+    out: &mut FlattenedInlines,
+) {
+    for inline in inlines {
+        match inline {
+            Inline::Text(text) => {
+                if text.is_empty() {
+                    continue;
+                }
+                let start = out.text.len();
+                out.text.push_str(text);
+                let end = out.text.len();
+                if let Some(style) = build_highlight_style(flags, theme) {
+                    out.highlights.push((start..end, style));
+                }
+            }
+            Inline::Code(code) => {
+                if code.is_empty() {
+                    continue;
+                }
+                let start = out.text.len();
+                out.text.push_str(code);
+                let end = out.text.len();
+                let mut style = build_highlight_style(flags, theme).unwrap_or_default();
+                if !flags.link {
+                    style.color = Some(rgb(theme.accent).into());
+                }
+                style.background_color = Some(rgb(theme.field).into());
+                out.highlights.push((start..end, style));
+                out.font_overrides
+                    .push((start..end, theme.font_mono.clone()));
+            }
+            Inline::Strong(inner) => {
+                let mut next = flags;
+                next.bold = true;
+                flatten_inlines_into(inner, next, theme, out);
+            }
+            Inline::Emphasis(inner) => {
+                let mut next = flags;
+                next.italic = true;
+                flatten_inlines_into(inner, next, theme, out);
+            }
+            Inline::Strikethrough(inner) => {
+                let mut next = flags;
+                next.strike = true;
+                flatten_inlines_into(inner, next, theme, out);
+            }
+            Inline::Link { href, content, .. } => {
+                let mut next = flags;
+                next.link = true;
+                let start = out.text.len();
+                if inlines_to_plain_text(content).trim().is_empty() {
+                    out.text.push_str(href);
+                    let end = out.text.len();
+                    if end > start
+                        && let Some(style) = build_highlight_style(next, theme)
+                    {
+                        out.highlights.push((start..end, style));
+                    }
+                } else {
+                    flatten_inlines_into(content, next, theme, out);
+                }
+                let end = out.text.len();
+                if end > start && !href.trim().is_empty() {
+                    out.links.push((start..end, href.clone()));
+                }
+            }
+            Inline::Image { alt, src, .. } => {
+                let label = if alt.is_empty() {
+                    format!("[Image: {src}]")
+                } else {
+                    format!("[Image: {alt}]")
+                };
+                let start = out.text.len();
+                out.text.push_str(&label);
+                let end = out.text.len();
+                let mut style = build_highlight_style(flags, theme).unwrap_or_default();
+                style.color = Some(rgb(theme.muted).into());
+                out.highlights.push((start..end, style));
+            }
+            Inline::MathInline(tex) => {
+                if tex.is_empty() {
+                    continue;
+                }
+                let start = out.text.len();
+                out.text.push_str(tex);
+                let end = out.text.len();
+                let mut style = build_highlight_style(flags, theme).unwrap_or_default();
+                style.color = Some(rgb(theme.warning).into());
+                style.background_color = Some(rgb(theme.field).into());
+                out.highlights.push((start..end, style));
+                out.font_overrides
+                    .push((start..end, theme.font_mono.clone()));
+            }
+            Inline::FootnoteRef(id) => {
+                let label = format!("[{id}]");
+                let start = out.text.len();
+                out.text.push_str(&label);
+                let end = out.text.len();
+                let mut style = build_highlight_style(flags, theme).unwrap_or_default();
+                style.color = Some(rgb(theme.accent).into());
+                out.highlights.push((start..end, style));
+            }
+            Inline::SoftBreak => out.text.push(' '),
+            Inline::HardBreak => out.text.push('\n'),
+        }
+    }
+}
+
+fn flatten_inlines(inlines: &[Inline], theme: &Theme) -> FlattenedInlines {
+    let mut out = FlattenedInlines::default();
+    flatten_inlines_into(inlines, ActiveInlineFlags::default(), theme, &mut out);
+    out
+}
+
 /// Render all blocks (and footnotes) of an [`omasium_extract::DocumentAst`] natively in GPUI.
 pub fn render_document_ast_blocks(
     doc: &DocumentAst,
@@ -1028,41 +1377,76 @@ pub fn render_document_ast_blocks(
     selected_heading: Option<usize>,
     theme: &Theme,
 ) -> Vec<AnyElement> {
-    let mut heading_cursor = 0usize;
+    let mut ctx = BlockRenderContext {
+        heading_cursor: 0,
+        inline_id: 0,
+        selected_heading,
+        on_link_click: None,
+        theme,
+    };
     let mut elements = Vec::with_capacity(doc.blocks.len() + 1);
     for block in &doc.blocks {
-        elements.push(render_block(
-            block,
-            base_font_size,
-            &mut heading_cursor,
-            selected_heading,
-            theme,
-        ));
+        elements.push(render_block(block, base_font_size, &mut ctx));
     }
-    if !doc.footnotes.is_empty() {
-        let footnotes = div()
-            .mt(px(16.))
-            .pt(px(12.))
+    if let Some(footnotes) = render_footnotes(doc, base_font_size, &mut ctx) {
+        elements.push(footnotes);
+    }
+    elements
+}
+
+struct BlockRenderContext<'a> {
+    heading_cursor: usize,
+    inline_id: usize,
+    selected_heading: Option<usize>,
+    on_link_click: Option<LinkClickHandler>,
+    theme: &'a Theme,
+}
+
+fn render_footnotes(
+    doc: &DocumentAst,
+    base_font_size: f32,
+    ctx: &mut BlockRenderContext<'_>,
+) -> Option<AnyElement> {
+    if doc.footnotes.is_empty() {
+        return None;
+    }
+    let fn_size = (base_font_size - 2.0).max(11.);
+    Some(
+        div()
+            .mt(px(24.))
+            .pt(px(14.))
             .border_t_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(ctx.theme.hairline))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 div()
                     .text_size(px((base_font_size - 3.0).max(11.)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(theme.secondary))
+                    .text_color(rgb(ctx.theme.muted))
                     .child("Footnotes"),
             )
             .children(doc.footnotes.iter().map(|fn_def| {
-                let mut dummy = usize::MAX;
+                let saved_cursor = ctx.heading_cursor;
+                ctx.heading_cursor = usize::MAX;
+                let children: Vec<AnyElement> = fn_def
+                    .blocks
+                    .iter()
+                    .map(|b| render_block(b, fn_size, ctx))
+                    .collect();
+                ctx.heading_cursor = saved_cursor;
                 div()
                     .flex()
                     .gap(px(8.))
-                    .text_size(px((base_font_size - 2.0).max(11.)))
-                    .text_color(rgb(theme.secondary))
-                    .child(div().flex_none().child(format!("[{}]", fn_def.id)))
+                    .text_size(px(fn_size))
+                    .text_color(rgb(ctx.theme.muted))
+                    .child(
+                        div()
+                            .flex_none()
+                            .font_family(ctx.theme.font_mono.clone())
+                            .child(format!("[{}]", fn_def.id)),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -1070,312 +1454,290 @@ pub fn render_document_ast_blocks(
                             .flex()
                             .flex_col()
                             .gap(px(4.))
-                            .children(fn_def.blocks.iter().map(|b| {
-                                render_block(
-                                    b,
-                                    (base_font_size - 2.0).max(11.),
-                                    &mut dummy,
-                                    None,
-                                    theme,
-                                )
-                            })),
+                            .children(children),
                     )
             }))
-            .into_any_element();
-        elements.push(footnotes);
-    }
-    elements
+            .into_any_element(),
+    )
 }
 
-fn render_inlines(inlines: &[Inline], font_size: f32, theme: &Theme) -> AnyElement {
-    let has_rich_inline = inlines.iter().any(|i| {
-        matches!(
-            i,
-            Inline::Code(_)
-                | Inline::Strong(_)
-                | Inline::Emphasis(_)
-                | Inline::Link { .. }
-                | Inline::MathInline(_)
-                | Inline::FootnoteRef(_)
-        )
-    });
-    if !has_rich_inline {
-        return div()
-            .text_size(px(font_size))
-            .line_height(px(font_size * 1.55))
-            .text_color(rgb(theme.foreground))
-            .child(inlines_to_plain_text(inlines))
-            .into_any_element();
+fn render_inlines(
+    inlines: &[Inline],
+    font_size: f32,
+    line_height_px: f32,
+    base_color: u32,
+    ctx: &mut BlockRenderContext<'_>,
+) -> AnyElement {
+    let flat = flatten_inlines(inlines, ctx.theme);
+    let mut styled = StyledText::new(flat.text);
+    if !flat.highlights.is_empty() {
+        styled = styled.with_highlights(flat.highlights);
+    }
+    if !flat.font_overrides.is_empty() {
+        styled = styled.with_font_family_overrides(flat.font_overrides);
     }
 
+    let text_el: AnyElement = if !flat.links.is_empty()
+        && let Some(handler) = ctx.on_link_click.clone()
+    {
+        let elem_idx = ctx.inline_id;
+        ctx.inline_id = ctx.inline_id.saturating_add(1);
+        let ranges: Vec<Range<usize>> = flat.links.iter().map(|(r, _)| r.clone()).collect();
+        let hrefs: Vec<String> = flat.links.into_iter().map(|(_, href)| href).collect();
+        InteractiveText::new(("reader-inline-text", elem_idx), styled)
+            .on_click(ranges, move |range_ix, window, cx| {
+                if let Some(href) = hrefs.get(range_ix) {
+                    handler(href.clone(), window, cx);
+                }
+            })
+            .into_any_element()
+    } else {
+        styled.into_any_element()
+    };
+
     div()
-        .flex()
-        .flex_wrap()
-        .items_baseline()
-        .gap_x(px(3.))
+        .w_full()
         .text_size(px(font_size))
-        .line_height(px(font_size * 1.55))
-        .text_color(rgb(theme.foreground))
-        .children(
-            inlines
-                .iter()
-                .map(|inline| render_single_inline(inline, font_size, theme)),
-        )
+        .line_height(px(line_height_px))
+        .text_color(rgb(base_color))
+        .child(text_el)
         .into_any_element()
 }
 
-fn render_single_inline(inline: &Inline, font_size: f32, theme: &Theme) -> AnyElement {
-    match inline {
-        Inline::Text(text) => div().child(text.clone()).into_any_element(),
-        Inline::Code(code) => div()
-            .px(px(4.))
-            .py(px(1.))
-            .rounded(px(3.))
-            .bg(rgb(theme.field))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .font_family(theme.font.clone())
-            .text_size(px((font_size - 1.5).max(11.)))
-            .text_color(rgb(theme.accent))
-            .child(code.clone())
-            .into_any_element(),
-        Inline::Strong(inner) => div()
-            .font_weight(FontWeight::BOLD)
-            .child(inlines_to_plain_text(inner))
-            .into_any_element(),
-        Inline::Emphasis(inner) => div()
-            .italic()
-            .text_color(rgb(theme.secondary))
-            .child(inlines_to_plain_text(inner))
-            .into_any_element(),
-        Inline::Strikethrough(inner) => div()
-            .line_through()
-            .text_color(rgb(theme.secondary))
-            .child(inlines_to_plain_text(inner))
-            .into_any_element(),
-        Inline::Link { href, content, .. } => {
-            let label = inlines_to_plain_text(content);
-            let display = if label.is_empty() {
-                href.clone()
-            } else {
-                label
-            };
-            div()
-                .underline()
-                .text_color(rgb(theme.accent))
-                .child(display)
-                .into_any_element()
-        }
-        Inline::Image { alt, src, .. } => div()
-            .px(px(5.))
-            .py(px(1.))
-            .rounded(px(3.))
-            .bg(rgb(theme.field))
-            .text_size(px((font_size - 2.0).max(11.)))
-            .text_color(rgb(theme.secondary))
-            .child(if alt.is_empty() {
-                format!("[Image: {src}]")
-            } else {
-                format!("[Image: {alt}]")
-            })
-            .into_any_element(),
-        Inline::MathInline(tex) => div()
-            .px(px(4.))
-            .rounded(px(3.))
-            .bg(rgb(theme.field))
-            .font_family(theme.font.clone())
-            .text_color(rgb(theme.sun))
-            .child(tex.clone())
-            .into_any_element(),
-        Inline::FootnoteRef(id) => div()
-            .text_size(px((font_size - 3.0).max(10.)))
-            .text_color(rgb(theme.accent))
-            .child(format!("[{id}]"))
-            .into_any_element(),
-        Inline::SoftBreak => div().child(" ").into_any_element(),
-        Inline::HardBreak => div().w_full().h(px(2.)).into_any_element(),
-    }
-}
+fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>) -> AnyElement {
+    let theme = ctx.theme;
+    let body_lh = (font_size * 1.6).round();
 
-fn render_block(
-    block: &Block,
-    font_size: f32,
-    heading_cursor: &mut usize,
-    selected_heading: Option<usize>,
-    theme: &Theme,
-) -> AnyElement {
     match block {
         Block::Heading { level, content, .. } => {
-            let idx = *heading_cursor;
-            *heading_cursor = heading_cursor.saturating_add(1);
-            let is_selected = selected_heading == Some(idx);
-            let scale = match level {
-                1 => 1.65,
-                2 => 1.35,
-                3 => 1.18,
-                4 => 1.06,
-                _ => 1.0,
+            let idx = ctx.heading_cursor;
+            ctx.heading_cursor = ctx.heading_cursor.saturating_add(1);
+            let is_selected = ctx.selected_heading == Some(idx);
+            let (h_size, h_lh, mt_px, mb_px) = match level {
+                1 => (
+                    (font_size * 1.75).round(),
+                    (font_size * 1.75 * 1.2).round(),
+                    (font_size * 2.25).round(),
+                    (font_size * 0.5).round(),
+                ),
+                2 => (
+                    (font_size * 1.5).round(),
+                    (font_size * 1.5 * 1.25).round(),
+                    (font_size * 2.25).round(),
+                    (font_size * 0.5).round(),
+                ),
+                3 => (
+                    (font_size * 1.2).round(),
+                    (font_size * 1.2 * 1.3).round(),
+                    (font_size * 1.75).round(),
+                    (font_size * 0.4).round(),
+                ),
+                _ => (
+                    (font_size * 1.05).round(),
+                    (font_size * 1.05 * 1.35).round(),
+                    (font_size * 1.25).round(),
+                    (font_size * 0.35).round(),
+                ),
             };
-            let h_size = (font_size * scale).round();
             div()
-                .mt(px(if *level <= 2 { 18. } else { 12. }))
-                .mb(px(4.))
+                .relative()
+                .mt(px(mt_px))
+                .mb(px(mb_px))
                 .when(is_selected, |el| {
-                    el.pl(px(8.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(rgb(theme.selection))
-                        .border_l_2()
-                        .border_color(rgb(theme.accent))
+                    // Subtle margin marker outside text column so heading text never shifts horizontally.
+                    el.child(
+                        div()
+                            .absolute()
+                            .left(px(-12.))
+                            .top(px(3.))
+                            .bottom(px(3.))
+                            .w(px(2.))
+                            .rounded(px(1.))
+                            .bg(rgb(theme.accent)),
+                    )
                 })
                 .text_size(px(h_size))
-                .line_height(px(h_size * 1.25))
-                .font_weight(if *level <= 2 {
-                    FontWeight::BOLD
-                } else {
-                    FontWeight::SEMIBOLD
-                })
+                .line_height(px(h_lh))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(theme.foreground))
                 .child(inlines_to_plain_text(content))
                 .into_any_element()
         }
         Block::Paragraph(inlines) => div()
-            .my(px(4.))
-            .child(render_inlines(inlines, font_size, theme))
+            .mb(px(font_size))
+            .child(render_inlines(
+                inlines,
+                font_size,
+                body_lh,
+                theme.foreground,
+                ctx,
+            ))
             .into_any_element(),
-        Block::CodeBlock { language, code } => div()
-            .my(px(8.))
-            .rounded(px(6.))
-            .bg(rgb(theme.field))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .overflow_hidden()
-            .flex()
-            .flex_col()
-            .when_some(language.clone(), |el, lang| {
-                el.child(
-                    div()
-                        .px(px(10.))
-                        .py(px(4.))
-                        .border_b_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(px(10.))
-                        .font_family(theme.font.clone())
-                        .text_color(rgb(theme.secondary))
-                        .child(lang),
-                )
-            })
-            .child(
-                div()
-                    .p(px(10.))
-                    .font_family(theme.font.clone())
-                    .text_size(px((font_size - 2.0).max(11.)))
-                    .line_height(px((font_size - 2.0).max(11.) * 1.45))
-                    .text_color(rgb(theme.foreground))
-                    .child(code.clone()),
-            )
-            .into_any_element(),
-        Block::BlockQuote(inner) => div()
-            .my(px(6.))
-            .pl(px(12.))
-            .py(px(4.))
-            .border_l_2()
-            .border_color(rgb(theme.accent))
-            .bg(rgb(theme.field))
-            .rounded_r(px(4.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(
-                inner
-                    .iter()
-                    .map(|b| render_block(b, font_size, heading_cursor, selected_heading, theme)),
-            )
-            .into_any_element(),
-        Block::Alert { kind, blocks } => {
-            let color = match kind {
-                AlertKind::Note => ALERT_BLUE,
-                AlertKind::Tip => ALERT_GREEN,
-                AlertKind::Important => ALERT_PURPLE,
-                AlertKind::Warning => ALERT_YELLOW,
-                AlertKind::Caution => ALERT_RED,
-            };
+        Block::CodeBlock { language, code } => {
+            let code_size = (font_size - 2.0).max(11.);
+            let code_lh = (code_size * 1.5).round();
             div()
-                .my(px(8.))
-                .p(px(10.))
-                .rounded(px(5.))
+                .my(px(font_size))
+                .rounded(px(6.))
                 .bg(rgb(theme.field))
                 .border_1()
+                .border_color(rgb(theme.hairline))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .when_some(language.clone(), |el, lang| {
+                    el.child(
+                        div()
+                            .px(px(12.))
+                            .py(px(5.))
+                            .border_b_1()
+                            .border_color(rgb(theme.hairline))
+                            .text_size(px(theme.text_meta()))
+                            .font_family(theme.font_mono.clone())
+                            .text_color(rgb(theme.muted))
+                            .child(lang),
+                    )
+                })
+                .child(
+                    div()
+                        .p(px(12.))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(code_size))
+                        .line_height(px(code_lh))
+                        .text_color(rgb(theme.foreground))
+                        .child(code.clone()),
+                )
+                .into_any_element()
+        }
+        Block::BlockQuote(inner) => {
+            let children: Vec<AnyElement> = inner
+                .iter()
+                .map(|b| render_block(b, font_size, ctx))
+                .collect();
+            div()
+                .my(px(font_size))
+                .pl(px(16.))
+                .border_l_2()
                 .border_color(rgb(theme.border))
-                .border_l_4()
-                .border_color(rgb(color))
+                .text_color(rgb(theme.secondary))
+                .flex()
+                .flex_col()
+                .children(children)
+                .into_any_element()
+        }
+        Block::Alert { kind, blocks } => {
+            let accent_color = match kind {
+                AlertKind::Note => theme.info,
+                AlertKind::Tip => theme.success,
+                AlertKind::Important => theme.ansi[5],
+                AlertKind::Warning => theme.warning,
+                AlertKind::Caution => theme.danger,
+            };
+            let children: Vec<AnyElement> = blocks
+                .iter()
+                .map(|b| render_block(b, font_size, ctx))
+                .collect();
+            div()
+                .relative()
+                .overflow_hidden()
+                .my(px(font_size))
+                .pl(px(15.))
+                .pr(px(12.))
+                .py(px(10.))
+                .rounded(px(6.))
+                .bg(rgb(theme.field))
+                .border_1()
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .flex_col()
                 .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .absolute()
+                        .left_0()
+                        .top_0()
+                        .bottom_0()
+                        .w(px(3.))
+                        .bg(rgb(accent_color)),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.text_meta()))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(color))
+                        .text_color(rgb(accent_color))
                         .child(kind.gfm_tag()),
                 )
-                .children(
-                    blocks.iter().map(|b| {
-                        render_block(b, font_size, heading_cursor, selected_heading, theme)
-                    }),
-                )
+                .children(children)
                 .into_any_element()
         }
         Block::List {
             ordered,
             start,
             items,
-        } => div()
-            .my(px(6.))
-            .pl(px(10.))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .children(items.iter().enumerate().map(|(idx, item)| {
-                let marker = match item.checked {
-                    Some(true) => "☑".to_owned(),
-                    Some(false) => "☐".to_owned(),
-                    None if *ordered => format!("{}.", start + idx as u64),
-                    None => "•".to_owned(),
-                };
-                div()
-                    .flex()
-                    .items_start()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(px(18.))
-                            .text_size(px(font_size))
-                            .line_height(px(font_size * 1.55))
-                            .text_color(rgb(theme.accent))
-                            .child(marker),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .children(item.blocks.iter().map(|b| {
-                                render_block(b, font_size, heading_cursor, selected_heading, theme)
-                            })),
-                    )
-            }))
-            .into_any_element(),
+        } => {
+            let rendered_items: Vec<AnyElement> = items
+                .iter()
+                .enumerate()
+                .map(|(idx, item)| {
+                    let marker = match item.checked {
+                        Some(true) => "☑".to_owned(),
+                        Some(false) => "☐".to_owned(),
+                        None if *ordered => format!("{}.", start + idx as u64),
+                        None => "•".to_owned(),
+                    };
+                    let item_blocks: Vec<AnyElement> = item
+                        .blocks
+                        .iter()
+                        .map(|b| match b {
+                            Block::Paragraph(inlines) => {
+                                render_inlines(inlines, font_size, body_lh, theme.foreground, ctx)
+                            }
+                            other => render_block(other, font_size, ctx),
+                        })
+                        .collect();
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(18.))
+                                .text_size(px(font_size))
+                                .line_height(px(body_lh))
+                                .text_color(rgb(theme.muted))
+                                .child(marker),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .children(item_blocks),
+                        )
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .mb(px(font_size))
+                .pl(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .children(rendered_items)
+                .into_any_element()
+        }
         Block::Table {
             headers,
             alignments,
             rows,
         } => {
+            let cell_size = (font_size - 1.5).max(11.);
+            let cell_lh = (cell_size * 1.45).round();
             let align_cell = |col_idx: usize| -> gpui::Div {
-                let mut cell = div().flex_1().min_w_0().px(px(8.)).py(px(5.));
+                let mut cell = div().flex_1().min_w_0().px(px(10.)).py(px(6.));
                 if let Some(TableAlign::Right) = alignments.get(col_idx) {
                     cell = cell.flex().justify_end();
                 } else if let Some(TableAlign::Center) = alignments.get(col_idx) {
@@ -1383,141 +1745,260 @@ fn render_block(
                 }
                 cell
             };
-            div()
-                .my(px(8.))
-                .rounded(px(5.))
-                .border_1()
-                .border_color(rgb(theme.border))
-                .overflow_hidden()
-                .flex()
-                .flex_col()
-                .when(!headers.is_empty(), |tbl| {
-                    tbl.child(
-                        div()
-                            .flex()
-                            .bg(rgb(theme.field))
-                            .border_b_1()
-                            .border_color(rgb(theme.border))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px((font_size - 1.5).max(11.)))
-                            .children(headers.iter().enumerate().map(|(c_idx, h)| {
-                                align_cell(c_idx).child(inlines_to_plain_text(h))
-                            })),
-                    )
-                })
-                .children(rows.iter().enumerate().map(|(r_idx, row)| {
+            let header_row = (!headers.is_empty()).then(|| {
+                let cells: Vec<AnyElement> = headers
+                    .iter()
+                    .enumerate()
+                    .map(|(c_idx, h)| {
+                        align_cell(c_idx)
+                            .child(render_inlines(h, cell_size, cell_lh, theme.foreground, ctx))
+                            .into_any_element()
+                    })
+                    .collect();
+                div()
+                    .flex()
+                    .bg(rgb(theme.field))
+                    .border_b_1()
+                    .border_color(rgb(theme.hairline))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .children(cells)
+            });
+            let body_rows: Vec<AnyElement> = rows
+                .iter()
+                .enumerate()
+                .map(|(r_idx, row)| {
+                    let cells: Vec<AnyElement> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(c_idx, cell)| {
+                            align_cell(c_idx)
+                                .child(render_inlines(
+                                    cell,
+                                    cell_size,
+                                    cell_lh,
+                                    theme.foreground,
+                                    ctx,
+                                ))
+                                .into_any_element()
+                        })
+                        .collect();
                     div()
                         .flex()
                         .when(r_idx > 0, |el| {
-                            el.border_t_1().border_color(rgb(theme.border))
+                            el.border_t_1().border_color(rgb(theme.hairline))
                         })
-                        .text_size(px((font_size - 1.5).max(11.)))
-                        .children(row.iter().enumerate().map(|(c_idx, cell)| {
-                            align_cell(c_idx).child(inlines_to_plain_text(cell))
-                        }))
-                }))
+                        .children(cells)
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .my(px(font_size))
+                .rounded(px(6.))
+                .border_1()
+                .border_color(rgb(theme.hairline))
+                .overflow_hidden()
+                .flex()
+                .flex_col()
+                .when_some(header_row, |tbl, hdr| tbl.child(hdr))
+                .children(body_rows)
                 .into_any_element()
         }
-        Block::MathBlock { tex } => div()
-            .my(px(8.))
-            .p(px(10.))
-            .rounded(px(5.))
-            .bg(rgb(theme.field))
-            .border_1()
-            .border_color(rgb(theme.border))
-            .font_family(theme.font.clone())
-            .text_size(px((font_size - 1.0).max(12.)))
-            .text_color(rgb(theme.sun))
-            .child(tex.clone())
-            .into_any_element(),
+        Block::MathBlock { tex } => {
+            let math_size = (font_size - 1.0).max(12.);
+            div()
+                .my(px(font_size))
+                .p(px(12.))
+                .rounded(px(6.))
+                .bg(rgb(theme.field))
+                .border_1()
+                .border_color(rgb(theme.hairline))
+                .font_family(theme.font_mono.clone())
+                .text_size(px(math_size))
+                .line_height(px((math_size * 1.45).round()))
+                .text_color(rgb(theme.warning))
+                .child(tex.clone())
+                .into_any_element()
+        }
         Block::Figure {
             src,
             alt,
             title,
             caption,
         } => {
-            let cap_text = caption
-                .as_ref()
-                .map(|c| inlines_to_plain_text(c))
-                .or_else(|| title.clone())
-                .unwrap_or_else(|| alt.clone());
+            let cap_size = (font_size - 2.0).max(12.);
+            let cap_lh = (cap_size * 1.45).round();
+            let image_label = if !alt.trim().is_empty() {
+                alt.trim().to_owned()
+            } else {
+                src.rsplit('/').next().unwrap_or(src).to_owned()
+            };
+            let caption_el: Option<AnyElement> = if let Some(cap_inlines) = caption
+                && !inlines_to_plain_text(cap_inlines).trim().is_empty()
+            {
+                Some(render_inlines(
+                    cap_inlines,
+                    cap_size,
+                    cap_lh,
+                    theme.muted,
+                    ctx,
+                ))
+            } else if let Some(t) = title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                && t != alt.trim()
+            {
+                Some(
+                    div()
+                        .text_size(px(cap_size))
+                        .line_height(px(cap_lh))
+                        .text_color(rgb(theme.muted))
+                        .child(t.to_owned())
+                        .into_any_element(),
+                )
+            } else {
+                None
+            };
             div()
-                .my(px(10.))
-                .p(px(10.))
-                .rounded(px(6.))
-                .bg(rgb(theme.field))
-                .border_1()
-                .border_color(rgb(theme.border))
+                .my(px((font_size * 1.25).round()))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
+                .gap(px(8.))
                 .child(
                     div()
-                        .text_size(px((font_size - 2.0).max(11.)))
-                        .text_color(rgb(theme.secondary))
-                        .child(if alt.is_empty() {
-                            format!("Figure · {src}")
-                        } else {
-                            format!("Figure · {alt}")
-                        }),
+                        .px(px(14.))
+                        .py(px(12.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .flex_none()
+                                .text_size(px(13.))
+                                .text_color(rgb(theme.muted))
+                                .child("▭"),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(theme.text_meta()))
+                                .line_height(px((theme.text_meta() * 1.45).round()))
+                                .text_color(rgb(theme.muted))
+                                .child(image_label),
+                        ),
                 )
-                .when(!cap_text.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .italic()
-                            .text_size(px((font_size - 2.5).max(11.)))
-                            .text_color(rgb(theme.foreground))
-                            .child(cap_text),
-                    )
-                })
+                .when_some(caption_el, |fig, cap| fig.child(cap))
                 .into_any_element()
         }
-        Block::DefinitionList(items) => div()
-            .my(px(6.))
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .children(items.iter().map(|item| {
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(font_size))
-                            .child(inlines_to_plain_text(&item.term)),
-                    )
-                    .children(item.definitions.iter().map(|def| {
-                        div()
-                            .pl(px(14.))
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .children(def.iter().map(|b| {
-                                render_block(b, font_size, heading_cursor, selected_heading, theme)
-                            }))
-                    }))
-            }))
-            .into_any_element(),
+        Block::DefinitionList(items) => {
+            let rendered: Vec<AnyElement> = items
+                .iter()
+                .map(|item| {
+                    let defs: Vec<AnyElement> = item
+                        .definitions
+                        .iter()
+                        .map(|def| {
+                            let children: Vec<AnyElement> = def
+                                .iter()
+                                .map(|b| render_block(b, font_size, ctx))
+                                .collect();
+                            div()
+                                .pl(px(16.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .children(children)
+                                .into_any_element()
+                        })
+                        .collect();
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_size(px(font_size))
+                                .line_height(px(body_lh))
+                                .child(inlines_to_plain_text(&item.term)),
+                        )
+                        .children(defs)
+                        .into_any_element()
+                })
+                .collect();
+            div()
+                .mb(px(font_size))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .children(rendered)
+                .into_any_element()
+        }
         Block::ThematicBreak => div()
-            .my(px(14.))
+            .my(px((font_size * 1.5).round()))
             .h(px(1.))
             .w_full()
-            .bg(rgb(theme.border))
+            .bg(rgb(theme.hairline))
             .into_any_element(),
         Block::OmittedFrameNotice { origin, src } => div()
-            .my(px(8.))
-            .px(px(10.))
-            .py(px(6.))
-            .rounded(px(4.))
+            .my(px(font_size))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(5.))
             .bg(rgb(theme.field))
             .border_1()
-            .border_color(rgb(theme.border))
-            .text_size(px(11.))
-            .text_color(rgb(theme.secondary))
+            .border_color(rgb(theme.hairline))
+            .text_size(px(theme.text_meta()))
+            .text_color(rgb(theme.muted))
             .child(format!("Cross-origin frame omitted: {origin} ({src})"))
             .into_any_element(),
+    }
+}
+
+#[derive(IntoElement)]
+struct ReaderOutlineButton {
+    shell: Entity<Shell>,
+    theme: Theme,
+}
+
+impl RenderOnce for ReaderOutlineButton {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let outline_open = {
+            let shell = self.shell.read(cx);
+            shell.right_panel.open && shell.right_panel.active_tab == PanelTab::About
+        };
+        let shell_weak = self.shell.downgrade();
+        let theme = self.theme;
+        div()
+            .id("reader-outline-btn")
+            .role(Role::Button)
+            .aria_label("Outline")
+            .cursor_pointer()
+            .px(px(6.))
+            .py(px(2.))
+            .rounded(px(4.))
+            .text_size(px(theme.text_meta()))
+            .when(outline_open, |el| {
+                el.bg(rgb(theme.wash))
+                    .text_color(rgb(theme.accent))
+                    .font_weight(FontWeight::MEDIUM)
+            })
+            .when(!outline_open, |el| {
+                el.text_color(rgb(theme.muted))
+                    .hover(|s| s.text_color(rgb(theme.foreground)))
+            })
+            .on_click(move |_, window, cx| {
+                let _ = shell_weak.update(cx, |shell, cx| {
+                    if shell.right_panel.open && shell.right_panel.active_tab == PanelTab::About {
+                        shell.close_right_panel(window, cx);
+                    } else {
+                        shell.open_right_panel_tab(PanelTab::About, window, cx);
+                    }
+                });
+            })
+            .child("Outline")
     }
 }
 
@@ -1529,102 +2010,176 @@ pub fn render_reader_viewport(
 ) -> AnyElement {
     let meta = &state.result.document.metadata;
     let report = &state.result.report;
-    let column_max_w = (state.measure_ch as f32 * state.font_size * 0.58).clamp(480.0, 960.0);
+    let s = state.font_size;
+    let column_max_w = (state.measure_ch as f32 * s * 0.58).clamp(480.0, 960.0);
+    let prose_font = match state.font_family {
+        ReaderFontFamily::Sans => theme.font_sans.clone(),
+        ReaderFontFamily::Serif => theme.font_serif.clone(),
+    };
 
-    let strip_btn =
+    let scroll_y = (-f32::from(state.scroll_handle.offset().y)).max(0.0);
+    let max_y = f32::from(state.scroll_handle.max_offset().y).max(0.0);
+    let reading_progress = if max_y > 1.0 {
+        (scroll_y / max_y).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+
+    let view_pill =
         |id: &'static str,
          label: &'static str,
          active: bool,
-         on_click: fn(&mut Shell, &mut gpui::Window, &mut Context<Shell>)| {
+         on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
                 .cursor_pointer()
-                .px(px(7.))
-                .py(px(3.))
-                .rounded(px(4.))
-                .text_size(px(11.))
-                .bg(rgb(if active { theme.selection } else { theme.field }))
-                .text_color(rgb(if active {
-                    theme.accent
-                } else {
-                    theme.secondary
-                }))
-                .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                .px(px(8.))
+                .py(px(2.))
+                .rounded(px(3.))
+                .text_size(px(theme.text_meta()))
+                .when(active, |el| {
+                    el.bg(rgb(theme.selection))
+                        .text_color(rgb(theme.foreground))
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!active, |el| {
+                    el.text_color(rgb(theme.muted))
+                        .hover(|st| st.text_color(rgb(theme.foreground)))
+                })
                 .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
                 .child(label)
         };
 
+    let text_tab = |id: &'static str,
+                    label: &'static str,
+                    active: bool,
+                    on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
+        div()
+            .id(id)
+            .role(Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .px(px(4.))
+            .py(px(2.))
+            .rounded(px(3.))
+            .text_size(px(theme.text_meta()))
+            .text_color(rgb(if active {
+                theme.foreground
+            } else {
+                theme.muted
+            }))
+            .when(active, |el| el.font_weight(FontWeight::MEDIUM))
+            .hover(|st| st.text_color(rgb(theme.foreground)))
+            .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            .child(label)
+    };
+
     let reader_strip = div()
         .id("reader-strip")
+        .relative()
         .flex_none()
         .w_full()
+        .h(px(34.))
         .px(px(12.))
-        .py(px(5.))
         .bg(rgb(theme.field))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
+        .overflow_hidden()
         .flex()
-        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(8.))
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .child(strip_btn(
-                    "reader-view-rendered",
-                    "Reader",
-                    state.view_mode == ReaderViewMode::Rendered,
-                    |this, _, cx| this.set_reader_view_mode(ReaderViewMode::Rendered, cx),
-                ))
-                .child(strip_btn(
-                    "reader-view-markdown",
-                    "Markdown",
-                    state.view_mode == ReaderViewMode::RawMarkdown,
-                    |this, _, cx| this.set_reader_view_mode(ReaderViewMode::RawMarkdown, cx),
-                ))
-                .child(strip_btn(
-                    "reader-view-live",
-                    "Live page",
-                    false,
-                    |this, window, cx| this.exit_reader_mode(window, cx),
-                ))
-                .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(theme.border)))
-                .child(strip_btn(
-                    "reader-mode-article",
-                    "Article",
-                    state.extract_mode == ExtractMode::Article,
-                    |this, _, cx| this.set_reader_extract_mode(ExtractMode::Article, cx),
-                ))
-                .child(strip_btn(
-                    "reader-mode-full",
-                    "Full",
-                    state.extract_mode == ExtractMode::Full,
-                    |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
-                )),
+                .gap(px(8.))
+                // Sole joined pill group: Reader | Markdown | Live page
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(1.))
+                        .p(px(2.))
+                        .rounded(px(5.))
+                        .bg(rgb(theme.background))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .child(view_pill(
+                            "reader-view-rendered",
+                            "Reader",
+                            state.view_mode == ReaderViewMode::Rendered,
+                            |this, _, cx| this.set_reader_view_mode(ReaderViewMode::Rendered, cx),
+                        ))
+                        .child(view_pill(
+                            "reader-view-markdown",
+                            "Markdown",
+                            state.view_mode == ReaderViewMode::RawMarkdown,
+                            |this, _, cx| {
+                                this.set_reader_view_mode(ReaderViewMode::RawMarkdown, cx)
+                            },
+                        ))
+                        .child(view_pill(
+                            "reader-view-live",
+                            "Live page",
+                            false,
+                            |this, window, cx| this.exit_reader_mode(window, cx),
+                        )),
+                )
+                .child(div().w(px(1.)).h(px(14.)).bg(rgb(theme.hairline)))
+                // Text-only extraction mode tabs: Article · Full
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(text_tab(
+                            "reader-mode-article",
+                            "Article",
+                            state.extract_mode == ExtractMode::Article,
+                            |this, _, cx| this.set_reader_extract_mode(ExtractMode::Article, cx),
+                        ))
+                        .child(
+                            div()
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child("·"),
+                        )
+                        .child(text_tab(
+                            "reader-mode-full",
+                            "Full",
+                            state.extract_mode == ExtractMode::Full,
+                            |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
+                        )),
+                ),
         )
         .child(
             div()
+                .flex_none()
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .child(strip_btn("reader-font-dec", "A-", false, |this, _, cx| {
-                    this.adjust_reader_font_size(-1.0, cx)
-                }))
+                .gap(px(6.))
+                // Type stepper: A− 16 A+ + Sans/Serif
+                .child(text_tab(
+                    "reader-font-dec",
+                    "A\u{2212}",
+                    false,
+                    |this, _, cx| this.adjust_reader_font_size(-1.0, cx),
+                ))
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
-                        .child(format!("{:.0}px", state.font_size)),
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{:.0}", s)),
                 )
-                .child(strip_btn("reader-font-inc", "A+", false, |this, _, cx| {
+                .child(text_tab("reader-font-inc", "A+", false, |this, _, cx| {
                     this.adjust_reader_font_size(1.0, cx)
                 }))
-                .child(strip_btn(
+                .child(text_tab(
                     "reader-font-family",
                     match state.font_family {
                         ReaderFontFamily::Sans => "Sans",
@@ -1633,159 +2188,249 @@ pub fn render_reader_viewport(
                     false,
                     |this, _, cx| this.toggle_reader_font_family(cx),
                 ))
-                .child(div().w(px(1.)).h(px(14.)).mx(px(4.)).bg(rgb(theme.border)))
-                .child(strip_btn(
+                .child(
+                    div()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .mx(px(2.))
+                        .bg(rgb(theme.hairline)),
+                )
+                .child(text_tab(
                     "reader-copy-md",
                     "Copy Markdown",
                     false,
                     |this, _, cx| this.copy_active_markdown(cx),
                 ))
-                .child(strip_btn(
+                .child(text_tab(
                     "reader-save-rl",
-                    "Save to Read",
+                    "Save to Reading List",
                     false,
                     |this, window, cx| this.save_active_to_reading_list(false, window, cx),
                 ))
-                .child(strip_btn(
-                    "reader-outline-btn",
-                    "Outline",
-                    false,
-                    |this, window, cx| {
-                        this.open_right_panel_tab(omasium_config::PanelTab::About, window, cx)
-                    },
-                )),
+                .child(ReaderOutlineButton {
+                    shell: cx.entity(),
+                    theme: theme.clone(),
+                }),
+        )
+        // 2 px accent reading-progress bar along the strip's bottom border.
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(2.))
+                .when(reading_progress > 0.0, |bar| {
+                    bar.child(
+                        div()
+                            .h_full()
+                            .w(relative(reading_progress))
+                            .bg(rgb(theme.accent)),
+                    )
+                }),
         );
 
-    let meta_line = {
-        let mut parts = Vec::new();
-        if let Some(site) = &meta.site
-            && !site.is_empty()
-        {
-            parts.push(site.clone());
-        }
-        if let Some(author) = &meta.author {
-            parts.push(author.clone());
-        }
-        if let Some(published) = &meta.published {
-            parts.push(published.clone());
-        }
-        parts.push(format!("{} words", report.word_count));
-        parts.push(format!("{} min read", report.reading_time_min.max(1)));
-        parts.push(if state.is_offline_file() {
-            "Offline .md · 0 Chromium tabs".to_owned()
-        } else {
-            format!("adapter: {}", report.adapter.as_str())
-        });
-        parts.join(" · ")
-    };
+    let eyebrow_meta = format_reader_eyebrow(meta, report);
 
-    let body_content: AnyElement = match state.view_mode {
+    let mut scroll_children: Vec<AnyElement> = Vec::new();
+    let mut target_scroll_child: Option<usize> = None;
+
+    match state.view_mode {
         ReaderViewMode::Rendered => {
-            let blocks = render_document_ast_blocks(
-                &state.result.document,
-                state.font_size,
-                state.selected_heading,
-                theme,
-            );
-            let show_header_title = meta.title.as_ref().is_some_and(|t| {
-                !matches!(
-                    state.result.document.blocks.first(),
-                    Some(Block::Heading { level: 1, content, .. })
-                    if inlines_to_plain_text(content).eq_ignore_ascii_case(t)
-                )
+            let header_pres = extract_header_presentation(&state.result.document);
+            let headings_snapshot = report.headings.clone();
+            let shell_weak = cx.entity().downgrade();
+            let link_handler: LinkClickHandler = Rc::new(move |href, window, cx| {
+                let trimmed = href.trim();
+                if let Some(frag) = trimmed.strip_prefix('#') {
+                    let needle = slugify_title(frag);
+                    if let Some(h_idx) = headings_snapshot.iter().position(|h| {
+                        h.id.as_deref() == Some(frag)
+                            || h.id.as_deref() == Some(needle.as_str())
+                            || slugify_title(&h.text) == needle
+                    }) {
+                        let _ = shell_weak.update(cx, |shell, cx| {
+                            shell.select_reader_heading(h_idx, cx);
+                        });
+                    }
+                    return;
+                }
+                if let Some(page) = Page::resolve(trimmed) {
+                    let _ = shell_weak.update(cx, |shell, cx| {
+                        shell.navigate_to(page, window, cx);
+                    });
+                }
             });
-            div()
-                .w_full()
-                .max_w(px(column_max_w))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .when(report.confidence == Confidence::Low, |col| {
-                    col.child(
-                        div()
-                            .mb(px(8.))
-                            .p(px(10.))
-                            .rounded(px(5.))
-                            .bg(rgb(theme.field))
-                            .border_1()
-                            .border_color(rgb(theme.sun))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(theme.sun))
-                                    .child("Low extraction confidence for this page."),
-                            )
-                            .child(strip_btn(
-                                "reader-low-conf-full",
-                                "Try Full mode",
-                                false,
-                                |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
-                            )),
-                    )
-                })
-                .child(
+
+            if report.confidence == Confidence::Low {
+                scroll_children.push(
                     div()
-                        .pb(px(10.))
-                        .mb(px(8.))
-                        .border_b_1()
-                        .border_color(rgb(theme.border))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.secondary))
-                                .child(meta_line),
-                        )
-                        .when(show_header_title, |hdr| {
-                            hdr.child(
-                                div()
-                                    .text_size(px((state.font_size * 1.7).round()))
-                                    .line_height(px((state.font_size * 1.7).round() * 1.2))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(theme.foreground))
-                                    .child(meta.title.clone().unwrap_or_default()),
-                            )
-                        }),
-                )
-                .children(blocks)
-                .into_any_element()
-        }
-        ReaderViewMode::RawMarkdown => {
-            let raw_text = state.result.markdown.clone();
-            div()
-                .w_full()
-                .max_w(px(column_max_w))
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.secondary))
-                        .child(format!("Raw GFM Markdown · {meta_line}")),
-                )
-                .child(
-                    div()
-                        .p(px(14.))
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(column_max_w))
+                        .mb(px(20.))
+                        .px(px(12.))
+                        .py(px(8.))
                         .rounded(px(6.))
                         .bg(rgb(theme.field))
                         .border_1()
-                        .border_color(rgb(theme.border))
-                        .font_family(theme.font.clone())
-                        .text_size(px((state.font_size - 2.0).max(11.)))
-                        .line_height(px((state.font_size - 2.0).max(11.) * 1.5))
-                        .text_color(rgb(theme.foreground))
-                        .child(raw_text),
-                )
-                .into_any_element()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(theme.text_ui()))
+                                .text_color(rgb(theme.warning))
+                                .child("Low extraction confidence for this page."),
+                        )
+                        .child(text_tab(
+                            "reader-low-conf-full",
+                            "Try Full mode",
+                            true,
+                            |this, _, cx| this.set_reader_extract_mode(ExtractMode::Full, cx),
+                        ))
+                        .into_any_element(),
+                );
+            }
+
+            let title_size = (s * 2.0).round();
+            let title_lh = (title_size * 1.15).round();
+            let header_child_idx = scroll_children.len();
+            scroll_children.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(column_max_w))
+                    .font_family(prose_font.clone())
+                    .pb(px(18.))
+                    .mb(px(28.))
+                    .border_b_1()
+                    .border_color(rgb(theme.hairline))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .font_family(theme.font_sans.clone())
+                            .text_size(px(theme.text_meta().max(12.)))
+                            .text_color(rgb(theme.muted))
+                            .child(eyebrow_meta),
+                    )
+                    .children(header_pres.kickers.into_iter().map(|kicker| {
+                        div()
+                            .font_family(theme.font_sans.clone())
+                            .text_size(px((s * 0.85).round().max(12.)))
+                            .text_color(rgb(theme.muted))
+                            .child(kicker)
+                    }))
+                    .when_some(header_pres.title, |hdr, title| {
+                        hdr.child(
+                            div()
+                                .text_size(px(title_size))
+                                .line_height(px(title_lh))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.foreground))
+                                .child(title),
+                        )
+                    })
+                    .into_any_element(),
+            );
+
+            let mut render_ctx = BlockRenderContext {
+                heading_cursor: 0,
+                inline_id: 0,
+                selected_heading: state.selected_heading,
+                on_link_click: Some(link_handler),
+                theme,
+            };
+
+            for (block_idx, block) in state.result.document.blocks.iter().enumerate() {
+                if header_pres.skipped_kicker_blocks.contains(&block_idx) {
+                    continue;
+                }
+                if header_pres.skipped_h1_block == Some(block_idx) {
+                    if state.selected_heading == Some(render_ctx.heading_cursor) {
+                        target_scroll_child = Some(header_child_idx);
+                    }
+                    render_ctx.heading_cursor = render_ctx.heading_cursor.saturating_add(1);
+                    continue;
+                }
+                let heading_before = render_ctx.heading_cursor;
+                let rendered = render_block(block, s, &mut render_ctx);
+                let child_idx = scroll_children.len();
+                if let Some(sel) = state.selected_heading
+                    && sel >= heading_before
+                    && sel < render_ctx.heading_cursor
+                {
+                    target_scroll_child = Some(child_idx);
+                }
+                scroll_children.push(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(column_max_w))
+                        .font_family(prose_font.clone())
+                        .child(rendered)
+                        .into_any_element(),
+                );
+            }
+
+            if let Some(footnotes) = render_footnotes(&state.result.document, s, &mut render_ctx) {
+                scroll_children.push(
+                    div()
+                        .flex_none()
+                        .w_full()
+                        .max_w(px(column_max_w))
+                        .font_family(prose_font)
+                        .child(footnotes)
+                        .into_any_element(),
+                );
+            }
         }
-    };
+        ReaderViewMode::RawMarkdown => {
+            let raw_text = state.result.markdown.clone();
+            let mono_size = (s - 1.5).max(12.);
+            let mono_lh = (mono_size * 1.55).round();
+            scroll_children.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(column_max_w))
+                    .pb(px(14.))
+                    .mb(px(22.))
+                    .border_b_1()
+                    .border_color(rgb(theme.hairline))
+                    .text_size(px(theme.text_meta().max(12.)))
+                    .text_color(rgb(theme.muted))
+                    .child(format!("Markdown · {eyebrow_meta}"))
+                    .into_any_element(),
+            );
+            scroll_children.push(
+                div()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(column_max_w))
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(mono_size))
+                    .line_height(px(mono_lh))
+                    .text_color(rgb(theme.foreground))
+                    .child(raw_text)
+                    .into_any_element(),
+            );
+        }
+    }
+
+    // Bottom editorial breathing spacer (`pb(96)` reliably scrollable in flex containers).
+    scroll_children.push(div().h(px(96.)).flex_none().into_any_element());
+
+    if state.selected_heading != state.last_scrolled_heading.get() {
+        state.last_scrolled_heading.set(state.selected_heading);
+        if let Some(child_ix) = target_scroll_child {
+            state.scroll_handle.scroll_to_top_of_item(child_ix);
+        }
+    }
 
     div()
         .id("reader-viewport")
@@ -1803,12 +2448,14 @@ pub fn render_reader_viewport(
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&state.scroll_handle)
+                .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
+                .pt(px(64.))
                 .px(px(28.))
-                .py(px(24.))
                 .flex()
                 .flex_col()
                 .items_center()
-                .child(body_content),
+                .children(scroll_children),
         )
         .into_any_element()
 }
@@ -1909,5 +2556,52 @@ fn import_plane() -> bool { true }
             b,
             Block::CodeBlock { language: Some(l), .. } if l == "rust"
         )));
+    }
+
+    #[test]
+    fn reader_deduplicates_h1_lifts_kicker_and_flattens_rich_inlines_cleanly() {
+        let cfg = ReaderConfig::default();
+        let reader =
+            ReaderTabState::from_source(ReaderSource::LocalFixture(Route::Journal), &cfg, true);
+        let header = extract_header_presentation(&reader.result.document);
+        assert_eq!(header.title.as_deref(), Some("Following the Scheldt"));
+        assert!(
+            header.skipped_h1_block.is_some(),
+            "journal H1 within first 3 blocks should be deduplicated"
+        );
+        assert!(
+            header.kickers.iter().any(|k| k.contains("Field journal")),
+            "preceding kicker paragraph should lift above title: {:?}",
+            header.kickers
+        );
+
+        let eyebrow =
+            format_reader_eyebrow(&reader.result.document.metadata, &reader.result.report);
+        assert!(eyebrow.contains("min read"));
+        assert!(!eyebrow.contains("adapter:"));
+
+        let theme = Theme::default();
+        let inlines = parse_inline_markdown(
+            "See **bold**, *italic*, `code_fn`, ~~old~~, and [docs](https://example.com/docs).",
+        );
+        let flat = flatten_inlines(&inlines, &theme);
+        assert_eq!(flat.text, "See bold, italic, code_fn, old, and docs.");
+        assert_eq!(flat.links.len(), 1);
+        assert_eq!(&flat.text[flat.links[0].0.clone()], "docs");
+        assert_eq!(flat.links[0].1, "https://example.com/docs");
+        assert_eq!(flat.font_overrides.len(), 1);
+        assert_eq!(&flat.text[flat.font_overrides[0].0.clone()], "code_fn");
+        assert_eq!(flat.font_overrides[0].1, theme.font_mono);
+        // Highlights must be strictly sorted, non-overlapping, and keep italic in foreground.
+        for pair in flat.highlights.windows(2) {
+            assert!(pair[0].0.end <= pair[1].0.start);
+        }
+        let italic_hl = flat
+            .highlights
+            .iter()
+            .find(|(r, _)| &flat.text[r.clone()] == "italic")
+            .expect("italic highlight");
+        assert_eq!(italic_hl.1.font_style, Some(FontStyle::Italic));
+        assert_eq!(italic_hl.1.color, None);
     }
 }
