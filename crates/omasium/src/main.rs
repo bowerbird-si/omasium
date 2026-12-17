@@ -9,6 +9,7 @@ mod web;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -28,7 +29,7 @@ use omasium::gpu_surface::{
 use omasium::pointer::PointerButton;
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
 use omasium_config::{ConfigManager, PanelTab};
-use omasium_core::{PinId, RailEntry, TabId, Ulid, UlidGenerator};
+use omasium_core::{FolderId, PinId, RailEntry, TabId, Ulid, UlidGenerator};
 use omasium_engine::ViewId;
 use omasium_extract::ExtractMode;
 use omasium_library::{SaveReadingRequest, expand_tilde};
@@ -45,6 +46,7 @@ use shell::agent_tab::{
 };
 use shell::archive::{
     ArchiveAction, ArchiveEntry, ArchiveScope, forget_archive_entry, query_archive_entries,
+    render_archive_page,
 };
 use shell::broker_bridge::{
     BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects, dispatch_broker_action,
@@ -56,6 +58,10 @@ use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
 };
 use shell::origin::{canonical_url, host_from_url, tab_display_label};
+use shell::overview::{
+    OverviewFilter, OverviewTarget, collect_overview_sections, render_overview_page,
+    step_overview_index,
+};
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
     RightPanelState, open_note_in_external_editor, page_has_note, render_right_panel,
@@ -107,6 +113,7 @@ actions!(
         ToggleDownloadsArchive,
         ToggleWorkspaceDropdown,
         ToggleTabOverview,
+        ToggleShortcutGuide,
         TogglePalette,
         TogglePaletteCommands,
         ToggleDialog,
@@ -127,7 +134,16 @@ actions!(
         SelectTab6,
         SelectTab7,
         SelectTab8,
-        SelectTab9
+        SelectTab9,
+        SelectWorkspace1,
+        SelectWorkspace2,
+        SelectWorkspace3,
+        SelectWorkspace4,
+        SelectWorkspace5,
+        SelectWorkspace6,
+        SelectWorkspace7,
+        SelectWorkspace8,
+        SelectWorkspace9
     ]
 );
 
@@ -162,6 +178,7 @@ pub(crate) struct Shell {
     address_editing: bool,
     palette_input: Entity<InputState>,
     archive_filter: Entity<InputState>,
+    overview_filter_input: Entity<InputState>,
     saved_filter: Entity<InputState>,
     zap_selector_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
@@ -175,6 +192,7 @@ pub(crate) struct Shell {
     reader_tabs: BTreeMap<TabId, ReaderTabState>,
     held_ctrl: HeldCtrlHints,
     ctrl_hint_task: Option<Task<()>>,
+    switcher_delay_task: Option<Task<()>>,
     toast_task: Option<Task<()>>,
     download_pill_task: Option<Task<()>>,
     mpris: MprisBridge,
@@ -183,6 +201,8 @@ pub(crate) struct Shell {
     _broker_task: Option<Task<()>>,
     host: Option<LiveHost>,
     views: BTreeMap<ViewId, TabSurface>,
+    favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
+    favicons_by_host: BTreeMap<String, Arc<gpui::Image>>,
     bound_input_view: Option<ViewId>,
     last_disconnect_error: Option<String>,
     synthetic_surface: Option<SyntheticSurfaceState>,
@@ -249,6 +269,7 @@ impl Shell {
         let (mut controller, initial_effects) =
             ShellController::new_restoring_or_default(initial_page, store, allow_restore);
         controller.set_reading_list_config(&cfg.reading_list);
+        controller.sync_configured_workspaces(&cfg.workspaces);
         if !allow_restore && !cfg.rail.visible {
             controller.set_rail_folded(true);
         }
@@ -277,10 +298,22 @@ impl Shell {
         });
 
         let archive_filter = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).placeholder("Filter archive (FTS5)…");
+            let mut field = InputState::new(window, cx).placeholder(
+                "Search visited pages, reading list, saved bookmarks, notes, and downloads…",
+            );
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Filter archive".into())),
+            );
+            field
+        });
+
+        let overview_filter_input = cx.new(|cx| {
+            let mut field =
+                InputState::new(window, cx).placeholder("Filter tiled tabs, folders, hosts…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Filter tab overview".into())),
             );
             field
         });
@@ -382,6 +415,8 @@ impl Shell {
             |this, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.chrome.archive_selected = 0;
+                    this.chrome.archive_delete_confirm_id = None;
+                    this.chrome.archive_last_scrolled.set(None);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -390,6 +425,24 @@ impl Shell {
                         if let Some(entry) = entries.get(this.chrome.archive_selected).cloned() {
                             this.open_archive_entry(entry, None, window, cx);
                         }
+                    }
+                }
+                InputEvent::Focus | InputEvent::Blur => {}
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &overview_filter_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Change => {
+                    this.chrome.overview_selected = 0;
+                    cx.notify();
+                }
+                InputEvent::PressEnter { .. } => {
+                    if this.chrome.overlay == Some(OverlayKind::TabOverview) {
+                        this.activate_selected_overview_card(window, cx);
                     }
                 }
                 InputEvent::Focus | InputEvent::Blur => {}
@@ -448,6 +501,7 @@ impl Shell {
                             .update(cx, |p, cx| p.suspend_for_address(cx));
                     }
                     InputEvent::Change => {
+                        this.sync_note_preview_cache(cx);
                         if !this.note_syncing_programmatically {
                             this.right_panel.note_dirty = true;
                             let is_private =
@@ -481,7 +535,7 @@ impl Shell {
             if !active {
                 this.suspend_page_interaction(window, cx);
                 this.cancel_held_ctrl_hints(cx);
-                this.controller.cancel_mru();
+                this.cancel_mru_cycle();
                 this.right_panel.resize_drag = None;
             } else if this.right_panel.open && this.right_panel.active_tab == PanelTab::Note {
                 // Reload any external `$EDITOR` edits cleanly on window focus return.
@@ -568,6 +622,7 @@ impl Shell {
             address_editing: false,
             palette_input,
             archive_filter,
+            overview_filter_input,
             saved_filter,
             zap_selector_input,
             note_textarea,
@@ -581,6 +636,7 @@ impl Shell {
             reader_tabs: BTreeMap::new(),
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
+            switcher_delay_task: None,
             toast_task: None,
             download_pill_task: None,
             mpris,
@@ -589,6 +645,8 @@ impl Shell {
             _broker_task: broker_task,
             host: None,
             views: BTreeMap::new(),
+            favicons_by_view: BTreeMap::new(),
+            favicons_by_host: BTreeMap::new(),
             bound_input_view: None,
             last_disconnect_error: None,
             synthetic_surface: None,
@@ -605,6 +663,130 @@ impl Shell {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
             .unwrap_or(0)
+    }
+
+    pub(crate) fn store_favicon(
+        &mut self,
+        view_id: ViewId,
+        page_url: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> bool {
+        let Some(image) = shell::icons::decode_favicon_image(mime_type, bytes) else {
+            return false;
+        };
+        self.favicons_by_view.insert(view_id, Arc::clone(&image));
+        let host = host_from_url(page_url);
+        if !host.is_empty() {
+            if self.favicons_by_host.len() >= 256 {
+                self.favicons_by_host.clear();
+            }
+            self.favicons_by_host.insert(host, image);
+        }
+        true
+    }
+
+    #[must_use]
+    pub(crate) fn favicon_for_tab(
+        &self,
+        view_id: Option<ViewId>,
+        url: &str,
+    ) -> Option<&Arc<gpui::Image>> {
+        if let Some(vid) = view_id
+            && let Some(img) = self.favicons_by_view.get(&vid)
+        {
+            return Some(img);
+        }
+        self.favicon_for_url(url)
+    }
+
+    #[must_use]
+    pub(crate) fn favicon_for_url(&self, url: &str) -> Option<&Arc<gpui::Image>> {
+        let host = host_from_url(url);
+        if host.is_empty() {
+            return None;
+        }
+        self.favicons_by_host.get(&host)
+    }
+
+    #[must_use]
+    pub(crate) fn thumbnail_for_view(&self, view_id: ViewId) -> Option<Arc<gpui::RenderImage>> {
+        self.views
+            .get(&view_id)
+            .and_then(TabSurface::current_frame_image)
+    }
+
+    #[must_use]
+    pub(crate) fn controller_tab_url(&self, tid: TabId) -> Option<String> {
+        self.controller.tab(tid).map(|t| t.current_url.clone())
+    }
+
+    #[must_use]
+    pub(crate) fn controller_pin_url(&self, pid: PinId) -> Option<String> {
+        self.controller.pin(pid).map(|p| p.current_url.clone())
+    }
+
+    #[must_use]
+    pub(crate) fn is_ctrl_k_passthrough_active(&self) -> bool {
+        let url = self.committed_address();
+        if url.starts_with("omasium://") {
+            return false;
+        }
+        let host = host_from_url(url);
+        !host.is_empty() && self.chrome.passthrough_ctrl_k_hosts.contains(&host)
+    }
+
+    pub(crate) fn toggle_passthrough_ctrl_k_for_active_host(&mut self, cx: &mut Context<Self>) {
+        let url = self.committed_address().to_owned();
+        if url.starts_with("omasium://") {
+            return;
+        }
+        let host = host_from_url(&url);
+        if host.is_empty() {
+            return;
+        }
+        let enabled = if self.chrome.passthrough_ctrl_k_hosts.contains(&host) {
+            self.chrome.passthrough_ctrl_k_hosts.remove(&host);
+            false
+        } else {
+            self.chrome.passthrough_ctrl_k_hosts.insert(host.clone());
+            true
+        };
+        self.show_toast_bg(
+            if enabled {
+                format!("Passing Ctrl K to {host}")
+            } else {
+                format!("Restored Ctrl K command palette on {host}")
+            },
+            cx,
+        );
+    }
+
+    pub(crate) fn toggle_about_engine_diagnostics(&mut self, cx: &mut Context<Self>) {
+        self.right_panel.engine_diagnostics_expanded =
+            !self.right_panel.engine_diagnostics_expanded;
+        cx.notify();
+    }
+
+    fn cancel_mru_cycle(&mut self) {
+        self.switcher_delay_task = None;
+        self.chrome.switcher_visible = false;
+        self.controller.cancel_mru();
+    }
+
+    fn sync_note_preview_cache(&mut self, cx: &App) {
+        let content = self.note_textarea.read(cx).value().to_string();
+        let url = self.committed_address().to_owned();
+        let title = self
+            .right_panel
+            .note_current_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .unwrap_or("Note")
+            .to_owned();
+        self.right_panel
+            .update_note_preview_cache(&content, &title, Some(&url));
     }
 
     pub(crate) fn show_toast(
@@ -1001,8 +1183,7 @@ impl Shell {
         if let Some(tid) = self.controller.active_tab_id()
             && let Some(reader) = self.reader_tabs.get_mut(&tid)
         {
-            reader.selected_heading = Some(heading_idx);
-            reader.view_mode = ReaderViewMode::Rendered;
+            reader.select_heading(heading_idx);
             cx.notify();
         }
     }
@@ -1619,11 +1800,13 @@ impl Shell {
                 self.note_textarea
                     .update(cx, |area, cx| area.set_value(content, window, cx));
                 self.note_syncing_programmatically = false;
+                self.sync_note_preview_cache(cx);
             }
             Err(msg) => {
                 self.right_panel.note_current_key = None;
                 self.right_panel.note_current_path = None;
                 self.right_panel.note_last_mtime_ms = None;
+                self.right_panel.note_preview_cache = None;
                 self.right_panel.note_status_message = Some(msg);
                 self.note_syncing_programmatically = true;
                 self.note_textarea
@@ -1758,6 +1941,7 @@ impl Shell {
             self.note_textarea
                 .update(cx, |area, cx| area.set_value(doc.content, window, cx));
             self.note_syncing_programmatically = false;
+            self.sync_note_preview_cache(cx);
             self.right_panel.note_status_message = Some("Reloaded external edit".into());
             cx.notify();
         }
@@ -1968,8 +2152,37 @@ impl Shell {
     }
 
     // -------------------------------------------------------------------------
-    // Palette (`Ctrl+K` / `Ctrl+Shift+P`) & Archive (`Ctrl+H` / `Ctrl+J`)
+    // Palette (`Ctrl+K` / `Ctrl+T` / `Ctrl+Shift+P`), Archive (`Ctrl+H` / `Ctrl+J`),
+    // Tab Overview (`Ctrl+Shift+A`) & Workspaces (`Ctrl+Shift+J` / `Alt 1–9`)
     // -------------------------------------------------------------------------
+
+    pub(crate) fn open_command_palette(
+        &mut self,
+        new_tab_mode: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        if self.chrome.overlay == Some(OverlayKind::Palette)
+            && self.chrome.palette_new_tab_mode == new_tab_mode
+            && self.palette_input.read(cx).value().is_empty()
+        {
+            self.dismiss_overlay(None, window, cx);
+            return;
+        }
+        self.address_editing = false;
+        self.chrome.palette_new_tab_mode = new_tab_mode;
+        self.chrome.open_overlay(OverlayKind::Palette);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.palette_input.update(cx, |input, cx| {
+            input.set_value(String::new(), window, cx);
+            input.focus(window, cx);
+        });
+        cx.notify();
+    }
 
     pub(crate) fn open_palette_with_prefix(
         &mut self,
@@ -1978,14 +2191,16 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
         if self.chrome.overlay == Some(OverlayKind::Palette)
+            && !self.chrome.palette_new_tab_mode
             && self.palette_input.read(cx).value().as_ref() == prefix
         {
             self.dismiss_overlay(None, window, cx);
             return;
         }
         self.address_editing = false;
+        self.chrome.palette_new_tab_mode = false;
         self.chrome.open_overlay(OverlayKind::Palette);
         self.suspend_page_interaction(window, cx);
         self.page_input
@@ -2031,6 +2246,24 @@ impl Shell {
         cx.notify();
     }
 
+    fn open_page_in_new_tab(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.address_editing = false;
+        self.chrome.fullscreen_bar_revealed = false;
+        self.suspend_page_interaction(window, cx);
+        let opener = self.controller.active_tab_id();
+        if let Ok((_, effects)) = self.controller.open_new_tab(page, opener, true) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.controller.save_session_snapshot();
+        self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn execute_palette_action(
         &mut self,
         action: PaletteAction,
@@ -2038,9 +2271,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let open_in_new_tab = self.chrome.palette_new_tab_mode;
         self.dismiss_overlay(button, window, cx);
         match action {
-            PaletteAction::Navigate(page) => self.navigate_to(page, window, cx),
+            PaletteAction::Navigate(page) => {
+                if open_in_new_tab {
+                    self.open_page_in_new_tab(page, window, cx);
+                } else {
+                    self.navigate_to(page, window, cx);
+                }
+            }
             PaletteAction::ActivateTab(tid) => self.activate_tab_by_id(tid, window, cx),
             PaletteAction::ActivatePin(pid) => self.activate_pin(pid, window, cx),
             PaletteAction::OpenReadingItem {
@@ -2048,14 +2288,23 @@ impl Shell {
                 url,
                 title,
                 file_path,
-            } => self.open_reading_list_item(id, url, title, file_path, window, cx),
+            } => {
+                if open_in_new_tab {
+                    self.open_page_in_new_tab(Page::Start, window, cx);
+                }
+                self.open_reading_list_item(id, url, title, file_path, window, cx);
+            }
             PaletteAction::OpenNote {
                 canonical_url,
                 is_workspace,
                 ..
             } => {
                 if let Some(url) = canonical_url {
-                    self.navigate_to(Page::from_stored_url(&url), window, cx);
+                    if open_in_new_tab {
+                        self.open_page_in_new_tab(Page::from_stored_url(&url), window, cx);
+                    } else {
+                        self.navigate_to(Page::from_stored_url(&url), window, cx);
+                    }
                 }
                 self.right_panel.note_scope = if is_workspace {
                     NoteScope::Workspace
@@ -2101,6 +2350,7 @@ impl Shell {
             "archive.visited" => self.open_archive_at_scope(ArchiveScope::Visited, window, cx),
             "archive.downloads" => self.open_archive_at_scope(ArchiveScope::Downloads, window, cx),
             "overview.toggle" => self.open_overlay(OverlayKind::TabOverview, window, cx),
+            "shortcuts.guide" => self.open_overlay(OverlayKind::ShortcutGuide, window, cx),
             "workspace.switch" => self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx),
             "rail.toggle" => self.toggle_rail(window, cx),
             "pin.toggle" | "pin.add" => self.toggle_pin_active(cx),
@@ -2139,6 +2389,7 @@ impl Shell {
             self.right_panel.apply_config(&cfg.panel);
             self.notes_store = NotesStore::from_config(&cfg.notes);
             self.controller.set_reading_list_config(&cfg.reading_list);
+            self.controller.sync_configured_workspaces(&cfg.workspaces);
             self.mpris.update_config(cfg.media.clone());
             self.send_host_command(HostCommand::ConfigureDownloads {
                 download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
@@ -2163,13 +2414,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
         if self.chrome.overlay == Some(OverlayKind::Archive) && self.chrome.archive_scope == scope {
             self.dismiss_overlay(None, window, cx);
             return;
         }
         self.address_editing = false;
         self.chrome.archive_scope = scope;
+        self.chrome.archive_delete_confirm_id = None;
+        self.chrome.archive_last_scrolled.set(None);
         self.chrome.open_overlay(OverlayKind::Archive);
         self.suspend_page_interaction(window, cx);
         self.page_input
@@ -2247,11 +2500,147 @@ impl Shell {
         }
     }
 
+    pub(crate) fn step_archive_scope(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        let next = self.chrome.archive_scope.step(reverse);
+        self.set_archive_scope(next, cx);
+    }
+
+    pub(crate) fn handle_archive_forget_click(
+        &mut self,
+        entry: ArchiveEntry,
+        cx: &mut Context<Self>,
+    ) {
+        if entry.scope == ArchiveScope::Notes {
+            let key = entry.confirm_key();
+            if self.chrome.archive_delete_confirm_id.as_deref() != Some(key.as_str()) {
+                self.chrome.archive_delete_confirm_id = Some(key);
+                cx.notify();
+                return;
+            }
+            self.chrome.archive_delete_confirm_id = None;
+        }
+        self.forget_archive_item(entry, cx);
+    }
+
     pub(crate) fn forget_selected_archive_entry(&mut self, cx: &mut Context<Self>) {
         let entries = self.archive_entries(cx);
         if let Some(entry) = entries.get(self.chrome.archive_selected).cloned() {
-            self.forget_archive_item(entry, cx);
+            self.handle_archive_forget_click(entry, cx);
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Full-Viewport Tab Overview (`Ctrl+Shift+A`) & Workspaces (`Alt 1–9`)
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn set_overview_filter(&mut self, filter: OverviewFilter, cx: &mut Context<Self>) {
+        self.chrome.overview_filter = filter;
+        self.chrome.overview_selected = 0;
+        cx.notify();
+    }
+
+    pub(crate) fn step_overview_selection(&mut self, key: &str, cx: &mut Context<Self>) {
+        let query = self.overview_filter_input.read(cx).value().to_string();
+        let sections =
+            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
+        let total = sections.total_len();
+        let cols = self.chrome.overview_cols.get();
+        self.chrome.overview_selected =
+            step_overview_index(self.chrome.overview_selected, total, cols, key);
+        cx.notify();
+    }
+
+    pub(crate) fn activate_overview_target(
+        &mut self,
+        target: OverviewTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.overlay = None;
+        match target {
+            OverviewTarget::Tab(tid) => self.activate_tab_by_id(tid, window, cx),
+            OverviewTarget::Pin(pid) => self.activate_pin(pid, window, cx),
+        }
+    }
+
+    pub(crate) fn activate_selected_overview_card(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.overview_filter_input.read(cx).value().to_string();
+        let sections =
+            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
+        if let Some(card) = sections.get_flat(self.chrome.overview_selected) {
+            let target = card.target;
+            self.activate_overview_target(target, window, cx);
+        }
+    }
+
+    pub(crate) fn close_selected_overview_tab(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.overview_filter_input.read(cx).value().to_string();
+        let sections =
+            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
+        if let Some(card) = sections.get_flat(self.chrome.overview_selected)
+            && let OverviewTarget::Tab(tid) = card.target
+        {
+            self.close_tab_by_id(tid, window, cx);
+        }
+    }
+
+    pub(crate) fn switch_workspace(
+        &mut self,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown) {
+            self.chrome.overlay = None;
+        }
+        self.chrome.workspace_dropdown_hovered = None;
+        self.suspend_page_interaction(window, cx);
+        let prev_label = self.controller.workspace_chip_label();
+        let effects = self.controller.switch_to_workspace_index(index);
+        let next_label = self.controller.workspace_chip_label();
+        if !effects.is_empty() || next_label != prev_label {
+            self.apply_engine_effects(effects, window, cx);
+            self.sync_active_native_page(window, cx);
+            self.sync_note_editor_for_active_tab(window, cx);
+            self.restore_address(window, cx);
+            self.controller.save_session_snapshot();
+            self.focus_page(window, cx);
+            self.show_toast(format!("Switched to {next_label}"), window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_workspace_dropdown_hovered(
+        &mut self,
+        hovered: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.chrome.workspace_dropdown_hovered != hovered {
+            self.chrome.workspace_dropdown_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: FolderId, cx: &mut Context<Self>) {
+        let _ = self.controller.activate_rail_entry(RailEntry::Folder {
+            folder_id,
+            collapsed: false,
+            contains_active: false,
+            item_count: 0,
+        });
+        self.controller.save_session_snapshot();
+        cx.notify();
     }
 
     pub(crate) fn forget_archive_item(&mut self, entry: ArchiveEntry, cx: &mut Context<Self>) {
@@ -2342,7 +2731,7 @@ impl Shell {
 
     pub(crate) fn begin_address_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
         self.chrome.overlay = None;
         self.suspend_page_interaction(window, cx);
         self.page_input
@@ -2384,6 +2773,8 @@ impl Shell {
             && self.controller.mru_cycle().is_some()
             && let Ok(effects) = self.controller.commit_mru()
         {
+            self.switcher_delay_task = None;
+            self.chrome.switcher_visible = false;
             self.apply_engine_effects(effects, window, cx);
             self.sync_active_native_page(window, cx);
             self.sync_note_editor_for_active_tab(window, cx);
@@ -2454,7 +2845,10 @@ impl Shell {
                         | OverlayKind::MediaPopover
                 )
             ),
-            palette_open: self.chrome.overlay == Some(OverlayKind::Palette),
+            palette_open: matches!(
+                self.chrome.overlay,
+                Some(OverlayKind::Palette | OverlayKind::ShortcutGuide)
+            ),
             archive_open: self.chrome.overlay == Some(OverlayKind::Archive),
             peek_open: self.chrome.peek_open,
             tab_overview_open: self.chrome.overlay == Some(OverlayKind::TabOverview),
@@ -2493,7 +2887,7 @@ impl Shell {
                 self.dismiss_overlay(None, window, cx);
             }
             EscapeAction::CancelMruSwitcher => {
-                self.controller.cancel_mru();
+                self.cancel_mru_cycle();
                 cx.notify();
             }
             EscapeAction::DismissPeek => {
@@ -2629,7 +3023,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
+        if self
+            .chrome
+            .overlay
+            .is_some_and(OverlayKind::is_full_viewport_page)
+        {
+            self.chrome.overlay = None;
+        }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.activate_tab(tab_id) {
             self.apply_engine_effects(effects, window, cx);
@@ -2648,7 +3049,14 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
+        if self
+            .chrome
+            .overlay
+            .is_some_and(OverlayKind::is_full_viewport_page)
+        {
+            self.chrome.overlay = None;
+        }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.activate_rail_entry(RailEntry::Pin(pin_id)) {
             self.apply_engine_effects(effects, window, cx);
@@ -2662,7 +3070,14 @@ impl Shell {
 
     fn activate_rail_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
+        if self
+            .chrome
+            .overlay
+            .is_some_and(OverlayKind::is_full_viewport_page)
+        {
+            self.chrome.overlay = None;
+        }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.activate_rail_slot(slot) {
             self.apply_engine_effects(effects, window, cx);
@@ -2676,7 +3091,14 @@ impl Shell {
 
     fn step_rail_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
+        if self
+            .chrome
+            .overlay
+            .is_some_and(OverlayKind::is_full_viewport_page)
+        {
+            self.chrome.overlay = None;
+        }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.step_rail_tab(forward) {
             self.apply_engine_effects(effects, window, cx);
@@ -2688,10 +3110,29 @@ impl Shell {
         cx.notify();
     }
 
-    fn step_mru(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn step_mru(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        let was_active = self.controller.mru_cycle().is_some();
         if self.controller.begin_or_step_mru(forward).is_some() {
-            cx.notify();
+            if was_active {
+                self.switcher_delay_task = None;
+                self.chrome.switcher_visible = true;
+                cx.notify();
+            } else {
+                // 130 ms show delay so quick single Ctrl+Tab taps switch cleanly without flashing!
+                self.chrome.switcher_visible = false;
+                self.switcher_delay_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(130))
+                        .await;
+                    let _ = this.update(cx, |shell, cx| {
+                        if shell.controller.mru_cycle().is_some() {
+                            shell.chrome.switcher_visible = true;
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
         }
     }
 
@@ -2702,7 +3143,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
         self.reader_tabs.remove(&tab_id);
         self.mpris.remove_tab(tab_id);
         self.suspend_page_interaction(window, cx);
@@ -2716,7 +3157,12 @@ impl Shell {
                 self.sync_active_native_page(window, cx);
                 self.sync_note_editor_for_active_tab(window, cx);
                 self.controller.save_session_snapshot();
-                self.focus_page(window, cx);
+                if self.chrome.overlay == Some(OverlayKind::TabOverview) {
+                    self.overview_filter_input
+                        .update(cx, |input, cx| input.focus(window, cx));
+                } else {
+                    self.focus_page(window, cx);
+                }
                 cx.notify();
             }
             Err(_) => {
@@ -2782,6 +3228,8 @@ impl Shell {
     pub(crate) fn set_archive_scope(&mut self, scope: ArchiveScope, cx: &mut Context<Self>) {
         self.chrome.archive_scope = scope;
         self.chrome.archive_selected = 0;
+        self.chrome.archive_delete_confirm_id = None;
+        self.chrome.archive_last_scrolled.set(None);
         cx.notify();
     }
 
@@ -2800,17 +3248,24 @@ impl Shell {
             return;
         }
         self.cancel_held_ctrl_hints(cx);
-        self.controller.cancel_mru();
+        self.cancel_mru_cycle();
         if self.chrome.overlay == Some(kind) {
             self.dismiss_overlay(None, window, cx);
             return;
         }
         self.address_editing = false;
+        self.chrome.workspace_dropdown_hovered = None;
         self.chrome.open_overlay(kind);
         self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        if kind.is_decision_sheet() {
+        if kind == OverlayKind::TabOverview {
+            self.chrome.overview_selected = 0;
+            self.overview_filter_input.update(cx, |input, cx| {
+                input.set_value(String::new(), window, cx);
+                input.focus(window, cx);
+            });
+        } else if kind.is_decision_sheet() {
             self.dialog_close_focus.focus(window, cx);
         } else {
             self.focus.focus(window, cx);
@@ -2824,6 +3279,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.chrome.palette_new_tab_mode = false;
+        self.chrome.archive_delete_confirm_id = None;
+        self.chrome.workspace_dropdown_hovered = None;
         if self.chrome.overlay.take().is_none() {
             return;
         }
@@ -3331,10 +3789,43 @@ impl Render for Shell {
         let media_popover_open = self.chrome.overlay == Some(OverlayKind::MediaPopover);
         let reader_active = self.is_active_tab_in_reader();
         let busy = self.active_busy();
-        let palette_open = self.chrome.overlay == Some(OverlayKind::Palette);
         let (doc_id, a11y_nodes) = self.active_a11y_snapshot();
 
-        let viewport_content = if let Some(reader_state) = self.active_reader_state() {
+        let viewport_content = if self.chrome.overlay == Some(OverlayKind::Archive) {
+            let archive_entries = self.archive_entries(cx);
+            let archive_focused = self.archive_filter.focus_handle(cx).is_focused(window);
+            render_archive_page(
+                self,
+                self.chrome.archive_scope,
+                &archive_entries,
+                self.chrome.archive_selected,
+                &self.archive_filter,
+                archive_focused,
+                &self.chrome.archive_scroll,
+                &self.chrome.archive_last_scrolled,
+                self.chrome.archive_delete_confirm_id.as_deref(),
+                &theme,
+                cx,
+            )
+        } else if self.chrome.overlay == Some(OverlayKind::TabOverview) {
+            let overview_query = self.overview_filter_input.read(cx).value().to_string();
+            let sections = collect_overview_sections(
+                self,
+                &self.controller,
+                &overview_query,
+                self.chrome.overview_filter,
+            );
+            render_overview_page(
+                &sections,
+                self.chrome.overview_filter,
+                self.chrome.overview_selected,
+                &self.chrome.overview_cols,
+                layout.page_bounds.width,
+                &self.overview_filter_input,
+                &theme,
+                cx,
+            )
+        } else if let Some(reader_state) = self.active_reader_state() {
             render_reader_viewport(reader_state, &theme, cx)
         } else if self.active_view().is_some() || self.active_view_error().is_some() {
             self.render_active_web_viewport(&theme, window, cx)
@@ -3365,8 +3856,10 @@ impl Render for Shell {
                 layout.rail_presentation == PanelPresentation::Docked,
                 |row| {
                     row.child(render_left_rail(
+                        self,
                         &self.controller,
                         PanelPresentation::Docked,
+                        self.chrome.workspace_switcher_placement,
                         &self.rail_focus,
                         self.held_ctrl.is_visible(),
                         self.chrome.overlay,
@@ -3380,6 +3873,7 @@ impl Render for Shell {
                 layout.right_panel_presentation == PanelPresentation::Docked,
                 |row| {
                     row.child(render_right_panel(
+                        self,
                         right_panel_info.clone().expect("panel info built"),
                         &self.right_panel,
                         PanelPresentation::Docked,
@@ -3400,8 +3894,10 @@ impl Render for Shell {
                 layout.rail_presentation == PanelPresentation::Overlay,
                 |row| {
                     row.child(render_left_rail(
+                        self,
                         &self.controller,
                         PanelPresentation::Overlay,
+                        self.chrome.workspace_switcher_placement,
                         &self.rail_focus,
                         self.held_ctrl.is_visible(),
                         self.chrome.overlay,
@@ -3417,6 +3913,7 @@ impl Render for Shell {
                 ),
                 |row| {
                     row.child(render_right_panel(
+                        self,
                         right_panel_info.expect("panel info built"),
                         &self.right_panel,
                         layout.right_panel_presentation,
@@ -3439,11 +3936,10 @@ impl Render for Shell {
         } else {
             Vec::new()
         };
-        let archive_entries = if self.chrome.overlay == Some(OverlayKind::Archive) {
-            self.archive_entries(cx)
-        } else {
-            Vec::new()
-        };
+        let modal_overlay = self
+            .chrome
+            .overlay
+            .filter(|kind| !kind.is_full_viewport_page());
         let toast_message = self.chrome.toast_message.clone();
 
         div()
@@ -3520,7 +4016,9 @@ impl Render for Shell {
             .on_action(cx.listener(Self::focus_address))
             .on_action(cx.listener(Self::cancel))
             .on_action(cx.listener(|this, _: &Quit, window, cx| this.quit_window(window, cx)))
-            .on_action(cx.listener(|this, _: &NewTab, window, cx| this.open_new_tab(window, cx)))
+            .on_action(cx.listener(|this, _: &NewTab, window, cx| {
+                this.open_command_palette(true, window, cx)
+            }))
             .on_action(
                 cx.listener(|this, _: &CloseTab, window, cx| this.close_active_tab(window, cx)),
             )
@@ -3592,8 +4090,21 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ToggleTabOverview, window, cx| {
                 this.open_overlay(OverlayKind::TabOverview, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &ToggleShortcutGuide, window, cx| {
+                this.open_overlay(OverlayKind::ShortcutGuide, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
-                this.open_palette_with_prefix("", window, cx)
+                if this.chrome.overlay.is_none()
+                    && !this.editing(window, cx)
+                    && !this.is_right_panel_text_focused(window, cx)
+                    && this.active_view().is_some()
+                    && !this.is_active_tab_in_reader()
+                    && this.is_ctrl_k_passthrough_active()
+                {
+                    cx.propagate();
+                    return;
+                }
+                this.open_command_palette(false, window, cx)
             }))
             .on_action(cx.listener(|this, _: &TogglePaletteCommands, window, cx| {
                 this.open_palette_with_prefix("> ", window, cx)
@@ -3622,8 +4133,12 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &NextTab, window, cx| this.step_rail_tab(true, window, cx)),
             )
-            .on_action(cx.listener(|this, _: &MruNextTab, _, cx| this.step_mru(true, cx)))
-            .on_action(cx.listener(|this, _: &MruPrevTab, _, cx| this.step_mru(false, cx)))
+            .on_action(
+                cx.listener(|this, _: &MruNextTab, window, cx| this.step_mru(true, window, cx)),
+            )
+            .on_action(
+                cx.listener(|this, _: &MruPrevTab, window, cx| this.step_mru(false, window, cx)),
+            )
             .on_action(cx.listener(|this, _: &SelectTab1, window, cx| {
                 this.activate_rail_slot(1, window, cx)
             }))
@@ -3651,10 +4166,38 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &SelectTab9, window, cx| {
                 this.activate_rail_slot(9, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace1, window, cx| {
+                this.switch_workspace(0, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace2, window, cx| {
+                this.switch_workspace(1, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace3, window, cx| {
+                this.switch_workspace(2, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace4, window, cx| {
+                this.switch_workspace(3, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace5, window, cx| {
+                this.switch_workspace(4, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace6, window, cx| {
+                this.switch_workspace(5, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace7, window, cx| {
+                this.switch_workspace(6, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace8, window, cx| {
+                this.switch_workspace(7, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &SelectWorkspace9, window, cx| {
+                this.switch_workspace(8, window, cx)
+            }))
             .when(layout.top_bar_visible, |root| {
                 root.child(render_top_bar(
                     &committed_url,
                     &workspace_label,
+                    self.chrome.workspace_switcher_placement,
                     &self.address,
                     rail_open,
                     self.right_panel.open,
@@ -3668,26 +4211,30 @@ impl Render for Shell {
                     editing,
                     self.invalid,
                     busy,
-                    palette_open,
+                    self.chrome.overlay,
+                    self.held_ctrl.is_visible(),
                     &theme,
                     cx,
                 ))
             })
             .child(workspace)
             .when_some(
-                render_mru_switcher(&self.controller, &theme),
+                self.chrome
+                    .switcher_visible
+                    .then(|| render_mru_switcher(self, &self.controller, &theme))
+                    .flatten(),
                 |root, mru| root.child(mru),
             )
-            .when_some(self.chrome.overlay, |root, kind| {
+            .when_some(modal_overlay, |root, kind| {
                 root.child(render_overlay(
+                    self,
                     kind,
                     &self.chrome,
                     &self.controller,
+                    rail_open,
                     &palette_query,
                     &palette_items,
                     &self.palette_input,
-                    &archive_entries,
-                    &self.archive_filter,
                     &committed_url,
                     doc_id,
                     a11y_nodes,
@@ -3977,104 +4524,118 @@ fn main() {
         eprintln!("{usage}");
         std::process::exit(2);
     };
-    gpui_platform::application().run(move |cx: &mut App| {
-        if cx.graphical_environment().is_none() {
-            eprintln!("omasium: open the window from a Wayland session");
-            std::process::exit(1);
-        }
-        gpui_base::init(cx);
-        theme::init(cx);
-        // Note: `ctrl-space` is deliberately left unbound for Wayland IME (Mozc).
-        cx.bind_keys([
-            KeyBinding::new("ctrl-l", FocusAddress, None),
-            KeyBinding::new("ctrl-t", NewTab, None),
-            KeyBinding::new("ctrl-w", CloseTab, None),
-            KeyBinding::new("ctrl-shift-t", ReopenTab, None),
-            KeyBinding::new("ctrl-q", Quit, None),
-            KeyBinding::new("escape", Cancel, None),
-            KeyBinding::new("alt-left", Back, Some("Browser")),
-            KeyBinding::new("alt-right", Forward, Some("Browser")),
-            KeyBinding::new("tab", PageTab, Some("Browser")),
-            KeyBinding::new("shift-tab", PageBackTab, Some("Browser")),
-            KeyBinding::new("ctrl-r", Reload, Some("Browser")),
-            KeyBinding::new("f5", Reload, Some("Browser")),
-            KeyBinding::new("f6", CycleFocusForward, Some("Browser")),
-            KeyBinding::new("shift-f6", CycleFocusBackward, Some("Browser")),
-            KeyBinding::new("ctrl-=", ZoomIn, Some("Browser")),
-            KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
-            KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
-            KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
-            KeyBinding::new("ctrl-shift-b", ToggleRail, Some("Browser")),
-            KeyBinding::new("ctrl-b", ToggleRail, Some("Browser")),
-            KeyBinding::new("ctrl-alt-b", ToggleRightPanel, Some("Browser")),
-            KeyBinding::new("ctrl-shift-.", ToggleRightPanel, Some("Browser")),
-            KeyBinding::new("ctrl-shift->", ToggleRightPanel, Some("Browser")),
-            KeyBinding::new("ctrl-shift-i", ToggleRightPanel, Some("Browser")),
-            KeyBinding::new("ctrl-alt-e", MaximizeRightPanel, Some("Browser")),
-            KeyBinding::new("ctrl-alt-n", OpenNoteTab, Some("Browser")),
-            KeyBinding::new("ctrl-alt-a", OpenAgentTab, Some("Browser")),
-            KeyBinding::new("ctrl-shift-l", OpenReadTab, Some("Browser")),
-            KeyBinding::new("ctrl-alt-d", SaveToReadingList, Some("Browser")),
-            KeyBinding::new("ctrl-alt-r", ToggleReaderMode, Some("Browser")),
-            KeyBinding::new("ctrl-alt-m", ToggleReaderView, Some("Browser")),
-            KeyBinding::new("ctrl-shift-m", CopyMarkdown, Some("Browser")),
-            KeyBinding::new("ctrl-shift-c", CopyAddress, Some("Browser")),
-            KeyBinding::new("ctrl-h", ToggleArchive, Some("Browser")),
-            KeyBinding::new("ctrl-j", ToggleDownloadsArchive, Some("Browser")),
-            KeyBinding::new("ctrl-shift-j", ToggleWorkspaceDropdown, Some("Browser")),
-            KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
-            KeyBinding::new("ctrl-k", TogglePalette, Some("Browser")),
-            KeyBinding::new("ctrl-shift-p", TogglePaletteCommands, Some("Browser")),
-            KeyBinding::new("ctrl-shift-d", ToggleDialog, Some("Browser")),
-            KeyBinding::new("ctrl-d", ToggleBookmark, Some("Browser")),
-            KeyBinding::new("alt-shift-m", ToggleTabMute, Some("Browser")),
-            KeyBinding::new("f11", ToggleFullscreen, Some("Browser")),
-            KeyBinding::new("ctrl-pageup", PrevTab, Some("Browser")),
-            KeyBinding::new("ctrl-pagedown", NextTab, Some("Browser")),
-            KeyBinding::new("ctrl-tab", MruNextTab, Some("Browser")),
-            KeyBinding::new("ctrl-shift-tab", MruPrevTab, Some("Browser")),
-            KeyBinding::new("ctrl-1", SelectTab1, Some("Browser")),
-            KeyBinding::new("ctrl-2", SelectTab2, Some("Browser")),
-            KeyBinding::new("ctrl-3", SelectTab3, Some("Browser")),
-            KeyBinding::new("ctrl-4", SelectTab4, Some("Browser")),
-            KeyBinding::new("ctrl-5", SelectTab5, Some("Browser")),
-            KeyBinding::new("ctrl-6", SelectTab6, Some("Browser")),
-            KeyBinding::new("ctrl-7", SelectTab7, Some("Browser")),
-            KeyBinding::new("ctrl-8", SelectTab8, Some("Browser")),
-            KeyBinding::new("ctrl-9", SelectTab9, Some("Browser")),
-        ]);
-        page_input::bind_page_keys(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-
-        let options = WindowOptions {
-            app_id: Some("omasium".into()),
-            titlebar: None,
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1160.), px(720.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(320.), px(280.))),
-            ..Default::default()
-        };
-        let opening = cx.open_window(options, move |window, cx| {
-            window.set_window_title("omasium");
-            let shell = cx.new(|cx| Shell::new(page, allow_restore, render_preference, window, cx));
-            cx.new(|cx| gpui_base::Root::new(shell, window, cx))
-        });
-        cx.spawn(async move |_| {
-            if let Err(error) = opening.await {
-                eprintln!("omasium: cannot open window: {error:#}");
+    gpui_platform::application()
+        .with_assets(shell::icons::OmasiumAssets)
+        .run(move |cx: &mut App| {
+            if cx.graphical_environment().is_none() {
+                eprintln!("omasium: open the window from a Wayland session");
                 std::process::exit(1);
             }
-        })
-        .detach();
-    });
+            gpui_base::init(cx);
+            theme::init(cx);
+            // Note: `ctrl-space` is deliberately left unbound for Wayland IME (Mozc).
+            cx.bind_keys([
+                KeyBinding::new("ctrl-l", FocusAddress, None),
+                KeyBinding::new("ctrl-t", NewTab, None),
+                KeyBinding::new("ctrl-w", CloseTab, None),
+                KeyBinding::new("ctrl-shift-t", ReopenTab, None),
+                KeyBinding::new("ctrl-q", Quit, None),
+                KeyBinding::new("escape", Cancel, None),
+                KeyBinding::new("alt-left", Back, Some("Browser")),
+                KeyBinding::new("alt-right", Forward, Some("Browser")),
+                KeyBinding::new("tab", PageTab, Some("Browser")),
+                KeyBinding::new("shift-tab", PageBackTab, Some("Browser")),
+                KeyBinding::new("ctrl-r", Reload, Some("Browser")),
+                KeyBinding::new("f5", Reload, Some("Browser")),
+                KeyBinding::new("f6", CycleFocusForward, Some("Browser")),
+                KeyBinding::new("shift-f6", CycleFocusBackward, Some("Browser")),
+                KeyBinding::new("ctrl-=", ZoomIn, Some("Browser")),
+                KeyBinding::new("ctrl-+", ZoomIn, Some("Browser")),
+                KeyBinding::new("ctrl--", ZoomOut, Some("Browser")),
+                KeyBinding::new("ctrl-0", ZoomReset, Some("Browser")),
+                KeyBinding::new("ctrl-shift-b", ToggleRail, Some("Browser")),
+                KeyBinding::new("ctrl-b", ToggleRail, Some("Browser")),
+                KeyBinding::new("ctrl-alt-b", ToggleRightPanel, None),
+                KeyBinding::new("ctrl-shift-.", ToggleRightPanel, None),
+                KeyBinding::new("ctrl-shift->", ToggleRightPanel, None),
+                KeyBinding::new("ctrl-shift-i", ToggleRightPanel, None),
+                KeyBinding::new("ctrl-alt-e", MaximizeRightPanel, None),
+                KeyBinding::new("ctrl-alt-n", OpenNoteTab, Some("Browser")),
+                KeyBinding::new("ctrl-alt-a", OpenAgentTab, Some("Browser")),
+                KeyBinding::new("ctrl-shift-l", OpenReadTab, Some("Browser")),
+                KeyBinding::new("ctrl-alt-d", SaveToReadingList, Some("Browser")),
+                KeyBinding::new("ctrl-alt-r", ToggleReaderMode, None),
+                KeyBinding::new("ctrl-alt-m", ToggleReaderView, Some("Browser")),
+                KeyBinding::new("ctrl-shift-m", CopyMarkdown, Some("Browser")),
+                KeyBinding::new("ctrl-shift-c", CopyAddress, Some("Browser")),
+                KeyBinding::new("ctrl-h", ToggleArchive, Some("Browser")),
+                KeyBinding::new("ctrl-j", ToggleDownloadsArchive, Some("Browser")),
+                KeyBinding::new("ctrl-shift-j", ToggleWorkspaceDropdown, Some("Browser")),
+                KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
+                KeyBinding::new("ctrl-shift-/", ToggleShortcutGuide, None),
+                KeyBinding::new("ctrl-?", ToggleShortcutGuide, None),
+                KeyBinding::new("ctrl-k", TogglePalette, Some("Browser")),
+                KeyBinding::new("ctrl-shift-p", TogglePaletteCommands, Some("Browser")),
+                KeyBinding::new("ctrl-shift-d", ToggleDialog, Some("Browser")),
+                KeyBinding::new("ctrl-d", ToggleBookmark, Some("Browser")),
+                KeyBinding::new("alt-shift-m", ToggleTabMute, Some("Browser")),
+                KeyBinding::new("f11", ToggleFullscreen, Some("Browser")),
+                KeyBinding::new("ctrl-pageup", PrevTab, Some("Browser")),
+                KeyBinding::new("ctrl-pagedown", NextTab, Some("Browser")),
+                KeyBinding::new("ctrl-tab", MruNextTab, Some("Browser")),
+                KeyBinding::new("ctrl-shift-tab", MruPrevTab, Some("Browser")),
+                KeyBinding::new("ctrl-1", SelectTab1, Some("Browser")),
+                KeyBinding::new("ctrl-2", SelectTab2, Some("Browser")),
+                KeyBinding::new("ctrl-3", SelectTab3, Some("Browser")),
+                KeyBinding::new("ctrl-4", SelectTab4, Some("Browser")),
+                KeyBinding::new("ctrl-5", SelectTab5, Some("Browser")),
+                KeyBinding::new("ctrl-6", SelectTab6, Some("Browser")),
+                KeyBinding::new("ctrl-7", SelectTab7, Some("Browser")),
+                KeyBinding::new("ctrl-8", SelectTab8, Some("Browser")),
+                KeyBinding::new("ctrl-9", SelectTab9, Some("Browser")),
+                KeyBinding::new("alt-1", SelectWorkspace1, Some("Browser")),
+                KeyBinding::new("alt-2", SelectWorkspace2, Some("Browser")),
+                KeyBinding::new("alt-3", SelectWorkspace3, Some("Browser")),
+                KeyBinding::new("alt-4", SelectWorkspace4, Some("Browser")),
+                KeyBinding::new("alt-5", SelectWorkspace5, Some("Browser")),
+                KeyBinding::new("alt-6", SelectWorkspace6, Some("Browser")),
+                KeyBinding::new("alt-7", SelectWorkspace7, Some("Browser")),
+                KeyBinding::new("alt-8", SelectWorkspace8, Some("Browser")),
+                KeyBinding::new("alt-9", SelectWorkspace9, Some("Browser")),
+            ]);
+            page_input::bind_page_keys(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+
+            let options = WindowOptions {
+                app_id: Some("omasium".into()),
+                titlebar: None,
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1160.), px(720.)),
+                    cx,
+                ))),
+                window_min_size: Some(size(px(320.), px(280.))),
+                ..Default::default()
+            };
+            let opening = cx.open_window(options, move |window, cx| {
+                window.set_window_title("omasium");
+                let shell =
+                    cx.new(|cx| Shell::new(page, allow_restore, render_preference, window, cx));
+                cx.new(|cx| gpui_base::Root::new(shell, window, cx))
+            });
+            cx.spawn(async move |_| {
+                if let Err(error) = opening.await {
+                    eprintln!("omasium: cannot open window: {error:#}");
+                    std::process::exit(1);
+                }
+            })
+            .detach();
+        });
 }
 
 #[cfg(test)]

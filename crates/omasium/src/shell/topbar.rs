@@ -1,21 +1,27 @@
-//! Fixed 30 px zero-jump top chrome bar (`BWB-1497`, `BWB-1498`,
-//! `docs/right-panel.md` §1).
+//! Fixed 30 px symmetric top chrome bar (`Fable 5.2`, `docs/right-panel.md` §1).
 //!
 //! Spatial invariants:
-//! - Exact 30 px height spanning the full window width.
-//! - Left cluster (`◧` + quiet workspace/profile chip) stays at the exact same
-//!   top-left pixel coordinates whether the left rail is open or folded (0 px travel).
-//! - Center: inspectable Origin Pill (conspicuous warning styling for insecure
-//!   non-localhost `http://`, quiet clean styling for HTTPS and `omasium://`),
-//!   transitioning cleanly into the editable URL/search input on click or `Ctrl+L`,
-//!   plus compact `⌕` search trigger.
-//! - Right cluster: `◨` Right Panel toggle pinned alone on the far right with a
-//!   reserved quiet `•` accent-dot slot and 0 px right chrome when closed.
+//! - Exact 30 px height spanning the full window width with true `1fr auto 1fr`
+//!   symmetry (`flex_1().basis(px(0.))` left & right clusters) so the centered
+//!   Origin Pill sits dead-center and aligns with the Command Palette axis.
+//! - Left cluster: `[◧]` rail toggle alone when the rail is expanded (under the
+//!   default Vivaldi-style `rail_top` workspace switcher), revealing the quiet
+//!   workspace chip beside `[◧]` ONLY when folded (or when `topbar` placement
+//!   is configured).
+//! - Center: inspectable Origin Pill (`hairline` border at rest, `accent` only
+//!   while editing, `danger` for insecure non-localhost HTTP) with crisp SVG
+//!   identity badge (`Page details` a11y trigger), optional lowered-shield SVG,
+//!   and Reader toggle.
+//! - Right cluster: transient Download Pill & folded-rail Audio Pill (0 px when
+//!   idle), quiet icon toggles (Command Palette, Archive, Tab Overview, Right
+//!   Panel with reserved 5×5 note dot) — all transparent at rest, `hover_fill`
+//!   on hover, `accent` when active, with Omarchy hover keybind tooltips and
+//!   held-Ctrl hints (`⇧B`, `K`, `H`, `⇧A`).
 
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action as A11yActionKind;
-use gpui::{Context, Entity, FontWeight, MouseButton, Role, div, prelude::*, px, rgb, rgba};
+use gpui::{Context, Entity, FontWeight, Hsla, MouseButton, Role, div, prelude::*, px, rgb};
 use gpui_base::input::{Input as AddressInput, InputState};
 use omasium_config::PanelTab;
 use omasium_store::DownloadState;
@@ -23,17 +29,13 @@ use omasium_store::DownloadState;
 use crate::{Shell, Theme};
 
 use super::cef_engine::ShellController;
+use super::icons::{Icon, icon_svg, keybind_tooltip};
 use super::layout::{
     TOP_BAR_BUTTON_HEIGHT, TOP_BAR_BUTTON_WIDTH, TOP_BAR_GAP, TOP_BAR_HEIGHT, TOP_BAR_PADDING_X,
+    WorkspaceSwitcherPlacement,
 };
 use super::origin::{OriginSecurity, classify_origin};
 use super::views::OverlayKind;
-
-/// Warning accent color (Gruvbox warm red) for conspicuous insecure non-localhost HTTP.
-const INSECURE_RED: u32 = 0xea6962;
-const INSECURE_TINT_RGBA: u32 = 0xea696226;
-/// Subtle amber tint for lowered Shield (`ShieldMode::Off`, `docs/shield.md` §3).
-const LOWERED_SHIELD_TINT_RGBA: u32 = 0xd8a65726;
 
 /// Pure testable snapshot for the transient Top Bar Download Pill (`docs/downloads-media.md` §1).
 ///
@@ -163,10 +165,24 @@ pub fn compute_folded_audio_pill(controller: &ShellController) -> Option<AudioPi
     })
 }
 
+fn ctrl_hint_chip(text: &'static str, theme: &Theme) -> gpui::Div {
+    div()
+        .px(px(3.))
+        .py(px(1.))
+        .rounded(px(3.))
+        .bg(rgb(theme.accent))
+        .font_family(theme.font_mono.clone())
+        .text_size(px(9.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(theme.background))
+        .child(text)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn render_top_bar(
     committed_url: &str,
     workspace_label: &str,
+    workspace_placement: WorkspaceSwitcherPlacement,
     address_entity: &Entity<InputState>,
     rail_open: bool,
     right_panel_open: bool,
@@ -180,7 +196,8 @@ pub fn render_top_bar(
     editing: bool,
     invalid: bool,
     busy: bool,
-    palette_open: bool,
+    active_overlay: Option<OverlayKind>,
+    ctrl_hints_visible: bool,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
@@ -188,7 +205,18 @@ pub fn render_top_bar(
     let insecure = origin.is_insecure_warning();
     let workspace_chip_text = workspace_label.to_owned();
     let dialog_entity = cx.entity().downgrade();
+    let hover_bg = theme.hover_fill();
+    let palette_open = active_overlay == Some(OverlayKind::Palette);
+    let archive_open = active_overlay == Some(OverlayKind::Archive);
+    let overview_open = active_overlay == Some(OverlayKind::TabOverview);
+    let workspace_open = active_overlay == Some(OverlayKind::WorkspaceDropdown);
 
+    let show_topbar_workspace_chip = match workspace_placement {
+        WorkspaceSwitcherPlacement::Topbar => true,
+        WorkspaceSwitcherPlacement::RailTop | WorkspaceSwitcherPlacement::RailBottom => !rail_open,
+    };
+
+    let rail_icon_color = if rail_open { theme.accent } else { theme.muted };
     let rail_toggle = div()
         .id("rail-toggle")
         .role(Role::Button)
@@ -201,61 +229,78 @@ pub fn render_top_bar(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(13.))
-        .bg(rgb(if rail_open {
-            theme.selection
-        } else {
-            theme.field
-        }))
-        .text_color(rgb(if rail_open {
-            theme.accent
-        } else {
-            theme.secondary
-        }))
-        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Toggle rail", Some("Ctrl ⇧ B"), theme))
         .on_click(cx.listener(|this, _, window, cx| this.toggle_rail(window, cx)))
-        .child("◧");
-
-    let workspace_chip = div()
-        .id("workspace-chip")
-        .role(Role::Button)
-        .aria_label(format!("Workspace {workspace_chip_text}"))
-        .flex_none()
-        .h(px(TOP_BAR_BUTTON_HEIGHT))
-        .px(px(6.))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .gap(px(4.))
-        .cursor_pointer()
-        .text_size(px((theme.size - 0.5).max(11.)))
-        .text_color(rgb(theme.foreground))
-        .hover(|s| s.bg(rgb(theme.selection)))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.open_overlay(OverlayKind::WorkspaceDropdown, window, cx)
-        }))
-        .child(
-            div()
-                .font_weight(FontWeight::MEDIUM)
-                .child(workspace_chip_text),
-        )
-        .child(
-            div()
-                .text_size(px(9.))
-                .text_color(rgb(theme.secondary))
-                .child("▾"),
-        );
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("⇧B", theme).into_any_element()
+        } else {
+            icon_svg(Icon::RailLeft, 15., rail_icon_color).into_any_element()
+        });
 
     let left_cluster = div()
-        .flex_none()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
         .flex()
         .items_center()
         .gap(px(TOP_BAR_GAP))
         .child(rail_toggle)
-        .child(workspace_chip);
+        .when(show_topbar_workspace_chip, |cluster| {
+            cluster.child(
+                div()
+                    .id("workspace-chip")
+                    .role(Role::Button)
+                    .aria_label(format!("Workspace {workspace_chip_text}"))
+                    .flex_none()
+                    .h(px(TOP_BAR_BUTTON_HEIGHT))
+                    .px(px(6.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .cursor_pointer()
+                    .text_size(px(theme.text_meta()))
+                    .when(workspace_open, |b| b.bg(rgb(hover_bg)))
+                    .text_color(rgb(if workspace_open {
+                        theme.accent
+                    } else {
+                        theme.foreground
+                    }))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .tooltip(keybind_tooltip("Switch workspace", Some("Ctrl ⇧ J"), theme))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_overlay(OverlayKind::WorkspaceDropdown, window, cx)
+                    }))
+                    .child(icon_svg(
+                        Icon::Workspace,
+                        13.,
+                        if workspace_open {
+                            theme.accent
+                        } else {
+                            theme.muted
+                        },
+                    ))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(workspace_chip_text),
+                    )
+                    .child(icon_svg(Icon::ChevronDown, 12., theme.muted)),
+            )
+        });
 
     // Leading identity/security badge inside the Origin Pill also serves as the
     // accessible "Page details" trigger (`scripts/a11y-smoke` + site-info UX).
+    let (badge_icon, badge_color) = match origin.security {
+        OriginSecurity::Insecure => (Icon::Alert, theme.danger),
+        OriginSecurity::Secure => (Icon::Lock, theme.muted),
+        OriginSecurity::LocalHttp => (Icon::Globe, theme.muted),
+        OriginSecurity::Internal | OriginSecurity::Blank => (Icon::InternalPage, theme.muted),
+    };
+    let insecure_tint: Hsla = Hsla::from(rgb(theme.danger)).opacity(0.15);
+    let warning_tint: Hsla = Hsla::from(rgb(theme.warning)).opacity(0.16);
+
     let identity_badge = div()
         .id("Page details")
         .role(Role::Button)
@@ -268,15 +313,10 @@ pub fn render_top_bar(
         .items_center()
         .gap(px(4.))
         .cursor_pointer()
-        .when(insecure, |b| b.bg(rgba(INSECURE_TINT_RGBA)))
-        .text_color(rgb(match origin.security {
-            OriginSecurity::Insecure => INSECURE_RED,
-            OriginSecurity::Secure => theme.accent,
-            OriginSecurity::LocalHttp | OriginSecurity::Internal | OriginSecurity::Blank => {
-                theme.secondary
-            }
-        }))
-        .hover(|s| s.bg(rgb(theme.selection)))
+        .when(insecure, |b| b.bg(insecure_tint))
+        .text_color(rgb(badge_color))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Page details", Some("Ctrl ⇧ D"), theme))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             // Prevent the enclosing Origin Pill from entering URL edit mode.
             cx.stop_propagation();
@@ -289,7 +329,7 @@ pub fn render_top_bar(
                 this.open_overlay(OverlayKind::Dialog, window, cx);
             });
         })
-        .child(div().text_size(px(11.)).child(origin.badge_glyph()))
+        .child(icon_svg(badge_icon, 13., badge_color))
         .when(insecure, |b| {
             b.child(
                 div()
@@ -300,20 +340,27 @@ pub fn render_top_bar(
         });
 
     let pill_border = if invalid {
-        rgb(theme.sun)
+        rgb(theme.warning)
     } else if editing {
         rgb(theme.accent)
     } else if insecure {
-        rgb(INSECURE_RED)
+        rgb(theme.danger)
     } else {
-        rgb(theme.border)
+        rgb(theme.hairline)
+    };
+
+    let reader_color = if reader_active {
+        theme.accent
+    } else {
+        theme.muted
     };
 
     let origin_pill = div()
         .id("origin-pill-shell")
-        .flex_1()
-        .min_w_0()
-        .max_w(px(580.))
+        .w(px(520.))
+        .max_w(px(560.))
+        .min_w(px(140.))
+        .flex_shrink(1.)
         .h(px(TOP_BAR_BUTTON_HEIGHT))
         .px(px(6.))
         .rounded(px(5.))
@@ -323,7 +370,7 @@ pub fn render_top_bar(
         .bg(rgb(theme.background))
         .border_1()
         .border_color(pill_border)
-        .text_size(px((theme.size - 0.5).max(11.)))
+        .text_size(px(theme.text_meta()))
         .child(identity_badge)
         .map(|pill| {
             if editing {
@@ -336,9 +383,10 @@ pub fn render_top_bar(
                 .child(
                     div()
                         .flex_none()
+                        .font_family(theme.font_mono.clone())
                         .text_size(px(10.))
-                        .text_color(rgb(if invalid { theme.sun } else { theme.secondary }))
-                        .child(if invalid { "!" } else { "↵" }),
+                        .text_color(rgb(if invalid { theme.warning } else { theme.muted }))
+                        .child(if invalid { "!" } else { "Enter" }),
                 )
             } else {
                 let scheme = origin.scheme_prefix.clone();
@@ -361,6 +409,7 @@ pub fn render_top_bar(
                         .items_center()
                         .overflow_hidden()
                         .cursor_text()
+                        .tooltip(keybind_tooltip("Focus address", Some("Ctrl L"), theme))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.begin_address_edit(window, cx);
                         }))
@@ -369,9 +418,9 @@ pub fn render_top_bar(
                                 div()
                                     .flex_none()
                                     .text_color(rgb(if insecure {
-                                        INSECURE_RED
+                                        theme.danger
                                     } else {
-                                        theme.secondary
+                                        theme.muted
                                     }))
                                     .child(scheme),
                             )
@@ -381,7 +430,7 @@ pub fn render_top_bar(
                                 .flex_none()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if origin.security == OriginSecurity::Blank {
-                                    theme.secondary
+                                    theme.muted
                                 } else {
                                     theme.foreground
                                 }))
@@ -393,7 +442,7 @@ pub fn render_top_bar(
                                     .flex_1()
                                     .min_w_0()
                                     .truncate()
-                                    .text_color(rgb(theme.secondary))
+                                    .text_color(rgb(theme.muted))
                                     .child(path),
                             )
                         }),
@@ -407,33 +456,26 @@ pub fn render_top_bar(
                             .aria_label("Shield lowered on this site")
                             .flex_none()
                             .h(px(18.))
-                            .px(px(5.))
+                            .px(px(4.))
                             .rounded(px(3.))
                             .flex()
                             .items_center()
-                            .gap(px(3.))
+                            .justify_center()
                             .cursor_pointer()
-                            .bg(rgba(LOWERED_SHIELD_TINT_RGBA))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.sun))
-                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .bg(warning_tint)
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("Shield lowered on this site", None, theme))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_right_panel_tab(PanelTab::About, window, cx);
                             }))
-                            .child(div().size(px(5.)).rounded_full().bg(rgb(theme.sun))),
+                            .child(icon_svg(Icon::ShieldOff, 13., theme.warning)),
                     )
                 })
                 .when(busy, |pill| {
-                    pill.child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.accent))
-                            .child("◌"),
-                    )
+                    pill.child(icon_svg(Icon::Reload, 12., theme.accent))
                 })
                 .child(
                     div()
@@ -441,36 +483,31 @@ pub fn render_top_bar(
                         .role(Role::Button)
                         .aria_label("Toggle Reader Mode")
                         .flex_none()
+                        .w(px(20.))
                         .h(px(18.))
-                        .px(px(4.))
                         .rounded(px(3.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_size(px(10.))
-                        .bg(rgb(if reader_active {
-                            theme.selection
-                        } else {
-                            theme.background
-                        }))
-                        .text_color(rgb(if reader_active {
-                            theme.accent
-                        } else {
-                            theme.secondary
-                        }))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip("Reader mode", Some("Ctrl Alt R"), theme))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_reader_mode(window, cx);
                         }))
-                        .child("Aa"),
+                        .child(icon_svg(Icon::Reader, 14., reader_color)),
                 )
             }
         });
 
+    let search_color = if palette_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
     let search_trigger = div()
         .id("search-trigger")
         .role(Role::Button)
@@ -483,34 +520,78 @@ pub fn render_top_bar(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(13.))
-        .bg(rgb(if palette_open {
-            theme.selection
-        } else {
-            theme.field
-        }))
-        .text_color(rgb(if palette_open {
-            theme.accent
-        } else {
-            theme.secondary
-        }))
-        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Command palette", Some("Ctrl K"), theme))
         .on_click(cx.listener(|this, _, window, cx| {
-            this.open_overlay(OverlayKind::Palette, window, cx);
+            this.open_command_palette(false, window, cx);
         }))
-        .child("⌕");
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("K", theme).into_any_element()
+        } else {
+            icon_svg(Icon::Search, 15., search_color).into_any_element()
+        });
 
-    let center_cluster = div()
-        .flex_1()
-        .min_w_0()
+    let archive_color = if archive_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    let archive_trigger = div()
+        .id("topbar-archive-toggle")
+        .role(Role::Button)
+        .aria_label("Archive")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(4.))
-        .child(origin_pill)
-        .child(search_trigger);
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Archive", Some("Ctrl H"), theme))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_overlay(OverlayKind::Archive, window, cx);
+        }))
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("H", theme).into_any_element()
+        } else {
+            icon_svg(Icon::History, 15., archive_color).into_any_element()
+        });
 
-    // Pinned ALONE on the far right with a reserved quiet `•` accent-dot slot.
+    let overview_color = if overview_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    let overview_trigger = div()
+        .id("topbar-overview-toggle")
+        .role(Role::Button)
+        .aria_label("Tab Overview")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Tab overview", Some("Ctrl ⇧ A"), theme))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_overlay(OverlayKind::TabOverview, window, cx);
+        }))
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("⇧A", theme).into_any_element()
+        } else {
+            icon_svg(Icon::Overview, 15., overview_color).into_any_element()
+        });
+
+    let right_icon_color = if right_panel_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
     let right_panel_toggle = div()
         .id("right-panel-toggle")
         .role(Role::Button)
@@ -524,20 +605,10 @@ pub fn render_top_bar(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_size(px(13.))
-        .bg(rgb(if right_panel_open {
-            theme.selection
-        } else {
-            theme.field
-        }))
-        .text_color(rgb(if right_panel_open {
-            theme.accent
-        } else {
-            theme.secondary
-        }))
-        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Right panel", Some("Ctrl Alt B"), theme))
         .on_click(cx.listener(|this, _, window, cx| this.toggle_right_panel(window, cx)))
-        .child("◨")
+        .child(icon_svg(Icon::PanelRight, 15., right_icon_color))
         .child(
             // Reserved 5×5 dot slot: zero layout shift when a page note is present.
             div()
@@ -549,13 +620,25 @@ pub fn render_top_bar(
                 .when(has_note, |dot| dot.bg(rgb(theme.accent))),
         );
 
-    // Transient right-cluster pills (0 px when idle) beside far-right `◨•` toggle.
     let right_cluster = div()
-        .flex_none()
+        .flex_1()
+        .flex_basis(px(0.))
+        .min_w_0()
         .flex()
         .items_center()
+        .justify_end()
         .gap(px(TOP_BAR_GAP))
         .when_some(audio_pill, |cluster, pill| {
+            let icon = if pill.any_unmuted {
+                Icon::VolumeOn
+            } else {
+                Icon::VolumeMuted
+            };
+            let color = if pill.any_unmuted {
+                theme.accent
+            } else {
+                theme.muted
+            };
             cluster.child(
                 div()
                     .id("top-bar-audio-pill")
@@ -568,33 +651,47 @@ pub fn render_top_bar(
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(3.))
                     .cursor_pointer()
-                    .text_size(px(11.))
-                    .bg(rgb(if media_popover_open {
-                        theme.selection
-                    } else {
-                        theme.background
-                    }))
+                    .text_size(px(theme.text_meta()))
+                    .when(media_popover_open, |b| b.bg(rgb(hover_bg)))
                     .border_1()
                     .border_color(rgb(if media_popover_open {
                         theme.accent
                     } else {
-                        theme.border
+                        theme.hairline
                     }))
-                    .text_color(rgb(if pill.any_unmuted {
-                        theme.accent
-                    } else {
-                        theme.secondary
-                    }))
-                    .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                    .text_color(rgb(color))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .tooltip(keybind_tooltip("Mute tab", Some("Alt ⇧ M"), theme))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_overlay(OverlayKind::MediaPopover, window, cx);
                     }))
-                    .child(pill.label),
+                    .child(icon_svg(icon, 14., color))
+                    .when(pill.audible_count > 1, |el| {
+                        el.child(pill.audible_count.to_string())
+                    }),
             )
         })
         .when_some(download_pill, |cluster, pill| {
             let is_active_dl = pill.active_count > 0;
+            let color = if is_active_dl {
+                theme.accent
+            } else {
+                theme.success
+            };
+            let compact_text = if is_active_dl {
+                match pill.aggregate_percent {
+                    Some(p) if pill.active_count == 1 => format!("{p}%"),
+                    Some(p) => format!("{} · {p}%", pill.active_count),
+                    None if pill.active_count > 1 => pill.active_count.to_string(),
+                    None => String::new(),
+                }
+            } else if pill.completed_count > 1 {
+                pill.completed_count.to_string()
+            } else {
+                String::new()
+            };
             cluster.child(
                 div()
                     .id("top-bar-download-pill")
@@ -607,32 +704,38 @@ pub fn render_top_bar(
                     .flex()
                     .items_center()
                     .justify_center()
+                    .gap(px(4.))
                     .cursor_pointer()
-                    .text_size(px(11.))
+                    .text_size(px(theme.text_meta()))
                     .font_weight(FontWeight::MEDIUM)
-                    .bg(rgb(if downloads_popover_open {
-                        theme.selection
-                    } else {
-                        theme.background
-                    }))
+                    .when(downloads_popover_open, |b| b.bg(rgb(hover_bg)))
                     .border_1()
                     .border_color(rgb(if downloads_popover_open || is_active_dl {
                         theme.accent
                     } else {
-                        theme.border
+                        theme.hairline
                     }))
-                    .text_color(rgb(if is_active_dl {
-                        theme.accent
-                    } else {
-                        theme.foreground
-                    }))
-                    .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                    .text_color(rgb(color))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .tooltip(keybind_tooltip("Downloads", Some("Ctrl J"), theme))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_overlay(OverlayKind::DownloadPopover, window, cx);
                     }))
-                    .child(pill.label),
+                    .child(icon_svg(
+                        if is_active_dl {
+                            Icon::Download
+                        } else {
+                            Icon::Check
+                        },
+                        13.,
+                        color,
+                    ))
+                    .when(!compact_text.is_empty(), |el| el.child(compact_text)),
             )
         })
+        .child(search_trigger)
+        .child(archive_trigger)
+        .child(overview_trigger)
         .child(right_panel_toggle);
 
     div()
@@ -646,9 +749,9 @@ pub fn render_top_bar(
         .gap(px(TOP_BAR_GAP))
         .bg(rgb(theme.field))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .child(left_cluster)
-        .child(center_cluster)
+        .child(origin_pill)
         .child(right_cluster)
 }
 

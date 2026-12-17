@@ -488,6 +488,14 @@ impl TabSurface {
         self.surface.layout
     }
 
+    pub(crate) fn current_frame_image(&self) -> Option<Arc<RenderImage>> {
+        self.gpu_token
+            .as_ref()
+            .or(self.retained_gpu_token.as_ref())
+            .map(GpuSurfaceToken::image)
+            .or_else(|| self.image.clone())
+    }
+
     pub(super) fn suppress_pointer_until_release(&mut self, button: PointerButton) {
         self.pointer.suppress_until_release(button);
     }
@@ -727,12 +735,15 @@ impl Shell {
             (config_shield_to_store(cfg.shield.mode), false)
         };
         let vault_backend_label = format!("{:?}", cfg.vault.backend);
-        let site_passthrough_summary = cfg
-            .sites
-            .get(&host)
-            .filter(|r| !r.passthrough.is_empty())
-            .map(|r| format!("Key passthrough: {}", r.passthrough.join(", ")))
-            .unwrap_or_else(|| "Standard browser shortcuts".into());
+        let site_passthrough_summary = if self.is_ctrl_k_passthrough_active() {
+            "Ctrl K passed to site".into()
+        } else {
+            cfg.sites
+                .get(&host)
+                .filter(|r| !r.passthrough.is_empty())
+                .map(|r| format!("Key passthrough: {}", r.passthrough.join(", ")))
+                .unwrap_or_else(|| "Standard browser shortcuts".into())
+        };
         let reader_outline = self.active_reader_state().map(|r| ReaderOutlineSummary {
             headings: r.result.report.headings.clone(),
             selected_heading: r.selected_heading,
@@ -1808,6 +1819,7 @@ impl Shell {
             HelperMessage::ViewClosed { view_id } => {
                 let vid = ViewId::new(view_id);
                 self.remove_mpris_for_view(vid);
+                self.favicons_by_view.remove(&vid);
                 if let Some(mut view) = self.views.remove(&vid) {
                     view.a11y.clear();
                     view.clear_popup(window);
@@ -1882,6 +1894,15 @@ impl Shell {
                     deferred
                 };
 
+                let prev_host = self
+                    .controller
+                    .tab_by_view(view_id)
+                    .map(|t| host_from_url(&t.current_url))
+                    .unwrap_or_default();
+                let next_host = host_from_url(route.url());
+                if prev_host != next_host {
+                    self.favicons_by_view.remove(&view_id);
+                }
                 self.controller
                     .on_cef_committed(view_id, event.document, &route);
                 self.controller.save_session_snapshot();
@@ -2213,6 +2234,16 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let HelperExtensionEvent::FaviconUpdated {
+            view_id,
+            page_url,
+            mime_type,
+            bytes,
+        } = event
+        {
+            return self.store_favicon(ViewId::new(view_id), &page_url, &mime_type, &bytes);
+        }
+
         let mut toast_msg: Option<String> = None;
         let mut schedule_pill_linger = false;
         let mut sync_mpris_view: Option<ViewId> = None;
@@ -2332,6 +2363,8 @@ impl Shell {
         if let Some(kind) = self.chrome.overlay {
             if kind == OverlayKind::Palette {
                 self.step_palette_selection(reverse, cx);
+            } else if kind == OverlayKind::Archive {
+                self.step_archive_scope(reverse, cx);
             }
             return;
         }
@@ -2756,7 +2789,15 @@ impl Shell {
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
                 let m = e.keystroke.modifiers;
-                if is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform) {
+                let allow_ctrl_k = m.control
+                    && !m.shift
+                    && !m.alt
+                    && !m.platform
+                    && e.keystroke.key.eq_ignore_ascii_case("k")
+                    && this.is_ctrl_k_passthrough_active();
+                if !allow_ctrl_k
+                    && is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform)
+                {
                     return;
                 }
                 this.cancel_scroll_inertia();
@@ -2765,7 +2806,15 @@ impl Shell {
             }))
             .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| {
                 let m = e.keystroke.modifiers;
-                if is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform) {
+                let allow_ctrl_k = m.control
+                    && !m.shift
+                    && !m.alt
+                    && !m.platform
+                    && e.keystroke.key.eq_ignore_ascii_case("k")
+                    && this.is_ctrl_k_passthrough_active();
+                if !allow_ctrl_k
+                    && is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform)
+                {
                     return;
                 }
                 this.page_input

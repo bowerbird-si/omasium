@@ -34,6 +34,8 @@ use omasium_notes::expand_notes_dir;
 
 use crate::{Shell, Theme};
 
+use super::icons::{Icon, icon_svg, keybind_tooltip};
+
 const MAX_SCROLLBACK_LINES: usize = 400;
 
 /// Unified launch scope injected into `omarchy agent --inline` (`docs/right-panel.md` §2.5).
@@ -1300,20 +1302,20 @@ pub fn render_agent_tab(
                                         .role(Role::Button)
                                         .aria_label("Restart agent")
                                         .cursor_pointer()
-                                        .px(px(6.))
-                                        .py(px(2.))
+                                        .w(px(22.))
+                                        .h(px(22.))
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(rgb(theme.hairline))
-                                        .text_size(px(theme.text_meta()))
-                                        .text_color(rgb(theme.muted))
-                                        .hover(move |s| {
-                                            s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
-                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .tooltip(keybind_tooltip("Restart agent", None, theme))
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.restart_agent_tab(window, cx);
                                         }))
-                                        .child("↻"),
+                                        .child(icon_svg(Icon::Reload, 13., theme.muted)),
                                 )
                                 .child(
                                     div()
@@ -1321,18 +1323,27 @@ pub fn render_agent_tab(
                                         .role(Role::Button)
                                         .aria_label("Pop out agent terminal")
                                         .cursor_pointer()
+                                        .h(px(22.))
                                         .px(px(7.))
-                                        .py(px(2.))
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(rgb(theme.hairline))
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
                                         .text_size(px(theme.text_meta()))
                                         .text_color(rgb(theme.accent))
                                         .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .tooltip(keybind_tooltip(
+                                            "Pop out to terminal",
+                                            None,
+                                            theme,
+                                        ))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.pop_out_agent_tab(cx);
                                         }))
-                                        .child("Pop out ↗"),
+                                        .child("Pop out")
+                                        .child(icon_svg(Icon::ExternalLink, 12., theme.accent)),
                                 ),
                         ),
                 )

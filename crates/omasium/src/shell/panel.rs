@@ -1,32 +1,34 @@
 //! T3-Style 5-Tab Right Panel (`About · Note · Read · Saved · Agent` +
-//! `⤢ Maximize / Restore` (`Ctrl+Alt+E`), `BWB-1512`–`BWB-1517`, `BWB-1520`,
-//! `docs/right-panel.md`).
+//! Maximize / Restore `Ctrl+Alt+E`, `Fable 5.2`, `docs/right-panel.md`).
 //!
 //! Spatial & behavioral invariants:
 //! - **0 px horizontal right chrome when closed.**
 //! - Resizable width (`280–520 px`, default `300 px`) via left-edge drag handle.
 //! - Docks cleanly when remaining page width `>= 720 px` (`>= 560 px/pane` in 2-pane split)
 //!   with 32 px hysteresis; overlays cleanly on narrow tiles with 0 px CEF reflow.
-//! - `Ctrl+Alt+E` / `⤢` expands active surface across full content width beside left rail
+//! - `Ctrl+Alt+E` expands active surface across full content width beside left rail
 //!   and restores cleanly back to drawer width.
-//! - Open state is per window; `About` and `Note` follow focused tab smoothly while `Agent`
-//!   pins to its launch context.
+//! - Tab bar uses crisp `2 px` `accent` bottom underline on `foreground` (no low-contrast
+//!   accent-on-selection pills), joined segments use `foreground` on `selection` with no
+//!   accent border, and `Read`/`Saved` render flat borderless rows in drawer mode and a
+//!   responsive `max_w(1100)` grid when Maximized.
 
 use std::collections::BTreeSet;
 use std::env;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 
 use gpui::{
-    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, Role, div,
-    prelude::*, px, rgb,
+    AnyElement, Context, Entity, FocusHandle, FontWeight, MouseButton, MouseDownEvent, Role,
+    SharedString, div, prelude::*, px, rgb, rgba,
 };
 use gpui_base::input::{Input as FilterInput, InputState, Textarea, TextareaState};
 use omasium::geometry::{PageGeometry, PopupPlacement};
 use omasium::pointer::CursorKind;
 use omasium_config::{PanelConfig, PanelDockMode, PanelTab, ShieldMode as ConfigShieldMode};
 use omasium_core::PinId;
-use omasium_extract::{Confidence, HeadingOutlineEntry};
+use omasium_extract::{Confidence, DocumentAst, HeadingOutlineEntry};
 use omasium_notes::{NoteAccessContext, NoteDocument, NoteKey, NoteScope, NotesError, NotesStore};
 use omasium_store::{BookmarkRecord, ReadingItemRecord, ReadingStatus, ShieldMode};
 use omasium_vault::registrable_domain_for_host;
@@ -35,14 +37,15 @@ use crate::{Shell, Theme};
 
 use super::agent_tab::{AgentTabController, render_agent_tab};
 use super::cef_engine::ViewShieldSnapshot;
+use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
 use super::layout::{
     PanelPresentation, RIGHT_PANEL_AGENT_WIDTH, RIGHT_PANEL_WIDTH, clamp_right_panel_width,
 };
-use super::origin::{canonical_url, classify_origin, host_from_url, tab_display_label};
+use super::origin::{
+    OriginSecurity, canonical_url, classify_origin, host_from_url, tab_display_label,
+};
 use super::reader_view::{parse_markdown_to_extract_result, render_document_ast_blocks};
 use super::shortcuts::catalog_action_summary;
-
-const INSECURE_RED: u32 = 0xea6962;
 
 /// Human-readable short label for each configured Right Panel tab.
 #[must_use]
@@ -70,12 +73,16 @@ pub struct RightPanelState {
     pub last_presentation: PanelPresentation,
     /// Active drag-resize state `(start_window_x, start_panel_width)`.
     pub resize_drag: Option<(f32, f32)>,
+    /// Collapsed-by-default raw engine diagnostics disclosure in drawer `About` tab.
+    pub engine_diagnostics_expanded: bool,
     // Note tab state (`BWB-1520`)
     pub note_scope: NoteScope,
     pub note_current_key: Option<NoteKey>,
     pub note_current_path: Option<PathBuf>,
     pub note_last_mtime_ms: Option<u64>,
     pub note_dirty: bool,
+    /// Cached parsed Markdown AST for the Maximized 50/50 split Note preview (rebuilt only on edit).
+    pub note_preview_cache: Option<(String, Arc<DocumentAst>)>,
     /// True when the user edits/saves a note inside a Private window prior to explicit consent.
     pub note_pending_private_consent: bool,
     pub note_status_message: Option<String>,
@@ -106,11 +113,13 @@ impl RightPanelState {
             dock_mode: cfg.dock,
             last_presentation: PanelPresentation::Closed,
             resize_drag: None,
+            engine_diagnostics_expanded: false,
             note_scope: NoteScope::Page,
             note_current_key: None,
             note_current_path: None,
             note_last_mtime_ms: None,
             note_dirty: false,
+            note_preview_cache: None,
             note_pending_private_consent: false,
             note_status_message: None,
             read_status_filter: None,
@@ -127,6 +136,17 @@ impl RightPanelState {
         if self.resize_drag.is_none() {
             self.width = clamp_right_panel_width(cfg.width as f32);
         }
+    }
+
+    /// Re-parse and cache the Markdown AST only when the note body actually changes.
+    pub fn update_note_preview_cache(&mut self, text: &str, title: &str, url: Option<&str>) {
+        if let Some((ref cached_text, _)) = self.note_preview_cache
+            && cached_text == text
+        {
+            return;
+        }
+        let parsed = parse_markdown_to_extract_result(text, title, url);
+        self.note_preview_cache = Some((text.to_owned(), Arc::new(parsed.document)));
     }
 
     /// Toggle Right Panel visibility (`Ctrl+Alt+B` / `Ctrl+Shift+.`), remembering last active tab.
@@ -148,9 +168,6 @@ impl RightPanelState {
     }
 
     /// Open Right Panel directly to `tab` (enabling `tab` even if user trimmed `panel.tabs`).
-    ///
-    /// Per `docs/right-panel.md` §1, opening `Agent` at default width smoothly widens to 400 px
-    /// unless the user has manually resized the drawer.
     pub fn open_tab(&mut self, tab: PanelTab) {
         self.open = true;
         self.active_tab = tab;
@@ -159,11 +176,7 @@ impl RightPanelState {
         }
     }
 
-    /// Toggle Maximize / Restore (`Ctrl+Alt+E` / `⤢`).
-    ///
-    /// - If closed: opens maximized.
-    /// - If open & drawer: expands to maximized.
-    /// - If open & maximized: restores to drawer width cleanly (keeping panel open!).
+    /// Toggle Maximize / Restore (`Ctrl+Alt+E`).
     pub fn toggle_maximize(&mut self) -> bool {
         if !self.open {
             self.open = true;
@@ -238,10 +251,8 @@ pub fn resolve_active_note_key(
     workspace_name: &str,
 ) -> Result<NoteKey, String> {
     match scope {
-        NoteScope::Page => NoteKey::for_page_or_pin(raw_url, pin_id).map_err(|_| {
-            "Page notes bind to http(s) URLs or pinned tabs. Pin this tab or switch to Workspace."
-                .to_owned()
-        }),
+        NoteScope::Page => NoteKey::for_page_or_pin(raw_url, pin_id)
+            .map_err(|_| "Page notes attach to web URLs or pinned tabs.".to_owned()),
         NoteScope::Workspace => {
             let name = if workspace_name.trim().is_empty() {
                 "main"
@@ -253,10 +264,7 @@ pub fn resolve_active_note_key(
     }
 }
 
-/// Lightweight check driving the subtle **`•` accent dot on top-right `◨`** (`BWB-1520`).
-///
-/// Returns `true` iff the active page (or its bound pin) has a non-empty owner-only note
-/// on disk. Never auto-opens the Right Panel!
+/// Lightweight check driving the subtle **`•` accent dot on top-right Right Panel toggle**.
 #[must_use]
 pub fn page_has_note(notes_store: &NotesStore, raw_url: &str, pin_id: Option<PinId>) -> bool {
     let Some(key) = resolve_page_note_key(raw_url, pin_id) else {
@@ -266,9 +274,6 @@ pub fn page_has_note(notes_store: &NotesStore, raw_url: &str, pin_id: Option<Pin
 }
 
 /// Write an owner-only note enforcing strict Private-window explicit consent (`BWB-1522`).
-///
-/// When `is_private == true` and `explicit_private_consent == false`, returns
-/// `Err(NotesError::PrivateWriteRequiresConsent)` and writes ZERO bytes to disk.
 pub fn save_note_with_privacy_guard(
     notes_store: &NotesStore,
     key: &NoteKey,
@@ -373,9 +378,12 @@ pub struct ReaderOutlineSummary {
     pub confidence: Confidence,
     pub word_count: usize,
     pub reading_time_min: u32,
+    #[allow(dead_code)]
     pub stripped_nodes: usize,
+    #[allow(dead_code)]
     pub omitted_frames: usize,
     pub is_offline: bool,
+    #[allow(dead_code)]
     pub cef_hidden: bool,
 }
 
@@ -398,6 +406,7 @@ pub struct RightPanelInfo {
     pub cursor: CursorKind,
     pub captured: bool,
     pub shield_mode: ShieldMode,
+    #[allow(dead_code)]
     pub shield_has_override: bool,
     pub shield_snapshot: Option<ViewShieldSnapshot>,
     pub vault_backend_label: String,
@@ -419,10 +428,59 @@ pub const fn config_shield_to_store(mode: ConfigShieldMode) -> ShieldMode {
     }
 }
 
+fn humanize_reader_summary(outline: &ReaderOutlineSummary) -> String {
+    let mode_label = match outline.adapter {
+        "markdown" | "offline" => "Markdown",
+        "full" => "Full page",
+        _ => "Article",
+    };
+    let conf_label = match outline.confidence {
+        Confidence::High => "high confidence",
+        Confidence::Medium => "medium confidence",
+        Confidence::Low => "low confidence",
+    };
+    let suffix = if outline.is_offline {
+        " · Offline"
+    } else {
+        ""
+    };
+    format!(
+        "{mode_label} · {conf_label} · {} words · {} min{suffix}",
+        outline.word_count,
+        outline.reading_time_min.max(1)
+    )
+}
+
+fn meta_row(label: &'static str, value: String, theme: &Theme) -> AnyElement {
+    div()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .py(px(3.))
+        .child(
+            div()
+                .flex_none()
+                .w(px(84.))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
+                .child(label),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.foreground))
+                .child(value),
+        )
+        .into_any_element()
+}
+
 /// Render the full 5-tab T3-style Right Panel (`About · Note · Read · Saved · Agent`
-/// + `⤢ Maximize / Restore` + `×` Close + resize handle).
+/// + Maximize / Restore + Close + resize handle).
 #[allow(clippy::too_many_arguments)]
 pub fn render_right_panel(
+    shell: &Shell,
     info: RightPanelInfo,
     panel: &RightPanelState,
     presentation: PanelPresentation,
@@ -441,24 +499,26 @@ pub fn render_right_panel(
     let active_tab = panel.active_tab;
     let tabs = panel.tabs.clone();
     let focus_handle = panel_focus.clone();
+    let hover_bg = theme.hover_fill();
 
+    // Header: crisp `2 px` `accent` underline on `foreground` active tab resting on hairline.
     let header = div()
         .flex_none()
-        .px(px(6.))
-        .py(px(5.))
+        .px(px(10.))
+        .pt(px(6.))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(4.))
+        .gap(px(6.))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(2.))
+                .gap(px(12.))
                 .children(tabs.into_iter().enumerate().map(|(idx, tab)| {
                     let is_active = tab == active_tab;
                     let label = panel_tab_label(tab);
@@ -467,22 +527,21 @@ pub fn render_right_panel(
                         .role(Role::Button)
                         .aria_label(format!("{label} tab"))
                         .cursor_pointer()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .text_size(px((theme.size - 1.0).max(10.5)))
-                        .bg(rgb(if is_active {
-                            theme.selection
+                        .pb(px(7.))
+                        .border_b_2()
+                        .border_color(if is_active {
+                            rgb(theme.accent)
                         } else {
-                            theme.field
-                        }))
+                            rgba(0x00000000)
+                        })
+                        .text_size(px(theme.text_meta()))
                         .text_color(rgb(if is_active {
-                            theme.accent
+                            theme.foreground
                         } else {
-                            theme.secondary
+                            theme.muted
                         }))
                         .when(is_active, |el| el.font_weight(FontWeight::SEMIBOLD))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                        .hover(|s| s.text_color(rgb(theme.foreground)))
                         .on_click(cx.listener(move |this, _, window, cx| {
                             this.select_right_panel_tab(tab, window, cx);
                         }))
@@ -492,6 +551,7 @@ pub fn render_right_panel(
         .child(
             div()
                 .flex_none()
+                .pb(px(5.))
                 .flex()
                 .items_center()
                 .gap(px(2.))
@@ -512,21 +572,28 @@ pub fn render_right_panel(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .bg(rgb(if is_maximized {
-                            theme.selection
-                        } else {
-                            theme.field
-                        }))
-                        .text_color(rgb(if is_maximized {
-                            theme.accent
-                        } else {
-                            theme.secondary
-                        }))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip(
+                            if is_maximized { "Restore" } else { "Maximize" },
+                            Some("Ctrl Alt E"),
+                            theme,
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_right_panel_maximize(window, cx);
                         }))
-                        .child(if is_maximized { "⤡" } else { "⤢" }),
+                        .child(icon_svg(
+                            if is_maximized {
+                                Icon::Restore
+                            } else {
+                                Icon::Maximize
+                            },
+                            14.,
+                            if is_maximized {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            },
+                        )),
                 )
                 .child(
                     div()
@@ -542,27 +609,24 @@ pub fn render_right_panel(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .text_color(rgb(theme.secondary))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip("Close panel", Some("Ctrl Alt B"), theme))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.close_right_panel(window, cx);
                         }))
-                        .child("×"),
+                        .child(icon_svg(Icon::Close, 14., theme.muted)),
                 ),
         );
 
     let body: AnyElement = match active_tab {
-        PanelTab::About => render_about_tab(
-            info,
-            presentation,
-            is_maximized,
-            zap_selector_input,
-            theme,
-            cx,
-        ),
+        PanelTab::About => {
+            render_about_tab(info, panel, is_maximized, zap_selector_input, theme, cx)
+        }
         PanelTab::Note => render_note_tab(info, panel, is_maximized, note_textarea, theme, cx),
         PanelTab::Read => render_read_tab(info, panel, is_maximized, theme, cx),
-        PanelTab::Saved => render_saved_tab(info, panel, is_maximized, saved_filter, theme, cx),
+        PanelTab::Saved => {
+            render_saved_tab(shell, info, panel, is_maximized, saved_filter, theme, cx)
+        }
         PanelTab::Agent => render_agent_tab(agent, agent_focus, theme, cx),
     };
 
@@ -575,6 +639,7 @@ pub fn render_right_panel(
         .child(header)
         .child(body);
 
+    // Drop stray 1 px accent left edge when Maximized — use subtle border / hairline!
     let mut container = div()
         .id("browser-right-panel")
         .track_focus(&focus_handle)
@@ -585,9 +650,9 @@ pub fn render_right_panel(
         .bg(rgb(theme.field))
         .border_l_1()
         .border_color(rgb(if is_overlay || is_maximized {
-            theme.accent
-        } else {
             theme.border
+        } else {
+            theme.hairline
         }))
         .on_mouse_down(
             MouseButton::Left,
@@ -612,6 +677,7 @@ pub fn render_right_panel(
             .right_0()
             .bottom_0()
             .w(px(effective_width))
+            .shadow(theme.card_shadow())
             .occlude()
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation());
     } else {
@@ -643,7 +709,7 @@ pub fn render_right_panel(
 
 fn render_about_tab(
     info: RightPanelInfo,
-    presentation: PanelPresentation,
+    panel: &RightPanelState,
     is_maximized: bool,
     zap_selector_input: &Entity<InputState>,
     theme: &Theme,
@@ -653,6 +719,10 @@ fn render_about_tab(
     let title = tab_display_label(&info.title, &info.url);
     let canon = canonical_url(&info.url);
     let host = host_from_url(&info.url);
+    let is_internal_page = matches!(
+        origin.security,
+        OriginSecurity::Internal | OriginSecurity::Blank
+    );
     let etld1 = {
         let candidate = registrable_domain_for_host(&host);
         if candidate.is_empty() {
@@ -661,71 +731,103 @@ fn render_about_tab(
             candidate
         }
     };
+    let hover_bg = theme.hover_fill();
 
-    let action_btn =
+    // Group 1: joined Back | Forward | Reload
+    let nav_seg_btn =
         |id: &'static str,
+         icon: Icon,
          label: &'static str,
+         shortcut: &'static str,
          enabled: bool,
-         active: bool,
          on_click: fn(&mut Shell, &mut gpui::Window, &mut Context<Shell>)| {
             div()
                 .id(id)
                 .role(Role::Button)
                 .aria_label(label)
-                .px(px(7.))
-                .py(px(4.))
+                .flex_1()
+                .h(px(26.))
                 .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(if active { theme.accent } else { theme.border }))
-                .bg(rgb(if active {
-                    theme.selection
-                } else {
-                    theme.background
-                }))
-                .text_size(px((theme.size - 1.0).max(10.5)))
-                .text_color(rgb(if !enabled {
-                    theme.border
-                } else if active {
-                    theme.accent
-                } else {
-                    theme.foreground
-                }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
                 .when(enabled, |btn| {
                     btn.cursor_pointer()
-                        .hover(|s| s.bg(rgb(theme.selection)))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip(label, Some(shortcut), theme))
                         .on_click(
                             cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
                         )
                 })
+                .child(icon_svg(
+                    icon,
+                    14.,
+                    if enabled {
+                        theme.foreground
+                    } else {
+                        theme.border
+                    },
+                ))
+        };
+
+    // Group 2: quiet ghost buttons Save · Pin · Reader · Copy URL
+    let ghost_btn =
+        |id: &'static str,
+         icon: Icon,
+         label: &'static str,
+         shortcut: Option<&'static str>,
+         enabled: bool,
+         active: bool,
+         on_click: fn(&mut Shell, &mut gpui::Window, &mut Context<Shell>)| {
+            let color = if !enabled {
+                theme.border
+            } else if active {
+                theme.accent
+            } else {
+                theme.muted
+            };
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .h(px(26.))
+                .px(px(7.))
+                .rounded(px(5.))
+                .when(active, |b| b.bg(rgb(theme.selection)))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(if !enabled {
+                    theme.border
+                } else if active {
+                    theme.foreground
+                } else {
+                    theme.muted
+                }))
+                .when(enabled, |btn| {
+                    btn.cursor_pointer()
+                        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                        .tooltip(keybind_tooltip(label, shortcut, theme))
+                        .on_click(
+                            cx.listener(move |this, _, window, cx| on_click(this, window, cx)),
+                        )
+                })
+                .child(icon_svg(icon, 13., color))
                 .child(label)
         };
 
-    // Context-shaped section: when active tab is in Reader Mode, show Reader Outline TOC FIRST!
+    // Context-shaped section: when active tab is in Reader Mode, show quiet Outline FIRST!
     let reader_section: Option<AnyElement> = info.reader_outline.as_ref().map(|outline| {
         let headings = outline.headings.clone();
         let selected = outline.selected_heading;
-        let engine_label = if outline.is_offline {
-            "0 Chromium tabs (offline .md)".to_owned()
-        } else if outline.cef_hidden {
-            "Chromium view hidden · GPU retired".to_owned()
-        } else {
-            "Chromium view active".to_owned()
-        };
-        let summary_line = format!(
-            "{} words · {} min · adapter: {} ({:?}) · {} stripped",
-            outline.word_count,
-            outline.reading_time_min.max(1),
-            outline.adapter,
-            outline.confidence,
-            outline.stripped_nodes,
-        );
+        let summary_line = humanize_reader_summary(outline);
 
         div()
-            .p(px(8.))
-            .rounded(px(6.))
-            .bg(rgb(theme.background))
-            .border_1()
-            .border_color(rgb(theme.accent))
+            .pb(px(12.))
+            .border_b_1()
+            .border_color(rgb(theme.hairline))
             .flex()
             .flex_col()
             .gap(px(6.))
@@ -737,27 +839,28 @@ fn render_about_tab(
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(12.))
-                            .text_color(rgb(theme.accent))
-                            .child("Reader Outline (TOC)"),
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .child("Outline"),
                     )
                     .child(
                         div()
+                            .font_family(theme.font_mono.clone())
                             .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .child(format!("{} headings", headings.len())),
+                            .text_color(rgb(theme.muted))
+                            .child(format!("{} sections", headings.len())),
                     ),
             )
             .map(|col| {
                 if headings.is_empty() {
                     col.child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(theme.secondary))
-                            .child("No section headings detected."),
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .child("No section headings."),
                     )
                 } else {
-                    col.child(div().flex().flex_col().gap(px(2.)).children(
+                    col.child(div().flex().flex_col().gap(px(1.)).children(
                         headings.into_iter().enumerate().map(|(idx, h)| {
                             let indent = (h.level.saturating_sub(1) as f32) * 10.0;
                             let is_sel = selected == Some(idx);
@@ -765,22 +868,21 @@ fn render_about_tab(
                                 .id(("toc-heading", idx))
                                 .role(Role::Button)
                                 .cursor_pointer()
-                                .pl(px(6. + indent))
+                                .pl(px(8. + indent))
                                 .pr(px(6.))
-                                .py(px(3.))
+                                .py(px(4.))
                                 .rounded(px(4.))
-                                .bg(rgb(if is_sel {
-                                    theme.selection
-                                } else {
-                                    theme.background
-                                }))
-                                .text_size(px(11.))
+                                .when(is_sel, |el| el.bg(rgb(theme.selection)))
+                                .text_size(px(theme.text_meta()))
+                                .when(is_sel, |t| t.font_weight(FontWeight::MEDIUM))
                                 .text_color(rgb(if is_sel {
-                                    theme.accent
-                                } else {
                                     theme.foreground
+                                } else {
+                                    theme.muted
                                 }))
-                                .hover(|s| s.bg(rgb(theme.selection)))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
+                                })
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.select_reader_heading(idx, cx);
                                 }))
@@ -792,32 +894,39 @@ fn render_about_tab(
             })
             .child(
                 div()
-                    .pt(px(6.))
-                    .border_t_1()
-                    .border_color(rgb(theme.border))
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.secondary))
+                    .pt(px(4.))
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
                     .child(summary_line),
-            )
-            .child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(rgb(theme.secondary))
-                    .child(format!(
-                        "Engine: {engine_label}{}",
-                        if outline.omitted_frames > 0 {
-                            format!(" · {} omitted cross-origin frames", outline.omitted_frames)
-                        } else {
-                            String::new()
-                        }
-                    )),
             )
             .into_any_element()
     });
 
-    // Quiet Shield UI (`BWB-1663`, `docs/shield.md` §3): live blocked count,
-    // Off/Standard/Strict posture, Element Zapper, and per-host "Allow on this site" log.
-    let shield_section = {
+    // Quiet Shield UI (`docs/shield.md` §3): exact doc order `Standard | Strict | Off`,
+    // showing muted `"Not applicable"` on `omasium://` internal pages.
+    let shield_section: AnyElement = if is_internal_page {
+        div()
+            .py(px(10.))
+            .border_t_1()
+            .border_color(rgb(theme.hairline))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(theme.text_meta()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.muted))
+                    .child("Shield"),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
+                    .child("Not applicable"),
+            )
+            .into_any_element()
+    } else {
         let mode = info.shield_mode;
         let blocked_count = info.shield_snapshot.as_ref().map_or(0, |s| s.blocked_count);
         let lowered = info
@@ -838,65 +947,59 @@ fn render_about_tab(
                     .collect()
             })
             .unwrap_or_default();
-        let host_label = if host.is_empty() {
-            "Default posture".to_owned()
-        } else if info.shield_has_override {
-            format!("{host} (site override)")
-        } else {
-            format!("{host} (default)")
-        };
-        let mode_btn = |id: &'static str, target: ShieldMode, label: &'static str| {
+
+        // Joined segment: foreground on selection, ZERO accent border.
+        let mode_seg = |id: &'static str, target: ShieldMode, label: &'static str| {
             let active = mode == target;
             div()
                 .id(id)
                 .role(Role::Button)
                 .cursor_pointer()
-                .px(px(7.))
-                .py(px(3.))
+                .flex_1()
+                .py(px(4.))
                 .rounded(px(4.))
-                .border_1()
-                .border_color(rgb(if active { theme.accent } else { theme.border }))
-                .bg(rgb(if active {
-                    theme.selection
-                } else {
-                    theme.background
-                }))
-                .text_size(px(10.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(active, |el| el.bg(rgb(theme.selection)))
+                .text_size(px(theme.text_meta()))
+                .when(active, |t| t.font_weight(FontWeight::MEDIUM))
                 .text_color(rgb(if active {
-                    theme.accent
+                    theme.foreground
                 } else {
-                    theme.secondary
+                    theme.muted
                 }))
-                .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                .hover(|s| s.text_color(rgb(theme.foreground)))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     this.set_active_shield_mode(target, window, cx);
                 }))
                 .child(label)
         };
+
         div()
-            .pt(px(6.))
+            .pt(px(10.))
             .border_t_1()
-            .border_color(rgb(theme.border))
+            .border_color(rgb(theme.hairline))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.))
+                            .gap(px(6.))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
+                                    .text_size(px(theme.text_meta()))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(if lowered {
-                                        theme.sun
+                                        theme.warning
                                     } else {
                                         theme.foreground
                                     }))
@@ -905,61 +1008,55 @@ fn render_about_tab(
                             .when(lowered, |row| {
                                 row.child(
                                     div()
-                                        .px(px(4.))
+                                        .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(3.))
-                                        .bg(rgb(theme.selection))
-                                        .text_size(px(9.5))
-                                        .text_color(rgb(theme.sun))
+                                        .bg(rgb(theme.wash))
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme.warning))
                                         .child("Lowered"),
                                 )
                             }),
                     )
                     .child(
                         div()
+                            .id("shield-refresh-log")
+                            .role(Role::Button)
+                            .aria_label("Refresh Shield log")
+                            .cursor_pointer()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(4.))
                             .flex()
                             .items_center()
-                            .gap(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme.secondary))
-                                    .truncate()
-                                    .child(host_label),
-                            )
-                            .child(
-                                div()
-                                    .id("shield-refresh-log")
-                                    .role(Role::Button)
-                                    .aria_label("Refresh Shield log")
-                                    .cursor_pointer()
-                                    .px(px(4.))
-                                    .py(px(1.))
-                                    .rounded(px(3.))
-                                    .text_size(px(10.))
-                                    .text_color(rgb(theme.secondary))
-                                    .hover(|s| {
-                                        s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
-                                    })
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.query_active_shield_log(cx);
-                                    }))
-                                    .child("↻"),
-                            ),
+                            .justify_center()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("Refresh Shield log", None, theme))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.query_active_shield_log(cx);
+                            }))
+                            .child(icon_svg(Icon::Reload, 12., theme.muted)),
                     ),
             )
+            // Exact doc order: `Standard | Strict | Off`
             .child(
                 div()
+                    .w_full()
+                    .p(px(2.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.background))
+                    .border_1()
+                    .border_color(rgb(theme.hairline))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .child(mode_btn("shield-mode-off", ShieldMode::Off, "Off"))
-                    .child(mode_btn(
+                    .gap(px(2.))
+                    .child(mode_seg(
                         "shield-mode-standard",
                         ShieldMode::Standard,
                         "Standard",
                     ))
-                    .child(mode_btn("shield-mode-strict", ShieldMode::Strict, "Strict")),
+                    .child(mode_seg("shield-mode-strict", ShieldMode::Strict, "Strict"))
+                    .child(mode_seg("shield-mode-off", ShieldMode::Off, "Off")),
             )
             // Element Zapper (`host##selector` persisted to `custom-filters.txt`)
             .child(
@@ -976,7 +1073,7 @@ fn render_about_tab(
                             .rounded(px(4.))
                             .bg(rgb(theme.background))
                             .border_1()
-                            .border_color(rgb(theme.border))
+                            .border_color(rgb(theme.hairline))
                             .child(FilterInput::new(zap_selector_input)),
                     )
                     .child(
@@ -985,15 +1082,19 @@ fn render_about_tab(
                             .role(Role::Button)
                             .aria_label("Zap CSS selector")
                             .cursor_pointer()
-                            .px(px(6.))
+                            .px(px(7.))
                             .py(px(3.))
                             .rounded(px(4.))
-                            .bg(rgb(theme.background))
                             .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.accent))
-                            .hover(|s| s.bg(rgb(theme.selection)))
+                            .border_color(rgb(theme.hairline))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.foreground))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip(
+                                "Hide CSS selector on this site",
+                                None,
+                                theme,
+                            ))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.zap_selector_on_active(window, cx);
                             }))
@@ -1005,15 +1106,13 @@ fn render_about_tab(
                             .role(Role::Button)
                             .aria_label("Undo last Element Zapper rule")
                             .cursor_pointer()
-                            .px(px(5.))
+                            .px(px(6.))
                             .py(px(3.))
                             .rounded(px(4.))
-                            .bg(rgb(theme.background))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                            .tooltip(keybind_tooltip("Undo last zap", None, theme))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.undo_zap_on_active(window, cx);
                             }))
@@ -1026,11 +1125,11 @@ fn render_about_tab(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(3.))
+                        .gap(px(2.))
                         .child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
+                                .text_color(rgb(theme.muted))
                                 .child("Recent blocked hosts"),
                         )
                         .children(recent_blocks.into_iter().enumerate().map(|(idx, entry)| {
@@ -1045,9 +1144,7 @@ fn render_about_tab(
                                 .px(px(6.))
                                 .py(px(4.))
                                 .rounded(px(4.))
-                                .bg(rgb(theme.background))
-                                .border_1()
-                                .border_color(rgb(theme.border))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1061,15 +1158,15 @@ fn render_about_tab(
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(10.5))
+                                                .text_size(px(theme.text_meta()))
                                                 .text_color(rgb(theme.foreground))
                                                 .child(blocked_host.clone()),
                                         )
                                         .child(
                                             div()
                                                 .truncate()
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(theme.secondary))
+                                                .text_size(px(10.))
+                                                .text_color(rgb(theme.muted))
                                                 .child(detail),
                                         ),
                                 )
@@ -1082,15 +1179,10 @@ fn render_about_tab(
                                         .cursor_pointer()
                                         .px(px(6.))
                                         .py(px(2.))
-                                        .rounded(px(3.))
-                                        .border_1()
-                                        .border_color(rgb(theme.border))
-                                        .text_size(px(9.5))
+                                        .rounded(px(4.))
+                                        .text_size(px(10.))
                                         .text_color(rgb(theme.accent))
-                                        .hover(|s| {
-                                            s.bg(rgb(theme.selection))
-                                                .border_color(rgb(theme.accent))
-                                        })
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.allow_shield_host_on_active(
                                                 blocked_host.clone(),
@@ -1098,154 +1190,138 @@ fn render_about_tab(
                                                 cx,
                                             );
                                         }))
-                                        .child("Allow on this site"),
+                                        .child("Allow"),
                                 )
                         })),
                 )
             })
+            .into_any_element()
     };
 
-    let mut rows: Vec<(&'static str, String)> = vec![
-        (
-            "Security",
-            format!(
-                "{} {} · {}",
-                origin.badge_glyph(),
-                origin.security_label(),
-                match presentation {
-                    PanelPresentation::Docked => "Docked",
-                    PanelPresentation::Overlay => "Overlay",
-                    PanelPresentation::Maximized => "Maximized",
-                    PanelPresentation::Closed => "Closed",
-                }
-            ),
-        ),
-        (
-            "Canonical URL",
-            if canon.is_empty() {
-                "Uncommitted".into()
-            } else {
-                canon.clone()
-            },
-        ),
-        (
-            "Profile & Workspace",
-            format!(
-                "{} · {}{}",
-                info.profile,
-                info.workspace,
-                if info.is_private { " (Private)" } else { "" }
-            ),
-        ),
-        (
-            "Extensions & Vault",
-            format!(
-                "Vault: {} · Site eTLD+1: {} · {}",
-                info.vault_backend_label,
-                if etld1.is_empty() { "local" } else { &etld1 },
-                info.site_passthrough_summary
-            ),
-        ),
-        ("Open tabs", info.tab_count.to_string()),
-        ("Pipeline", info.frame_info),
-        ("Document", info.document.to_string()),
-    ];
-    if !info.url.is_empty() && info.url != canon {
-        rows.insert(2, ("Full Address", info.url.clone()));
-    }
-    if let Some(geom) = info.geometry {
-        let b = geom.snapped;
-        rows.push((
-            "Viewport",
-            format!(
-                "{:.0},{:.0} {:.0}×{:.0} @ {}× (rev {})",
-                b.x, b.y, b.width, b.height, geom.scale, geom.revision
-            ),
-        ));
-    }
-    if let Some(p) = info.popup {
-        rows.push((
-            "Popup",
-            format!(
-                "{},{} {}×{}",
-                p.drawn_rect.x, p.drawn_rect.y, p.drawn_rect.width, p.drawn_rect.height
-            ),
-        ));
-    }
-    rows.push(("Cursor", format!("{:?}", info.cursor)));
-    rows.push((
-        "Capture",
-        if info.captured { "Active" } else { "Idle" }.into(),
-    ));
+    // Header title + muted `host · security` subtitle (NO `"· Docked"`!)
+    let subtitle_host = if host.is_empty() {
+        origin.host.clone()
+    } else {
+        host.clone()
+    };
+    let subtitle = format!("{subtitle_host} · {}", origin.security_label());
 
     let actions_block = div()
         .flex()
         .flex_col()
-        .gap(px(8.))
+        .gap(px(10.))
         .child(
             div()
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(if origin.is_insecure_warning() {
-                    INSECURE_RED
-                } else {
-                    theme.foreground
-                }))
-                .child(title),
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .max_h(px(42.))
+                        .overflow_hidden()
+                        .text_size(px(theme.text_title()))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(if origin.is_insecure_warning() {
+                            theme.danger
+                        } else {
+                            theme.foreground
+                        }))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(subtitle),
+                ),
         )
+        // Action Group 1: joined Back | Forward | Reload
+        .child(
+            div()
+                .w_full()
+                .p(px(2.))
+                .rounded(px(6.))
+                .bg(rgb(theme.background))
+                .border_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .child(nav_seg_btn(
+                    "panel-back",
+                    Icon::ArrowLeft,
+                    "Back",
+                    "Alt ←",
+                    info.can_go_back,
+                    |this, window, cx| this.navigate_back(window, cx),
+                ))
+                .child(div().w(px(1.)).h(px(14.)).bg(rgb(theme.hairline)))
+                .child(nav_seg_btn(
+                    "panel-forward",
+                    Icon::ArrowRight,
+                    "Forward",
+                    "Alt →",
+                    info.can_go_forward,
+                    |this, window, cx| this.navigate_forward(window, cx),
+                ))
+                .child(div().w(px(1.)).h(px(14.)).bg(rgb(theme.hairline)))
+                .child(nav_seg_btn(
+                    "panel-reload",
+                    Icon::Reload,
+                    "Reload",
+                    "Ctrl R",
+                    true,
+                    |this, window, cx| this.reload_active_tab(window, cx),
+                )),
+        )
+        // Action Group 2: quiet ghost buttons Save · Pin · Reader · Copy URL
         .child(
             div()
                 .flex()
                 .flex_wrap()
+                .items_center()
                 .gap(px(4.))
-                .child(action_btn(
-                    "panel-back",
-                    "← Back",
-                    info.can_go_back,
-                    false,
-                    |this, window, cx| this.navigate_back(window, cx),
-                ))
-                .child(action_btn(
-                    "panel-forward",
-                    "Forward →",
-                    info.can_go_forward,
-                    false,
-                    |this, window, cx| this.navigate_forward(window, cx),
-                ))
-                .child(action_btn(
-                    "panel-reload",
-                    "↻ Reload",
-                    true,
-                    false,
-                    |this, window, cx| this.reload_active_tab(window, cx),
-                ))
-                .child(action_btn(
-                    "panel-pin",
-                    if info.is_pinned { "Unpin" } else { "Pin" },
-                    true,
-                    info.is_pinned,
-                    |this, _, cx| this.toggle_pin_active(cx),
-                ))
-                .child(action_btn(
+                .child(ghost_btn(
                     "panel-save",
+                    if info.is_bookmarked {
+                        Icon::BookmarkFilled
+                    } else {
+                        Icon::Bookmark
+                    },
                     if info.is_bookmarked { "Saved" } else { "Save" },
+                    Some("Ctrl D"),
                     true,
                     info.is_bookmarked,
                     |this, _, cx| this.toggle_bookmark_active(cx),
                 ))
-                .child(action_btn(
+                .child(ghost_btn(
+                    "panel-pin",
+                    Icon::Pin,
+                    if info.is_pinned { "Unpin" } else { "Pin" },
+                    None,
+                    true,
+                    info.is_pinned,
+                    |this, _, cx| this.toggle_pin_active(cx),
+                ))
+                .child(ghost_btn(
                     "panel-reader",
+                    Icon::Reader,
                     if info.reader_outline.is_some() {
                         "Live page"
                     } else {
                         "Reader"
                     },
+                    Some("Ctrl Alt R"),
                     true,
                     info.reader_outline.is_some(),
                     |this, window, cx| this.toggle_reader_mode(window, cx),
                 ))
-                .child(action_btn(
+                .child(ghost_btn(
                     "panel-copy-url",
+                    Icon::Copy,
                     "Copy URL",
+                    Some("Ctrl ⇧ C"),
                     !info.url.is_empty(),
                     false,
                     |this, _, cx| this.copy_active_address(cx),
@@ -1253,31 +1329,155 @@ fn render_about_tab(
         )
         .child(shield_section);
 
+    // 2-column grouped metadata (`Page · Session · Site`) + collapsed `Engine ▸` disclosure!
+    let mut engine_rows: Vec<(&'static str, String)> = vec![
+        ("Pipeline", info.frame_info),
+        ("Document", info.document.to_string()),
+        ("Open tabs", info.tab_count.to_string()),
+    ];
+    if let Some(geom) = info.geometry {
+        let b = geom.snapped;
+        engine_rows.push((
+            "Viewport",
+            format!(
+                "{:.0}×{:.0} @ {}× (rev {})",
+                b.width, b.height, geom.scale, geom.revision
+            ),
+        ));
+    }
+    if let Some(p) = info.popup {
+        engine_rows.push((
+            "Popup",
+            format!(
+                "{},{} {}×{}",
+                p.drawn_rect.x, p.drawn_rect.y, p.drawn_rect.width, p.drawn_rect.height
+            ),
+        ));
+    }
+    engine_rows.push(("Cursor", format!("{:?}", info.cursor)));
+    engine_rows.push((
+        "Capture",
+        if info.captured { "Active" } else { "Idle" }.into(),
+    ));
+
+    let show_engine = is_maximized || panel.engine_diagnostics_expanded;
+
     let metadata_list = div()
         .flex()
         .flex_col()
-        .gap(px(6.))
-        .children(rows.into_iter().map(|(label, value)| {
+        .gap(px(10.))
+        // Page group
+        .child(
             div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .pt(px(6.))
+                .child(meta_row(
+                    "Security",
+                    origin.security_label().to_owned(),
+                    theme,
+                ))
+                .child(meta_row(
+                    "Address",
+                    if canon.is_empty() {
+                        "Uncommitted".into()
+                    } else {
+                        canon.clone()
+                    },
+                    theme,
+                )),
+        )
+        // Session group
+        .child(
+            div()
+                .pt(px(10.))
                 .border_t_1()
-                .border_color(rgb(theme.border))
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(meta_row("Workspace", info.workspace.clone(), theme))
+                .child(meta_row(
+                    "Profile",
+                    if info.is_private {
+                        format!("{} (Private)", info.profile)
+                    } else {
+                        info.profile.clone()
+                    },
+                    theme,
+                )),
+        )
+        // Site group
+        .child(
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(meta_row(
+                    "Site",
+                    if etld1.is_empty() {
+                        "Local".into()
+                    } else {
+                        etld1
+                    },
+                    theme,
+                ))
+                .child(meta_row("Vault", info.vault_backend_label.clone(), theme))
+                .child(meta_row(
+                    "Shortcuts",
+                    info.site_passthrough_summary.clone(),
+                    theme,
+                )),
+        )
+        // Engine diagnostics disclosure (collapsed by default in drawer, expanded in Maximized!)
+        .child(
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
-                        .child(label),
+                        .id("about-engine-disclosure")
+                        .role(Role::Button)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(theme.text_meta()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.muted))
+                        .hover(|s| s.text_color(rgb(theme.foreground)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_about_engine_diagnostics(cx);
+                        }))
+                        .child(icon_svg(
+                            if show_engine {
+                                Icon::ChevronDown
+                            } else {
+                                Icon::ChevronRight
+                            },
+                            12.,
+                            theme.muted,
+                        ))
+                        .child("Engine"),
                 )
-                .child(
-                    div()
-                        .text_size(px((theme.size - 0.5).max(11.)))
-                        .text_color(rgb(theme.foreground))
-                        .child(value),
-                )
-        }));
+                .when(show_engine, |el| {
+                    el.children(
+                        engine_rows
+                            .into_iter()
+                            .map(|(label, val)| meta_row(label, val, theme)),
+                    )
+                }),
+        );
 
     if is_maximized {
         div()
@@ -1285,21 +1485,28 @@ fn render_about_tab(
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(16.))
+            .p(px(24.))
             .flex()
-            .flex_row()
-            .gap(px(20.))
+            .justify_center()
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
+                    .w_full()
+                    .max_w(px(1060.))
                     .flex()
-                    .flex_col()
-                    .gap(px(12.))
-                    .when_some(reader_section, |col, sec| col.child(sec))
-                    .child(actions_block),
+                    .flex_row()
+                    .gap(px(28.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(14.))
+                            .when_some(reader_section, |col, sec| col.child(sec))
+                            .child(actions_block),
+                    )
+                    .child(div().flex_1().min_w_0().child(metadata_list)),
             )
-            .child(div().flex_1().min_w_0().child(metadata_list))
             .into_any_element()
     } else {
         div()
@@ -1307,7 +1514,7 @@ fn render_about_tab(
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
-            .p(px(10.))
+            .p(px(12.))
             .flex()
             .flex_col()
             .gap(px(10.))
@@ -1336,156 +1543,169 @@ fn render_note_tab(
         .and_then(|n| n.to_str())
         .map(str::to_owned)
         .unwrap_or_else(|| "Unbound".to_owned());
+    let hover_bg = theme.hover_fill();
 
-    let scope_btn = |id: &'static str, target: NoteScope, label: &'static str| {
+    // Joined `Page | Workspace` segment (`foreground` on `selection`, NO accent border).
+    let scope_seg = |id: &'static str, target: NoteScope, label: &'static str| {
         let active = scope == target;
         div()
             .id(id)
             .role(Role::Button)
             .cursor_pointer()
-            .px(px(8.))
+            .px(px(9.))
             .py(px(3.))
             .rounded(px(4.))
-            .border_1()
-            .border_color(rgb(if active { theme.accent } else { theme.border }))
-            .bg(rgb(if active {
-                theme.selection
-            } else {
-                theme.background
-            }))
-            .text_size(px(11.))
+            .when(active, |el| el.bg(rgb(theme.selection)))
+            .text_size(px(theme.text_meta()))
+            .when(active, |t| t.font_weight(FontWeight::MEDIUM))
             .text_color(rgb(if active {
-                theme.accent
+                theme.foreground
             } else {
-                theme.secondary
+                theme.muted
             }))
+            .hover(|s| s.text_color(rgb(theme.foreground)))
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.set_note_scope(target, window, cx);
             }))
             .child(label)
     };
 
+    // Hide Save / Reload / $EDITOR when unbound so the toolbar stays calm & honest.
     let toolbar = div()
         .flex_none()
-        .px(px(8.))
+        .px(px(10.))
         .py(px(6.))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .flex()
-        .flex_wrap()
         .items_center()
         .justify_between()
         .gap(px(6.))
         .child(
             div()
+                .p(px(2.))
+                .rounded(px(6.))
+                .bg(rgb(theme.background))
+                .border_1()
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .child(scope_btn("note-scope-page", NoteScope::Page, "Page"))
-                .child(scope_btn(
+                .gap(px(2.))
+                .child(scope_seg("note-scope-page", NoteScope::Page, "Page"))
+                .child(scope_seg(
                     "note-scope-workspace",
                     NoteScope::Workspace,
                     "Workspace",
                 )),
         )
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(
-                    div()
-                        .id("note-save-btn")
-                        .role(Role::Button)
-                        .aria_label("Save note")
-                        .cursor_pointer()
-                        .px(px(7.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .bg(rgb(if panel.note_dirty {
-                            theme.accent
-                        } else {
-                            theme.background
-                        }))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(px(10.5))
-                        .text_color(rgb(if panel.note_dirty {
-                            theme.background
-                        } else {
-                            theme.foreground
-                        }))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.save_active_note(false, cx);
-                        }))
-                        .child(if panel.note_dirty { "Save*" } else { "Save" }),
-                )
-                .child(
-                    div()
-                        .id("note-reload-btn")
-                        .role(Role::Button)
-                        .aria_label("Reload note from disk")
-                        .cursor_pointer()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.secondary))
-                        .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reload_active_note_from_disk(window, cx);
-                        }))
-                        .child("↻"),
-                )
-                .child(
-                    div()
-                        .id("note-open-editor")
-                        .role(Role::Button)
-                        .aria_label("Open in $EDITOR")
-                        .cursor_pointer()
-                        .px(px(7.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.accent))
-                        .hover(|s| s.bg(rgb(theme.selection)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.open_active_note_in_editor(cx);
-                        }))
-                        .child("$EDITOR ↗"),
-                ),
-        );
+        .when(has_valid_key, |bar| {
+            bar.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .id("note-save-btn")
+                            .role(Role::Button)
+                            .aria_label("Save note")
+                            .cursor_pointer()
+                            .h(px(22.))
+                            .px(px(8.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(if panel.note_dirty {
+                                theme.accent
+                            } else {
+                                theme.hairline
+                            }))
+                            .flex()
+                            .items_center()
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(if panel.note_dirty {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            }))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("Save note", None, theme))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.save_active_note(false, cx);
+                            }))
+                            .child("Save"),
+                    )
+                    .child(
+                        div()
+                            .id("note-reload-btn")
+                            .role(Role::Button)
+                            .aria_label("Reload note from disk")
+                            .cursor_pointer()
+                            .w(px(22.))
+                            .h(px(22.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("Reload from disk", None, theme))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reload_active_note_from_disk(window, cx);
+                            }))
+                            .child(icon_svg(Icon::Reload, 13., theme.muted)),
+                    )
+                    .child(
+                        div()
+                            .id("note-open-editor")
+                            .role(Role::Button)
+                            .aria_label("Open in $EDITOR")
+                            .cursor_pointer()
+                            .h(px(22.))
+                            .px(px(7.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                            .tooltip(keybind_tooltip("Open in $EDITOR", None, theme))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.open_active_note_in_editor(cx);
+                            }))
+                            .child("$EDITOR")
+                            .child(icon_svg(Icon::ExternalLink, 12., theme.muted)),
+                    ),
+            )
+        });
 
     let private_consent_banner: Option<AnyElement> =
         panel.note_pending_private_consent.then(|| {
             div()
                 .id("note-private-consent-banner")
                 .flex_none()
-                .m(px(8.))
+                .m(px(10.))
                 .p(px(10.))
                 .rounded(px(6.))
                 .bg(rgb(theme.background))
                 .border_1()
-                .border_color(rgb(theme.sun))
+                .border_color(rgb(theme.warning))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.sun))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.warning))
                         .child("Private window · Confirm disk write"),
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
-                        .text_color(rgb(theme.secondary))
-                        .child("Writing a note from a Private window saves plain Markdown to disk. Confirm?"),
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(
+                            "Writing a note from a Private window saves plain Markdown to disk.",
+                        ),
                 )
                 .child(
                     div()
@@ -1500,10 +1720,12 @@ fn render_note_tab(
                                 .px(px(9.))
                                 .py(px(4.))
                                 .rounded(px(4.))
-                                .bg(rgb(theme.accent))
-                                .text_color(rgb(theme.background))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_size(px(11.))
+                                .border_1()
+                                .border_color(rgb(theme.accent))
+                                .text_color(rgb(theme.accent))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(theme.text_meta()))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.save_active_note(true, cx);
                                 }))
@@ -1517,10 +1739,11 @@ fn render_note_tab(
                                 .px(px(8.))
                                 .py(px(4.))
                                 .rounded(px(4.))
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.secondary))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
+                                })
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dismiss_note_private_consent(cx);
                                 }))
@@ -1531,74 +1754,103 @@ fn render_note_tab(
         });
 
     let editor_area: AnyElement = if !has_valid_key {
+        // Concise centered unbound empty state (`max_w(240)`), primary 1 px accent border button + ghost button.
         div()
             .flex_1()
             .min_h_0()
-            .p(px(14.))
+            .p(px(16.))
+            .bg(rgb(theme.background))
             .flex()
-            .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(10.))
             .child(
                 div()
-                    .text_size(px(12.))
-                    .text_color(rgb(theme.secondary))
-                    .child(panel.note_status_message.clone().unwrap_or_else(|| {
-                        "Switch to Workspace scratchpad or pin this tab.".into()
-                    })),
-            )
-            .child(
-                div()
+                    .w_full()
+                    .max_w(px(240.))
                     .flex()
+                    .flex_col()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(12.))
+                    .child(icon_svg(Icon::Note, 20., theme.muted))
                     .child(
                         div()
-                            .id("note-switch-ws")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .px(px(9.))
-                            .py(px(5.))
-                            .rounded(px(4.))
-                            .bg(rgb(theme.accent))
-                            .text_color(rgb(theme.background))
-                            .text_size(px(11.))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.set_note_scope(NoteScope::Workspace, window, cx);
-                            }))
-                            .child("Workspace note"),
+                            .text_size(px(theme.text_ui()))
+                            .text_color(rgb(theme.muted))
+                            .child("Page notes attach to web URLs or pinned tabs."),
                     )
                     .child(
                         div()
-                            .id("note-pin-tab")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .px(px(9.))
-                            .py(px(5.))
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(11.))
-                            .text_color(rgb(theme.foreground))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_pin_active(cx);
-                                this.sync_note_editor_for_active_tab(window, cx);
-                            }))
-                            .child("Pin tab"),
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .id("note-switch-ws")
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .py(px(6.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(rgb(theme.accent))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(theme.text_meta()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.accent))
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.set_note_scope(NoteScope::Workspace, window, cx);
+                                    }))
+                                    .child("Use workspace note"),
+                            )
+                            .child(
+                                div()
+                                    .id("note-pin-tab")
+                                    .role(Role::Button)
+                                    .cursor_pointer()
+                                    .w_full()
+                                    .py(px(6.))
+                                    .rounded(px(5.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .hover(move |s| {
+                                        s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_pin_active(cx);
+                                        this.sync_note_editor_for_active_tab(window, cx);
+                                    }))
+                                    .child("Pin this tab"),
+                            ),
                     ),
             )
             .into_any_element()
     } else if is_maximized {
-        // Maximized (`Ctrl+Alt+E`): live 50/50 split Markdown editor + formatted preview!
-        let preview_res =
-            parse_markdown_to_extract_result(&info.note_text, &path_label, Some(&info.url));
+        // Maximized (`Ctrl+Alt+E`): 50/50 split (`72ch` mono editor + `68ch` cached AST preview, aligned baseline).
+        let cached_doc = panel
+            .note_preview_cache
+            .as_ref()
+            .filter(|(cached_text, _)| cached_text == &info.note_text)
+            .map(|(_, ast)| Arc::clone(ast))
+            .unwrap_or_else(|| {
+                Arc::new(
+                    parse_markdown_to_extract_result(&info.note_text, &path_label, Some(&info.url))
+                        .document,
+                )
+            });
         let preview_blocks =
-            render_document_ast_blocks(&preview_res.document, theme.size.max(14.0), None, theme);
+            render_document_ast_blocks(&cached_doc, theme.size.max(14.0), None, theme);
 
         div()
             .flex_1()
             .min_h_0()
+            .bg(rgb(theme.background))
             .flex()
             .flex_row()
             .child(
@@ -1606,13 +1858,21 @@ fn render_note_tab(
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .p(px(12.))
-                    .bg(rgb(theme.background))
-                    .border_r_1()
-                    .border_color(rgb(theme.border))
-                    .font_family(theme.font.clone())
-                    .child(Textarea::new(note_textarea)),
+                    .px(px(32.))
+                    .pt(px(28.))
+                    .pb(px(24.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(640.)) // ~72ch mono cap
+                            .h_full()
+                            .font_family(theme.font_mono.clone())
+                            .child(Textarea::new(note_textarea)),
+                    ),
             )
+            .child(div().w(px(1.)).h_full().bg(rgb(theme.hairline)))
             .child(
                 div()
                     .id("note-markdown-preview")
@@ -1620,59 +1880,69 @@ fn render_note_tab(
                     .min_w_0()
                     .h_full()
                     .overflow_y_scroll()
-                    .p(px(18.))
-                    .bg(rgb(theme.background))
+                    .px(px(32.))
+                    .pt(px(28.))
+                    .pb(px(24.))
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                    .justify_center()
                     .child(
                         div()
-                            .pb(px(6.))
-                            .mb(px(6.))
-                            .border_b_1()
-                            .border_color(rgb(theme.border))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .child("Live Markdown preview · Owner-only"),
-                    )
-                    .children(preview_blocks),
+                            .w_full()
+                            .max_w(px(612.)) // ~68ch prose cap aligned with editor top baseline
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .children(preview_blocks),
+                    ),
             )
             .into_any_element()
     } else {
         div()
             .flex_1()
             .min_h_0()
-            .p(px(10.))
+            .p(px(12.))
             .bg(rgb(theme.background))
-            .font_family(theme.font.clone())
+            .font_family(theme.font_mono.clone())
             .child(Textarea::new(note_textarea))
             .into_any_element()
     };
 
+    let status_indicator = if !has_valid_key {
+        "Unbound".to_owned()
+    } else if panel.note_dirty {
+        "Edited".to_owned()
+    } else {
+        "Saved".to_owned()
+    };
+    let status_color = if panel.note_dirty {
+        theme.warning
+    } else {
+        theme.muted
+    };
+
     let footer = div()
         .flex_none()
-        .px(px(8.))
-        .py(px(5.))
+        .px(px(10.))
+        .py(px(6.))
         .border_t_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.))
-        .text_size(px(10.))
-        .text_color(rgb(theme.secondary))
+        .text_size(px(theme.text_meta()))
+        .text_color(rgb(theme.muted))
         .child(
             div()
                 .truncate()
-                .child(format!("{} · {} words", path_label, word_count)),
+                .font_family(theme.font_mono.clone())
+                .child(format!("{path_label} · {word_count} words")),
         )
         .child(
-            div().flex_none().child(
-                panel
-                    .note_status_message
-                    .clone()
-                    .unwrap_or_else(|| "Owner-only .md".into()),
-            ),
+            div()
+                .flex_none()
+                .text_color(rgb(status_color))
+                .child(status_indicator),
         );
 
     div()
@@ -1700,29 +1970,30 @@ fn render_read_tab(
         .into_iter()
         .filter(|item| filter.is_none() || filter == Some(item.status))
         .collect();
+    let hover_bg = theme.hover_fill();
 
-    let chip = |id: &'static str, target: Option<ReadingStatus>, label: &'static str| {
+    // Text-only filter tabs with `2 px` accent underline on active.
+    let filter_tab = |id: &'static str, target: Option<ReadingStatus>, label: &'static str| {
         let active = filter == target;
         div()
             .id(id)
             .role(Role::Button)
             .cursor_pointer()
-            .px(px(6.))
-            .py(px(2.))
-            .rounded(px(4.))
-            .border_1()
-            .border_color(rgb(if active { theme.accent } else { theme.border }))
-            .bg(rgb(if active {
-                theme.selection
+            .pb(px(5.))
+            .border_b_2()
+            .border_color(if active {
+                rgb(theme.accent)
             } else {
-                theme.background
-            }))
-            .text_size(px(10.))
+                rgba(0x00000000)
+            })
+            .text_size(px(theme.text_meta()))
+            .when(active, |t| t.font_weight(FontWeight::MEDIUM))
             .text_color(rgb(if active {
-                theme.accent
+                theme.foreground
             } else {
-                theme.secondary
+                theme.muted
             }))
+            .hover(|s| s.text_color(rgb(theme.foreground)))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.set_read_status_filter(target, cx);
             }))
@@ -1731,13 +2002,13 @@ fn render_read_tab(
 
     let toolbar = div()
         .flex_none()
-        .px(px(8.))
-        .py(px(6.))
+        .px(px(12.))
+        .pt(px(8.))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -1746,8 +2017,9 @@ fn render_read_tab(
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(px(theme.text_ui()))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme.foreground))
                         .child(format!("Reading List · {}", items.len())),
                 )
                 .child(
@@ -1755,37 +2027,46 @@ fn render_read_tab(
                         .id("read-save-current")
                         .role(Role::Button)
                         .cursor_pointer()
-                        .px(px(7.))
-                        .py(px(3.))
-                        .rounded(px(4.))
-                        .bg(rgb(theme.selection))
+                        .h(px(24.))
+                        .px(px(8.))
+                        .rounded(px(5.))
                         .border_1()
-                        .border_color(rgb(theme.accent))
-                        .text_size(px(10.5))
-                        .text_color(rgb(theme.accent))
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.foreground))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip(
+                            "Save to Reading List",
+                            Some("Ctrl Alt D"),
+                            theme,
+                        ))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.save_active_to_reading_list(false, window, cx);
                         }))
-                        .child("+ Save page"),
+                        .child(icon_svg(Icon::Plus, 12., theme.foreground))
+                        .child("Save page"),
                 ),
         )
         .child(
             div()
                 .flex()
-                .flex_wrap()
-                .gap(px(4.))
-                .child(chip("read-filter-all", None, "All"))
-                .child(chip(
+                .items_center()
+                .gap(px(12.))
+                .child(filter_tab("read-filter-all", None, "All"))
+                .child(filter_tab(
                     "read-filter-unread",
                     Some(ReadingStatus::Unread),
                     "Unread",
                 ))
-                .child(chip(
+                .child(filter_tab(
                     "read-filter-reading",
                     Some(ReadingStatus::Reading),
                     "Reading",
                 ))
-                .child(chip(
+                .child(filter_tab(
                     "read-filter-archived",
                     Some(ReadingStatus::Archived),
                     "Archived",
@@ -1797,115 +2078,149 @@ fn render_read_tab(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p(px(8.))
+        .bg(rgb(theme.background))
+        .p(px(if is_maximized { 20. } else { 8. }))
         .flex()
-        .when(is_maximized, |el| el.flex_row().flex_wrap().gap(px(10.)))
-        .when(!is_maximized, |el| el.flex_col().gap(px(6.)))
-        .map(|el| {
-            if items.is_empty() {
-                el.child(
-                    div()
-                        .py(px(18.))
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.secondary))
-                        .child("No saved Reading List articles yet. Click + Save page to archive clean offline .md."),
-                )
-            } else {
-                el.children(items.into_iter().enumerate().map(|(idx, item)| {
-                    let read_min = ((item.word_count as f32) / 220.0).ceil().max(1.0) as u32;
-                    let item_id = item.id;
-                    let item_url = item.url.clone();
-                    let item_title = item.title.clone();
-                    let item_path = item.file_path.clone();
-                    let next_status = if item.status == ReadingStatus::Archived {
-                        ReadingStatus::Unread
+        .flex_col()
+        .when(is_maximized, |el| el.items_center())
+        .child(
+            div()
+                .w_full()
+                .when(is_maximized, |inner| {
+                    inner.max_w(px(1100.)).flex().flex_row().flex_wrap().gap(px(12.))
+                })
+                .when(!is_maximized, |inner| inner.flex().flex_col().gap(px(2.)))
+                .map(|el| {
+                    if items.is_empty() {
+                        el.child(
+                            div()
+                                .px(px(6.))
+                                .py(px(20.))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child("No saved Reading List articles yet. Press Ctrl Alt D to save a page offline."),
+                        )
                     } else {
-                        ReadingStatus::Archived
-                    };
-                    let status_action = if item.status == ReadingStatus::Archived {
-                        "Unread"
-                    } else {
-                        "Archive"
-                    };
+                        el.children(items.into_iter().enumerate().map(|(idx, item)| {
+                            let read_min = ((item.word_count as f32) / 220.0).ceil().max(1.0) as u32;
+                            let item_id = item.id;
+                            let item_url = item.url.clone();
+                            let item_title = item.title.clone();
+                            let item_path = item.file_path.clone();
+                            let is_unread = item.status == ReadingStatus::Unread;
+                            let next_status = if item.status == ReadingStatus::Archived {
+                                ReadingStatus::Unread
+                            } else {
+                                ReadingStatus::Archived
+                            };
+                            let status_action = if item.status == ReadingStatus::Archived {
+                                "Unread"
+                            } else {
+                                "Archive"
+                            };
+                            let row_group: SharedString = format!("read-row-{idx}").into();
+                            let actions_group = row_group.clone();
 
-                    div()
-                        .id(("read-item", idx))
-                        .role(Role::Button)
-                        .when(is_maximized, |card| card.w(px(280.)))
-                        .when(!is_maximized, |card| card.w_full())
-                        .p(px(8.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme.background))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(theme.accent)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_reading_list_item(
-                                item_id,
-                                item_url.clone(),
-                                item_title.clone(),
-                                item_path.clone(),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
+                            // Flat borderless rows in drawer, clean hairline grid cards when Maximized!
                             div()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_size(px(12.))
-                                .text_color(rgb(theme.foreground))
-                                .truncate()
-                                .child(item.title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .truncate()
-                                .child(format!(
-                                    "{} · {} words · {} min · {}",
-                                    item.site,
-                                    item.word_count,
-                                    read_min,
-                                    item.status.as_str()
-                                )),
-                        )
-                        .child(
-                            div()
+                                .id(("read-item", idx))
+                                .group(row_group)
+                                .role(Role::Button)
+                                .when(is_maximized, |card| {
+                                    card.w(px(340.))
+                                        .p(px(12.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme.field))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                })
+                                .when(!is_maximized, |row| {
+                                    row.w_full().px(px(8.)).py(px(7.)).rounded(px(5.))
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(hover_bg)))
                                 .flex()
-                                .items_center()
+                                .items_start()
                                 .justify_between()
-                                .gap(px(6.))
+                                .gap(px(8.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.open_reading_list_item(
+                                        item_id,
+                                        item_url.clone(),
+                                        item_title.clone(),
+                                        item_path.clone(),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.accent))
-                                        .child("Open in Reader ↵"),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_start()
+                                        .gap(px(8.))
+                                        .child(
+                                            // Reserved 5 px unread dot slot
+                                            div()
+                                                .flex_none()
+                                                .mt(px(6.))
+                                                .size(px(5.))
+                                                .rounded_full()
+                                                .when(is_unread, |d| d.bg(rgb(theme.accent))),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.))
+                                                .child(
+                                                    div()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(px(theme.text_ui()))
+                                                        .text_color(rgb(theme.foreground))
+                                                        .truncate()
+                                                        .child(item.title),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(theme.text_meta()))
+                                                        .text_color(rgb(theme.muted))
+                                                        .truncate()
+                                                        .child(format!(
+                                                            "{} · {} min",
+                                                            item.site, read_min
+                                                        )),
+                                                ),
+                                        ),
                                 )
+                                // Hover-only `Archive` / `×` in 22 px targets
                                 .child(
                                     div()
+                                        .flex_none()
                                         .flex()
                                         .items_center()
-                                        .gap(px(4.))
+                                        .gap(px(2.))
+                                        .opacity(0.)
+                                        .group_hover(actions_group, |s| s.opacity(1.))
                                         .child(
                                             div()
                                                 .id(("read-toggle-status", idx))
                                                 .role(Role::Button)
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
-                                                .border_1()
-                                                .border_color(rgb(theme.border))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.secondary))
-                                                .hover(|s| {
-                                                    s.border_color(rgb(theme.accent))
+                                                .h(px(22.))
+                                                .px(px(6.))
+                                                .rounded(px(4.))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.muted))
+                                                .hover(move |s| {
+                                                    s.bg(rgb(theme.background))
                                                         .text_color(rgb(theme.foreground))
                                                 })
+                                                .tooltip(keybind_tooltip(status_action, None, theme))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
@@ -1922,27 +2237,28 @@ fn render_read_tab(
                                             div()
                                                 .id(("read-delete", idx))
                                                 .role(Role::Button)
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
-                                                .border_1()
-                                                .border_color(rgb(theme.border))
-                                                .text_size(px(10.))
-                                                .text_color(rgb(theme.secondary))
-                                                .hover(|s| s.text_color(rgb(INSECURE_RED)))
+                                                .aria_label("Delete reading item")
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .rounded(px(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .hover(|s| s.bg(rgb(theme.background)))
+                                                .tooltip(keybind_tooltip("Delete", None, theme))
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation();
                                                 })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.delete_reading_item(item_id, cx);
                                                 }))
-                                                .child("×"),
+                                                .child(icon_svg(Icon::Close, 12., theme.muted)),
                                         ),
-                                ),
-                        )
-                }))
-            }
-        });
+                                )
+                        }))
+                    }
+                }),
+        );
 
     div()
         .flex_1()
@@ -1955,6 +2271,7 @@ fn render_read_tab(
 }
 
 fn render_saved_tab(
+    shell: &Shell,
     info: RightPanelInfo,
     panel: &RightPanelState,
     is_maximized: bool,
@@ -1969,16 +2286,17 @@ fn render_saved_tab(
             .into_iter()
             .cloned()
             .collect();
+    let hover_bg = theme.hover_fill();
 
     let toolbar = div()
         .flex_none()
-        .px(px(8.))
-        .py(px(6.))
+        .px(px(12.))
+        .py(px(8.))
         .border_b_1()
-        .border_color(rgb(theme.border))
+        .border_color(rgb(theme.hairline))
         .flex()
         .flex_col()
-        .gap(px(6.))
+        .gap(px(8.))
         .child(
             div()
                 .flex()
@@ -1988,47 +2306,62 @@ fn render_saved_tab(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .px(px(6.))
-                        .py(px(3.))
-                        .rounded(px(4.))
+                        .h(px(26.))
+                        .px(px(7.))
+                        .rounded(px(5.))
                         .bg(rgb(theme.background))
                         .border_1()
-                        .border_color(rgb(theme.border))
-                        .child(FilterInput::new(saved_filter)),
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon_svg(Icon::Search, 13., theme.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(FilterInput::new(saved_filter)),
+                        ),
                 )
                 .child(
                     div()
                         .id("saved-toggle-current")
                         .role(Role::Button)
                         .cursor_pointer()
-                        .px(px(7.))
-                        .py(px(4.))
-                        .rounded(px(4.))
-                        .bg(rgb(if info.is_bookmarked {
-                            theme.selection
-                        } else {
-                            theme.background
-                        }))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(5.))
+                        .when(info.is_bookmarked, |b| b.bg(rgb(theme.selection)))
                         .border_1()
-                        .border_color(rgb(if info.is_bookmarked {
-                            theme.accent
-                        } else {
-                            theme.border
-                        }))
-                        .text_size(px(10.5))
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .text_size(px(theme.text_meta()))
                         .text_color(rgb(if info.is_bookmarked {
-                            theme.accent
-                        } else {
                             theme.foreground
+                        } else {
+                            theme.muted
                         }))
+                        .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+                        .tooltip(keybind_tooltip("Save bookmark", Some("Ctrl D"), theme))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.toggle_bookmark_active(cx);
                         }))
-                        .child(if info.is_bookmarked {
-                            "★ Saved"
-                        } else {
-                            "+ Save"
-                        }),
+                        .child(icon_svg(
+                            if info.is_bookmarked {
+                                Icon::BookmarkFilled
+                            } else {
+                                Icon::Bookmark
+                            },
+                            12.,
+                            if info.is_bookmarked {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            },
+                        ))
+                        .child(if info.is_bookmarked { "Saved" } else { "Save" }),
                 ),
         )
         .child(
@@ -2039,9 +2372,10 @@ fn render_saved_tab(
                 .gap(px(6.))
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
-                        .child(format!("{} bookmarks", filtered.len())),
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{} saved", filtered.len())),
                 )
                 .child(
                     div()
@@ -2056,19 +2390,17 @@ fn render_saved_tab(
                                 .cursor_pointer()
                                 .px(px(6.))
                                 .py(px(2.))
-                                .rounded(px(3.))
-                                .bg(rgb(theme.background))
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .hover(|s| {
-                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                .rounded(px(4.))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
                                 })
+                                .tooltip(keybind_tooltip("Import Netscape HTML", None, theme))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.import_bookmarks_html_default(window, cx);
                                 }))
-                                .child("Import HTML"),
+                                .child("Import"),
                         )
                         .child(
                             div()
@@ -2078,28 +2410,28 @@ fn render_saved_tab(
                                 .cursor_pointer()
                                 .px(px(6.))
                                 .py(px(2.))
-                                .rounded(px(3.))
-                                .bg(rgb(theme.background))
-                                .border_1()
-                                .border_color(rgb(theme.border))
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .hover(|s| {
-                                    s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground))
+                                .rounded(px(4.))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .hover(move |s| {
+                                    s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground))
                                 })
+                                .tooltip(keybind_tooltip("Export Netscape HTML", None, theme))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.export_bookmarks_html_default(window, cx);
                                 }))
-                                .child("Export HTML"),
+                                .child("Export"),
                         ),
                 ),
         )
         .when(!chips.is_empty(), |col| {
+            // Text-only / muted mono path chip filters (no accent borders)
             col.child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(6.))
                     .child(
                         div()
                             .id("saved-chip-all")
@@ -2108,23 +2440,14 @@ fn render_saved_tab(
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(if selected_tag.is_none() {
-                                theme.accent
-                            } else {
-                                theme.border
-                            }))
-                            .bg(rgb(if selected_tag.is_none() {
-                                theme.selection
-                            } else {
-                                theme.background
-                            }))
-                            .text_size(px(10.))
+                            .when(selected_tag.is_none(), |el| el.bg(rgb(theme.selection)))
+                            .text_size(px(theme.text_meta()))
                             .text_color(rgb(if selected_tag.is_none() {
-                                theme.accent
+                                theme.foreground
                             } else {
-                                theme.secondary
+                                theme.muted
                             }))
+                            .hover(|s| s.text_color(rgb(theme.foreground)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.set_saved_tag_filter(None, cx);
                             }))
@@ -2140,19 +2463,15 @@ fn render_saved_tab(
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
-                            .border_1()
-                            .border_color(rgb(if active { theme.accent } else { theme.border }))
-                            .bg(rgb(if active {
-                                theme.selection
-                            } else {
-                                theme.background
-                            }))
-                            .text_size(px(10.))
+                            .when(active, |el| el.bg(rgb(theme.selection)))
+                            .font_family(theme.font_mono.clone())
+                            .text_size(px(10.5))
                             .text_color(rgb(if active {
-                                theme.accent
+                                theme.foreground
                             } else {
-                                theme.secondary
+                                theme.muted
                             }))
+                            .hover(|s| s.text_color(rgb(theme.foreground)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.set_saved_tag_filter(Some(chip_click.clone()), cx);
                             }))
@@ -2166,110 +2485,153 @@ fn render_saved_tab(
         .flex_1()
         .min_h_0()
         .overflow_y_scroll()
-        .p(px(8.))
+        .bg(rgb(theme.background))
+        .p(px(if is_maximized { 20. } else { 8. }))
         .flex()
-        .when(is_maximized, |el| el.flex_row().flex_wrap().gap(px(10.)))
-        .when(!is_maximized, |el| el.flex_col().gap(px(5.)))
-        .map(|el| {
-            if filtered.is_empty() {
-                el.child(
-                    div()
-                        .py(px(18.))
-                        .text_size(px(11.5))
-                        .text_color(rgb(theme.secondary))
-                        .child("No matching Saved bookmarks. Press Ctrl+D on any page to save."),
-                )
-            } else {
-                el.children(filtered.into_iter().enumerate().map(|(idx, bm)| {
-                    let bm_id = bm.id;
-                    let bm_url = bm.url.clone();
-                    let bm_tags = bm.path_tags.clone();
-                    div()
-                        .id(("saved-row", idx))
-                        .role(Role::Button)
-                        .when(is_maximized, |card| card.w(px(280.)))
-                        .when(!is_maximized, |card| card.w_full())
-                        .p(px(8.))
-                        .rounded(px(5.))
-                        .bg(rgb(theme.background))
-                        .border_1()
-                        .border_color(rgb(theme.border))
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(theme.accent)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.navigate_to(
-                                super::cef_engine::Page::from_stored_url(&bm_url),
-                                window,
-                                cx,
-                            );
-                        }))
-                        .child(
+        .flex_col()
+        .when(is_maximized, |el| el.items_center())
+        .child(
+            div()
+                .w_full()
+                .when(is_maximized, |inner| {
+                    inner.max_w(px(1100.)).flex().flex_row().flex_wrap().gap(px(12.))
+                })
+                .when(!is_maximized, |inner| inner.flex().flex_col().gap(px(2.)))
+                .map(|el| {
+                    if filtered.is_empty() {
+                        el.child(
                             div()
+                                .px(px(6.))
+                                .py(px(20.))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .child("No matching Saved bookmarks. Press Ctrl D on any page to save."),
+                        )
+                    } else {
+                        el.children(filtered.into_iter().enumerate().map(|(idx, bm)| {
+                            let bm_id = bm.id;
+                            let bm_url = bm.url.clone();
+                            let bm_tags = bm.path_tags.clone();
+                            let favicon = shell.favicon_for_url(&bm.url).cloned();
+                            let row_group: SharedString = format!("saved-row-{idx}").into();
+                            let del_group = row_group.clone();
+                            let clean_url = super::archive::strip_url_scheme(&bm.canonical_url);
+
+                            div()
+                                .id(("saved-row", idx))
+                                .group(row_group)
+                                .role(Role::Button)
+                                .when(is_maximized, |card| {
+                                    card.w(px(340.))
+                                        .p(px(12.))
+                                        .rounded(px(6.))
+                                        .bg(rgb(theme.field))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                })
+                                .when(!is_maximized, |row| {
+                                    row.w_full().px(px(8.)).py(px(7.)).rounded(px(5.))
+                                })
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(rgb(hover_bg)))
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(6.))
+                                .flex_col()
+                                .gap(px(4.))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.navigate_to(
+                                        super::cef_engine::Page::from_stored_url(&bm_url),
+                                        window,
+                                        cx,
+                                    );
+                                }))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_size(px(12.))
-                                        .text_color(rgb(theme.foreground))
-                                        .child(bm.title),
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(8.))
+                                                .child(render_site_favicon(
+                                                    favicon.as_ref(),
+                                                    &bm.url,
+                                                    16.,
+                                                    theme.muted,
+                                                    false,
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_size(px(theme.text_ui()))
+                                                        .text_color(rgb(theme.foreground))
+                                                        .child(bm.title),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("saved-delete", idx))
+                                                .role(Role::Button)
+                                                .aria_label("Remove bookmark")
+                                                .w(px(22.))
+                                                .h(px(22.))
+                                                .rounded(px(4.))
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .opacity(0.)
+                                                .group_hover(del_group, |s| s.opacity(1.))
+                                                .hover(|s| s.bg(rgb(theme.background)))
+                                                .tooltip(keybind_tooltip("Remove", None, theme))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation();
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.delete_bookmark_by_id(bm_id, cx);
+                                                }))
+                                                .child(icon_svg(Icon::Close, 12., theme.muted)),
+                                        ),
                                 )
                                 .child(
                                     div()
-                                        .id(("saved-delete", idx))
-                                        .role(Role::Button)
-                                        .px(px(4.))
-                                        .rounded(px(3.))
-                                        .text_size(px(11.))
-                                        .text_color(rgb(theme.secondary))
-                                        .hover(|s| s.text_color(rgb(INSECURE_RED)))
-                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                            cx.stop_propagation();
-                                        })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.delete_bookmark_by_id(bm_id, cx);
-                                        }))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .child(bm.canonical_url),
-                        )
-                        .when(!bm_tags.is_empty(), |card| {
-                            card.child(
-                                div().flex().flex_wrap().gap(px(4.)).children(
-                                    bm_tags
-                                        .split([',', ';', ' '])
-                                        .map(|t| t.trim().trim_matches('/').to_owned())
-                                        .filter(|t| !t.is_empty())
-                                        .map(|chip| {
-                                            div()
-                                                .px(px(5.))
-                                                .py(px(1.))
-                                                .rounded(px(3.))
-                                                .bg(rgb(theme.field))
-                                                .text_size(px(9.5))
-                                                .text_color(rgb(theme.accent))
-                                                .child(chip)
-                                        }),
-                                ),
-                            )
-                        })
-                }))
-            }
-        });
+                                        .pl(px(24.))
+                                        .truncate()
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
+                                        .child(clean_url),
+                                )
+                                .when(!bm_tags.is_empty(), |card| {
+                                    card.child(
+                                        div().pl(px(24.)).flex().flex_wrap().gap(px(4.)).children(
+                                            bm_tags
+                                                .split([',', ';', ' '])
+                                                .map(|t| t.trim().trim_matches('/').to_owned())
+                                                .filter(|t| !t.is_empty())
+                                                .map(|chip| {
+                                                    div()
+                                                        .px(px(5.))
+                                                        .py(px(1.))
+                                                        .rounded(px(3.))
+                                                        .bg(rgb(theme.wash))
+                                                        .font_family(theme.font_mono.clone())
+                                                        .text_size(px(10.))
+                                                        .text_color(rgb(theme.muted))
+                                                        .child(chip)
+                                                }),
+                                        ),
+                                    )
+                                })
+                        }))
+                    }
+                }),
+        );
 
     div()
         .flex_1()
@@ -2401,10 +2763,10 @@ mod tests {
             BookmarkRecord {
                 id: ulids.generate(1_700_000_000_002),
                 profile_id: pid,
-                url: "https://gpui.rs/".into(),
-                canonical_url: "https://gpui.rs/".into(),
-                title: "GPUI Book".into(),
-                path_tags: "rust/gpui".into(),
+                url: "https://doc.rust-lang.org/".into(),
+                canonical_url: "https://doc.rust-lang.org/".into(),
+                title: "Rust Reference".into(),
+                path_tags: "rust".into(),
                 sort_key: "0002".into(),
                 created_at_ms: 2,
                 hlc_ts: hlc,
@@ -2414,12 +2776,12 @@ mod tests {
 
         assert_eq!(
             extract_bookmark_path_chips(&bookmarks),
-            vec!["dev/wayland", "graphics", "rust/gpui"]
+            vec!["dev/wayland", "graphics", "rust"]
         );
+        assert_eq!(filter_bookmarks(&bookmarks, "rust", None).len(), 1);
         assert_eq!(
             filter_bookmarks(&bookmarks, "", Some("dev/wayland")).len(),
             1
         );
-        assert_eq!(filter_bookmarks(&bookmarks, "gpui", None).len(), 1);
     }
 }

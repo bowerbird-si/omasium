@@ -67,6 +67,7 @@ fn launch(mode: &str) -> io::Result<(Command, tempfile::TempDir)> {
             "--disable-component-update",
             "--disable-sync",
             "--no-first-run",
+            "--enable-features=OverlayScrollbar",
         ]);
     if env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
         command.args([

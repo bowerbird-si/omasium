@@ -1,13 +1,18 @@
-//! Browser-owned modal & floating overlays:
-//! - Command / Search Palette (`Ctrl+K` / `Ctrl+Shift+P` / `⌕`) -> [`super::palette`]
+//! Browser-owned modal & floating overlays (`Fable 5.2`):
+//! - Command / Search Palette (`Ctrl+K` / `Ctrl+T` / `Ctrl+Shift+P`) -> [`super::palette`]
+//! - Keyboard Shortcut Guide (`Ctrl+?`) -> [`super::shortcut_guide`]
 //! - Accessible Page Details Dialog (`Ctrl+Shift+D` / Origin identity badge — preserves `a11y-smoke`)
 //! - Private-window Reading List write confirmation sheet (Tier 2 decision sheet)
-//! - Unified Full-Width Archive (`Ctrl+H` / `Ctrl+J` / `◷`) -> [`super::archive`]
-//! - Workspace & Profile Switcher Dropdown (`Ctrl+Shift+J` / top-left workspace chip)
-//! - Tab Overview Grid (`Ctrl+Shift+A` / `▦`)
+//! - Vivaldi-style Workspace & Profile Switcher Dropdown (`Ctrl+Shift+J` / workspace trigger)
+//! - Transient Download & Media popovers
 //! - Frozen `Ctrl+Tab` MRU Switcher card -> [`super::switcher`]
+//!
+//! Full-page native GPUI views (`OverlayKind::Archive`, `OverlayKind::TabOverview`)
+//! render directly inside the main content viewport (zero modal box, zero scrim,
+//! leaving the 30 px top bar and left rail intact).
 
 use std::cell::Cell;
+use std::collections::BTreeSet;
 
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
@@ -24,13 +29,15 @@ use omasium_store::DownloadState;
 use crate::{Shell, Theme};
 
 pub use super::archive::ArchiveScope;
+pub use super::overview::OverviewFilter;
 pub use super::switcher::render_mru_switcher;
 
-use super::archive::{ArchiveEntry, render_archive_card};
 use super::cef_engine::ShellController;
-use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide};
-use super::origin::{classify_origin, tab_display_label};
+use super::icons::{Icon, icon_svg, keybind_tooltip};
+use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement};
+use super::origin::{OriginSecurity, classify_origin, host_from_url, tab_display_label};
 use super::palette::{PaletteItem, render_palette_card_with_scroll};
+use super::shortcut_guide::render_shortcut_guide_modal;
 
 pub fn pointer_button(button: MouseButton) -> PointerButton {
     match button {
@@ -60,6 +67,7 @@ pub enum OverlayKind {
     PrivateReadingConsent,
     Archive,
     TabOverview,
+    ShortcutGuide,
     WorkspaceDropdown,
     DownloadPopover,
     MediaPopover,
@@ -72,22 +80,70 @@ impl OverlayKind {
     pub const fn is_decision_sheet(self) -> bool {
         matches!(self, Self::Dialog | Self::PrivateReadingConsent)
     }
+
+    /// True when this view fills the main content viewport natively with zero modal
+    /// box and zero scrim, leaving the 30 px top bar and left rail intact.
+    #[must_use]
+    pub const fn is_full_viewport_page(self) -> bool {
+        matches!(self, Self::Archive | Self::TabOverview)
+    }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ShellChromeState {
     pub fullscreen: bool,
     pub fullscreen_bar_revealed: bool,
     pub overlay: Option<OverlayKind>,
     pub archive_scope: ArchiveScope,
     pub palette_selected: usize,
+    pub palette_new_tab_mode: bool,
     pub archive_selected: usize,
+    pub archive_delete_confirm_id: Option<String>,
+    pub overview_filter: OverviewFilter,
+    pub overview_selected: usize,
+    pub overview_cols: Cell<usize>,
     pub workspace_selected: usize,
+    pub workspace_dropdown_hovered: Option<usize>,
+    pub workspace_switcher_placement: WorkspaceSwitcherPlacement,
+    pub passthrough_ctrl_k_hosts: BTreeSet<String>,
+    pub switcher_visible: bool,
     pub peek_open: bool,
     pub ultra_narrow_active_side: UltraNarrowSide,
     pub toast_message: Option<String>,
     palette_scroll: ScrollHandle,
     palette_last_scrolled: Cell<Option<(usize, usize)>>,
+    pub archive_scroll: ScrollHandle,
+    pub archive_last_scrolled: Cell<Option<(usize, usize)>>,
+}
+
+impl Default for ShellChromeState {
+    fn default() -> Self {
+        Self {
+            fullscreen: false,
+            fullscreen_bar_revealed: false,
+            overlay: None,
+            archive_scope: ArchiveScope::Visited,
+            palette_selected: 0,
+            palette_new_tab_mode: false,
+            archive_selected: 0,
+            archive_delete_confirm_id: None,
+            overview_filter: OverviewFilter::All,
+            overview_selected: 0,
+            overview_cols: Cell::new(3),
+            workspace_selected: 0,
+            workspace_dropdown_hovered: None,
+            workspace_switcher_placement: WorkspaceSwitcherPlacement::from_env(),
+            passthrough_ctrl_k_hosts: BTreeSet::new(),
+            switcher_visible: false,
+            peek_open: false,
+            ultra_narrow_active_side: UltraNarrowSide::default(),
+            toast_message: None,
+            palette_scroll: ScrollHandle::new(),
+            palette_last_scrolled: Cell::new(None),
+            archive_scroll: ScrollHandle::new(),
+            archive_last_scrolled: Cell::new(None),
+        }
+    }
 }
 
 impl PartialEq for ShellChromeState {
@@ -97,8 +153,16 @@ impl PartialEq for ShellChromeState {
             && self.overlay == other.overlay
             && self.archive_scope == other.archive_scope
             && self.palette_selected == other.palette_selected
+            && self.palette_new_tab_mode == other.palette_new_tab_mode
             && self.archive_selected == other.archive_selected
+            && self.archive_delete_confirm_id == other.archive_delete_confirm_id
+            && self.overview_filter == other.overview_filter
+            && self.overview_selected == other.overview_selected
             && self.workspace_selected == other.workspace_selected
+            && self.workspace_dropdown_hovered == other.workspace_dropdown_hovered
+            && self.workspace_switcher_placement == other.workspace_switcher_placement
+            && self.passthrough_ctrl_k_hosts == other.passthrough_ctrl_k_hosts
+            && self.switcher_visible == other.switcher_visible
             && self.peek_open == other.peek_open
             && self.ultra_narrow_active_side == other.ultra_narrow_active_side
             && self.toast_message == other.toast_message
@@ -112,9 +176,14 @@ impl ShellChromeState {
         self.overlay = Some(kind);
         self.palette_selected = 0;
         self.archive_selected = 0;
+        self.archive_delete_confirm_id = None;
+        self.overview_selected = 0;
         self.workspace_selected = 0;
+        self.workspace_dropdown_hovered = None;
         self.palette_last_scrolled.set(None);
         self.palette_scroll.set_offset(point(px(0.), px(0.)));
+        self.archive_last_scrolled.set(None);
+        self.archive_scroll.set_offset(point(px(0.), px(0.)));
     }
 
     pub fn step_palette(&mut self, reverse: bool, count: usize) {
@@ -129,25 +198,28 @@ impl ShellChromeState {
     }
 
     pub fn step_archive(&mut self, reverse: bool, count: usize) {
+        self.archive_delete_confirm_id = None;
         if count == 0 {
             self.archive_selected = 0;
+            self.archive_last_scrolled.set(None);
             return;
         }
         let current = self.archive_selected.min(count - 1);
         self.archive_selected = (current + if reverse { count - 1 } else { 1 }) % count;
+        self.archive_last_scrolled.set(None);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_overlay(
+    shell: &Shell,
     kind: OverlayKind,
     chrome: &ShellChromeState,
     controller: &ShellController,
+    rail_open: bool,
     palette_query: &str,
     palette_items: &[PaletteItem],
     palette_input: &Entity<InputState>,
-    archive_entries: &[ArchiveEntry],
-    archive_filter: &Entity<InputState>,
     committed_address: &str,
     document: u64,
     a11y_nodes: usize,
@@ -155,15 +227,21 @@ pub fn render_overlay(
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
-    // Floating top-bar popovers anchor cleanly beneath the top bar, keeping page visible!
+    // Floating popovers anchor right under their trigger, keeping the live page visible!
     if matches!(
         kind,
         OverlayKind::WorkspaceDropdown | OverlayKind::DownloadPopover | OverlayKind::MediaPopover
     ) {
         let popover: gpui::AnyElement = match kind {
-            OverlayKind::WorkspaceDropdown => {
-                render_workspace_dropdown(controller, theme, cx).into_any_element()
-            }
+            OverlayKind::WorkspaceDropdown => render_workspace_dropdown(
+                controller,
+                rail_open,
+                chrome.workspace_switcher_placement,
+                chrome.workspace_dropdown_hovered,
+                theme,
+                cx,
+            )
+            .into_any_element(),
             OverlayKind::DownloadPopover => {
                 render_download_popover(controller, theme, cx).into_any_element()
             }
@@ -192,9 +270,11 @@ pub fn render_overlay(
 
     let card = match kind {
         OverlayKind::Palette => render_palette_card_with_scroll(
+            shell,
             palette_query,
             palette_items,
             chrome.palette_selected,
+            chrome.palette_new_tab_mode,
             palette_input,
             &chrome.palette_scroll,
             &chrome.palette_last_scrolled,
@@ -215,19 +295,16 @@ pub fn render_overlay(
             render_private_reading_consent_card(committed_address, dialog_close_focus, theme, cx)
                 .into_any_element()
         }
-        OverlayKind::Archive => render_archive_card(
-            chrome.archive_scope,
-            archive_entries,
-            chrome.archive_selected,
-            archive_filter,
-            theme,
-            cx,
-        )
-        .into_any_element(),
-        OverlayKind::TabOverview => render_overview_card(controller, theme, cx).into_any_element(),
-        OverlayKind::WorkspaceDropdown
+        OverlayKind::ShortcutGuide => {
+            let host = host_from_url(committed_address);
+            let passthrough = !host.is_empty() && chrome.passthrough_ctrl_k_hosts.contains(&host);
+            render_shortcut_guide_modal(committed_address, passthrough, theme, cx)
+        }
+        OverlayKind::Archive
+        | OverlayKind::TabOverview
+        | OverlayKind::WorkspaceDropdown
         | OverlayKind::DownloadPopover
-        | OverlayKind::MediaPopover => unreachable!("handled above"),
+        | OverlayKind::MediaPopover => unreachable!("rendered outside modal scrim"),
     };
 
     let top_anchored = kind == OverlayKind::Palette;
@@ -278,7 +355,8 @@ fn modal_shell(
         .gap(px(10.))
         .bg(rgb(theme.background))
         .border_1()
-        .border_color(rgb(theme.accent))
+        .border_color(rgb(theme.hairline))
+        .shadow(theme.card_shadow())
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
@@ -294,31 +372,53 @@ fn render_dialog_card(
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
     let origin = classify_origin(address);
+    let (sec_icon, sec_color) = match origin.security {
+        OriginSecurity::Insecure => (Icon::Alert, theme.danger),
+        OriginSecurity::Secure => (Icon::Lock, theme.accent),
+        OriginSecurity::LocalHttp => (Icon::Globe, theme.muted),
+        OriginSecurity::Internal | OriginSecurity::Blank => (Icon::InternalPage, theme.muted),
+    };
     let dismiss_entity = cx.entity().downgrade();
+    let hover_bg = theme.hover_fill();
     modal_shell("browser-dialog", "Page details", 420., theme)
         .child(
             div()
                 .id("browser-overlay-heading")
                 .role(Role::Heading)
                 .aria_label("Page details")
-                .text_size(px(theme.size + 3.))
+                .text_size(px(theme.text_title()))
                 .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(theme.foreground))
                 .child("Page details"),
         )
         .child(
             div()
-                .text_color(rgb(theme.secondary))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
                 .child("Page input is paused while this dialog is open."),
         )
-        .child(div().text_color(rgb(theme.foreground)).child(format!(
-            "{} {} · {}",
-            origin.badge_glyph(),
-            origin.security_label(),
-            address
-        )))
-        .child(div().text_color(rgb(theme.secondary)).child(format!(
-            "Document {document} · {a11y_nodes} accessible nodes"
-        )))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_size(px(theme.text_ui()))
+                .text_color(rgb(theme.foreground))
+                .child(icon_svg(sec_icon, 14., sec_color))
+                .child(div().min_w_0().truncate().child(format!(
+                    "{} · {}",
+                    origin.security_label(),
+                    address
+                ))),
+        )
+        .child(
+            div()
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
+                .child(format!(
+                    "Document {document} · {a11y_nodes} accessible nodes"
+                )),
+        )
         .child(
             div()
                 .flex()
@@ -333,11 +433,17 @@ fn render_dialog_card(
                         .cursor_pointer()
                         .px(px(10.))
                         .py(px(6.))
-                        .rounded(px(4.))
+                        .rounded(px(5.))
                         .border_1()
-                        .border_color(rgb(theme.border))
+                        .border_color(rgb(theme.hairline))
+                        .text_size(px(theme.text_meta()))
                         .text_color(rgb(theme.foreground))
-                        .hover(|s| s.bg(rgb(theme.selection)))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip(
+                            "Save to Reading List",
+                            Some("Ctrl Alt D"),
+                            theme,
+                        ))
                         .on_any_mouse_down(cx.listener(
                             |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
@@ -363,9 +469,13 @@ fn render_dialog_card(
                         .cursor_pointer()
                         .px(px(12.))
                         .py(px(6.))
-                        .rounded(px(4.))
-                        .bg(rgb(theme.accent))
-                        .text_color(rgb(theme.background))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .text_size(px(theme.text_meta()))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme.accent))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
                         .on_any_mouse_down(cx.listener(
                             |this, event: &MouseDownEvent, window, cx| {
                                 cx.stop_propagation();
@@ -391,6 +501,7 @@ fn render_private_reading_consent_card(
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
+    let hover_bg = theme.hover_fill();
     modal_shell(
         "private-reading-consent-dialog",
         "Save from Private window to disk?",
@@ -401,20 +512,22 @@ fn render_private_reading_consent_card(
         div()
             .id("private-reading-consent-heading")
             .role(Role::Heading)
-            .text_size(px(theme.size + 2.))
+            .text_size(px(theme.text_title()))
             .font_weight(FontWeight::SEMIBOLD)
-            .text_color(rgb(theme.sun))
+            .text_color(rgb(theme.warning))
             .child("Save from Private window to disk?"),
     )
     .child(
         div()
-            .text_color(rgb(theme.secondary))
+            .text_size(px(theme.text_ui()))
+            .text_color(rgb(theme.muted))
             .child("Saving to the local Reading List writes a plain .md file to disk. Profile and workspace metadata will be omitted."),
     )
     .child(
         div()
             .truncate()
-            .text_size(px(11.))
+            .font_family(theme.font_mono.clone())
+            .text_size(px(theme.text_meta()))
             .text_color(rgb(theme.foreground))
             .child(address.to_owned()),
     )
@@ -432,10 +545,12 @@ fn render_private_reading_consent_card(
                     .cursor_pointer()
                     .px(px(10.))
                     .py(px(6.))
-                    .rounded(px(4.))
+                    .rounded(px(5.))
                     .border_1()
-                    .border_color(rgb(theme.border))
-                    .text_color(rgb(theme.secondary))
+                    .border_color(rgb(theme.hairline))
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
+                    .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
                     .on_any_mouse_down(cx.listener(
                         |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
@@ -455,10 +570,13 @@ fn render_private_reading_consent_card(
                     .cursor_pointer()
                     .px(px(12.))
                     .py(px(6.))
-                    .rounded(px(4.))
-                    .bg(rgb(theme.accent))
-                    .text_color(rgb(theme.background))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(rgb(theme.accent))
+                    .text_size(px(theme.text_meta()))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.accent))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
                     .on_any_mouse_down(cx.listener(
                         |this, event: &MouseDownEvent, window, cx| {
                             cx.stop_propagation();
@@ -479,121 +597,225 @@ fn render_private_reading_consent_card(
 
 fn render_workspace_dropdown(
     controller: &ShellController,
+    rail_open: bool,
+    placement: WorkspaceSwitcherPlacement,
+    hovered_idx: Option<usize>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
-    let active_ws_id = controller
-        .state()
-        .window(controller.window_id())
-        .and_then(|w| w.workspace_id);
-    let active_profile = controller.active_profile_name();
-    let workspaces: Vec<(String, String, bool)> = {
-        let mut list = vec![(
-            "Ordinary window".to_owned(),
-            active_profile.clone(),
-            active_ws_id.is_none(),
-        )];
-        for ws in controller.state().workspaces() {
-            let prof = ws
-                .assigned_profile_id
-                .and_then(|pid| controller.state().profile(pid))
-                .map(|p| p.name.clone())
-                .unwrap_or_else(|| "Main".to_owned());
-            list.push((ws.name.clone(), prof, active_ws_id == Some(ws.id)));
-        }
-        list
+    let items = controller.workspace_items();
+    let hover_bg = theme.hover_fill();
+
+    // Footer inspects hovered workspace (falling back to active workspace).
+    let focused_item = hovered_idx
+        .and_then(|idx| items.get(idx))
+        .or_else(|| items.iter().find(|it| it.is_active))
+        .or_else(|| items.first());
+    let footer_account = focused_item
+        .map(|it| format!("Account: {}", it.profile))
+        .unwrap_or_else(|| "Account: Main".to_owned());
+    let footer_slot = match focused_item.and_then(|it| {
+        it.desktop_display
+            .as_deref()
+            .zip(it.desktop_slot)
+            .map(|(d, s)| format!("{d} · slot {s}"))
+            .or_else(|| it.desktop_display.clone())
+            .or_else(|| it.desktop_slot.map(|s| format!("Display slot {s}")))
+    }) {
+        Some(slot) => slot,
+        None => "Current display".to_owned(),
     };
 
-    div()
+    let mut card = div()
         .id("workspace-dropdown")
         .role(Role::Dialog)
         .aria_label("Switch workspace")
         .absolute()
-        .top(px(TOP_BAR_HEIGHT + 4.))
-        .left(px(36.))
-        .w(px(270.))
-        .p(px(10.))
-        .rounded(px(7.))
-        .bg(rgb(theme.background))
+        .w(px(264.))
+        .rounded(px(8.))
+        .overflow_hidden()
+        .bg(rgb(theme.field))
         .border_1()
-        .border_color(rgb(theme.accent))
+        .border_color(rgb(theme.hairline))
+        .shadow(theme.card_shadow())
         .flex()
         .flex_col()
-        .gap(px(6.))
         .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
         .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
                 this.dismiss_overlay(None, window, cx);
                 cx.stop_propagation();
             }
-        }))
-        .child(
-            div()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(theme.secondary))
-                .child("Workspaces & profiles"),
-        )
-        .children(
-            workspaces
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (name, profile, current))| {
-                    div()
-                        .id(("ws-row", idx))
-                        .role(Role::Button)
-                        .px(px(8.))
-                        .py(px(5.))
-                        .rounded(px(4.))
-                        .bg(rgb(if current {
-                            theme.selection
-                        } else {
-                            theme.background
-                        }))
-                        .hover(|s| s.bg(rgb(theme.selection)))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.))
-                                .child(
+        }));
+
+    // Anchor cleanly right under the active workspace trigger (`rail_top | topbar | rail_bottom`).
+    card = match placement {
+        WorkspaceSwitcherPlacement::RailTop if rail_open => {
+            card.top(px(TOP_BAR_HEIGHT + 42.)).left(px(8.))
+        }
+        WorkspaceSwitcherPlacement::RailBottom if rail_open => card.bottom(px(74.)).left(px(8.)),
+        WorkspaceSwitcherPlacement::Topbar
+        | WorkspaceSwitcherPlacement::RailTop
+        | WorkspaceSwitcherPlacement::RailBottom => card.top(px(TOP_BAR_HEIGHT + 4.)).left(px(34.)),
+    };
+
+    card.child(
+        div()
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(6.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .text_size(px(theme.text_meta()))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(theme.muted))
+                    .child("WORKSPACES"),
+            )
+            .child(
+                div()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(10.))
+                    .text_color(rgb(theme.muted))
+                    .child("Alt 1–9"),
+            ),
+    )
+    .child(
+        div()
+            .px(px(6.))
+            .pb(px(6.))
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .children(items.into_iter().map(|item| {
+                let idx = item.index;
+                let current = item.is_active;
+                let shortcut_label = (idx < 9).then(|| format!("Alt {}", idx + 1));
+
+                div()
+                    .id(("ws-row", idx))
+                    .role(Role::Button)
+                    .aria_label(format!("Switch to workspace {}", item.name))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .when(current, |r| r.bg(rgb(theme.selection)))
+                    .hover(move |s| s.bg(rgb(hover_bg)))
+                    .on_hover(cx.listener(move |this, hovered: &bool, _, cx| {
+                        this.set_workspace_dropdown_hovered(hovered.then_some(idx), cx);
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.switch_workspace(idx, window, cx);
+                        }),
+                    )
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(current, |el| {
+                                        el.child(icon_svg(Icon::Check, 13., theme.accent))
+                                    })
+                                    .when(!current, |el| {
+                                        el.child(icon_svg(Icon::Workspace, 13., theme.muted))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(theme.text_ui()))
+                                            .when(current, |t| t.font_weight(FontWeight::SEMIBOLD))
+                                            .text_color(rgb(theme.foreground))
+                                            .child(item.name),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(theme.muted))
+                                            .child(item.profile),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child(item.open_tabs.to_string()),
+                            )
+                            .when_some(shortcut_label, |el, sc| {
+                                el.child(
                                     div()
-                                        .w(px(12.))
-                                        .text_color(rgb(theme.accent))
-                                        .child(if current { "✓" } else { "" }),
+                                        .px(px(4.5))
+                                        .py(px(1.))
+                                        .rounded(px(4.))
+                                        .bg(rgb(theme.background))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(sc),
                                 )
-                                .child(
-                                    div()
-                                        .text_color(rgb(theme.foreground))
-                                        .when(current, |t| t.font_weight(FontWeight::SEMIBOLD))
-                                        .child(name),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .child(profile),
-                        )
-                }),
-        )
-        .child(
-            div()
-                .pt(px(6.))
-                .border_t_1()
-                .border_color(rgb(theme.border))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(10.))
-                .text_color(rgb(theme.secondary))
-                .child(format!("Profile: {active_profile}"))
-                .child("Esc dismiss"),
-        )
+                            }),
+                    )
+            })),
+    )
+    .child(
+        // Hover-reactive footer displaying hovered workspace's account & Hyprland display slot.
+        div()
+            .px(px(12.))
+            .py(px(8.))
+            .bg(rgb(theme.background))
+            .border_t_1()
+            .border_color(rgb(theme.hairline))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .text_size(px(theme.text_meta()))
+            .text_color(rgb(theme.muted))
+            .child(div().truncate().child(footer_account))
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(theme.font_mono.clone())
+                    .text_size(px(10.))
+                    .child(footer_slot),
+            ),
+    )
 }
 
 fn format_bytes_short(bytes: i64) -> String {
@@ -628,6 +850,7 @@ fn render_download_popover(
             .then_with(|| b.download_id.cmp(&a.download_id))
     });
     let has_active = controller.active_download_count() > 0;
+    let hover_bg = theme.hover_fill();
 
     div()
         .id("download-popover")
@@ -637,11 +860,12 @@ fn render_download_popover(
         .top(px(TOP_BAR_HEIGHT + 4.))
         .right(px(8.))
         .w(px(360.))
-        .p(px(10.))
-        .rounded(px(7.))
+        .p(px(12.))
+        .rounded(px(8.))
         .bg(rgb(theme.background))
         .border_1()
-        .border_color(rgb(theme.accent))
+        .border_color(rgb(theme.hairline))
+        .shadow(theme.card_shadow())
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -659,10 +883,14 @@ fn render_download_popover(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(theme.text_ui()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.foreground))
-                        .child(format!("↓ Downloads · {}", items.len())),
+                        .child(icon_svg(Icon::Download, 14., theme.accent))
+                        .child(format!("Downloads · {}", items.len())),
                 )
                 .when(!has_active, |hdr| {
                     hdr.child(
@@ -673,9 +901,9 @@ fn render_download_popover(
                             .px(px(6.))
                             .py(px(2.))
                             .rounded(px(4.))
-                            .text_size(px(10.))
-                            .text_color(rgb(theme.secondary))
-                            .hover(|s| s.bg(rgb(theme.selection)).text_color(rgb(theme.foreground)))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
                             .on_any_mouse_down(cx.listener(|this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.dismiss_download_pill(window, cx);
@@ -697,8 +925,8 @@ fn render_download_popover(
                         list.child(
                             div()
                                 .py(px(10.))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.secondary))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
                                 .child("No recent downloads."),
                         )
                     } else {
@@ -739,11 +967,11 @@ fn render_download_popover(
 
                             div()
                                 .id(("dl-pop-item", idx))
-                                .p(px(7.))
+                                .p(px(8.))
                                 .rounded(px(5.))
                                 .bg(rgb(theme.field))
                                 .border_1()
-                                .border_color(rgb(theme.border))
+                                .border_color(rgb(theme.hairline))
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.))
@@ -758,7 +986,7 @@ fn render_download_popover(
                                                 .flex_1()
                                                 .min_w_0()
                                                 .truncate()
-                                                .text_size(px(11.5))
+                                                .text_size(px(theme.text_ui()))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(rgb(theme.foreground))
                                                 .child(dl.filename.clone()),
@@ -767,20 +995,20 @@ fn render_download_popover(
                                             row.child(
                                                 div()
                                                     .flex_none()
-                                                    .px(px(4.))
+                                                    .px(px(5.))
                                                     .py(px(1.))
                                                     .rounded(px(3.))
-                                                    .bg(rgb(theme.selection))
-                                                    .text_size(px(9.5))
-                                                    .text_color(rgb(theme.sun))
+                                                    .bg(rgb(theme.wash))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme.warning))
                                                     .child("Private"),
                                             )
                                         }),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.secondary))
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
                                         .truncate()
                                         .child(state_label),
                                 )
@@ -798,13 +1026,12 @@ fn render_download_popover(
                                                     .cursor_pointer()
                                                     .px(px(6.))
                                                     .py(px(2.))
-                                                    .rounded(px(3.))
-                                                    .bg(rgb(theme.background))
+                                                    .rounded(px(4.))
                                                     .border_1()
-                                                    .border_color(rgb(theme.border))
-                                                    .text_size(px(10.))
+                                                    .border_color(rgb(theme.hairline))
+                                                    .text_size(px(theme.text_meta()))
                                                     .text_color(rgb(theme.foreground))
-                                                    .hover(|s| s.border_color(rgb(theme.accent)))
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
                                                     .on_any_mouse_down(cx.listener(
                                                         move |this, _, _, cx| {
                                                             cx.stop_propagation();
@@ -822,12 +1049,12 @@ fn render_download_popover(
                                                     .cursor_pointer()
                                                     .px(px(6.))
                                                     .py(px(2.))
-                                                    .rounded(px(3.))
-                                                    .bg(rgb(theme.selection))
+                                                    .rounded(px(4.))
                                                     .border_1()
                                                     .border_color(rgb(theme.accent))
-                                                    .text_size(px(10.))
+                                                    .text_size(px(theme.text_meta()))
                                                     .text_color(rgb(theme.accent))
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
                                                     .on_any_mouse_down(cx.listener(
                                                         move |this, _, _, cx| {
                                                             cx.stop_propagation();
@@ -850,15 +1077,14 @@ fn render_download_popover(
                                                         .cursor_pointer()
                                                         .px(px(6.))
                                                         .py(px(2.))
-                                                        .rounded(px(3.))
-                                                        .bg(rgb(theme.background))
+                                                        .rounded(px(4.))
                                                         .border_1()
-                                                        .border_color(rgb(theme.border))
-                                                        .text_size(px(10.))
-                                                        .text_color(rgb(theme.secondary))
-                                                        .hover(|s| {
-                                                            s.border_color(rgb(theme.accent))
-                                                                .text_color(rgb(theme.foreground))
+                                                        .border_color(rgb(theme.hairline))
+                                                        .text_size(px(theme.text_meta()))
+                                                        .text_color(rgb(theme.muted))
+                                                        .hover(move |s| {
+                                                            s.bg(rgb(hover_bg))
+                                                                .text_color(rgb(theme.danger))
                                                         })
                                                         .on_any_mouse_down(cx.listener(
                                                             move |this, _, _, cx| {
@@ -880,14 +1106,13 @@ fn render_download_popover(
                                                     .cursor_pointer()
                                                     .px(px(6.))
                                                     .py(px(2.))
-                                                    .rounded(px(3.))
-                                                    .bg(rgb(theme.background))
+                                                    .rounded(px(4.))
                                                     .border_1()
-                                                    .border_color(rgb(theme.border))
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.secondary))
-                                                    .hover(|s| {
-                                                        s.border_color(rgb(theme.accent))
+                                                    .border_color(rgb(theme.hairline))
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
+                                                    .hover(move |s| {
+                                                        s.bg(rgb(hover_bg))
                                                             .text_color(rgb(theme.foreground))
                                                     })
                                                     .on_any_mouse_down(cx.listener(
@@ -912,7 +1137,7 @@ fn render_download_popover(
             div()
                 .pt(px(6.))
                 .border_t_1()
-                .border_color(rgb(theme.border))
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -921,7 +1146,7 @@ fn render_download_popover(
                         .id("download-popover-view-archive")
                         .role(Role::Button)
                         .cursor_pointer()
-                        .text_size(px(10.5))
+                        .text_size(px(theme.text_meta()))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(rgb(theme.accent))
                         .hover(|s| s.underline())
@@ -929,12 +1154,12 @@ fn render_download_popover(
                             cx.stop_propagation();
                             this.open_archive(ArchiveScope::Downloads, window, cx);
                         }))
-                        .child("View all in Archive (Ctrl+J)"),
+                        .child("View all in Archive · Ctrl J"),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
                         .child("Esc"),
                 ),
         )
@@ -946,6 +1171,7 @@ fn render_media_popover(
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
     let active_tab_id = controller.active_tab_id();
+    let hover_bg = theme.hover_fill();
     let rows: Vec<(TabId, ViewId, String, String, bool, bool)> = controller
         .audible_views()
         .into_iter()
@@ -980,11 +1206,12 @@ fn render_media_popover(
         .top(px(TOP_BAR_HEIGHT + 4.))
         .right(px(8.))
         .w(px(330.))
-        .p(px(10.))
-        .rounded(px(7.))
+        .p(px(12.))
+        .rounded(px(8.))
         .bg(rgb(theme.background))
         .border_1()
-        .border_color(rgb(theme.accent))
+        .border_color(rgb(theme.hairline))
+        .shadow(theme.card_shadow())
         .flex()
         .flex_col()
         .gap(px(8.))
@@ -1002,16 +1229,21 @@ fn render_media_popover(
                 .justify_between()
                 .child(
                     div()
-                        .text_size(px(11.5))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .text_size(px(theme.text_ui()))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(theme.foreground))
-                        .child(format!("🔊 Audible tabs · {}", rows.len())),
+                        .child(icon_svg(Icon::VolumeOn, 14., theme.accent))
+                        .child(format!("Audible tabs · {}", rows.len())),
                 )
                 .child(
                     div()
-                        .text_size(px(10.))
-                        .text_color(rgb(theme.secondary))
-                        .child("Alt+Shift+M"),
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child("Alt ⇧ M"),
                 ),
         )
         .child(
@@ -1027,32 +1259,23 @@ fn render_media_popover(
                         list.child(
                             div()
                                 .py(px(8.))
-                                .text_size(px(11.))
-                                .text_color(rgb(theme.secondary))
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
                                 .child("No tabs are currently playing audio."),
                         )
                     } else {
                         list.children(rows.into_iter().enumerate().map(
                             |(idx, (tid, vid, title, host, muted, is_active))| {
+                                let icon_color = if muted { theme.muted } else { theme.accent };
                                 div()
                                     .id(("media-pop-row", idx))
                                     .role(Role::Button)
                                     .px(px(8.))
                                     .py(px(6.))
                                     .rounded(px(5.))
-                                    .bg(rgb(if is_active {
-                                        theme.selection
-                                    } else {
-                                        theme.field
-                                    }))
-                                    .border_1()
-                                    .border_color(rgb(if is_active {
-                                        theme.accent
-                                    } else {
-                                        theme.border
-                                    }))
+                                    .when(is_active, |r| r.bg(rgb(theme.selection)))
                                     .cursor_pointer()
-                                    .hover(|s| s.border_color(rgb(theme.accent)))
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
                                     .flex()
                                     .items_center()
                                     .justify_between()
@@ -1079,7 +1302,7 @@ fn render_media_popover(
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(11.5))
+                                                    .text_size(px(theme.text_ui()))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(rgb(theme.foreground))
                                                     .child(title),
@@ -1087,8 +1310,8 @@ fn render_media_popover(
                                             .child(
                                                 div()
                                                     .truncate()
-                                                    .text_size(px(10.))
-                                                    .text_color(rgb(theme.secondary))
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.muted))
                                                     .child(host),
                                             ),
                                     )
@@ -1101,23 +1324,30 @@ fn render_media_popover(
                                             .px(px(7.))
                                             .py(px(3.))
                                             .rounded(px(4.))
-                                            .bg(rgb(theme.background))
                                             .border_1()
-                                            .border_color(rgb(theme.border))
-                                            .text_size(px(10.))
-                                            .text_color(rgb(if muted {
-                                                theme.secondary
-                                            } else {
-                                                theme.accent
-                                            }))
-                                            .hover(|s| s.border_color(rgb(theme.accent)))
+                                            .border_color(rgb(theme.hairline))
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .text_size(px(theme.text_meta()))
+                                            .text_color(rgb(icon_color))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
                                             .on_any_mouse_down(cx.listener(
                                                 move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     this.toggle_view_mute(vid, cx);
                                                 },
                                             ))
-                                            .child(if muted { "🔇 Unmute" } else { "🔊 Mute" }),
+                                            .child(icon_svg(
+                                                if muted {
+                                                    Icon::VolumeMuted
+                                                } else {
+                                                    Icon::VolumeOn
+                                                },
+                                                12.,
+                                                icon_color,
+                                            ))
+                                            .child(if muted { "Unmute" } else { "Mute" }),
                                     )
                             },
                         ))
@@ -1128,207 +1358,13 @@ fn render_media_popover(
             div()
                 .pt(px(6.))
                 .border_t_1()
-                .border_color(rgb(theme.border))
+                .border_color(rgb(theme.hairline))
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.))
-                .text_color(rgb(theme.secondary))
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
                 .child("Click a tab to jump")
                 .child("Esc dismiss"),
-        )
-}
-
-fn render_overview_card(
-    controller: &ShellController,
-    theme: &Theme,
-    cx: &Context<Shell>,
-) -> impl IntoElement + use<> {
-    let active_id = controller.active_tab_id();
-    let tabs: Vec<(usize, TabId, String, String, bool)> = controller
-        .state()
-        .window(controller.window_id())
-        .map(|w| {
-            w.tabs
-                .iter()
-                .enumerate()
-                .filter_map(|(i, &tid)| {
-                    let tab = controller.tab(tid)?;
-                    let origin = classify_origin(&tab.current_url);
-                    Some((
-                        i + 1,
-                        tid,
-                        tab_display_label(&tab.title, &tab.current_url),
-                        format!("{} {}", origin.badge_glyph(), origin.host),
-                        active_id == Some(tid),
-                    ))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-
-    modal_shell("browser-overview-card", "Tab Overview", 580., theme)
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(theme.size + 3.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(format!("▦ Tab Overview · {} open", tabs.len())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .id("overview-new-tab")
-                                .role(Role::Button)
-                                .aria_label("New tab")
-                                .cursor_pointer()
-                                .px(px(10.))
-                                .py(px(4.))
-                                .rounded(px(4.))
-                                .bg(rgb(theme.selection))
-                                .text_color(rgb(theme.accent))
-                                .on_any_mouse_down(cx.listener(
-                                    |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_overlay(
-                                            Some(pointer_button(event.button)),
-                                            window,
-                                            cx,
-                                        );
-                                        this.open_new_tab(window, cx);
-                                    },
-                                ))
-                                .child("+"),
-                        )
-                        .child(
-                            div()
-                                .id("overview-close")
-                                .role(Role::Button)
-                                .aria_label("Close overview")
-                                .cursor_pointer()
-                                .px(px(8.))
-                                .py(px(4.))
-                                .rounded(px(4.))
-                                .text_color(rgb(theme.secondary))
-                                .hover(|s| s.bg(rgb(theme.selection)))
-                                .on_any_mouse_down(cx.listener(
-                                    |this, event: &MouseDownEvent, window, cx| {
-                                        cx.stop_propagation();
-                                        this.dismiss_overlay(
-                                            Some(pointer_button(event.button)),
-                                            window,
-                                            cx,
-                                        );
-                                    },
-                                ))
-                                .child("Esc"),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .id("overview-grid")
-                .max_h(px(340.))
-                .overflow_y_scroll()
-                .flex()
-                .flex_wrap()
-                .gap(px(8.))
-                .children(tabs.into_iter().map(|(idx, tid, title, host, is_active)| {
-                    div()
-                        .id(("overview-tab", idx))
-                        .role(Role::Button)
-                        .w(px(174.))
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(rgb(if is_active {
-                            theme.selection
-                        } else {
-                            theme.field
-                        }))
-                        .border_1()
-                        .border_color(rgb(if is_active {
-                            theme.accent
-                        } else {
-                            theme.border
-                        }))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(rgb(theme.accent)))
-                        .on_any_mouse_down(cx.listener(
-                            move |this, event: &MouseDownEvent, window, cx| {
-                                cx.stop_propagation();
-                                if event.button == MouseButton::Middle {
-                                    this.close_tab_by_id(tid, window, cx);
-                                    return;
-                                }
-                                if event.button != MouseButton::Left {
-                                    return;
-                                }
-                                this.dismiss_overlay(
-                                    Some(pointer_button(event.button)),
-                                    window,
-                                    cx,
-                                );
-                                this.activate_tab_by_id(tid, window, cx);
-                            },
-                        ))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(10.))
-                                        .text_color(rgb(theme.secondary))
-                                        .child(format!("#{idx}")),
-                                )
-                                .child(
-                                    div()
-                                        .id(("overview-tab-close", idx))
-                                        .role(Role::Button)
-                                        .aria_label("Close tab")
-                                        .px(px(4.))
-                                        .rounded(px(3.))
-                                        .text_color(rgb(theme.secondary))
-                                        .hover(|s| {
-                                            s.bg(rgb(theme.background))
-                                                .text_color(rgb(theme.foreground))
-                                        })
-                                        .on_any_mouse_down(cx.listener(
-                                            move |this, _: &MouseDownEvent, window, cx| {
-                                                cx.stop_propagation();
-                                                this.close_tab_by_id(tid, window, cx);
-                                            },
-                                        ))
-                                        .child("×"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme.foreground))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(10.))
-                                .text_color(rgb(theme.secondary))
-                                .child(host),
-                        )
-                })),
         )
 }

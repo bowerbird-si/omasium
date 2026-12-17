@@ -38,7 +38,8 @@ impl OriginDisplay {
         matches!(self.security, OriginSecurity::Insecure)
     }
 
-    /// Quiet compact identity glyph shown on the leading edge of the Origin Pill.
+    /// Quiet compact identity glyph (retained for unit tests; chrome uses embedded SVGs).
+    #[cfg(test)]
     #[must_use]
     pub const fn badge_glyph(&self) -> &'static str {
         match self.security {

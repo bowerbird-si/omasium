@@ -6,6 +6,28 @@ use std::sync::{Arc, Mutex};
 wrap_app! {
     pub struct LocalApp;
     impl App {
+        fn on_before_command_line_processing(
+            &self,
+            _process_type: Option<&CefString>,
+            command_line: Option<&mut CommandLine>,
+        ) {
+            if let Some(cmd) = command_line {
+                let current = CefString::from(&cmd.switch_value(Some(&"enable-features".into())))
+                    .to_string();
+                if !current.split(',').any(|f| f.trim() == "OverlayScrollbar") {
+                    let merged = if current.trim().is_empty() {
+                        "OverlayScrollbar".to_owned()
+                    } else {
+                        format!("{current},OverlayScrollbar")
+                    };
+                    cmd.append_switch_with_value(
+                        Some(&"enable-features".into()),
+                        Some(&merged.as_str().into()),
+                    );
+                }
+            }
+        }
+
         fn on_register_custom_schemes(&self, registrar: Option<&mut SchemeRegistrar>) {
             if let Some(registrar) = registrar {
                 let standard: sys::cef_scheme_options_t = SchemeOptions::STANDARD.into();
