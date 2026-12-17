@@ -41,8 +41,11 @@ pub enum AdapterKind {
     GitHub,
     /// Rustdoc, MDN, Docusaurus, Sphinx, VitePress technical documentation.
     Documentation,
-    /// Threaded discussions (Hacker News, Lobsters, forums).
+    /// Threaded discussions (Lobsters, Reddit, generic forums).
     Forum,
+    /// Hacker News (`news.ycombinator.com`) item pages: submission header,
+    /// Ask/Show HN self-text, and the nested comment tree.
+    HackerNews,
     /// Standard article / technical blog readability scorer.
     Article,
     /// Generic full-page or selection converter.
@@ -58,6 +61,7 @@ impl AdapterKind {
             Self::GitHub => "github",
             Self::Documentation => "documentation",
             Self::Forum => "forum",
+            Self::HackerNews => "hacker_news",
             Self::Article => "article",
             Self::Generic => "generic",
         }

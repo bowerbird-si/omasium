@@ -88,6 +88,10 @@ fn prune_walk(
             || tag == "svg"
             || tag == "meta"
             || tag == "link"
+            || tag == "select"
+            || tag == "option"
+            || tag == "datalist"
+            || tag == "textarea"
         {
             mark_subtree_pruned(dom, id, pruned, stripped_nodes);
             return;
@@ -312,6 +316,15 @@ fn is_hidden_or_prompt_injection(dom: &Dom, id: NodeId) -> bool {
         return true;
     }
 
+    // Alpine.js `x-cloak` panels stay hidden until hydration (dropdowns, settings menus).
+    if dom.has_attr(id, "x-cloak") {
+        return true;
+    }
+
+    if dom.attr(id, "class").is_some_and(is_utility_hidden_class) {
+        return true;
+    }
+
     if dom
         .attr(id, "aria-hidden")
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
@@ -509,6 +522,41 @@ fn normalize_css_color(raw: &str) -> Option<String> {
     }
 }
 
+/// Tailwind / Bootstrap utility classes that hide an element at every breakpoint
+/// (`hidden`, `d-none`, `invisible`) without a responsive display override such as
+/// `md:block` / `sm:flex` / `d-md-block`.
+fn is_utility_hidden_class(cls: &str) -> bool {
+    let mut hidden = false;
+    for tok in cls.split_whitespace() {
+        match tok {
+            "hidden" | "d-none" | "invisible" => hidden = true,
+            _ => {
+                let shown_at_breakpoint = tok.contains(':')
+                    && [
+                        "block",
+                        "flex",
+                        "inline",
+                        "inline-block",
+                        "inline-flex",
+                        "grid",
+                        "table",
+                        "contents",
+                        "visible",
+                    ]
+                    .iter()
+                    .any(|d| tok.rsplit(':').next() == Some(*d));
+                let bootstrap_shown = tok.starts_with("d-")
+                    && tok.matches('-').count() == 2
+                    && !tok.ends_with("-none");
+                if shown_at_breakpoint || bootstrap_shown {
+                    return false;
+                }
+            }
+        }
+    }
+    hidden
+}
+
 fn is_offscreen_skip_link(dom: &Dom, id: NodeId) -> bool {
     const SKIP_CLASSES: &[&str] = &[
         "sr-only",
@@ -548,6 +596,19 @@ fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
         return true;
     }
 
+    // Consent managers decorate page-level containers (`<body class="didomi-popup-open">`,
+    // `<div id="app" class="has-consent">`): never treat landmarks or large text-bearing
+    // wrappers as an overlay.
+    if matches!(
+        dom.tag(id),
+        Some("html" | "body" | "main" | "article" | "head")
+    ) {
+        return false;
+    }
+    if dom.attr(id, "class").is_none() && dom.attr(id, "id").is_none() {
+        return false;
+    }
+
     let id_cls = format!(
         "{} {}",
         dom.attr(id, "id").unwrap_or(""),
@@ -555,7 +616,7 @@ fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
     )
     .to_ascii_lowercase();
 
-    for token in [
+    let matched = [
         "cookie-banner",
         "cookie-consent",
         "cookie-modal",
@@ -565,14 +626,32 @@ fn is_overlay_or_cookie_dialog(dom: &Dom, id: NodeId) -> bool {
         "gdpr-banner",
         "onetrust",
         "cookiebot",
+        "didomi",
+        "cookiebanner",
+        "cookie_banner",
+        "cookieconsent",
+        "cookie-wall",
+        "cookiewall",
+        "cc-window",
+        "cc-banner",
+        "qc-cmp",
+        "sp_message",
+        "truste",
+        "trustarc",
+        "usercentrics",
+        "cmp-container",
+        "privacy-banner",
+        "consent",
         "login-modal",
         "auth-modal",
         "signin-modal",
         "signup-modal",
-    ] {
-        if id_cls.contains(token) {
-            return true;
-        }
+    ]
+    .iter()
+    .any(|token| id_cls.contains(token));
+    if !matched {
+        return false;
     }
-    false
+    // Real consent / login overlays are short; a match on a page wrapper is a false positive.
+    dom.text_content(id, None).split_whitespace().count() <= 400
 }
