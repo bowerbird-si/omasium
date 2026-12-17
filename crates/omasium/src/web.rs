@@ -1,24 +1,24 @@
-//! Browser-owned navigation, measured page geometry, selectable software or
-//! accelerated single-plane GPU surface presentation, layered CEF popup
-//! composition, cursor updates and top-down pointer routing. View code never
-//! touches Vulkan handles or raw descriptors.
+//! Multi-tab browser-owned navigation, measured page geometry, selectable
+//! software or accelerated single-plane GPU surface presentation, Phase 3 E4
+//! immediate GPU pool retirement on tab hide, layered CEF popup composition,
+//! cursor updates, and top-down pointer routing. View code never touches Vulkan
+//! handles or raw descriptors.
+use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
-    Bounds, ContentMask, Context, CursorStyle, DispatchPhase, HitboxBehavior, KeyDownEvent,
-    KeyUpEvent, Modifiers, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent,
-    PinchEvent, Pixels, RenderImage, Role, ScrollDelta, ScrollEvent, Task, TouchPhase, Window,
-    canvas, div, point, prelude::*, px, rgb, size,
+    AnyElement, Bounds, ContentMask, Context, CursorStyle, DispatchPhase, HitboxBehavior,
+    KeyDownEvent, KeyUpEvent, Modifiers, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, PinchEvent, Pixels, RenderImage, Role, ScrollDelta, ScrollEvent, Task,
+    TouchPhase, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
-use gpui_base::input::Input as Address;
 use omasium::accessibility::{A11yAction, A11yNodeKey};
 use omasium::frame_protocol::{
-    ConsumerMessage, DocumentId, FramePublication, GeometryRevision, POPUP_POOL_GEN_OFFSET,
-    PoolRebuildReason, ProducerMessage, SessionId, SurfaceKind,
+    ConsumerCapabilities, ConsumerMessage, DocumentId, FramePublication, GeometryRevision,
+    POPUP_POOL_GEN_OFFSET, PoolRebuildReason, ProducerMessage, SessionId, SurfaceKind,
 };
 use omasium::geometry::{PageBounds, PageGeometry};
 use omasium::gpu_surface::{
@@ -30,21 +30,25 @@ use omasium::pointer::{
     PopupTracker, RoutingContext, ScrollUnits, WheelInput,
 };
 use omasium::{
-    Control, Input, PageLayout, RenderMode, Route, ScaleMode, Update, frame_rate_from_interval,
+    Control, Input, PageLayout, RenderMode, ScaleMode, Update, frame_rate_from_interval,
     is_incomplete_bgra,
 };
+use omasium_engine::ViewId;
 
 use super::a11y_view::PageA11yBridge;
-use super::overlay::{self, INSPECTOR_WIDTH, OverlayKind, RAIL_WIDTH, pointer_button};
-use super::{
-    Back, Close, Forward, Page, Reload, Shell, Theme, ToggleDialog, ToggleFullscreen,
-    ToggleInspector, TogglePalette, ToggleRail, ZoomIn, ZoomOut, ZoomReset, engine,
-};
-
+use super::engine;
 use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
+use super::shell::cef_engine::EngineEffect;
+use super::shell::host_protocol::{HelperMessage, HostCommand};
+use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layout};
+use super::shell::panel::RightPanelInfo;
+use super::shell::shortcuts::is_shell_shortcut;
+use super::shell::views::{OverlayKind, pointer_button};
+use super::{RenderPreference, Shell, Theme};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FrameMeta {
     document: u64,
@@ -178,30 +182,6 @@ impl SurfaceState {
                 .is_some_and(|frame| frame.document == self.document)
     }
 }
-const BAR: f32 = 42.;
-
-static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
-
-fn initial_bounds(window: &Window, chrome: overlay::ChromeState) -> PageBounds {
-    let win = window.viewport_size();
-    let top = if chrome.fullscreen { 0. } else { BAR };
-    let left = if !chrome.fullscreen && chrome.rail_open {
-        RAIL_WIDTH
-    } else {
-        0.
-    };
-    let right = if !chrome.fullscreen && chrome.inspector_open {
-        INSPECTOR_WIDTH
-    } else {
-        0.
-    };
-    PageBounds::new(
-        left,
-        top,
-        (f32::from(win.width) - left - right).max(1.),
-        (f32::from(win.height) - top).max(1.),
-    )
-}
 
 fn page_bounds_from_gpui(bounds: Bounds<Pixels>) -> PageBounds {
     PageBounds::new(
@@ -254,28 +234,44 @@ fn touch_phase(phase: TouchPhase) -> GesturePhase {
     }
 }
 
-pub(super) struct Live {
-    session: Option<engine::Session>,
+fn producer_message_session(msg: &ProducerMessage) -> SessionId {
+    match msg {
+        ProducerMessage::PoolAllocate(alloc) => alloc.session,
+        ProducerMessage::FrameReady(frame) => frame.session,
+        ProducerMessage::ProducerCongested { session, .. }
+        | ProducerMessage::PoolDestroy { session, .. }
+        | ProducerMessage::AcceleratedUnavailable { session, .. } => *session,
+    }
+}
+
+/// Shared single `omasium-cef` helper process hosting all live web tabs in the window.
+pub(super) struct LiveHost {
+    session: engine::HostSession,
     // Dropping these tasks disconnects stale control and frame notifications
-    // before a replacement helper can start numbering documents from one.
-    listener: Option<Task<()>>,
-    frame_listener: Option<Task<()>>,
-    release_listener: Option<Task<()>>,
+    // before a replacement helper can start numbering views/documents anew.
+    _listener: Task<()>,
+    _frame_listener: Option<Task<()>>,
+    _release_listener: Option<Task<()>>,
+    release_wake_tx: Option<async_channel::Sender<()>>,
     mode: RenderMode,
     target_fps: u32,
+    accelerated_unavailable: Option<(String, Vec<String>)>,
+}
+
+/// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
+pub(super) struct TabSurface {
+    mode: RenderMode,
+    hidden: bool,
     surface: SurfaceState,
     image: Option<Arc<RenderImage>>,
     gpu_consumer: Option<OwnedFrameConsumer>,
     gpu_token: Option<GpuSurfaceToken>,
     // Retains the previous same-document GPU frame across resize ticks so GPUI
     // clips it smoothly until the new geometry's first frame arrives; cleared
-    // immediately on navigation commit, error, device loss, or close.
+    // immediately on navigation commit, tab hide (E4), error, device loss, or close.
     retained_gpu_token: Option<GpuSurfaceToken>,
     popup_gpu_consumer: Option<OwnedFrameConsumer>,
     popup_gpu_token: Option<GpuSurfaceToken>,
-    // Holds at most one FrameReady whose document > live.document when the
-    // separate frame socket slightly beats Update::Committed on the control
-    // socket; never presented before commit.
     pending_future_frame: Option<FramePublication>,
     accelerated_unavailable: Option<(String, Vec<String>)>,
     logged_revision: u64,
@@ -295,13 +291,103 @@ pub(super) struct Live {
     a11y: PageA11yBridge,
 }
 
-impl Live {
-    pub fn connected(&self) -> bool {
-        self.session.is_some()
+impl TabSurface {
+    fn new(
+        view_id: ViewId,
+        layout: PageLayout,
+        mode: RenderMode,
+        initially_hidden: bool,
+        release_wake_tx: Option<&async_channel::Sender<()>>,
+        host_unavailable: Option<(String, Vec<String>)>,
+    ) -> Self {
+        let session_id = SessionId(view_id.raw());
+        let geometry_rev = GeometryRevision(layout.revision);
+        let mut gpu_consumer = None;
+        let mut popup_gpu_consumer = None;
+        let mut accelerated_unavailable = host_unavailable;
+
+        if mode == RenderMode::Accelerated {
+            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+                let mut consumer = OwnedFrameConsumer::new(
+                    Arc::clone(&registry),
+                    session_id,
+                    SurfaceKind::MainPage,
+                    geometry_rev,
+                );
+                let mut popup_consumer = OwnedFrameConsumer::new(
+                    registry,
+                    session_id,
+                    SurfaceKind::Popup,
+                    GeometryRevision(0),
+                );
+                if let Some(tx) = release_wake_tx {
+                    let tx = tx.clone();
+                    let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                        let _ = tx.try_send(());
+                    });
+                    consumer.set_release_waker(Arc::clone(&waker));
+                    popup_consumer.set_release_waker(waker);
+                }
+                if initially_hidden {
+                    consumer.set_visible(false);
+                }
+                if accelerated_unavailable.is_none()
+                    && let AcceleratedStatus::Unavailable {
+                        reason,
+                        missing_guarantees,
+                    } = consumer.status()
+                {
+                    eprintln!("omasium: accelerated surface unavailable · {reason}");
+                    accelerated_unavailable = Some((reason, missing_guarantees));
+                }
+                gpu_consumer = Some(consumer);
+                popup_gpu_consumer = Some(popup_consumer);
+            } else if accelerated_unavailable.is_none() {
+                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
+                eprintln!("omasium: accelerated surface unavailable · {reason}");
+                accelerated_unavailable = Some((
+                    reason,
+                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
+                ));
+            }
+        }
+
+        Self {
+            mode,
+            hidden: initially_hidden,
+            surface: SurfaceState::new(layout),
+            image: None,
+            gpu_consumer,
+            gpu_token: None,
+            retained_gpu_token: None,
+            popup_gpu_consumer,
+            popup_gpu_token: None,
+            pending_future_frame: None,
+            accelerated_unavailable,
+            logged_revision: 0,
+            logged_fallback_revision: 0,
+            popup: PopupTracker::default(),
+            popup_image: None,
+            cursor: CursorKind::Default,
+            pointer: PointerRouter::default(),
+            kinetic: KineticScroller::default(),
+            scroll_inertia_task: None,
+            pinch_scale: 1.0,
+            title: String::new(),
+            busy: true,
+            back: false,
+            forward: false,
+            started: Instant::now(),
+            a11y: PageA11yBridge::new(),
+        }
     }
 
-    pub fn geometry(&self) -> PageGeometry {
+    pub(super) fn geometry(&self) -> PageGeometry {
         self.surface.layout
+    }
+
+    pub(super) fn suppress_pointer_until_release(&mut self, button: PointerButton) {
+        self.pointer.suppress_until_release(button);
     }
 
     fn set_image(&mut self, next: Option<Arc<RenderImage>>, window: &mut Window) {
@@ -328,29 +414,30 @@ impl Live {
         }
     }
 
-    fn clear_surface(&mut self, window: &mut Window) {
+    fn clear_surface(&mut self, host: Option<&LiveHost>, window: &mut Window) {
         self.surface.presented = None;
-        self.release_pending_future_frame();
+        self.release_pending_future_frame(host);
         self.set_image(None, window);
         self.set_gpu_token(None, window);
         self.set_retained_gpu_token(None, window);
     }
 
-    fn release_pending_future_frame(&mut self) {
+    fn release_pending_future_frame(&mut self, host: Option<&LiveHost>) {
         if let Some(frame) = self.pending_future_frame.take()
-            && let Some(session) = &self.session
+            && let Some(host) = host
         {
-            session.send_frame_control(&ConsumerMessage::SlotReleased {
-                session: frame.session,
-                pool: frame.pool,
-                slot: frame.slot,
-                sequence: frame.sequence,
-            });
+            host.session
+                .send_frame_control(&ConsumerMessage::SlotReleased {
+                    session: frame.session,
+                    pool: frame.pool,
+                    slot: frame.slot,
+                    sequence: frame.sequence,
+                });
         }
     }
 
-    fn flush_frame_control(&mut self) {
-        let Some(session) = &self.session else {
+    fn flush_frame_control(&mut self, host: Option<&LiveHost>) {
+        let Some(host) = host else {
             return;
         };
         if let Some(consumer) = &mut self.gpu_consumer {
@@ -364,14 +451,15 @@ impl Live {
                     }
                 ) {
                     let caps = consumer.capabilities();
-                    session.send_frame_control(&ConsumerMessage::Capabilities(caps));
+                    host.session
+                        .send_frame_control(&ConsumerMessage::Capabilities(caps));
                 }
-                session.send_frame_control(msg);
+                host.session.send_frame_control(msg);
             }
         }
         if let Some(popup_consumer) = &mut self.popup_gpu_consumer {
             for msg in &popup_consumer.drain_outgoing() {
-                session.send_frame_control(msg);
+                host.session.send_frame_control(msg);
             }
         }
     }
@@ -395,9 +483,15 @@ impl Live {
             .or_else(|| self.popup_image.clone())
     }
 
-    fn fail(&mut self, error: String, window: &mut Window) {
+    fn fail(
+        &mut self,
+        tab_num: usize,
+        error: String,
+        host: Option<&LiveHost>,
+        window: &mut Window,
+    ) {
         eprintln!(
-            "omasium: tab 1 document {} · {error}",
+            "omasium: tab {tab_num} document {} · {error}",
             self.surface.document
         );
         self.surface.fail(error);
@@ -408,7 +502,7 @@ impl Live {
         self.scroll_inertia_task = None;
         self.pinch_scale = 1.0;
         self.clear_popup(window);
-        self.release_pending_future_frame();
+        self.release_pending_future_frame(host);
         self.set_image(None, window);
         self.set_gpu_token(None, window);
         self.set_retained_gpu_token(None, window);
@@ -416,7 +510,7 @@ impl Live {
     }
 
     fn presented_frame(&self) -> Option<PresentedFrame> {
-        if !self.surface.can_display_retained() {
+        if self.hidden || !self.surface.can_display_retained() {
             return None;
         }
         let image = match self.mode {
@@ -439,46 +533,531 @@ impl Live {
 }
 
 impl Shell {
-    pub(super) fn committed_address(&self) -> &str {
-        if self.live.as_ref().is_some_and(|l| l.surface.document == 0) {
-            ""
+    pub(super) fn chrome_layout(&self, window: &Window) -> ChromeLayout {
+        let win = window.viewport_size();
+        compute_chrome_layout(ChromeLayoutInput {
+            window_width: f32::from(win.width),
+            window_height: f32::from(win.height),
+            rail_open: !self.controller.rail_folded(),
+            right_panel_open: self.chrome.right_panel_open,
+            fullscreen: self.chrome.fullscreen,
+            fullscreen_bar_revealed: self.chrome.fullscreen_bar_revealed,
+        })
+    }
+
+    pub(super) fn active_view(&self) -> Option<&TabSurface> {
+        let vid = self.controller.active_view_id()?;
+        self.views.get(&vid)
+    }
+
+    pub(super) fn active_view_mut(&mut self) -> Option<&mut TabSurface> {
+        let vid = self.controller.active_view_id()?;
+        self.views.get_mut(&vid)
+    }
+
+    pub(super) fn active_view_error(&self) -> Option<String> {
+        if let Some(view) = self.active_view()
+            && let Some(err) = &view.surface.error
+        {
+            return Some(err.clone());
+        }
+        if let Some(tab) = self.controller.active_tab()
+            && tab.crashed
+            && tab.view_id.is_none()
+        {
+            return Some(
+                self.last_disconnect_error
+                    .clone()
+                    .unwrap_or_else(|| "Browser engine disconnected".into()),
+            );
+        }
+        None
+    }
+
+    pub(super) fn active_busy(&self) -> bool {
+        self.active_view().is_some_and(|v| v.busy)
+    }
+
+    pub(super) fn active_a11y_snapshot(&self) -> (u64, usize) {
+        if let Some(view) = self.active_view() {
+            (
+                view.surface.document,
+                view.a11y.document_state().node_count(),
+            )
         } else {
-            self.page.address()
+            (0, 0)
+        }
+    }
+
+    pub(super) fn active_right_panel_info(&self) -> RightPanelInfo {
+        let tab = self.controller.active_tab();
+        let view = self.active_view();
+        let frame_info = match view {
+            Some(v) => format!(
+                "{} · {} Hz",
+                match v.mode {
+                    RenderMode::Accelerated => "GPU DMA-BUF",
+                    RenderMode::Software => "Software",
+                },
+                self.host.as_ref().map_or(60, |h| h.target_fps)
+            ),
+            None => "Native GPUI".into(),
+        };
+        RightPanelInfo {
+            title: view
+                .filter(|v| !v.title.is_empty())
+                .map(|v| v.title.clone())
+                .or_else(|| tab.map(|t| t.title.clone()))
+                .unwrap_or_default(),
+            url: self.committed_address().to_owned(),
+            profile: self.controller.active_profile_name(),
+            workspace: self.controller.workspace_chip_label(),
+            is_pinned: tab.is_some_and(|t| t.is_pinned()),
+            is_bookmarked: self.controller.is_active_bookmarked(),
+            can_go_back: view.is_some_and(|v| v.back),
+            can_go_forward: view.is_some_and(|v| v.forward),
+            document: view.map_or(0, |v| v.surface.document),
+            tab_count: self.controller.tab_count(),
+            frame_info,
+            geometry: view.map(TabSurface::geometry),
+            popup: view.and_then(|v| v.popup.placement(&v.geometry())),
+            cursor: view.map_or(CursorKind::Default, |v| v.cursor),
+            captured: view.is_some_and(|v| v.pointer.is_captured()),
+        }
+    }
+
+    pub(super) fn committed_address(&self) -> &str {
+        if let Some(view) = self.active_view()
+            && view.surface.document == 0
+            && view.surface.error.is_none()
+        {
+            return "";
+        }
+        self.controller
+            .active_tab()
+            .map(|t| t.current_url.as_str())
+            .unwrap_or("omasium://start")
+    }
+
+    pub(super) fn sync_window_title(&self, window: &mut Window) {
+        if let Some(view) = self.active_view() {
+            if view.title.is_empty() {
+                window.set_window_title("omasium");
+            } else {
+                window.set_window_title(&format!("{} — omasium", view.title));
+            }
+            return;
+        }
+        match self.controller.active_page() {
+            super::shell::cef_engine::Page::SurfaceTest => {
+                window.set_window_title("GPU Surface Test — omasium");
+            }
+            super::shell::cef_engine::Page::About => {
+                window.set_window_title("About — omasium");
+            }
+            _ => {
+                window.set_window_title("omasium");
+            }
         }
     }
 
     pub(super) fn sync_display_frame_rate(&mut self, window: &Window, cx: &gpui::App) {
         let fps = frame_rate_from_interval(window.refresh_interval(cx));
-        if let Some(live) = &mut self.live
-            && live.target_fps != fps
-        {
-            live.target_fps = fps;
-            self.send(Control::SetFrameRate(fps));
+        let Some(host) = &mut self.host else { return };
+        if host.target_fps != fps {
+            host.target_fps = fps;
+            let sender = host.session.sender();
+            for &vid in self.views.keys() {
+                sender.send_view(vid.raw(), Control::SetFrameRate(fps));
+            }
         }
     }
 
     pub(super) fn focus_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .live
-            .as_ref()
-            .is_some_and(|l| l.surface.error.is_none())
-        {
+        let page_ready = self
+            .active_view()
+            .is_some_and(|v| v.surface.error.is_none() && v.accelerated_unavailable.is_none())
+            && self.active_view_error().is_none()
+            && self.host.is_some();
+        if page_ready {
             self.page_input.update(cx, |p, cx| p.focus_page(window, cx));
         } else {
             self.focus.focus(window, cx);
         }
     }
 
-    pub(super) fn set_view_visible(&mut self, visible: bool) {
+    pub(super) fn set_window_visible(&mut self, visible: bool) {
         if !visible {
             self.cancel_scroll_inertia();
         }
-        if let Some(live) = &mut self.live
-            && let Some(consumer) = &mut live.gpu_consumer
+        let Some(active_vid) = self.controller.active_view_id() else {
+            return;
+        };
+        let host = self.host.as_ref();
+        if let Some(view) = self.views.get_mut(&active_vid)
+            && !view.hidden
+            && let Some(consumer) = &mut view.gpu_consumer
         {
             consumer.set_visible(visible);
-            live.flush_frame_control();
+            view.flush_frame_control(host);
         }
+    }
+
+    pub(super) fn shutdown_all_views(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_input.update(cx, |p, _| p.detach_sink());
+        self.bound_input_view = None;
+        let host_ref = self.host.as_ref();
+        for (_, mut view) in std::mem::take(&mut self.views) {
+            view.a11y.clear();
+            view.clear_popup(window);
+            view.clear_surface(host_ref, window);
+        }
+        self.host.take();
+    }
+
+    fn ensure_host(
+        &mut self,
+        mode: RenderMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if let Some(host) = &self.host
+            && host.mode == mode
+        {
+            return Ok(());
+        }
+        let target_fps = frame_rate_from_interval(window.refresh_interval(cx));
+        let mut capabilities: Option<ConsumerCapabilities> = None;
+        let mut accelerated_unavailable = None;
+        let mut release_wake_tx = None;
+        let mut release_wake_rx = None;
+
+        if mode == RenderMode::Accelerated {
+            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+                let caps = omasium::gpu_surface::to_consumer_capabilities(&registry.capabilities());
+                if let Some(reason) = caps.unavailable_reason() {
+                    let missing = caps.missing_guarantees.clone();
+                    eprintln!("omasium: accelerated surface unavailable · {reason}");
+                    accelerated_unavailable = Some((reason, missing));
+                }
+                capabilities = Some(caps);
+                let (tx, rx) = async_channel::bounded::<()>(1);
+                release_wake_tx = Some(tx);
+                release_wake_rx = Some(rx);
+            } else {
+                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
+                eprintln!("omasium: accelerated surface unavailable · {reason}");
+                accelerated_unavailable = Some((
+                    reason,
+                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
+                ));
+            }
+        }
+
+        let (session, channels) = engine::HostSession::start(mode, target_fps, capabilities)
+            .map_err(|err| err.to_string())?;
+
+        let rx = channels.control;
+        let listener = cx.spawn_in(window, async move |this, cx| {
+            while let Some(batch) = rx.recv_batch().await {
+                if this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.update_host_batch(batch, window, cx)
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+            }
+            let _ = this.update_in(cx, |shell, window, cx| {
+                shell.on_host_disconnected(window, cx);
+            });
+        });
+
+        let frame_listener = channels.frames.map(|frame_rx| {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(first) = frame_rx.recv().await {
+                    let mut batch = vec![first];
+                    while let Ok(next) = frame_rx.try_recv() {
+                        batch.push(next);
+                    }
+                    if this
+                        .update_in(cx, |shell, window, cx| {
+                            shell.update_gpu_frames(batch, window, cx)
+                        })
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        });
+
+        let release_listener = release_wake_rx.map(|wake_rx| {
+            cx.spawn_in(window, async move |this, cx| {
+                while wake_rx.recv().await.is_ok() {
+                    if this
+                        .update_in(cx, |shell, window, cx| shell.flush_gpu_releases(window, cx))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            })
+        });
+
+        self.host = Some(LiveHost {
+            session,
+            _listener: listener,
+            _frame_listener: frame_listener,
+            _release_listener: release_listener,
+            release_wake_tx,
+            mode,
+            target_fps,
+            accelerated_unavailable,
+        });
+        Ok(())
+    }
+
+    fn bind_page_input_for_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let active_vid = self
+            .controller
+            .active_view_id()
+            .filter(|vid| self.views.contains_key(vid) && self.host.is_some());
+        if self.bound_input_view == active_vid {
+            return;
+        }
+        self.page_input.update(cx, |p, _| p.detach_sink());
+        self.bound_input_view = active_vid;
+        let Some(vid) = active_vid else {
+            return;
+        };
+        let Some(host) = &self.host else {
+            return;
+        };
+        let sender = host.session.sender();
+        let vid_raw = vid.raw();
+        let (doc, synced) = self
+            .views
+            .get(&vid)
+            .map(|v| (v.surface.document, v.surface.is_geometry_synced()))
+            .unwrap_or((0, false));
+        self.page_input.update(cx, |p, cx| {
+            p.attach_sink(Rc::new(move |cmd| sender.send_view(vid_raw, cmd)));
+            if doc > 0 {
+                p.on_document_committed(doc, window, cx);
+                p.set_ready(synced);
+            }
+        });
+    }
+
+    pub(super) fn apply_engine_effects(
+        &mut self,
+        effects: Vec<EngineEffect>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial_bounds = self.chrome_layout(window).page_bounds;
+        let scale = window.scale_factor();
+
+        for effect in effects {
+            match effect {
+                EngineEffect::CreateCefView {
+                    view_id,
+                    route,
+                    initially_hidden,
+                } => {
+                    self.last_disconnect_error = None;
+                    let mode = self.effective_render_mode();
+                    let layout = PageLayout::new(1, initial_bounds, scale);
+                    match self.ensure_host(mode, window, cx) {
+                        Ok(()) => {
+                            let (wake_tx, host_unavail, target_fps) = {
+                                let host = self.host.as_ref().expect("host ensured");
+                                (
+                                    host.release_wake_tx.clone(),
+                                    host.accelerated_unavailable.clone(),
+                                    host.target_fps,
+                                )
+                            };
+                            let a11y_enabled = window.is_a11y_active();
+                            let mut surface = TabSurface::new(
+                                view_id,
+                                layout,
+                                mode,
+                                initially_hidden,
+                                wake_tx.as_ref(),
+                                host_unavail,
+                            );
+                            let _ = surface.a11y.sync_active(a11y_enabled);
+                            if let Some(host) = &self.host {
+                                host.session.send(&HostCommand::CreateView {
+                                    view_id: view_id.raw(),
+                                    route,
+                                    layout,
+                                    target_fps,
+                                    initially_hidden,
+                                    a11y_enabled,
+                                });
+                            }
+                            self.views.insert(view_id, surface);
+                        }
+                        Err(error) => {
+                            let tab_num = self.controller.tab_number_for_view(view_id);
+                            let mut surface = TabSurface::new(
+                                view_id,
+                                layout,
+                                mode,
+                                initially_hidden,
+                                None,
+                                None,
+                            );
+                            surface.fail(tab_num, error, None, window);
+                            self.views.insert(view_id, surface);
+                        }
+                    }
+                }
+                EngineEffect::NavigateCefView { view_id, route } => {
+                    self.send_to_view(view_id, Control::Navigate(route));
+                }
+                EngineEffect::ReloadCefView { view_id } => {
+                    if self.host.is_some() {
+                        self.send_to_view(view_id, Control::Reload);
+                    }
+                }
+                EngineEffect::BackCefView { view_id } => {
+                    self.send_to_view(view_id, Control::Back);
+                }
+                EngineEffect::ForwardCefView { view_id } => {
+                    self.send_to_view(view_id, Control::Forward);
+                }
+                EngineEffect::SetHidden {
+                    view_id,
+                    hidden: true,
+                } => {
+                    // Phase 3 E4: Immediately retire GPUI-side GPU/software images
+                    // and instruct `omasium-cef` to call `WasHidden(true)` + drop
+                    // the hidden view's Vulkan slot pool immediately.
+                    let host_ref = self.host.as_ref();
+                    if let Some(view) = self.views.get_mut(&view_id) {
+                        view.hidden = true;
+                        view.scroll_inertia_task = None;
+                        view.kinetic.reset();
+                        view.clear_popup(window);
+                        let _ = view.pointer.on_overlay_opened();
+                        view.clear_surface(host_ref, window);
+                        if let Some(consumer) = &mut view.gpu_consumer {
+                            consumer.set_visible(false);
+                        }
+                        view.flush_frame_control(host_ref);
+                    }
+                    if let Some(host) = &self.host {
+                        host.session.send(&HostCommand::SetHidden {
+                            view_id: view_id.raw(),
+                            hidden: true,
+                        });
+                    }
+                }
+                EngineEffect::SetHidden {
+                    view_id,
+                    hidden: false,
+                } => {
+                    let current_bounds = self.chrome_layout(window).page_bounds;
+                    let resize_cmd;
+                    let a11y_cmd;
+                    {
+                        let host_ref = self.host.as_ref();
+                        if let Some(view) = self.views.get_mut(&view_id) {
+                            view.hidden = false;
+                            resize_cmd = view.surface.measure(current_bounds, scale);
+                            if let Some(layout) = resize_cmd
+                                && let Some(consumer) = &mut view.gpu_consumer
+                                && let Some(old) =
+                                    consumer.set_geometry(GeometryRevision(layout.revision))
+                            {
+                                let _ = window.drop_image(old.image());
+                            }
+                            if let Some(consumer) = &mut view.gpu_consumer {
+                                consumer.set_visible(true);
+                            }
+                            view.flush_frame_control(host_ref);
+                            a11y_cmd = view.a11y.sync_active(window.is_a11y_active());
+                        } else {
+                            resize_cmd = None;
+                            a11y_cmd = None;
+                        }
+                    }
+                    if let Some(layout) = resize_cmd {
+                        self.send_to_view(view_id, Control::Resize(layout));
+                    }
+                    if let Some(cmd) = a11y_cmd {
+                        self.send_to_view(view_id, cmd);
+                    }
+                    if let Some(host) = &self.host {
+                        host.session.send(&HostCommand::SetHidden {
+                            view_id: view_id.raw(),
+                            hidden: false,
+                        });
+                    }
+                }
+                EngineEffect::SetFocus { view_id, focused } => {
+                    self.send_to_view(view_id, Control::Focus(focused));
+                }
+                EngineEffect::CloseCefView { view_id, forced } => {
+                    if let Some(host) = &self.host {
+                        host.session.send(&HostCommand::CloseView {
+                            view_id: view_id.raw(),
+                            forced,
+                        });
+                    }
+                    if self.bound_input_view == Some(view_id) {
+                        self.page_input.update(cx, |p, _| p.detach_sink());
+                        self.bound_input_view = None;
+                    }
+                    if let Some(mut view) = self.views.remove(&view_id) {
+                        view.a11y.clear();
+                        view.clear_popup(window);
+                        view.clear_surface(self.host.as_ref(), window);
+                    }
+                }
+            }
+        }
+
+        self.bind_page_input_for_active_view(window, cx);
+        self.sync_window_title(window);
+        if !self.editing(window, cx) {
+            self.restore_address(window, cx);
+        }
+    }
+
+    fn on_host_disconnected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.page_input
+            .update(cx, |p, cx| p.on_document_invalidated(window, cx));
+        self.page_input.update(cx, |p, _| p.detach_sink());
+        self.bound_input_view = None;
+        self.host.take();
+        self.last_disconnect_error = Some("Browser engine disconnected".into());
+
+        let affected: Vec<ViewId> = self.views.keys().copied().collect();
+        for (vid, mut view) in std::mem::take(&mut self.views) {
+            let tab_num = self.controller.tab_number_for_view(vid);
+            view.a11y.reset_sync_for_new_session();
+            view.fail(tab_num, "Browser engine disconnected".into(), None, window);
+        }
+        self.controller.on_cef_host_disconnected(affected);
+
+        if !self.editing(window, cx) && self.chrome.overlay.is_none() {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn reload_all_in_software_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.render_preference = RenderPreference::Software;
+        let affected: Vec<ViewId> = self.views.keys().copied().collect();
+        self.shutdown_all_views(window, cx);
+        self.controller.on_cef_host_disconnected(affected);
+        self.reload_active_tab(window, cx);
     }
 
     fn dispatch_a11y_action(
@@ -491,216 +1070,33 @@ impl Shell {
         if self.chrome.overlay.is_some() {
             return;
         }
-        let Some(live) = &mut self.live else { return };
-        if live.surface.error.is_some() {
+        let Some(vid) = self.controller.active_view_id() else {
             return;
-        }
+        };
         let needs_focus = matches!(
             action,
             A11yAction::Focus | A11yAction::Activate | A11yAction::SetValue(_)
         );
-        match live.a11y.build_action_request(key, action) {
+        let built = {
+            let Some(view) = self.views.get_mut(&vid) else {
+                return;
+            };
+            if view.surface.error.is_some() {
+                return;
+            }
+            view.a11y.build_action_request(key, action)
+        };
+        match built {
             Ok(command) => {
                 if needs_focus {
                     self.focus_page(window, cx);
                 }
-                self.send(command);
+                self.send_to_view(vid, command);
             }
             Err(status) => {
                 eprintln!("omasium: rejected local a11y action -> {status:?}");
             }
         }
-    }
-
-    pub(super) fn close_browser(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.overlay = None;
-        self.page_input.update(cx, |p, _| p.detach_sink());
-        if let Some(mut live) = self.live.take() {
-            live.a11y.clear();
-            live.clear_popup(window);
-            live.clear_surface(window);
-        }
-    }
-
-    pub(super) fn start_browser(
-        &mut self,
-        route: Route,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let mode = self.effective_render_mode();
-        self.start_browser_in_mode(route, mode, window, cx);
-    }
-
-    fn start_browser_in_mode(
-        &mut self,
-        route: Route,
-        mode: RenderMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_browser(window, cx);
-        let target_fps = frame_rate_from_interval(window.refresh_interval(cx));
-        let layout = PageLayout::new(
-            1,
-            initial_bounds(window, self.chrome),
-            window.scale_factor(),
-        );
-        let session_id = SessionId(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed));
-        let geometry_rev = GeometryRevision(layout.revision);
-        let mut gpu_consumer = None;
-        let mut popup_gpu_consumer = None;
-        let mut capabilities = None;
-        let mut accelerated_unavailable = None;
-        let mut release_rx = None;
-
-        if mode == RenderMode::Accelerated {
-            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
-                let mut consumer = OwnedFrameConsumer::new(
-                    Arc::clone(&registry),
-                    session_id,
-                    SurfaceKind::MainPage,
-                    geometry_rev,
-                );
-                let mut popup_consumer = OwnedFrameConsumer::new(
-                    registry,
-                    session_id,
-                    SurfaceKind::Popup,
-                    GeometryRevision(0),
-                );
-                let (wake_tx, wake_rx) = async_channel::bounded::<()>(1);
-                let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                    let _ = wake_tx.try_send(());
-                });
-                consumer.set_release_waker(Arc::clone(&waker));
-                popup_consumer.set_release_waker(waker);
-                release_rx = Some(wake_rx);
-                let caps = consumer.capabilities();
-                if let AcceleratedStatus::Unavailable {
-                    reason,
-                    missing_guarantees,
-                } = consumer.status()
-                {
-                    eprintln!("omasium: accelerated surface unavailable · {reason}");
-                    accelerated_unavailable = Some((reason, missing_guarantees));
-                }
-                capabilities = Some(caps);
-                gpu_consumer = Some(consumer);
-                popup_gpu_consumer = Some(popup_consumer);
-            } else {
-                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
-                eprintln!("omasium: accelerated surface unavailable · {reason}");
-                accelerated_unavailable = Some((
-                    reason,
-                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
-                ));
-            }
-        }
-        let mut live = Live {
-            session: None,
-            listener: None,
-            frame_listener: None,
-            release_listener: None,
-            mode,
-            target_fps,
-            surface: SurfaceState::new(layout),
-            image: None,
-            gpu_consumer,
-            gpu_token: None,
-            retained_gpu_token: None,
-            popup_gpu_consumer,
-            popup_gpu_token: None,
-            pending_future_frame: None,
-            accelerated_unavailable,
-            logged_revision: 0,
-            logged_fallback_revision: 0,
-            popup: PopupTracker::default(),
-            popup_image: None,
-            cursor: CursorKind::Default,
-            pointer: PointerRouter::default(),
-            kinetic: KineticScroller::default(),
-            scroll_inertia_task: None,
-            pinch_scale: 1.0,
-            title: String::new(),
-            busy: true,
-            back: false,
-            forward: false,
-            started: Instant::now(),
-            a11y: PageA11yBridge::new(),
-        };
-        match engine::Session::start(route, layout, mode, session_id, target_fps, capabilities) {
-            Ok((session, channels)) => {
-                let sender = session.sender();
-                self.page_input.update(cx, |p, _| {
-                    p.attach_sink(Rc::new(move |cmd| sender.send(&cmd)));
-                });
-                if let Some(cmd) = live.a11y.sync_active(window.is_a11y_active()) {
-                    session.send(&cmd);
-                }
-                live.session = Some(session);
-                let rx = channels.control;
-                live.listener = Some(cx.spawn_in(window, async move |this, cx| {
-                    while let Some(batch) = rx.recv_batch().await {
-                        if this
-                            .update_in(cx, |shell, window, cx| {
-                                shell.update_page_batch(batch, window, cx)
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                    let _ = this.update_in(cx, |shell, window, cx| {
-                        shell
-                            .page_input
-                            .update(cx, |p, cx| p.on_document_invalidated(window, cx));
-                        if let Some(live) = &mut shell.live {
-                            live.session.take();
-                            live.a11y.reset_sync_for_new_session();
-                            live.fail("Browser engine disconnected".into(), window);
-                        }
-                        if !shell.editing(window, cx) && shell.chrome.overlay.is_none() {
-                            shell.focus.focus(window, cx);
-                        }
-                        cx.notify();
-                    });
-                }));
-                if let Some(frame_rx) = channels.frames {
-                    live.frame_listener = Some(cx.spawn_in(window, async move |this, cx| {
-                        while let Ok(first) = frame_rx.recv().await {
-                            let mut batch = vec![first];
-                            while let Ok(next) = frame_rx.try_recv() {
-                                batch.push(next);
-                            }
-                            if this
-                                .update_in(cx, |shell, window, cx| {
-                                    shell.update_gpu_frames(batch, window, cx)
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }));
-                }
-                if let Some(wake_rx) = release_rx {
-                    live.release_listener = Some(cx.spawn_in(window, async move |this, cx| {
-                        while wake_rx.recv().await.is_ok() {
-                            if this
-                                .update_in(cx, |shell, window, cx| {
-                                    shell.flush_gpu_releases(window, cx)
-                                })
-                                .is_err()
-                            {
-                                return;
-                            }
-                        }
-                    }));
-                }
-            }
-            Err(error) => live.fail(error.to_string(), window),
-        }
-        self.live = Some(live);
     }
 
     fn measure_page(
@@ -710,66 +1106,79 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaintSnapshot> {
-        let next = self.live.as_mut()?.surface.measure(measured, scale);
+        let vid = self.controller.active_view_id()?;
+        let next = self.views.get_mut(&vid)?.surface.measure(measured, scale);
         if let Some(layout) = next {
             self.suspend_page_interaction(window, cx);
-            if let Some(live) = &mut self.live
-                && live.mode == RenderMode::Accelerated
             {
-                live.release_pending_future_frame();
-                if live.surface.can_display_retained() {
-                    if let Some(current) = live.gpu_token.take() {
-                        live.set_retained_gpu_token(Some(current), window);
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&vid)
+                    && view.mode == RenderMode::Accelerated
+                {
+                    view.release_pending_future_frame(host_ref);
+                    if view.surface.can_display_retained() {
+                        if let Some(current) = view.gpu_token.take() {
+                            view.set_retained_gpu_token(Some(current), window);
+                        }
+                    } else {
+                        view.clear_surface(host_ref, window);
                     }
-                } else {
-                    live.clear_surface(window);
-                }
-                self.page_input.update(cx, |p, _| p.set_ready(false));
-                let retained_id = live
-                    .retained_gpu_token
-                    .as_ref()
-                    .map(GpuSurfaceToken::image_id);
-                if let Some(consumer) = &mut live.gpu_consumer {
-                    if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision))
-                        && Some(old.image_id()) != retained_id
-                    {
-                        let _ = window.drop_image(old.image());
+                    self.page_input.update(cx, |p, _| p.set_ready(false));
+                    let retained_id = view
+                        .retained_gpu_token
+                        .as_ref()
+                        .map(GpuSurfaceToken::image_id);
+                    if let Some(consumer) = &mut view.gpu_consumer {
+                        if let Some(old) = consumer.set_geometry(GeometryRevision(layout.revision))
+                            && Some(old.image_id()) != retained_id
+                        {
+                            let _ = window.drop_image(old.image());
+                        }
+                        view.flush_frame_control(host_ref);
                     }
-                    live.flush_frame_control();
                 }
             }
-            self.send(Control::Resize(layout));
+            self.send_to_view(vid, Control::Resize(layout));
         }
-        let live = self.live.as_ref()?;
-        let frame = live.presented_frame()?;
+        let view = self.views.get(&vid)?;
+        let frame = view.presented_frame()?;
         Some(PaintSnapshot {
-            slot: live.surface.layout.snapped,
+            slot: view.surface.layout.snapped,
             frame,
         })
     }
 
     fn flush_gpu_releases(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(live) = &mut self.live else { return };
-        let mut device_lost = false;
-        if let Some(consumer) = &mut live.gpu_consumer
-            && let Some(old) = consumer.sync_device_generation()
-        {
-            let _ = window.drop_image(old.image());
-            device_lost = true;
+        let active_vid = self.controller.active_view_id();
+        let host_ref = self.host.as_ref();
+        let mut active_device_lost = false;
+        for (&vid, view) in &mut self.views {
+            let mut device_lost = false;
+            if let Some(consumer) = &mut view.gpu_consumer
+                && let Some(old) = consumer.sync_device_generation()
+            {
+                let _ = window.drop_image(old.image());
+                device_lost = true;
+            }
+            if let Some(popup_consumer) = &mut view.popup_gpu_consumer
+                && let Some(old) = popup_consumer.sync_device_generation()
+            {
+                let _ = window.drop_image(old.image());
+                view.set_popup_gpu_token(None, window);
+            }
+            if device_lost {
+                view.gpu_token = None;
+                view.set_retained_gpu_token(None, window);
+                view.surface.presented = None;
+                if active_vid == Some(vid) {
+                    active_device_lost = true;
+                }
+            }
+            view.flush_frame_control(host_ref);
         }
-        if let Some(popup_consumer) = &mut live.popup_gpu_consumer
-            && let Some(old) = popup_consumer.sync_device_generation()
-        {
-            let _ = window.drop_image(old.image());
-            live.set_popup_gpu_token(None, window);
-        }
-        if device_lost {
-            live.gpu_token = None;
-            live.set_retained_gpu_token(None, window);
-            live.surface.presented = None;
+        if active_device_lost {
             self.page_input.update(cx, |p, _| p.set_ready(false));
         }
-        live.flush_frame_control();
     }
 
     fn update_gpu_frames(
@@ -778,9 +1187,51 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut main_batch = Vec::new();
-        let mut popup_batch = Vec::new();
+        let mut by_view: BTreeMap<ViewId, (Vec<ProducerMessage>, Vec<ProducerMessage>)> =
+            BTreeMap::new();
+        let mut changed = false;
+
         for message in messages {
+            let session = producer_message_session(&message);
+            if session.0 == 0 {
+                if let ProducerMessage::AcceleratedUnavailable {
+                    reason,
+                    missing_guarantees,
+                    ..
+                } = message
+                {
+                    eprintln!("omasium: accelerated surface unavailable · {reason}");
+                    if let Some(host) = &mut self.host {
+                        host.accelerated_unavailable =
+                            Some((reason.clone(), missing_guarantees.clone()));
+                    }
+                    let host_ref = self.host.as_ref();
+                    for view in self.views.values_mut() {
+                        view.accelerated_unavailable =
+                            Some((reason.clone(), missing_guarantees.clone()));
+                        view.clear_surface(host_ref, window);
+                    }
+                    self.page_input.update(cx, |p, _| p.set_ready(false));
+                    changed = true;
+                }
+                continue;
+            }
+            let view_id = ViewId::new(session.0);
+            if !self.views.contains_key(&view_id) {
+                if let ProducerMessage::FrameReady(frame) = message
+                    && let Some(host) = &self.host
+                {
+                    host.session
+                        .send_frame_control(&ConsumerMessage::SlotReleased {
+                            session: frame.session,
+                            pool: frame.pool,
+                            slot: frame.slot,
+                            sequence: frame.sequence,
+                        });
+                }
+                continue;
+            }
+
             let is_popup = match &message {
                 ProducerMessage::PoolAllocate(alloc) => alloc.surface == SurfaceKind::Popup,
                 ProducerMessage::FrameReady(frame) => frame.surface == SurfaceKind::Popup,
@@ -791,34 +1242,54 @@ impl Shell {
                 ProducerMessage::AcceleratedUnavailable { .. } => false,
             };
             if is_popup {
-                popup_batch.push(message);
+                by_view.entry(view_id).or_default().1.push(message);
                 continue;
             }
-            // If FrameReady on the private frame socket arrives slightly ahead of
-            // Update::Committed on the control socket, hold at most one future
-            // frame without presenting it until the document commits.
             if let ProducerMessage::FrameReady(frame) = message {
-                let Some(live) = &mut self.live else { return };
-                if frame.document.0 > live.surface.document {
-                    live.release_pending_future_frame();
-                    live.pending_future_frame = Some(frame);
-                    continue;
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    if frame.document.0 > view.surface.document {
+                        view.release_pending_future_frame(host_ref);
+                        view.pending_future_frame = Some(frame);
+                        continue;
+                    }
+                    if view.hidden {
+                        // Hidden view slot retired per E4; release any late in-flight frame.
+                        if let Some(host) = host_ref {
+                            host.session
+                                .send_frame_control(&ConsumerMessage::SlotReleased {
+                                    session: frame.session,
+                                    pool: frame.pool,
+                                    slot: frame.slot,
+                                    sequence: frame.sequence,
+                                });
+                        }
+                        continue;
+                    }
                 }
-                main_batch.push(ProducerMessage::FrameReady(frame));
+                by_view
+                    .entry(view_id)
+                    .or_default()
+                    .0
+                    .push(ProducerMessage::FrameReady(frame));
             } else {
-                main_batch.push(message);
+                by_view.entry(view_id).or_default().0.push(message);
             }
         }
-        let mut changed = false;
-        if !main_batch.is_empty() {
-            changed |= self.apply_main_gpu_messages(main_batch, window, cx);
+
+        for (view_id, (main_batch, popup_batch)) in by_view {
+            if !main_batch.is_empty() {
+                changed |= self.apply_main_gpu_messages(view_id, main_batch, window, cx);
+            }
+            if !popup_batch.is_empty() {
+                changed |= self.apply_popup_gpu_messages(view_id, popup_batch, window);
+            }
+            let host_ref = self.host.as_ref();
+            if let Some(view) = self.views.get_mut(&view_id) {
+                view.flush_frame_control(host_ref);
+            }
         }
-        if !popup_batch.is_empty() {
-            changed |= self.apply_popup_gpu_messages(popup_batch, window);
-        }
-        if let Some(live) = &mut self.live {
-            live.flush_frame_control();
-        }
+
         if changed {
             cx.notify();
         }
@@ -826,35 +1297,39 @@ impl Shell {
 
     fn apply_main_gpu_messages(
         &mut self,
+        view_id: ViewId,
         messages: Vec<ProducerMessage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(live) = &mut self.live else {
+        let is_active = self.controller.active_view_id() == Some(view_id);
+        let tab_num = self.controller.tab_number_for_view(view_id);
+        let host_ref = self.host.as_ref();
+        let Some(view) = self.views.get_mut(&view_id) else {
             return false;
         };
-        let Some(consumer) = &mut live.gpu_consumer else {
+        let Some(consumer) = &mut view.gpu_consumer else {
             return false;
         };
         if let Some(old) = consumer.sync_device_generation() {
             let _ = window.drop_image(old.image());
-            live.gpu_token = None;
-            if let Some(retained) = live.retained_gpu_token.take() {
+            view.gpu_token = None;
+            if let Some(retained) = view.retained_gpu_token.take() {
                 let _ = window.drop_image(retained.image());
             }
-            live.surface.presented = None;
-            self.page_input.update(cx, |p, _| p.set_ready(false));
+            view.surface.presented = None;
+            if is_active {
+                self.page_input.update(cx, |p, _| p.set_ready(false));
+            }
         }
         let mut became_ready = false;
         let mut became_unavailable = false;
         let mut failure = None;
         for message in messages {
             if matches!(message, ProducerMessage::ProducerCongested { .. })
-                && !live.surface.is_geometry_synced()
-                && let Some(retained) = live.retained_gpu_token.take()
+                && !view.surface.is_geometry_synced()
+                && let Some(retained) = view.retained_gpu_token.take()
             {
-                // Release the final old-geometry DMA-BUF slot immediately if
-                // the producer hit congestion or transient OOM mid-resize.
                 let _ = window.drop_image(retained.image());
             }
             if let Err(reason) = consumer.handle_producer_message(message) {
@@ -873,57 +1348,60 @@ impl Shell {
         let mut changed = false;
         if let Some((reason, missing)) = failure {
             eprintln!("omasium: accelerated surface unavailable · {reason}");
-            live.accelerated_unavailable = Some((reason, missing));
-            live.clear_surface(window);
+            view.accelerated_unavailable = Some((reason, missing));
+            view.clear_surface(host_ref, window);
             became_unavailable = true;
             changed = true;
         } else if let Some((token, previous)) = consumer.acquire_next_token() {
-            let doc = live.surface.document;
-            let rev = live.surface.layout.revision;
-            if live.logged_revision != rev {
-                live.logged_revision = rev;
+            let doc = view.surface.document;
+            let rev = view.surface.layout.revision;
+            if view.logged_revision != rev {
+                view.logged_revision = rev;
                 eprintln!(
-                    "omasium: tab 1 document {} · first frame {}×{} at {} ms (rev {rev}, scale {}×, GPU, cpu_upload_bytes={})",
+                    "omasium: tab {tab_num} document {} · first frame {}×{} at {} ms (rev {rev}, scale {}×, GPU, cpu_upload_bytes={})",
                     doc,
                     token.width(),
                     token.height(),
-                    live.started.elapsed().as_millis(),
-                    live.surface.layout.scale,
+                    view.started.elapsed().as_millis(),
+                    view.surface.layout.scale,
                     consumer.gpu_counters().cpu_upload_bytes,
                 );
             }
-            live.surface
+            view.surface
                 .accept_gpu_frame(doc, rev, token.width(), token.height());
-            live.gpu_token = Some(token);
-            live.set_retained_gpu_token(None, window);
+            view.gpu_token = Some(token);
+            view.set_retained_gpu_token(None, window);
             became_ready = true;
-            changed = true;
+            changed = is_active;
             if let Some(old) = previous {
                 let _ = window.drop_image(old.image());
             }
         }
-        if became_ready {
-            self.page_input.update(cx, |p, _| p.set_ready(true));
-        } else if became_unavailable {
-            self.page_input.update(cx, |p, _| p.set_ready(false));
+        if is_active {
+            if became_ready {
+                self.page_input.update(cx, |p, _| p.set_ready(true));
+            } else if became_unavailable {
+                self.page_input.update(cx, |p, _| p.set_ready(false));
+            }
         }
         changed
     }
 
     fn apply_popup_gpu_messages(
         &mut self,
+        view_id: ViewId,
         messages: Vec<ProducerMessage>,
         window: &mut Window,
     ) -> bool {
-        let Some(live) = &mut self.live else {
+        let Some(view) = self.views.get_mut(&view_id) else {
             return false;
         };
-        let Some(consumer) = &mut live.popup_gpu_consumer else {
+        let Some(consumer) = &mut view.popup_gpu_consumer else {
             return false;
         };
         if let Some(old) = consumer.sync_device_generation() {
             let _ = window.drop_image(old.image());
-            if let Some(popup_old) = live.popup_gpu_token.take() {
+            if let Some(popup_old) = view.popup_gpu_token.take() {
                 let _ = window.drop_image(popup_old.image());
             }
         }
@@ -936,121 +1414,180 @@ impl Shell {
             let _ = consumer.handle_producer_message(message);
         }
         if let Some((token, previous)) = consumer.acquire_next_token() {
-            live.popup_gpu_token = Some(token);
+            view.popup_gpu_token = Some(token);
             if let Some(old) = previous {
                 let _ = window.drop_image(old.image());
             }
-            return true;
+            return self.controller.active_view_id() == Some(view_id);
         }
         false
     }
 
-    fn update_page_batch(
+    fn update_host_batch(
         &mut self,
-        batch: Vec<engine::Message>,
+        batch: Vec<engine::HostMessage>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let mut notify = false;
         for message in batch {
-            notify |= self.update_page(message, window, cx);
+            notify |= self.update_host_message(message, window, cx);
         }
         if notify {
             cx.notify();
         }
     }
 
-    fn update_page(
+    fn update_host_message(
         &mut self,
-        message: engine::Message,
+        host_msg: engine::HostMessage,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let Some(live) = &mut self.live else {
-            return false;
+        let (view_id, event, pixels) = match host_msg.message {
+            HelperMessage::ViewCreated { .. } => return false,
+            HelperMessage::ViewClosed { view_id } => {
+                let vid = ViewId::new(view_id);
+                if let Some(mut view) = self.views.remove(&vid) {
+                    view.a11y.clear();
+                    view.clear_popup(window);
+                    view.clear_surface(self.host.as_ref(), window);
+                }
+                return true;
+            }
+            HelperMessage::ViewCreateFailed { view_id, reason } => {
+                let vid = ViewId::new(view_id);
+                let tab_num = self.controller.tab_number_for_view(vid);
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&vid) {
+                    view.fail(tab_num, reason, host_ref, window);
+                }
+                return true;
+            }
+            HelperMessage::ViewEvent { view_id, event } => {
+                (ViewId::new(view_id), event, host_msg.pixels)
+            }
         };
-        let event = message.event;
-        if event.document < live.surface.document {
+
+        if !self.views.contains_key(&view_id) {
             return false;
         }
+        let is_active = self.controller.active_view_id() == Some(view_id);
+        let tab_num = self.controller.tab_number_for_view(view_id);
+
+        if event.document < self.views[&view_id].surface.document {
+            return false;
+        }
+
         match event.kind {
             Update::Committed(route) => {
-                live.surface.commit(event.document);
-                live.logged_revision = 0;
-                live.logged_fallback_revision = 0;
-                self.page = Page::Web(route.clone());
-                live.title.clear();
-                live.cursor = CursorKind::Default;
-                live.pointer.reset_document();
-                live.kinetic.reset();
-                live.scroll_inertia_task = None;
-                live.pinch_scale = 1.0;
-                live.clear_popup(window);
-                live.set_image(None, window);
-                live.set_gpu_token(None, window);
-                live.set_retained_gpu_token(None, window);
-                if let Some(consumer) = &mut live.gpu_consumer
-                    && let Some(old) = consumer.set_document(DocumentId(event.document))
-                {
-                    let _ = window.drop_image(old.image());
-                }
-                if let Some(popup_consumer) = &mut live.popup_gpu_consumer
-                    && let Some(old) = popup_consumer.set_document(DocumentId(event.document))
-                {
-                    let _ = window.drop_image(old.image());
-                }
-                live.flush_frame_control();
-                let deferred_frame = match live.pending_future_frame.as_ref() {
-                    Some(frame) if frame.document.0 == event.document => {
-                        live.pending_future_frame.take()
+                let deferred_frame = {
+                    let host_ref = self.host.as_ref();
+                    let view = self.views.get_mut(&view_id).expect("checked present");
+                    view.surface.commit(event.document);
+                    view.logged_revision = 0;
+                    view.logged_fallback_revision = 0;
+                    view.title.clear();
+                    view.cursor = CursorKind::Default;
+                    view.pointer.reset_document();
+                    view.kinetic.reset();
+                    view.scroll_inertia_task = None;
+                    view.pinch_scale = 1.0;
+                    view.clear_popup(window);
+                    view.set_image(None, window);
+                    view.set_gpu_token(None, window);
+                    view.set_retained_gpu_token(None, window);
+                    if let Some(consumer) = &mut view.gpu_consumer
+                        && let Some(old) = consumer.set_document(DocumentId(event.document))
+                    {
+                        let _ = window.drop_image(old.image());
                     }
-                    Some(frame) if frame.document.0 < event.document => {
-                        live.release_pending_future_frame();
-                        None
+                    if let Some(popup_consumer) = &mut view.popup_gpu_consumer
+                        && let Some(old) = popup_consumer.set_document(DocumentId(event.document))
+                    {
+                        let _ = window.drop_image(old.image());
                     }
-                    _ => None,
+                    view.flush_frame_control(host_ref);
+                    let deferred = match view.pending_future_frame.as_ref() {
+                        Some(frame) if frame.document.0 == event.document => {
+                            view.pending_future_frame.take()
+                        }
+                        Some(frame) if frame.document.0 < event.document => {
+                            view.release_pending_future_frame(host_ref);
+                            None
+                        }
+                        _ => None,
+                    };
+                    view.a11y.on_committed(event.document);
+                    deferred
                 };
-                live.a11y.on_committed(event.document);
+
+                self.controller
+                    .on_cef_committed(view_id, event.document, &route);
+                self.controller.save_session_snapshot();
                 eprintln!(
-                    "omasium: tab 1 document {} · committed {}",
+                    "omasium: tab {tab_num} document {} · committed {}",
                     event.document,
                     route.url()
                 );
-                window.set_window_title("omasium");
-                self.page_input.update(cx, |p, cx| {
-                    p.on_document_committed(event.document, window, cx)
-                });
-                if self.chrome.overlay.is_none() && !self.editing(window, cx) {
-                    self.restore_address(window, cx);
-                    self.focus_page(window, cx);
+
+                if is_active {
+                    window.set_window_title("omasium");
+                    self.page_input.update(cx, |p, cx| {
+                        p.on_document_committed(event.document, window, cx)
+                    });
+                    if self.chrome.overlay.is_none() && !self.editing(window, cx) {
+                        self.restore_address(window, cx);
+                        self.focus_page(window, cx);
+                    }
                 }
                 if let Some(frame) = deferred_frame {
                     self.update_gpu_frames(vec![ProducerMessage::FrameReady(frame)], window, cx);
                 }
             }
             Update::Address(route) => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
-                    return false;
+                {
+                    let view = &self.views[&view_id];
+                    if event.document != view.surface.document || view.surface.error.is_some() {
+                        return false;
+                    }
                 }
-                self.page = Page::Web(route);
-                if !self.editing(window, cx) {
+                self.controller
+                    .on_cef_address(view_id, event.document, &route);
+                if is_active && !self.editing(window, cx) {
                     self.restore_address(window, cx);
                 }
             }
             Update::Failed(reason) => {
-                live.fail(reason, window);
-                self.page_input
-                    .update(cx, |p, cx| p.on_document_invalidated(window, cx));
-                if !self.editing(window, cx) && self.chrome.overlay.is_none() {
-                    self.focus.focus(window, cx);
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    view.fail(tab_num, reason, host_ref, window);
+                }
+                if is_active {
+                    self.page_input
+                        .update(cx, |p, cx| p.on_document_invalidated(window, cx));
+                    if !self.editing(window, cx) && self.chrome.overlay.is_none() {
+                        self.focus.focus(window, cx);
+                    }
                 }
             }
             Update::RendererExited(code) => {
-                live.fail(format!("Page renderer exited ({code})"), window);
-                self.page_input
-                    .update(cx, |p, cx| p.on_document_invalidated(window, cx));
-                if !self.editing(window, cx) && self.chrome.overlay.is_none() {
-                    self.focus.focus(window, cx);
+                let host_ref = self.host.as_ref();
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    view.fail(
+                        tab_num,
+                        format!("Page renderer exited ({code})"),
+                        host_ref,
+                        window,
+                    );
+                }
+                self.controller.on_cef_renderer_exited(view_id);
+                if is_active {
+                    self.page_input
+                        .update(cx, |p, cx| p.on_document_invalidated(window, cx));
+                    if !self.editing(window, cx) && self.chrome.overlay.is_none() {
+                        self.focus.focus(window, cx);
+                    }
                 }
             }
             Update::Loading {
@@ -1058,64 +1595,99 @@ impl Shell {
                 back,
                 forward,
             } => {
-                live.busy = busy;
-                live.back = back;
-                live.forward = forward;
+                if let Some(view) = self.views.get_mut(&view_id) {
+                    view.busy = busy;
+                    view.back = back;
+                    view.forward = forward;
+                }
+                self.controller.on_cef_loading(view_id, busy);
             }
             Update::Title(title) => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
-                    return false;
+                {
+                    let view = self.views.get_mut(&view_id).expect("checked present");
+                    if event.document != view.surface.document || view.surface.error.is_some() {
+                        return false;
+                    }
+                    view.title = title.clone();
                 }
-                window.set_window_title(&format!("{title} — omasium"));
-                live.title = title;
+                self.controller
+                    .on_cef_title(view_id, event.document, &title);
+                if is_active {
+                    window.set_window_title(&format!("{title} — omasium"));
+                }
             }
             Update::Cursor(cursor) => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if event.document != view.surface.document || view.surface.error.is_some() {
                     return false;
                 }
-                live.cursor = cursor;
+                view.cursor = cursor;
+                return is_active;
             }
             Update::Fullscreen(fullscreen) => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
+                if !is_active {
+                    return false;
+                }
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if event.document != view.surface.document || view.surface.error.is_some() {
                     return false;
                 }
                 if self.chrome.fullscreen != fullscreen {
                     self.chrome.fullscreen = fullscreen;
-                    live.clear_popup(window);
+                    self.chrome.fullscreen_bar_revealed = false;
+                    view.clear_popup(window);
                     if window.is_fullscreen() != fullscreen {
                         window.toggle_fullscreen();
                     }
                 }
             }
             Update::PopupShow { popup_id, visible } => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
+                if !is_active {
+                    if visible {
+                        self.send_to_view(view_id, Control::DismissPopup);
+                    }
                     return false;
                 }
-                if visible
-                    && (self.chrome.overlay.is_some()
-                        || !live.surface.is_geometry_synced()
-                        || !self.page_input.read(cx).focus_handle().is_focused(window))
+                let page_focused = self.page_input.read(cx).focus_handle().is_focused(window);
+                let host_ref = self.host.as_ref();
+                let mut should_dismiss = false;
+                let mut changed_popup = false;
                 {
-                    live.popup.on_show(popup_id, false);
-                    live.set_popup_image(None, window);
-                    live.set_popup_gpu_token(None, window);
-                    self.send(Control::DismissPopup);
+                    let view = self.views.get_mut(&view_id).expect("checked present");
+                    if event.document != view.surface.document || view.surface.error.is_some() {
+                        return false;
+                    }
+                    if visible
+                        && (self.chrome.overlay.is_some()
+                            || !view.surface.is_geometry_synced()
+                            || !page_focused)
+                    {
+                        view.popup.on_show(popup_id, false);
+                        view.set_popup_image(None, window);
+                        view.set_popup_gpu_token(None, window);
+                        should_dismiss = true;
+                    } else if view.popup.on_show(popup_id, visible) {
+                        view.set_popup_image(None, window);
+                        if !visible {
+                            view.set_popup_gpu_token(None, window);
+                        }
+                        if let Some(popup_consumer) = &mut view.popup_gpu_consumer {
+                            if visible
+                                && let Some(old) =
+                                    popup_consumer.set_geometry(GeometryRevision(popup_id))
+                            {
+                                let _ = window.drop_image(old.image());
+                            }
+                            view.flush_frame_control(host_ref);
+                        }
+                        changed_popup = true;
+                    }
+                }
+                if should_dismiss {
+                    self.send_to_view(view_id, Control::DismissPopup);
                     return false;
                 }
-                if live.popup.on_show(popup_id, visible) {
-                    live.set_popup_image(None, window);
-                    if !visible {
-                        live.set_popup_gpu_token(None, window);
-                    }
-                    if let Some(popup_consumer) = &mut live.popup_gpu_consumer {
-                        if visible
-                            && let Some(old) =
-                                popup_consumer.set_geometry(GeometryRevision(popup_id))
-                        {
-                            let _ = window.drop_image(old.image());
-                        }
-                        live.flush_frame_control();
-                    }
+                if changed_popup {
                     self.page_input.update(cx, |p, cx| {
                         p.set_popup_open(visible, cx);
                         if visible {
@@ -1125,17 +1697,19 @@ impl Shell {
                 }
             }
             Update::PopupRect { popup_id, rect } => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if event.document != view.surface.document || view.surface.error.is_some() {
                     return false;
                 }
-                let previous = live.popup.cef_rect();
-                if !live.popup.on_rect(popup_id, rect) {
+                let previous = view.popup.cef_rect();
+                if !view.popup.on_rect(popup_id, rect) {
                     return false;
                 }
                 if previous.is_some() && previous != Some(rect) {
-                    live.set_popup_image(None, window);
-                    live.set_popup_gpu_token(None, window);
+                    view.set_popup_image(None, window);
+                    view.set_popup_gpu_token(None, window);
                 }
+                return is_active;
             }
             Update::PopupPaint {
                 popup_id,
@@ -1143,19 +1717,21 @@ impl Shell {
                 width,
                 height,
             } => {
-                if event.document != live.surface.document || live.surface.error.is_some() {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if event.document != view.surface.document || view.surface.error.is_some() {
                     return false;
                 }
-                if !live.popup.accepts_paint(popup_id, rect) {
+                if !view.popup.accepts_paint(popup_id, rect) {
                     return false;
                 }
-                let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
+                let Some(image) = image::RgbaImage::from_raw(width, height, pixels) else {
                     return false;
                 };
-                live.set_popup_image(
+                view.set_popup_image(
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
                     window,
                 );
+                return is_active;
             }
             Update::Paint {
                 layout_revision,
@@ -1165,8 +1741,8 @@ impl Shell {
                 height,
                 ..
             } => {
-                // Never mask incomplete GPU acceleration with software CPU pixels.
-                if live.mode != RenderMode::Software {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if view.mode != RenderMode::Software || view.hidden {
                     return false;
                 }
                 let meta = FrameMeta {
@@ -1177,88 +1753,112 @@ impl Shell {
                     width,
                     height,
                 };
-                if !live
-                    .surface
-                    .accept_paint(event.document, meta, &message.pixels)
-                {
+                if !view.surface.accept_paint(event.document, meta, &pixels) {
                     return false;
                 }
-                // GPUI's RenderImage stores BGRA, matching CEF's software output.
-                let Some(image) = image::RgbaImage::from_raw(width, height, message.pixels) else {
+                let Some(image) = image::RgbaImage::from_raw(width, height, pixels) else {
                     return false;
                 };
-                if live.logged_revision != layout_revision {
-                    live.logged_revision = layout_revision;
+                if view.logged_revision != layout_revision {
+                    view.logged_revision = layout_revision;
                     eprintln!(
-                        "omasium: tab 1 document {} · first frame {width}×{height} at {} ms (rev {layout_revision}, scale {scale}×)",
-                        live.surface.document,
-                        live.started.elapsed().as_millis()
+                        "omasium: tab {tab_num} document {} · first frame {width}×{height} at {} ms (rev {layout_revision}, scale {scale}×)",
+                        view.surface.document,
+                        view.started.elapsed().as_millis()
                     );
                 }
                 if scale_mode == ScaleMode::FallbackLogical
-                    && live.logged_fallback_revision != layout_revision
+                    && view.logged_fallback_revision != layout_revision
                 {
-                    live.logged_fallback_revision = layout_revision;
+                    view.logged_fallback_revision = layout_revision;
                     eprintln!(
-                        "omasium: tab 1 document {} · scale fallback rev {layout_revision} (requested {scale}× {}×{}, received {width}×{height})",
-                        live.surface.document,
-                        live.surface.layout.expected_width,
-                        live.surface.layout.expected_height
+                        "omasium: tab {tab_num} document {} · scale fallback rev {layout_revision} (requested {scale}× {}×{}, received {width}×{height})",
+                        view.surface.document,
+                        view.surface.layout.expected_width,
+                        view.surface.layout.expected_height
                     );
                 }
-                live.set_image(
+                view.set_image(
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
                     window,
                 );
-                self.page_input.update(cx, |p, _| p.set_ready(true));
+                if is_active {
+                    self.page_input.update(cx, |p, _| p.set_ready(true));
+                }
+                return is_active;
             }
             Update::Selection(snapshot) => {
-                self.page_input.update(cx, |p, cx| {
-                    p.on_selection_changed(event.document, snapshot, window, cx)
-                });
+                if is_active {
+                    self.page_input.update(cx, |p, cx| {
+                        p.on_selection_changed(event.document, snapshot, window, cx)
+                    });
+                }
+                return false;
             }
             Update::CompositionRange(snapshot) => {
-                self.page_input.update(cx, |p, cx| {
-                    p.on_composition_range_changed(event.document, snapshot, window, cx)
-                });
+                if is_active {
+                    self.page_input.update(cx, |p, cx| {
+                        p.on_composition_range_changed(event.document, snapshot, window, cx)
+                    });
+                }
+                return false;
             }
             Update::TextInputState(mode) => {
-                self.page_input.update(cx, |p, cx| {
-                    p.on_text_input_mode_changed(event.document, mode, window, cx)
-                });
+                if is_active {
+                    self.page_input.update(cx, |p, cx| {
+                        p.on_text_input_mode_changed(event.document, mode, window, cx)
+                    });
+                }
+                return false;
             }
             Update::ClipboardText(text) => {
-                self.page_input
-                    .update(cx, |p, cx| p.on_clipboard_text(event.document, text, cx));
+                if is_active {
+                    self.page_input
+                        .update(cx, |p, cx| p.on_clipboard_text(event.document, text, cx));
+                }
+                return false;
             }
             Update::A11yTree(delta) => {
-                if !live.a11y.on_tree_delta(event.document, delta) {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if !view.a11y.on_tree_delta(event.document, delta) {
                     return false;
                 }
+                return is_active;
             }
             Update::A11yLocations(changes) => {
-                if !live.a11y.on_locations(event.document, &changes) {
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                if !view.a11y.on_locations(event.document, &changes) {
                     return false;
                 }
+                return is_active;
             }
             Update::A11yActionResult(outcome) => {
-                live.a11y.on_action_outcome(outcome);
+                let view = self.views.get_mut(&view_id).expect("checked present");
+                view.a11y.on_action_outcome(outcome);
+                return is_active;
             }
         }
         true
     }
 
-    pub(super) fn send(&self, command: Control) {
-        if let Some(session) = self.live.as_ref().and_then(|l| l.session.as_ref()) {
-            session.send(&command);
+    pub(super) fn send_to_view(&self, view_id: ViewId, command: Control) {
+        if let Some(host) = &self.host {
+            host.session.sender().send_view(view_id.raw(), command);
+        }
+    }
+
+    pub(super) fn send_active(&self, command: Control) {
+        if let Some(vid) = self.controller.active_view_id()
+            && self.views.contains_key(&vid)
+        {
+            self.send_to_view(vid, command);
         }
     }
 
     pub(super) fn cancel_page_capture(&mut self) {
         let cancel = self
-            .live
-            .as_mut()
-            .and_then(|live| live.pointer.cancel_capture());
+            .active_view_mut()
+            .and_then(|view| view.pointer.cancel_capture());
         if let Some(out) = cancel {
             self.dispatch_pointer_out(out);
         }
@@ -1267,11 +1867,10 @@ impl Shell {
     pub(super) fn suspend_page_interaction(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_scroll_inertia();
         let events = self
-            .live
-            .as_mut()
-            .map(|live| {
-                live.clear_popup(window);
-                live.pointer.on_overlay_opened()
+            .active_view_mut()
+            .map(|view| {
+                view.clear_popup(window);
+                view.pointer.on_overlay_opened()
             })
             .unwrap_or_default();
         for out in events {
@@ -1279,97 +1878,24 @@ impl Shell {
         }
         self.page_input
             .update(cx, |p, cx| p.set_popup_open(false, cx));
-        self.send(Control::DismissPopup);
+        self.send_active(Control::DismissPopup);
     }
 
-    pub(super) fn open_overlay(
-        &mut self,
-        kind: OverlayKind,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chrome.overlay == Some(kind) {
-            self.dismiss_overlay(None, window, cx);
+    pub(super) fn zoom(&mut self, delta: Option<f64>) {
+        let Some(vid) = self.controller.active_view_id() else {
             return;
-        }
-        self.chrome.open(kind);
-        self.suspend_page_interaction(window, cx);
-        self.page_input
-            .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        if kind == OverlayKind::Dialog {
-            self.dialog_close_focus.focus(window, cx);
-        } else {
-            self.focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn dismiss_overlay(
-        &mut self,
-        button: Option<PointerButton>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chrome.overlay.take().is_none() {
-            return;
-        }
-        if let (Some(btn), Some(live)) = (button, self.live.as_mut()) {
-            live.pointer.suppress_until_release(btn);
-        }
-        if !self
-            .page_input
-            .update(cx, |p, cx| p.resume_from_overlay(window, cx))
-        {
-            self.focus.focus(window, cx);
-        }
-        cx.notify();
-    }
-
-    pub(super) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.rail_open = !self.chrome.rail_open;
-        self.suspend_page_interaction(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.inspector_open = !self.chrome.inspector_open;
-        self.suspend_page_interaction(window, cx);
-        cx.notify();
-    }
-
-    pub(super) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.fullscreen = !self.chrome.fullscreen;
-        self.suspend_page_interaction(window, cx);
-        if window.is_fullscreen() != self.chrome.fullscreen {
-            window.toggle_fullscreen();
-        }
-        cx.notify();
-    }
-
-    fn navigate(&mut self, command: Control, window: &mut Window, cx: &mut Context<Self>) {
-        self.chrome.overlay = None;
-        self.suspend_page_interaction(window, cx);
-        if matches!(command, Control::Reload)
-            && self.live.as_ref().is_some_and(|l| !l.connected())
-            && let Page::Web(route) = self.page.clone()
-        {
-            self.start_browser(route, window, cx);
-        } else {
-            self.send(command);
-        }
-        self.restore_address(window, cx);
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    fn zoom(&mut self, delta: Option<f64>) {
-        let Some(live) = &mut self.live else { return };
-        live.surface.zoom_level = match delta {
-            Some(step) => (live.surface.zoom_level + step).clamp(-8.0, 9.0),
-            None => 0.0,
         };
-        let level = live.surface.zoom_level;
-        self.send(Control::SetZoom(level));
+        let level = {
+            let Some(view) = self.views.get_mut(&vid) else {
+                return;
+            };
+            view.surface.zoom_level = match delta {
+                Some(step) => (view.surface.zoom_level + step).clamp(-8.0, 9.0),
+                None => 0.0,
+            };
+            view.surface.zoom_level
+        };
+        self.send_to_view(vid, Control::SetZoom(level));
     }
 
     fn dispatch_pointer_out(&self, out: PointerEventOut) {
@@ -1380,12 +1906,12 @@ impl Shell {
                 modifiers,
                 action,
             } => {
-                if let Some(live) = &self.live
-                    && live.surface.is_geometry_synced()
+                if let Some(view) = self.active_view()
+                    && view.surface.is_geometry_synced()
                 {
-                    self.send(Control::Input {
-                        document: live.surface.document,
-                        layout_revision: live.surface.layout.revision,
+                    self.send_active(Control::Input {
+                        document: view.surface.document,
+                        layout_revision: view.surface.layout.revision,
                         input: Input::Pointer {
                             x,
                             y,
@@ -1395,33 +1921,33 @@ impl Shell {
                     });
                 }
             }
-            PointerEventOut::CancelCapture => self.send(Control::CancelCapture),
+            PointerEventOut::CancelCapture => self.send_active(Control::CancelCapture),
         }
     }
 
-    fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn tab(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(kind) = self.chrome.overlay {
             if kind == OverlayKind::Palette {
-                self.chrome.step(reverse);
+                self.chrome.step_palette(reverse);
                 cx.notify();
             }
             return;
         }
         if self.editing(window, cx) {
             self.focus_page(window, cx);
-        } else {
+        } else if self.active_view().is_some() {
             self.page_input
                 .update(cx, |p, _| p.handle_tab(reverse, window));
         }
     }
 
     fn routing_context(&self) -> Option<RoutingContext> {
-        let live = self.live.as_ref()?;
-        if !live.surface.is_geometry_synced() {
+        let view = self.active_view()?;
+        if !view.surface.is_geometry_synced() {
             return None;
         }
-        let geometry = live.geometry();
-        let popup = live.popup.placement(&geometry);
+        let geometry = view.geometry();
+        let popup = view.popup.placement(&geometry);
         Some(RoutingContext {
             overlay_open: self.chrome.overlay.is_some(),
             geometry,
@@ -1440,8 +1966,10 @@ impl Shell {
             return;
         };
         let out = {
-            let Some(live) = &mut self.live else { return };
-            let (_, out) = live.pointer.on_mouse_down(
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
+            let (_, out) = view.pointer.on_mouse_down(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
                 pointer_button(event.button),
@@ -1473,11 +2001,13 @@ impl Shell {
             return;
         };
         let outputs = {
-            let Some(live) = &mut self.live else { return };
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
             let pressed = event.pressed_button.map(pointer_button);
-            if !live.pointer.is_captured() && !hovered {
-                if live.pointer.is_hovered() {
-                    live.pointer.on_mouse_move(
+            if !view.pointer.is_captured() && !hovered {
+                if view.pointer.is_hovered() {
+                    view.pointer.on_mouse_move(
                         routing.geometry.snapped.x - 1.0,
                         routing.geometry.snapped.y - 1.0,
                         pressed,
@@ -1488,7 +2018,7 @@ impl Shell {
                     Vec::new()
                 }
             } else {
-                live.pointer.on_mouse_move(
+                view.pointer.on_mouse_move(
                     f32::from(event.position.x),
                     f32::from(event.position.y),
                     pressed,
@@ -1500,7 +2030,7 @@ impl Shell {
         for out in outputs {
             self.dispatch_pointer_out(out);
         }
-        if self.chrome.inspector_open {
+        if self.chrome.right_panel_open {
             cx.notify();
         }
     }
@@ -1510,11 +2040,11 @@ impl Shell {
             return false;
         };
         let (was_captured, out) = {
-            let Some(live) = &mut self.live else {
+            let Some(view) = self.active_view_mut() else {
                 return false;
             };
-            let was_captured = live.pointer.is_captured();
-            let out = live.pointer.on_mouse_up(
+            let was_captured = view.pointer.is_captured();
+            let out = view.pointer.on_mouse_up(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
                 pointer_button(event.button),
@@ -1534,9 +2064,11 @@ impl Shell {
     fn handle_window_mouse_exit(&mut self, event: &MouseExitEvent, cx: &mut Context<Self>) {
         self.cancel_scroll_inertia();
         let outputs = {
-            let Some(live) = &mut self.live else { return };
-            let geom = live.geometry();
-            live.pointer.on_mouse_exit(
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
+            let geom = view.geometry();
+            view.pointer.on_mouse_exit(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
                 flags(event.modifiers),
@@ -1559,11 +2091,13 @@ impl Shell {
             return;
         };
         let outputs: Vec<PointerEventOut> = {
-            let Some(live) = &mut self.live else { return };
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
             events
                 .into_iter()
                 .filter_map(|ev| {
-                    live.pointer
+                    view.pointer
                         .on_wheel(ev.window_x, ev.window_y, ev.wheel, ev.modifiers, routing)
                 })
                 .collect()
@@ -1575,9 +2109,11 @@ impl Shell {
 
     fn cancel_scroll_inertia(&mut self) {
         let events = {
-            let Some(live) = &mut self.live else { return };
-            live.scroll_inertia_task = None;
-            live.kinetic.cancel()
+            let Some(view) = self.active_view_mut() else {
+                return;
+            };
+            view.scroll_inertia_task = None;
+            view.kinetic.cancel()
         };
         self.dispatch_kinetic_events(events);
     }
@@ -1592,16 +2128,16 @@ impl Shell {
             .refresh_interval(cx)
             .unwrap_or(Duration::from_micros(16_667));
         let (events, next) = {
-            let Some(live) = &mut self.live else {
+            let Some(view) = self.active_view_mut() else {
                 return KineticNext::Idle;
             };
-            live.kinetic.tick(now, frame_interval)
+            view.kinetic.tick(now, frame_interval)
         };
         self.dispatch_kinetic_events(events);
         if next == KineticNext::Idle
-            && let Some(live) = &mut self.live
+            && let Some(view) = self.active_view_mut()
         {
-            live.scroll_inertia_task = None;
+            view.scroll_inertia_task = None;
         }
         next
     }
@@ -1613,9 +2149,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let already_running = self
-            .live
-            .as_ref()
-            .is_some_and(|live| live.scroll_inertia_task.is_some());
+            .active_view()
+            .is_some_and(|view| view.scroll_inertia_task.is_some());
         if already_running {
             return;
         }
@@ -1640,8 +2175,8 @@ impl Shell {
                 }
             }
         });
-        if let Some(live) = &mut self.live {
-            live.scroll_inertia_task = Some(task);
+        if let Some(view) = self.active_view_mut() {
+            view.scroll_inertia_task = Some(task);
         }
     }
 
@@ -1657,8 +2192,10 @@ impl Shell {
                 let dx = f32::from(delta.x);
                 let dy = f32::from(delta.y);
                 let (events, next) = {
-                    let Some(live) = &mut self.live else { return };
-                    live.kinetic.on_pixel_scroll(
+                    let Some(view) = self.active_view_mut() else {
+                        return;
+                    };
+                    view.kinetic.on_pixel_scroll(
                         Instant::now(),
                         window_x,
                         window_y,
@@ -1671,8 +2208,8 @@ impl Shell {
                 self.dispatch_kinetic_events(events);
                 match next {
                     KineticNext::Idle => {
-                        if let Some(live) = &mut self.live {
-                            live.scroll_inertia_task = None;
+                        if let Some(view) = self.active_view_mut() {
+                            view.scroll_inertia_task = None;
                         }
                     }
                     KineticNext::Wait(delay) => {
@@ -1696,8 +2233,8 @@ impl Shell {
                 if wheel.dx == 0.0 && wheel.dy == 0.0 {
                     return;
                 }
-                let out = self.live.as_mut().and_then(|live| {
-                    live.pointer
+                let out = self.active_view_mut().and_then(|view| {
+                    view.pointer
                         .on_wheel(window_x, window_y, wheel, mods, routing)
                 });
                 if let Some(out) = out {
@@ -1712,26 +2249,26 @@ impl Shell {
         let Some(routing) = self.routing_context() else {
             return;
         };
-        let out = self.live.as_mut().and_then(|live| {
+        let out = self.active_view_mut().and_then(|view| {
             let kind = match event.phase {
                 TouchPhase::Started => {
-                    live.pinch_scale = 1.0;
+                    view.pinch_scale = 1.0;
                     GestureKind::PinchBegin
                 }
                 TouchPhase::Moved => {
-                    let prev = live.pinch_scale.max(0.05);
+                    let prev = view.pinch_scale.max(0.05);
                     let next = (prev + event.delta).max(0.05);
-                    live.pinch_scale = next;
+                    view.pinch_scale = next;
                     GestureKind::PinchUpdate {
                         scale: (next / prev).clamp(0.05, 20.0),
                     }
                 }
                 TouchPhase::Ended | TouchPhase::Cancelled => {
-                    live.pinch_scale = 1.0;
+                    view.pinch_scale = 1.0;
                     GestureKind::PinchEnd
                 }
             };
-            live.pointer.on_gesture(
+            view.pointer.on_gesture(
                 f32::from(event.position.x),
                 f32::from(event.position.y),
                 kind,
@@ -1747,17 +2284,17 @@ impl Shell {
     fn page_surface(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
-        let live = self.live.as_ref().unwrap();
-        let popup_image = live.popup_surface_image();
-        let popup_tracker = live.popup;
-        let cursor = gpui_cursor(live.cursor);
-        let geometry_cell = live.a11y.geometry_cell();
-        let bindings_cell = live.a11y.bindings_cell();
-        let has_a11y_nodes = live.a11y.document_state().node_count() > 0;
-        let a11y_label = if live.title.is_empty() {
+        let view = self.active_view().expect("active web view exists");
+        let popup_image = view.popup_surface_image();
+        let popup_tracker = view.popup;
+        let cursor = gpui_cursor(view.cursor);
+        let geometry_cell = view.a11y.geometry_cell();
+        let bindings_cell = view.a11y.bindings_cell();
+        let has_a11y_nodes = view.a11y.document_state().node_count() > 0;
+        let a11y_label = if view.title.is_empty() {
             "Web page".to_owned()
         } else {
-            live.title.clone()
+            view.title.clone()
         };
         let shell = cx.entity().downgrade();
         let a11y_shell = shell.clone();
@@ -1772,7 +2309,7 @@ impl Shell {
             .track_focus(&page_focus)
             .key_context(PAGE_KEY_CONTEXT)
             .when(has_a11y_nodes, |el| {
-                el.a11y_synthetic_children(live.a11y.subtree_builder(self.chrome.overlay.is_some()))
+                el.a11y_synthetic_children(view.a11y.subtree_builder(self.chrome.overlay.is_some()))
             })
             .flex_1()
             .min_w_0()
@@ -1803,11 +2340,19 @@ impl Shell {
                 this.page_input.update(cx, |p, _| p.redo(window));
             }))
             .on_key_down(cx.listener(|this, e: &KeyDownEvent, window, cx| {
+                let m = e.keystroke.modifiers;
+                if is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform) {
+                    return;
+                }
                 this.cancel_scroll_inertia();
                 this.page_input
                     .update(cx, |p, cx| p.handle_key_down(e, window, cx));
             }))
             .on_key_up(cx.listener(|this, e: &KeyUpEvent, window, cx| {
+                let m = e.keystroke.modifiers;
+                if is_shell_shortcut(&e.keystroke.key, m.control, m.shift, m.alt, m.platform) {
+                    return;
+                }
                 this.page_input
                     .update(cx, |p, _| p.handle_key_up(e, window));
             }))
@@ -1830,8 +2375,8 @@ impl Shell {
                         let snapshot = shell
                             .update(cx, |shell, cx| {
                                 let frame = shell.measure_page(measured, scale, window, cx)?;
-                                let live = shell.live.as_ref()?;
-                                Some((frame, live.geometry(), live.surface.is_geometry_synced()))
+                                let view = shell.active_view()?;
+                                Some((frame, view.geometry(), view.surface.is_geometry_synced()))
                             })
                             .ok()
                             .flatten();
@@ -1906,9 +2451,6 @@ impl Shell {
 
                         window.set_cursor_style(cursor, &hitbox);
 
-                        // Window-level listeners keep captured drags alive across
-                        // the rail, origin bar and inspector, and always release or
-                        // cancel cleanly when leaving the page.
                         let move_hitbox = hitbox.clone();
                         window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                             if phase != DispatchPhase::Bubble {
@@ -1944,434 +2486,157 @@ impl Shell {
             )
     }
 
-    pub(super) fn render_browser(
+    pub(super) fn render_active_web_viewport(
         &mut self,
         theme: &Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let a11y_sync = if let Some(live) = &mut self.live {
-            if let Some(consumer) = &mut live.gpu_consumer {
-                if let Some(old) = consumer.sync_device_generation() {
-                    let _ = window.drop_image(old.image());
-                    live.gpu_token = None;
-                    live.set_retained_gpu_token(None, window);
-                    live.surface.presented = None;
-                    self.page_input.update(cx, |p, _| p.set_ready(false));
+    ) -> AnyElement {
+        // Keep GPU device generation and AT-SPI active flag synced for the active view.
+        let a11y_sync = if let Some(active_vid) = self.controller.active_view_id() {
+            let host_ref = self.host.as_ref();
+            let mut active_device_lost = false;
+            let cmd = if let Some(view) = self.views.get_mut(&active_vid) {
+                if let Some(consumer) = &mut view.gpu_consumer {
+                    if let Some(old) = consumer.sync_device_generation() {
+                        let _ = window.drop_image(old.image());
+                        view.gpu_token = None;
+                        view.set_retained_gpu_token(None, window);
+                        view.surface.presented = None;
+                        active_device_lost = true;
+                    }
+                    if let Some(popup_consumer) = &mut view.popup_gpu_consumer
+                        && let Some(old) = popup_consumer.sync_device_generation()
+                    {
+                        let _ = window.drop_image(old.image());
+                        view.set_popup_gpu_token(None, window);
+                    }
+                    view.flush_frame_control(host_ref);
                 }
-                if let Some(popup_consumer) = &mut live.popup_gpu_consumer
-                    && let Some(old) = popup_consumer.sync_device_generation()
-                {
-                    let _ = window.drop_image(old.image());
-                    live.set_popup_gpu_token(None, window);
-                }
-                live.flush_frame_control();
+                view.a11y.sync_active(window.is_a11y_active())
+            } else {
+                None
+            };
+            if active_device_lost {
+                self.page_input.update(cx, |p, _| p.set_ready(false));
             }
-            live.a11y.sync_active(window.is_a11y_active())
+            cmd.map(|c| (active_vid, c))
         } else {
             None
         };
-        if let Some(cmd) = a11y_sync {
-            self.send(cmd);
+        if let Some((vid, cmd)) = a11y_sync {
+            self.send_to_view(vid, cmd);
         }
-        let live = self.live.as_ref().unwrap();
-        let geom = live.geometry();
-        let popup_placement = live.popup.placement(&geom);
-        let editing = self.editing(window, cx);
-        let win_width = f32::from(window.viewport_size().width) as i32;
-        let nav_button =
-            |label: &'static str, glyph: &'static str, enabled: bool, action: Control| {
-                div()
-                    .id(label)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(18.))
-                    .text_color(rgb(if enabled {
-                        theme.foreground
-                    } else {
-                        theme.border
-                    }))
-                    .when(enabled, |button| {
-                        button
-                            .cursor_pointer()
-                            .hover(|s| s.bg(rgb(theme.selection)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.navigate(action.clone(), window, cx)
-                            }))
-                    })
-                    .child(glyph)
-            };
-        let tool_button =
-            |id: &'static str,
-             label: &'static str,
-             glyph: &'static str,
-             active: bool,
-             on_click: fn(&mut Shell, &mut Window, &mut Context<Shell>)| {
-                div()
-                    .id(id)
-                    .role(Role::Button)
-                    .aria_label(label)
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .cursor_pointer()
-                    .bg(rgb(if active {
-                        theme.selection
-                    } else {
-                        theme.background
-                    }))
-                    .text_color(rgb(if active {
-                        theme.accent
-                    } else {
-                        theme.secondary
-                    }))
-                    .hover(|s| s.bg(rgb(theme.selection)))
-                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
-                    .child(glyph)
-            };
-        let status = if self.invalid {
-            "Unsupported address"
-        } else if editing {
-            "Esc to cancel"
-        } else if live.surface.error.is_some() {
-            "Reload · Ctrl R"
-        } else if live.accelerated_unavailable.is_some() {
-            "GPU surface unavailable"
-        } else if live.busy {
-            "Loading…"
-        } else if self.page == Page::Web(Route::Controls) {
-            "Input controls"
-        } else {
-            &live.title
-        };
-        let bar = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .w_full()
-            .h(px(BAR))
-            .px(px(8.))
-            .gap(px(2.))
-            .border_b_1()
-            .border_color(rgb(theme.border))
-            .child(nav_button("Back", "←", live.back, Control::Back))
-            .child(nav_button("Forward", "→", live.forward, Control::Forward))
-            .child(nav_button("Reload", "↻", true, Control::Reload))
-            .child({
-                let dialog_entity = cx.entity().downgrade();
-                div()
-                    .id("Page details")
-                    .role(Role::Button)
-                    .aria_label("Page details")
-                    .size(px(28.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(15.))
-                    .text_color(rgb(theme.foreground))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(theme.selection)))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_overlay(OverlayKind::Dialog, window, cx)
-                    }))
-                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
-                        let _ = dialog_entity.update(cx, |this, cx| {
-                            this.open_overlay(OverlayKind::Dialog, window, cx)
-                        });
-                    })
-                    .child("ⓘ")
-            })
-            .child(tool_button(
-                "rail-toggle",
-                "Toggle rail",
-                "◧",
-                self.chrome.rail_open,
-                |this, window, cx| this.toggle_rail(window, cx),
-            ))
-            .child(
-                div()
-                    .ml(px(6.))
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(28.))
-                    .px(px(9.))
-                    .bg(rgb(theme.field))
-                    .border_1()
-                    .border_color(rgb(if self.invalid {
-                        theme.sun
-                    } else if editing {
-                        theme.accent
-                    } else {
-                        theme.field
-                    }))
-                    .child(div().text_color(rgb(theme.accent)).child("›"))
-                    .child(div().min_w_0().flex_1().child(Address::new(&self.address))),
-            )
-            .child(tool_button(
-                "palette-toggle",
-                "Command palette",
-                ">_",
-                self.chrome.overlay == Some(OverlayKind::Palette),
-                |this, window, cx| this.open_overlay(OverlayKind::Palette, window, cx),
-            ))
-            .child(tool_button(
-                "inspector-toggle",
-                "Toggle inspector",
-                "◨",
-                self.chrome.inspector_open,
-                |this, window, cx| this.toggle_inspector(window, cx),
-            ))
-            .when(win_width > 740, |bar| {
-                bar.child(
+
+        if let Some(error) = self.active_view_error() {
+            let retry_entity = cx.entity().downgrade();
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .p(px(20.))
+                .child(error)
+                .child(
                     div()
-                        .ml(px(12.))
-                        .mr(px(6.))
-                        .max_w(px(win_width as f32 * 0.3))
-                        .truncate()
-                        .text_color(rgb(theme.secondary))
-                        .child(status.to_string()),
+                        .id("retry")
+                        .role(Role::Button)
+                        .aria_label("Reload page")
+                        .cursor_pointer()
+                        .text_color(rgb(theme.accent))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_active_tab(window, cx);
+                        }))
+                        .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
+                            let _ = retry_entity.update(cx, |this, cx| {
+                                this.reload_active_tab(window, cx);
+                            });
+                        })
+                        .child("Reload page · Ctrl R"),
                 )
-            });
+                .into_any_element();
+        }
 
-        let workspace = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .when(!self.chrome.fullscreen && self.chrome.rail_open, |row| {
-                row.child(overlay::render_rail(&self.page, theme, cx))
-            })
-            .map(|row| {
-                if let Some(error) = &live.surface.error {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(12.))
-                            .p(px(20.))
-                            .child(error.clone())
-                            .child({
-                                let retry_entity = cx.entity().downgrade();
-                                div()
-                                    .id("retry")
-                                    .role(Role::Button)
-                                    .aria_label("Reload page")
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme.accent))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.navigate(Control::Reload, window, cx)
-                                    }))
-                                    .on_a11y_action(A11yActionKind::Click, move |_, window, cx| {
-                                        let _ = retry_entity.update(cx, |this, cx| {
-                                            this.navigate(Control::Reload, window, cx)
-                                        });
-                                    })
-                                    .child("Reload page · Ctrl R")
-                            }),
-                    )
-                } else if let Some((reason, missing)) = &live.accelerated_unavailable {
-                    row.child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(10.))
-                            .p(px(24.))
-                            .child(
-                                div()
-                                    .text_size(px(theme.size + 2.))
-                                    .child("Accelerated GPU surface unavailable"),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(620.))
-                                    .text_color(rgb(theme.secondary))
-                                    .child(reason.clone()),
-                            )
-                            .children(missing.iter().take(4).map(|item| {
-                                div()
-                                    .max_w(px(620.))
-                                    .text_size(px((theme.size - 1.).max(12.)))
-                                    .text_color(rgb(theme.secondary))
-                                    .child(format!("• {item}"))
-                            }))
-                            .child(
-                                div()
-                                    .mt(px(6.))
-                                    .max_w(px(620.))
-                                    .text_color(rgb(theme.sun))
-                                    .child("Reloading in software mode recreates the view and discards unsaved form data."),
-                            )
-                            .child(
-                                div()
-                                    .id("reload-software")
-                                    .role(Role::Button)
-                                    .mt(px(4.))
-                                    .px(px(12.))
-                                    .py(px(6.))
-                                    .bg(rgb(theme.field))
-                                    .border_1()
-                                    .border_color(rgb(theme.accent))
-                                    .cursor_pointer()
-                                    .text_color(rgb(theme.accent))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if let Page::Web(route) = this.page.clone() {
-                                            this.render_preference =
-                                                super::RenderPreference::Software;
-                                            this.start_browser_in_mode(
-                                                route,
-                                                RenderMode::Software,
-                                                window,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child("Reload in software mode"),
-                            ),
-                    )
-                } else {
-                    row.child(self.page_surface(cx))
-                }
-            })
-            .when(
-                !self.chrome.fullscreen && self.chrome.inspector_open,
-                |row| {
-                    let frame_info = format!(
-                        "{} · {} Hz",
-                        match live.mode {
-                            RenderMode::Accelerated => "GPU DMA-BUF",
-                            RenderMode::Software => "Software",
-                        },
-                        live.target_fps
-                    );
-                    row.child(overlay::render_inspector(
-                        geom,
-                        popup_placement,
-                        live.cursor,
-                        live.pointer.is_captured(),
-                        live.surface.document,
-                        frame_info,
-                        theme,
-                        cx,
-                    ))
-                },
-            );
+        if let Some((reason, missing)) = self
+            .active_view()
+            .and_then(|v| v.accelerated_unavailable.clone())
+        {
+            return div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .p(px(24.))
+                .child(
+                    div()
+                        .text_size(px(theme.size + 2.))
+                        .child("Accelerated GPU surface unavailable"),
+                )
+                .child(
+                    div()
+                        .max_w(px(620.))
+                        .text_color(rgb(theme.secondary))
+                        .child(reason),
+                )
+                .children(missing.into_iter().take(4).map(|item| {
+                    div()
+                        .max_w(px(620.))
+                        .text_size(px((theme.size - 1.).max(12.)))
+                        .text_color(rgb(theme.secondary))
+                        .child(format!("• {item}"))
+                }))
+                .child(
+                    div()
+                        .mt(px(6.))
+                        .max_w(px(620.))
+                        .text_color(rgb(theme.sun))
+                        .child("Reloading in software mode recreates live tabs and discards unsaved form data."),
+                )
+                .child(
+                    div()
+                        .id("reload-software")
+                        .role(Role::Button)
+                        .mt(px(4.))
+                        .px(px(12.))
+                        .py(px(6.))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(theme.accent))
+                        .cursor_pointer()
+                        .text_color(rgb(theme.accent))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reload_all_in_software_mode(window, cx);
+                        }))
+                        .child("Reload in software mode"),
+                )
+                .into_any_element();
+        }
 
-        let a11y_nodes = live.a11y.document_state().node_count();
-        let doc_id = live.surface.document;
+        if self.active_view().is_some() {
+            return self.page_surface(cx).into_any_element();
+        }
 
         div()
-            .relative()
-            .size_full()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
             .flex()
-            .flex_col()
-            .track_focus(&self.focus)
-            .key_context("Browser")
-            .font_family(theme.font.clone())
-            .text_size(px(theme.size.max(13.)))
-            .text_color(rgb(theme.foreground))
-            .bg(rgb(theme.background))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                let Some(kind) = this.chrome.overlay else {
-                    return;
-                };
-                let key = &event.keystroke;
-                if key.modifiers != Modifiers::default() {
-                    return;
-                }
-                match key.key.as_str() {
-                    "up" | "down" if kind == OverlayKind::Palette => {
-                        this.chrome.step(key.key == "up");
-                        cx.notify();
-                    }
-                    "enter" => {
-                        this.dismiss_overlay(None, window, cx);
-                        if kind == OverlayKind::Palette {
-                            this.show(Page::Web(this.chrome.selection()), window, cx);
-                        }
-                    }
-                    _ => return,
-                }
-                cx.stop_propagation();
-            }))
-            .on_action(cx.listener(Self::focus_address))
-            .on_action(cx.listener(Self::cancel))
-            .on_action(
-                cx.listener(|this, _: &super::PageTab, window, cx| this.tab(false, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &super::PageBackTab, window, cx| this.tab(true, window, cx)),
-            )
-            .on_action(
-                cx.listener(|this, _: &Back, window, cx| this.navigate(Control::Back, window, cx)),
-            )
-            .on_action(cx.listener(|this, _: &Forward, window, cx| {
-                this.navigate(Control::Forward, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &Reload, window, cx| {
-                this.navigate(Control::Reload, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, _| this.zoom(Some(0.5))))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, _| this.zoom(Some(-0.5))))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, _| this.zoom(None)))
-            .on_action(cx.listener(|this, _: &ToggleRail, window, cx| this.toggle_rail(window, cx)))
-            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                this.toggle_inspector(window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &TogglePalette, window, cx| {
-                this.open_overlay(OverlayKind::Palette, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleDialog, window, cx| {
-                this.open_overlay(OverlayKind::Dialog, window, cx)
-            }))
-            .on_action(cx.listener(|this, _: &ToggleFullscreen, window, cx| {
-                this.toggle_fullscreen(window, cx)
-            }))
-            .on_action(|_: &Close, window, _| window.remove_window())
-            .when(!self.chrome.fullscreen, |root| root.child(bar))
-            .when(
-                self.invalid && !self.chrome.fullscreen && win_width <= 740,
-                |root| {
-                    root.child(
-                        div()
-                            .absolute()
-                            .top(px(BAR))
-                            .right_0()
-                            .p(px(8.))
-                            .bg(rgb(theme.background))
-                            .child("Unsupported address"),
-                    )
-                },
-            )
-            .child(workspace)
-            // Layer 1: topmost browser dialog or palette overlay.
-            .when_some(self.chrome.overlay, |root, kind| {
-                root.child(overlay::render_overlay(
-                    kind,
-                    self.chrome.selection(),
-                    self.committed_address(),
-                    doc_id,
-                    a11y_nodes,
-                    &self.dialog_close_focus,
-                    theme,
-                    cx,
-                ))
-            })
+            .items_center()
+            .justify_center()
+            .text_color(rgb(theme.secondary))
+            .child("Waking tab…")
+            .into_any_element()
     }
 }
 
@@ -2382,6 +2647,7 @@ fn flags(modifiers: Modifiers) -> u32 {
         | (if modifiers.alt { FLAG_ALT } else { 0 })
         | (if modifiers.platform { FLAG_COMMAND } else { 0 })
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2397,7 +2663,7 @@ mod tests {
 
     #[test]
     fn resize_retains_same_document_frame_but_inhibits_clicks_until_synced() {
-        let layout = PageLayout::new(1, PageBounds::new(0.0, 42.0, 10.0, 8.0), 1.0);
+        let layout = PageLayout::new(1, PageBounds::new(0.0, 30.0, 10.0, 8.0), 1.0);
         let mut state = SurfaceState::new(layout);
         state.commit(1);
         assert!(!state.is_geometry_synced());
@@ -2429,7 +2695,7 @@ mod tests {
         // Scale change to 2x bumps revision to 2, retains rev-1 frame for
         // clipped display, and inhibits clicks until rev-2 pixels arrive.
         let r2 = state
-            .measure(PageBounds::new(0.0, 42.0, 10.0, 8.0), 2.0)
+            .measure(PageBounds::new(0.0, 30.0, 10.0, 8.0), 2.0)
             .unwrap();
         assert_eq!(r2.revision, 2);
         assert!(state.can_display_retained());

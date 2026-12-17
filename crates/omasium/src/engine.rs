@@ -1,12 +1,13 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
+use crate::shell::host_protocol::{HelperMessage, HostCommand, MULTI_TAB_ENV};
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::frame_channel::FrameChannel;
 use omasium::frame_protocol::{ConsumerCapabilities, ConsumerMessage, ProducerMessage, SessionId};
 use omasium::{
     Control, Event, FRAME_RATE_ENV, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, MAX_FRAME_RATE,
-    PageLayout, RenderMode, Route, Update, pixel_bytes, receive, send,
+    RenderMode, Update, pixel_bytes, receive, send,
 };
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File};
 use std::io::{BufReader, Read};
 use std::net::Shutdown;
@@ -170,46 +171,52 @@ pub fn run_frame_case(request: &FrameCaseRequest) -> io::Result<(CefObservation,
     Ok((observation, engine_banner))
 }
 
+/// Cloneable sender to the single shared multi-tab `omasium-cef` helper process.
 #[derive(Clone)]
-pub struct SessionSender(Arc<Mutex<UnixStream>>);
+pub struct HostSender(Arc<Mutex<UnixStream>>);
 
-impl SessionSender {
-    pub fn send(&self, command: &Control) {
+impl HostSender {
+    pub fn send(&self, command: &HostCommand) {
         let socket = self.0.lock().unwrap();
         if send(&*socket, command).is_err() {
             let _ = socket.shutdown(Shutdown::Both);
         }
     }
+
+    pub fn send_view(&self, view_id: u64, control: Control) {
+        self.send(&HostCommand::ViewControl { view_id, control });
+    }
 }
 
-pub struct Session {
+/// Single shared `omasium-cef` helper process hosting multiple live browser views.
+pub struct HostSession {
     socket: Arc<Mutex<UnixStream>>,
     frame_channel: Option<FrameChannel>,
     child: Child,
     _profile: tempfile::TempDir,
 }
 
-pub struct SessionChannels {
-    pub control: ControlReceiver,
+pub struct HostChannels {
+    pub control: HostControlReceiver,
     pub frames: Option<async_channel::Receiver<ProducerMessage>>,
 }
 
-struct ControlQueueState {
-    events: VecDeque<Message>,
-    latest_paint: Option<Message>,
+struct HostControlQueueState {
+    events: VecDeque<HostMessage>,
+    latest_paints: HashMap<u64, HostMessage>,
     closed: bool,
 }
 
-/// Event-driven receiver that preserves every control/lifecycle event in order
-/// while coalescing full-window software `Update::Paint` buffers to at most one
-/// unread frame. Prevents slow software uploads from stalling CEF's UI thread.
-pub struct ControlReceiver {
-    state: Arc<Mutex<ControlQueueState>>,
+/// Event-driven receiver that preserves every control/lifecycle event across all
+/// tabs in strict FIFO order while coalescing full-window software `Update::Paint`
+/// buffers to at most one unread frame per `view_id`.
+pub struct HostControlReceiver {
+    state: Arc<Mutex<HostControlQueueState>>,
     wake_rx: async_channel::Receiver<()>,
 }
 
-impl ControlReceiver {
-    pub async fn recv_batch(&self) -> Option<Vec<Message>> {
+impl HostControlReceiver {
+    pub async fn recv_batch(&self) -> Option<Vec<HostMessage>> {
         loop {
             let batch = self.drain_now();
             if !batch.is_empty() {
@@ -225,54 +232,55 @@ impl ControlReceiver {
         }
     }
 
-    fn drain_now(&self) -> Vec<Message> {
+    fn drain_now(&self) -> Vec<HostMessage> {
         let mut guard = self.state.lock().unwrap();
-        let mut out =
-            Vec::with_capacity(guard.events.len() + usize::from(guard.latest_paint.is_some()));
+        let mut out = Vec::with_capacity(guard.events.len() + guard.latest_paints.len());
         while let Some(msg) = guard.events.pop_front() {
             out.push(msg);
         }
-        if let Some(paint) = guard.latest_paint.take() {
+        for (_, paint) in guard.latest_paints.drain() {
             out.push(paint);
         }
         out
     }
 }
 
-pub struct Message {
-    pub event: Event,
+pub struct HostMessage {
+    pub message: HelperMessage,
     pub pixels: Vec<u8>,
 }
 
-fn read_message(input: &mut impl Read) -> io::Result<Message> {
-    let event: Event = receive(&mut *input)?;
-    let mut pixels = vec![];
-    if let Update::Paint { width, height, .. } | Update::PopupPaint { width, height, .. } =
-        event.kind
+fn read_host_message(input: &mut impl Read) -> io::Result<HostMessage> {
+    let message: HelperMessage = receive(&mut *input)?;
+    let mut pixels = Vec::new();
+    if let HelperMessage::ViewEvent {
+        event:
+            Event {
+                kind: Update::Paint { width, height, .. } | Update::PopupPaint { width, height, .. },
+                ..
+            },
+        ..
+    } = message
     {
         pixels.resize(pixel_bytes(width, height)?, 0);
         input.read_exact(&mut pixels)?;
     }
-    Ok(Message { event, pixels })
+    Ok(HostMessage { message, pixels })
 }
 
-impl Session {
+impl HostSession {
     pub fn start(
-        route: Route,
-        layout: PageLayout,
         mode: RenderMode,
-        session_id: SessionId,
         target_fps: u32,
         capabilities: Option<ConsumerCapabilities>,
-    ) -> io::Result<(Self, SessionChannels)> {
+    ) -> io::Result<(Self, HostChannels)> {
         let (mut command, home) = launch("--live")?;
-        command.env(
+        command.env(MULTI_TAB_ENV, "1").env(
             FRAME_RATE_ENV,
             target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
         );
         let (socket, peer) = UnixStream::pair()?;
         let mut reader = BufReader::new(socket.try_clone()?);
-        send(&socket, &(route, layout))?;
 
         let (frame_channel, frame_rx, _child_frame_fd) = if mode == RenderMode::Accelerated {
             let (host_frame, child_frame) = FrameChannel::pair()?;
@@ -282,12 +290,12 @@ impl Session {
                     FRAME_SOCKET_FD_ENV,
                     child_inheritable.as_raw_fd().to_string(),
                 )
-                .env(FRAME_SESSION_ID_ENV, session_id.0.to_string());
+                .env(FRAME_SESSION_ID_ENV, SessionId(0).0.to_string());
             if let Some(caps) = capabilities {
                 host_frame.send_consumer(&ConsumerMessage::Capabilities(caps))?;
             }
             let frame_reader = host_frame.try_clone()?;
-            let (ftx, frx) = async_channel::bounded(8);
+            let (ftx, frx) = async_channel::bounded(32);
             thread::Builder::new()
                 .name("omasium-frame".into())
                 .spawn(move || {
@@ -304,6 +312,7 @@ impl Session {
                 .env_remove(FRAME_SESSION_ID_ENV);
             (None, None, None)
         };
+
         let child = command.stdin(Stdio::from(OwnedFd::from(peer))).spawn()?;
         drop(_child_frame_fd);
         let session = Self {
@@ -312,11 +321,10 @@ impl Session {
             child,
             _profile: home,
         };
-        // Retain at most one unread full-window software paint while queuing
-        // non-paint lifecycle/input events without stalling CEF's UI thread.
-        let queue_state = Arc::new(Mutex::new(ControlQueueState {
+
+        let queue_state = Arc::new(Mutex::new(HostControlQueueState {
             events: VecDeque::new(),
-            latest_paint: None,
+            latest_paints: HashMap::new(),
             closed: false,
         }));
         let (wake_tx, wake_rx) = async_channel::bounded(1);
@@ -324,21 +332,33 @@ impl Session {
         thread::Builder::new()
             .name("omasium-paint".into())
             .spawn(move || {
-                while let Ok(message) = read_message(&mut reader) {
+                while let Ok(host_msg) = read_host_message(&mut reader) {
                     {
                         let mut guard = writer_state.lock().unwrap();
-                        if matches!(message.event.kind, Update::Paint { .. }) {
-                            guard.latest_paint = Some(message);
-                        } else {
-                            if matches!(
-                                message.event.kind,
-                                Update::Committed(_)
-                                    | Update::Failed(_)
-                                    | Update::RendererExited(_)
-                            ) {
-                                guard.latest_paint = None;
+                        match &host_msg.message {
+                            HelperMessage::ViewEvent { view_id, event }
+                                if matches!(event.kind, Update::Paint { .. }) =>
+                            {
+                                guard.latest_paints.insert(*view_id, host_msg);
                             }
-                            guard.events.push_back(message);
+                            HelperMessage::ViewEvent { view_id, event }
+                                if matches!(
+                                    event.kind,
+                                    Update::Committed(_)
+                                        | Update::Failed(_)
+                                        | Update::RendererExited(_)
+                                ) =>
+                            {
+                                guard.latest_paints.remove(view_id);
+                                guard.events.push_back(host_msg);
+                            }
+                            HelperMessage::ViewClosed { view_id } => {
+                                guard.latest_paints.remove(view_id);
+                                guard.events.push_back(host_msg);
+                            }
+                            _ => {
+                                guard.events.push_back(host_msg);
+                            }
                         }
                     }
                     let _ = wake_tx.try_send(());
@@ -346,10 +366,11 @@ impl Session {
                 writer_state.lock().unwrap().closed = true;
                 let _ = wake_tx.try_send(());
             })?;
+
         Ok((
             session,
-            SessionChannels {
-                control: ControlReceiver {
+            HostChannels {
+                control: HostControlReceiver {
                     state: queue_state,
                     wake_rx,
                 },
@@ -358,11 +379,11 @@ impl Session {
         ))
     }
 
-    pub fn sender(&self) -> SessionSender {
-        SessionSender(self.socket.clone())
+    pub fn sender(&self) -> HostSender {
+        HostSender(self.socket.clone())
     }
 
-    pub fn send(&self, command: &Control) {
+    pub fn send(&self, command: &HostCommand) {
         self.sender().send(command);
     }
 
@@ -375,10 +396,11 @@ impl Session {
     }
 }
 
-impl Drop for Session {
+impl Drop for HostSession {
     fn drop(&mut self) {
-        // EOF asks the helper to close on its UI thread, even mid-navigation.
-        // Interrupt any pending control or frame writes before waiting.
+        if let Ok(socket) = self.socket.lock() {
+            let _ = send(&*socket, &HostCommand::Shutdown);
+        }
         if let Some(channel) = &self.frame_channel {
             channel.shutdown();
         }
@@ -407,47 +429,51 @@ mod tests {
     use omasium::ScaleMode;
 
     #[test]
-    fn truncated_frame_never_reaches_the_window() {
+    fn truncated_host_frame_never_reaches_the_window() {
         let mut buf = vec![];
-        let event = Event {
-            document: 1,
-            kind: Update::Paint {
-                layout_revision: 1,
-                logical_width: 1,
-                logical_height: 1,
-                scale: 1.,
-                scale_mode: ScaleMode::Exact,
-                width: 1,
-                height: 1,
+        let msg = HelperMessage::ViewEvent {
+            view_id: 7,
+            event: Event {
+                document: 1,
+                kind: Update::Paint {
+                    layout_revision: 1,
+                    logical_width: 1,
+                    logical_height: 1,
+                    scale: 1.,
+                    scale_mode: ScaleMode::Exact,
+                    width: 1,
+                    height: 1,
+                },
             },
         };
-        send(&mut buf, &event).unwrap();
+        send(&mut buf, &msg).unwrap();
         buf.extend([1, 2, 3]);
-        assert!(read_message(&mut buf.as_slice()).is_err());
+        assert!(read_host_message(&mut buf.as_slice()).is_err());
         buf.push(4);
-        assert_eq!(
-            read_message(&mut buf.as_slice()).unwrap().pixels,
-            [1, 2, 3, 4]
-        );
+        let decoded = read_host_message(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded.pixels, [1, 2, 3, 4]);
     }
 
     #[test]
     fn popup_paint_reads_exact_pixel_payload() {
         let mut buf = vec![];
-        let event = Event {
-            document: 2,
-            kind: Update::PopupPaint {
-                popup_id: 3,
-                rect: omasium::geometry::LogicalRect::new(10, 20, 2, 1),
-                width: 2,
-                height: 1,
+        let msg = HelperMessage::ViewEvent {
+            view_id: 2,
+            event: Event {
+                document: 2,
+                kind: Update::PopupPaint {
+                    popup_id: 3,
+                    rect: omasium::geometry::LogicalRect::new(10, 20, 2, 1),
+                    width: 2,
+                    height: 1,
+                },
             },
         };
-        send(&mut buf, &event).unwrap();
+        send(&mut buf, &msg).unwrap();
         buf.extend([1, 2, 3, 4, 5, 6, 7]);
-        assert!(read_message(&mut buf.as_slice()).is_err());
+        assert!(read_host_message(&mut buf.as_slice()).is_err());
         buf.push(8);
-        let msg = read_message(&mut buf.as_slice()).unwrap();
-        assert_eq!(msg.pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
+        let decoded = read_host_message(&mut buf.as_slice()).unwrap();
+        assert_eq!(decoded.pixels, [1, 2, 3, 4, 5, 6, 7, 8]);
     }
 }
