@@ -7,8 +7,12 @@
 //!   multiple windowless `CefBrowser` tabs inside one `omasium-cef` process with
 //!   Phase 3 E4 mandatory immediate GPU slot pool retirement on `WasHidden(true)`.
 
+#[path = "downloads_media.rs"]
+mod downloads_media;
 #[path = "../../shell/host_protocol.rs"]
 mod host_protocol;
+#[path = "shield_handler.rs"]
+mod shield_handler;
 
 use std::collections::HashMap;
 use std::io::{self, BufReader, Write};
@@ -19,7 +23,7 @@ use std::os::fd::{FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -50,7 +54,9 @@ use omasium::{
     ScaleMode, Update, is_incomplete_bgra, pixel_bytes, receive, send,
 };
 
-use host_protocol::{HelperMessage, HostCommand, MULTI_TAB_ENV};
+use host_protocol::{
+    EXTENDED_EVENTS_ENV, HelperExtensionEvent, HelperMessage, HostCommand, MULTI_TAB_ENV,
+};
 
 #[cfg(target_os = "linux")]
 use super::accelerated;
@@ -928,6 +934,24 @@ fn write_helper_message(socket: &Mutex<UnixStream>, msg: &HelperMessage, pixels:
         .and_then(|_| (&*stream).write_all(pixels))
         .is_err()
     {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+}
+
+fn write_extension_event(
+    socket: &Mutex<UnixStream>,
+    enabled: &AtomicBool,
+    event: &HelperExtensionEvent,
+) {
+    if !enabled.load(Ordering::Acquire) {
+        return;
+    }
+    write_extension_event_force(socket, event);
+}
+
+fn write_extension_event_force(socket: &Mutex<UnixStream>, event: &HelperExtensionEvent) {
+    let stream = socket.lock().unwrap();
+    if send(&*stream, event).is_err() {
         let _ = stream.shutdown(Shutdown::Both);
     }
 }
@@ -1994,6 +2018,8 @@ struct LiveViewEntry {
     browser_id: i32,
     bridge: Arc<MultiViewBridge>,
     _cdp_observer: Option<Registration>,
+    _shield_cdp_observer: Option<Registration>,
+    _media_cdp_observer: Option<Registration>,
 }
 
 struct MultiTabRegistry {
@@ -2003,6 +2029,9 @@ struct MultiTabRegistry {
 
 struct MultiTabContext {
     socket: Arc<Mutex<UnixStream>>,
+    extended_events: Arc<AtomicBool>,
+    shield: Arc<shield_handler::ShieldRuntime>,
+    downloads_media: Arc<downloads_media::DownloadMediaRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     #[cfg(target_os = "linux")]
     accel: Option<Arc<Mutex<MultiTabAccel>>>,
@@ -2084,6 +2113,9 @@ wrap_client! {
     impl Client {
         fn render_handler(&self) -> Option<RenderHandler> { Some(MultiView::new(self.state.clone())) }
         fn display_handler(&self) -> Option<DisplayHandler> { Some(MultiDisplay::new(self.state.clone())) }
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            Some(self.state.ctx.downloads_media.download_handler(self.state.view_id))
+        }
         fn load_handler(&self) -> Option<LoadHandler> { Some(MultiLoads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(MultiRequests::new(self.state.clone())) }
         fn life_span_handler(&self) -> Option<LifeSpanHandler> { Some(MultiLifetime::new(self.state.clone())) }
@@ -2124,6 +2156,11 @@ wrap_life_span_handler! {
             1
         }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            self.state.ctx.shield.unregister_view(self.state.view_id);
+            self.state
+                .ctx
+                .downloads_media
+                .unregister_view(self.state.view_id);
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.ctx.accel {
                 accel.lock().unwrap().remove_view(self.state.view_id);
@@ -2152,7 +2189,7 @@ wrap_request_handler! {
     impl RequestHandler {
         fn on_before_browse(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _gesture: i32,
@@ -2161,7 +2198,8 @@ wrap_request_handler! {
             let Some(frame) = frame else { return 1; };
             let Some(request) = request else { return 1; };
             let url = CefString::from(&request.url()).to_string();
-            let allowed = if frame.is_main() != 0 {
+            let is_main = frame.is_main() != 0;
+            let allowed = if is_main {
                 Route::resolve_navigable(&url).is_some()
             } else {
                 matches!(Route::resolve_navigable(&url), Some(Route::Web(_)))
@@ -2170,7 +2208,61 @@ wrap_request_handler! {
                     || url.starts_with("blob:http://")
                     || url.starts_with("data:")
             };
-            i32::from(!allowed)
+            if !allowed {
+                return 1;
+            }
+            if let Some(cleaned_url) = self.state.ctx.shield.handle_before_browse(
+                self.state.view_id,
+                browser.as_deref(),
+                &url,
+                is_main,
+            ) {
+                frame.load_url(Some(&cleaned_url.as_str().into()));
+                return 1;
+            }
+            0
+        }
+        fn resource_request_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            is_navigation: i32,
+            is_download: i32,
+            request_initiator: Option<&CefString>,
+            _disable_default_handling: Option<&mut i32>,
+        ) -> Option<ResourceRequestHandler> {
+            if is_download != 0 {
+                return None;
+            }
+            let request = request?;
+            let req_url = CefString::from(&request.url()).to_string();
+            let is_main_doc =
+                is_navigation != 0 && request.resource_type() == ResourceType::MAIN_FRAME;
+            let source_url = if is_main_doc {
+                req_url.clone()
+            } else {
+                self.state
+                    .ctx
+                    .shield
+                    .current_url_for_view(self.state.view_id)
+                    .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+                    .or_else(|| {
+                        request_initiator
+                            .map(ToString::to_string)
+                            .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+                    })
+                    .or_else(|| {
+                        let r = CefString::from(&request.referrer_url()).to_string();
+                        (r.starts_with("http://") || r.starts_with("https://")).then_some(r)
+                    })
+                    .unwrap_or_else(|| req_url.clone())
+            };
+            self.state.ctx.shield.create_resource_request_handler(
+                self.state.view_id,
+                &req_url,
+                source_url,
+            )
         }
         fn on_render_process_terminated(
             &self,
@@ -2233,6 +2325,14 @@ wrap_load_handler! {
                 host.set_zoom_level(zoom_level);
             }
             self.state.reset_document_state();
+            self.state
+                .ctx
+                .downloads_media
+                .on_document_committed(self.state.view_id);
+            self.state
+                .ctx
+                .shield
+                .on_load_start_main_frame(self.state.view_id, frame, &url);
             let resolved = Route::resolve_navigable(&url);
             let is_local = resolved.as_ref().is_none_or(Route::is_local);
             #[cfg(target_os = "linux")]
@@ -2331,6 +2431,18 @@ wrap_display_handler! {
                 self.state.report(Update::Cursor(next), &[]);
             }
             1
+        }
+        fn on_media_access_change(
+            &self,
+            _browser: Option<&mut Browser>,
+            has_video_access: i32,
+            has_audio_access: i32,
+        ) {
+            self.state.ctx.downloads_media.on_media_access_change(
+                self.state.view_id,
+                has_video_access != 0,
+                has_audio_access != 0,
+            );
         }
     }
 }
@@ -2686,20 +2798,40 @@ wrap_task! {
                     ) {
                         Some(browser) => {
                             let bid = browser.identifier();
-                            let cdp_observer = browser.host().and_then(|host| {
-                                let obs = bridge.a11y.attach_observer(&host);
-                                if *a11y_enabled {
-                                    bridge.a11y.set_enabled(&host, true);
-                                }
-                                host.notify_screen_info_changed();
-                                if *initially_hidden {
-                                    host.was_hidden(1);
-                                    host.set_focus(0);
-                                } else {
-                                    host.set_focus(1);
-                                }
-                                obs
-                            });
+                            let (cdp_observer, shield_cdp_observer, media_cdp_observer) =
+                                match browser.host() {
+                                    Some(host) => {
+                                        let obs = bridge.a11y.attach_observer(&host);
+                                        let shield_obs = self
+                                            .ctx
+                                            .shield
+                                            .attach_cdp_observer(view_id, &host);
+                                        let media_obs = self
+                                            .ctx
+                                            .downloads_media
+                                            .attach_media_observer(view_id, &host);
+                                        self.ctx.shield.register_view(
+                                            view_id,
+                                            route.url(),
+                                            Some(&host),
+                                        );
+                                        if *a11y_enabled {
+                                            bridge.a11y.set_enabled(&host, true);
+                                        }
+                                        host.notify_screen_info_changed();
+                                        if *initially_hidden {
+                                            host.was_hidden(1);
+                                            host.set_focus(0);
+                                        } else {
+                                            host.set_focus(1);
+                                        }
+                                        (obs, shield_obs, media_obs)
+                                    }
+                                    None => {
+                                        self.ctx.shield.register_view(view_id, route.url(), None);
+                                        (None, None, None)
+                                    }
+                                };
                             bridge.schedule_fallback_check(bid, *layout);
                             self.ctx.registry.lock().unwrap().views.insert(
                                 view_id,
@@ -2707,6 +2839,8 @@ wrap_task! {
                                     browser_id: bid,
                                     bridge,
                                     _cdp_observer: cdp_observer,
+                                    _shield_cdp_observer: shield_cdp_observer,
+                                    _media_cdp_observer: media_cdp_observer,
                                 },
                             );
                             write_helper_message(
@@ -2885,6 +3019,127 @@ wrap_task! {
                         }
                     }
                 }
+                HostCommand::EnableExtendedEvents { enabled } => {
+                    self.ctx.extended_events.store(*enabled, Ordering::Release);
+                }
+                HostCommand::SetViewPrivacy {
+                    view_id,
+                    is_private,
+                } => {
+                    self.ctx
+                        .downloads_media
+                        .set_view_private(*view_id, *is_private);
+                }
+                HostCommand::SetHostShieldMode { host, mode } => {
+                    let registry = &self.ctx.registry;
+                    let to_reload = self.ctx.shield.set_host_mode(host, *mode, |vid| {
+                        let bid = registry.lock().unwrap().views.get(&vid).map(|e| e.browser_id)?;
+                        browser_host_get_browser_by_identifier(bid).and_then(|b| b.host())
+                    });
+                    for vid in to_reload {
+                        let bid = self
+                            .ctx
+                            .registry
+                            .lock()
+                            .unwrap()
+                            .views
+                            .get(&vid)
+                            .map(|e| e.browser_id);
+                        if let Some(bid) = bid
+                            && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        {
+                            browser.reload();
+                        }
+                    }
+                }
+                HostCommand::AllowShieldHost { host, on_site } => {
+                    self.ctx.shield.allow_host_on(host, on_site);
+                }
+                HostCommand::ZapSelector {
+                    view_id,
+                    host,
+                    selector,
+                } => {
+                    let browser = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id)
+                        .and_then(browser_host_get_browser_by_identifier);
+                    self.ctx
+                        .shield
+                        .zap_selector(*view_id, host, selector, browser.as_ref());
+                }
+                HostCommand::UndoZapSelector { view_id } => {
+                    let browser = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id)
+                        .and_then(browser_host_get_browser_by_identifier);
+                    self.ctx.shield.undo_last_zap(*view_id, browser.as_ref());
+                }
+                HostCommand::QueryShieldLog { view_id } => {
+                    let snapshot = self.ctx.shield.build_log_snapshot(*view_id);
+                    write_extension_event_force(&self.ctx.socket, &snapshot);
+                }
+                HostCommand::ConfigureDownloads {
+                    download_dir,
+                    write_origin_xattr,
+                } => {
+                    self.ctx
+                        .downloads_media
+                        .configure_downloads(download_dir, *write_origin_xattr);
+                }
+                HostCommand::StartDownload { view_id, url } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        host.start_download(Some(&url.as_str().into()));
+                    }
+                }
+                HostCommand::PauseDownload { download_id } => {
+                    self.ctx.downloads_media.pause_download(*download_id);
+                }
+                HostCommand::ResumeDownload { download_id } => {
+                    self.ctx.downloads_media.resume_download(*download_id);
+                }
+                HostCommand::CancelDownload { download_id } => {
+                    self.ctx.downloads_media.cancel_download(*download_id);
+                }
+                HostCommand::SetTabMuted { view_id, muted } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        self.ctx
+                            .downloads_media
+                            .set_tab_muted(*view_id, &host, *muted);
+                    }
+                }
             }
         }
     }
@@ -2922,8 +3177,23 @@ fn run_multi_tab() -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     let shared_texture_enabled = false;
 
+    let socket = Arc::new(Mutex::new(socket));
+    let extended_events = Arc::new(AtomicBool::new(
+        std::env::var_os(EXTENDED_EVENTS_ENV).is_some_and(|v| v != "0" && !v.is_empty()),
+    ));
+    let emit_socket = Arc::clone(&socket);
+    let emit_flag = Arc::clone(&extended_events);
+    let emitter: Arc<dyn Fn(HelperExtensionEvent) + Send + Sync> = Arc::new(move |event| {
+        write_extension_event(&emit_socket, &emit_flag, &event);
+    });
+    let shield = shield_handler::ShieldRuntime::from_env(Arc::clone(&emitter));
+    let downloads_media = downloads_media::DownloadMediaRuntime::from_env(emitter);
+
     let ctx = Arc::new(MultiTabContext {
-        socket: Arc::new(Mutex::new(socket)),
+        socket,
+        extended_events,
+        shield,
+        downloads_media,
         registry: Arc::new(Mutex::new(MultiTabRegistry {
             views: HashMap::new(),
             shutting_down: false,
