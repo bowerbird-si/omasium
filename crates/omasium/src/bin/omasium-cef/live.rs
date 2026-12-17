@@ -23,7 +23,7 @@ use omasium::{
 
 #[cfg(target_os = "linux")]
 use super::accelerated;
-use super::{input, pages, pointer};
+use super::{accessibility::A11yBridge, input, pages, pointer};
 
 // Wait briefly after a scale change before accepting logical 1× frames as a
 // software fallback so in-flight frames from the retired 1× layout are dropped.
@@ -103,6 +103,7 @@ struct Bridge {
     ime: Mutex<input::ImeTracker>,
     #[cfg(target_os = "linux")]
     accelerated: Option<Mutex<accelerated::AcceleratedBridge>>,
+    a11y: Arc<A11yBridge>,
 }
 
 impl Bridge {
@@ -117,10 +118,11 @@ impl Bridge {
     // Only the CEF UI thread writes. A disconnected host also wakes the
     // command reader, which schedules close outside the current callback.
     fn report(&self, kind: Update, pixels: &[u8]) {
-        let event = Event {
-            document: self.document(),
-            kind,
-        };
+        self.report_for_document(self.document(), kind, pixels);
+    }
+
+    fn report_for_document(&self, document: u64, kind: Update, pixels: &[u8]) {
+        let event = Event { document, kind };
         if send(&self.socket, &event)
             .and_then(|_| (&self.socket).write_all(pixels))
             .is_err()
@@ -253,6 +255,7 @@ wrap_request_handler! {
         fn on_render_process_terminated(&self, _browser: Option<&mut Browser>,
             _status: TerminationStatus, code: i32, _error: Option<&CefString>) {
             self.state.reset_document_state();
+            self.state.a11y.on_renderer_exited();
             self.state.report(Update::RendererExited(code), &[]);
         }
     }
@@ -279,22 +282,28 @@ wrap_load_handler! {
             _transition: TransitionType) {
             let Some(frame) = frame.filter(|f| f.is_main() != 0) else { return };
             let url = CefString::from(&frame.url()).to_string();
-            let doc = self.state.document.fetch_add(1, Ordering::Relaxed) + 1;
+            let document = self.state.document.fetch_add(1, Ordering::Relaxed) + 1;
             self.state.ime.lock().unwrap().reset_for_document();
             let zoom_level = self.state.state.lock().unwrap().zoom_level;
             if zoom_level != 0.0
-                && let Some(host) = browser.and_then(|b| b.host())
+                && let Some(host) = browser.as_deref().and_then(|b| b.host())
             {
                 host.set_zoom_level(zoom_level);
             }
             self.state.reset_document_state();
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.accelerated {
-                accel.lock().unwrap().on_document_committed(doc);
+                accel.lock().unwrap().on_document_committed(document);
             }
             let update = Route::resolve(&url).map(Update::Committed)
                 .unwrap_or_else(|| Update::Failed("Unexpected local origin".into()));
             self.state.report(update, &[]);
+            self.state.a11y.on_document_committed(document);
+            if self.state.a11y.is_enabled()
+                && let Some(host) = browser.and_then(|b| b.host())
+            {
+                host.set_accessibility_state(State::ENABLED);
+            }
         }
         fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _http_status: i32) {
             if !frame.is_some_and(|f| f.is_main() != 0) {
@@ -352,6 +361,9 @@ wrap_display_handler! {
 wrap_render_handler! {
     struct View { state: Arc<Bridge> }
     impl RenderHandler {
+        fn accessibility_handler(&self) -> Option<AccessibilityHandler> {
+            Some(self.state.a11y.handler())
+        }
         fn root_screen_rect(&self, _browser: Option<&mut Browser>, rect: Option<&mut Rect>) -> i32 {
             let Some(rect) = rect else { return 0 };
             *rect = self.state.screen_rect();
@@ -662,6 +674,12 @@ wrap_task! {
                     input::dispatch_input(&browser, &host, input, &self.state.ime,
                         |update| self.state.report(update, &[]));
                 }
+                Some(Control::SetAccessibility(enabled)) => {
+                    self.state.a11y.set_enabled(&host, *enabled);
+                }
+                Some(Control::A11yAction(request)) => {
+                    self.state.a11y.dispatch_action(&host, request.clone());
+                }
             }
         }
     }
@@ -687,6 +705,13 @@ pub fn run() -> Result<()> {
     ensure!(pages::register(), "could not register local pages");
     let socket = UnixStream::from(io::stdin().as_fd().try_clone_to_owned()?);
     let (route, layout): (Route, PageLayout) = receive(&socket)?;
+    let a11y_socket = socket.try_clone()?;
+    let a11y = A11yBridge::new(Arc::new(move |document, kind| {
+        let event = Event { document, kind };
+        if send(&a11y_socket, &event).is_err() {
+            let _ = a11y_socket.shutdown(Shutdown::Both);
+        }
+    }));
     #[cfg(target_os = "linux")]
     let (accelerated_bridge, frame_reader, shared_texture_enabled) =
         match accelerated::AcceleratedBridge::try_init_from_env()? {
@@ -707,6 +732,7 @@ pub fn run() -> Result<()> {
         ime: Mutex::new(input::ImeTracker::default()),
         #[cfg(target_os = "linux")]
         accelerated: accelerated_bridge,
+        a11y,
     });
     let mut client = LiveClient::new(state.clone());
     let mut window_info = WindowInfo::default().set_as_windowless(0);
@@ -725,6 +751,7 @@ pub fn run() -> Result<()> {
     .context("could not create windowless browser")?;
     let id = browser.identifier();
     let host = browser.host().context("missing browser host")?;
+    let _cdp_observer = state.a11y.attach_observer(&host);
     host.notify_screen_info_changed();
     host.set_focus(1);
     state.schedule_fallback_check(id, layout);

@@ -163,6 +163,13 @@ Start the accessibility proof alongside 2.2. It can run with software frames. [W
 
 **Exit test.** The same form is usable by keyboard, pointer, IME and Orca. Recovery leaves the trusted shell usable, with no orphan helpers, permanently occupied slots or stale accessible nodes.
 
+#### Accessibility and recovery verification · 2026-12-17
+
+`omasium-cef` exposes live Chromium accessibility trees and bounds updates keyed by `(document, tree_id, node_id)` and routes reverse actions (`Focus`, `Activate`, `ScrollIntoView`, `SetValue`) through in-process CDP without fabricated coordinates or an open debugging port. GPUI projects synthetic AccessKit nodes beneath the measured `WebView`, unifies the modal `"Page details"` dialog (`Ctrl+Shift+D` and toolbar `ⓘ`) with Phase 2.5’s overlay occlusion and Phase 2.6’s `PageInput` focus suspension, and clears stale web nodes on navigation, renderer exit, and helper disconnect.
+
+- Verified on Asahi Linux (Apple M1 Pro, 16 KiB pages): **95/95** CEF tests, **70/70** default tests, `scripts/a11y-smoke` (**8/8** AT-SPI checks in private Sway), `scripts/input-smoke` (**12/12** Fcitx5/Mozc + overlay checks), and live private Sway `--accelerated` + `OMASIUM_FORCE_A11Y=1` navigation and resize (`cpu_upload_bytes=0`, zero software frames).
+- See [Phase 2.7 accessibility record](phase-2-accessibility.md) for upstream API gaps (`accesskit_atspi_common` `EditableText`, CEF reverse action/CDP bridge) and remaining hardware limits (Orca not installed locally, physical monitor unplug, suspend/resume).
+
 ## Acceptance and decisions
 
 Run the [Phase 1 suite](../scripts/live-smoke) throughout. Add a long page with deterministic animation and a local video with a frame counter. For each physical GPU, record driver, output, refresh rate, scale, renderer, actual frame mode and fallback reason. Test a stationary page, sustained scroll, video under an overlay, resize, mixed displays and recovery. Keep virtual-display results separate.

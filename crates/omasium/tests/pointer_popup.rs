@@ -226,7 +226,10 @@ impl LiveHarness {
             | Update::Selection(_)
             | Update::CompositionRange(_)
             | Update::TextInputState(_)
-            | Update::ClipboardText(_) => {}
+            | Update::ClipboardText(_)
+            | Update::A11yTree(_)
+            | Update::A11yLocations(_)
+            | Update::A11yActionResult(_) => {}
             Update::Failed(err) => panic!("helper failed: {err}"),
             Update::RendererExited(code) => panic!("renderer exited: {code}"),
         }
