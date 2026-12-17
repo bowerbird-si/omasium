@@ -642,9 +642,10 @@ fn subtree_has_media(dom: &Dom, root: NodeId, pruned: &[bool]) -> bool {
 // Block-level polish
 // ---------------------------------------------------------------------------
 
-/// Moves the article `# Title` to the top when it is only preceded by kicker / eyebrow
-/// paragraphs and hero figures (CSS `order:` / flex layouts often place the hero and the
-/// rubric link before the `<h1>` in DOM order).
+/// Moves the article `# Title` to the top when a hero figure precedes it in DOM order
+/// (CSS `order:` / flex layouts such as VRT NWS often place the hero image before `<h1>`).
+/// Pure-text editorial kickers / eyebrows ahead of `<h1>` are preserved in place so GPUI
+/// Reader Mode can lift them cleanly above the article header.
 pub(crate) fn hoist_title_heading(blocks: &mut Vec<Block>) {
     let Some(h1_idx) = blocks
         .iter()
@@ -653,6 +654,14 @@ pub(crate) fn hoist_title_heading(blocks: &mut Vec<Block>) {
         return;
     };
     if h1_idx == 0 || h1_idx > 4 {
+        return;
+    }
+    let has_leading_media = blocks[..h1_idx].iter().any(|b| match b {
+        Block::Figure { .. } => true,
+        Block::Paragraph(inl) => is_image_only(inl),
+        _ => false,
+    });
+    if !has_leading_media {
         return;
     }
     let preamble_ok = blocks[..h1_idx].iter().all(|b| match b {

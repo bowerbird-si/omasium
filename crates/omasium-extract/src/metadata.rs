@@ -213,10 +213,11 @@ pub fn harvest_metadata(
         }
     }
 
-    // Priority order: JSON-LD > Wikipedia #firstHeading > OpenGraph > H1 / cleaned <title>
-    meta.title = jsonld_title
-        .map(|t| clean_wiki_title_suffix(&t))
-        .or(first_heading_h1)
+    // Priority order: Wikipedia #firstHeading > JSON-LD > OpenGraph > H1 / cleaned <title>.
+    // MediaWiki puts Wikidata's short description in JSON-LD `headline`, so an explicit
+    // `#firstHeading` / `.mw-first-heading` must win over JSON-LD.
+    meta.title = first_heading_h1
+        .or_else(|| jsonld_title.map(|t| clean_wiki_title_suffix(&t)))
         .or(og_title)
         .or(h1_text)
         .or_else(|| title_tag.map(|t| clean_title_suffix(&t)));

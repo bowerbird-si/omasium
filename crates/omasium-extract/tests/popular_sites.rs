@@ -573,6 +573,60 @@ attempt to subtract with overflow</code></pre></div></div>
     );
 }
 
+#[test]
+fn wikipedia_first_heading_beats_wikidata_jsonld_short_description_headline() {
+    let html = r##"<!doctype html><html lang="en"><head>
+<title>Rust (programming language) - Wikipedia</title>
+<meta property="og:site_name" content="Wikipedia">
+<link rel="canonical" href="https://en.wikipedia.org/wiki/Rust_(programming_language)">
+<script type="application/ld+json">{"@context":"https://schema.org","@type":"Article","name":"Rust (programming language)","headline":"memory-safe programming language without garbage collection"}</script>
+</head><body class="mediawiki">
+<main id="content">
+  <h1 id="firstHeading" class="firstHeading mw-first-heading"><span class="mw-page-title-main">Rust (programming language)</span></h1>
+  <div id="mw-content-text"><div class="mw-parser-output">
+    <p><b>Rust</b> is a general-purpose programming language emphasizing performance, type safety, and concurrency.</p>
+    <p>It enforces memory safety without requiring a garbage collector by tracking ownership at compile time.</p>
+  </div></div>
+</main>
+</body></html>"##;
+    let res = extract(
+        html,
+        "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+        ExtractMode::Article,
+    );
+    assert_eq!(res.report.adapter, AdapterKind::Wikipedia);
+    assert_eq!(
+        res.document.metadata.title.as_deref(),
+        Some("Rust (programming language)"),
+        "Wikipedia #firstHeading must beat Wikidata's short description in JSON-LD headline"
+    );
+}
+
+#[test]
+fn text_only_kicker_before_h1_is_preserved_for_reader_eyebrow_lifting() {
+    let html = r##"<!doctype html><html lang="en"><head><title>Following the Scheldt</title></head>
+<body><main><article>
+<p class="kicker">Field journal / 07 · East Flanders</p>
+<h1>Following the Scheldt</h1>
+<p>Morning mist still clings to the towpath along the tidal river as the ferry crosses from Bazel to Hemiksem.</p>
+<p>By noon the wind shifts inland and the barges line up below the lock, waiting for high water to carry them south.</p>
+</article></main></body></html>"##;
+    let res = extract(html, "https://example.org/journal/07", ExtractMode::Article);
+    assert!(
+        matches!(res.document.blocks.first(), Some(Block::Paragraph(_))),
+        "text-only kicker should stay ahead of H1, got {:?}",
+        res.document.blocks.first()
+    );
+    assert!(
+        matches!(
+            res.document.blocks.get(1),
+            Some(Block::Heading { level: 1, .. })
+        ),
+        "H1 should remain right after the text kicker, got {:?}",
+        res.document.blocks.get(1)
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Performance
 // ---------------------------------------------------------------------------
