@@ -1,0 +1,33 @@
+name: Feature Request
+description: Suggest a capability, UX refinement, or automation verb for Omasium
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow gap
+      description: Describe the browsing or automation workflow that feels awkward or missing today.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behavior
+      description: How should it work (keybinds, UI surface, CLI/Lua verb, or privacy boundary)?
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Shell / UI / Keybinds
+        - Reader Mode & Lenses
+        - Engine / CEF / GPU / RAM
+        - Shield / Passkeys / Extensions
+        - CLI / Lua Automation / MCP
+        - Sync / Workspaces / Profiles
+        - Packaging / Omarchy Integration
+    validations:
+      required: true

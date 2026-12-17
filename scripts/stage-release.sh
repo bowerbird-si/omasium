@@ -1,0 +1,150 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Assemble self-contained, stripped Linux release archives (.tar.zst + .tar.gz)
+# and BUILD_MANIFEST.json for Omasium (x86_64 and aarch64).
+
+VERSION=""
+ARCH="$(uname -m)"
+TARGET_DIR="target/release"
+OUTPUT_DIR="dist"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --version) VERSION="$2"; shift 2 ;;
+    --arch) ARCH="$2"; shift 2 ;;
+    --target-dir) TARGET_DIR="$2"; shift 2 ;;
+    --output-dir) OUTPUT_DIR="$2"; shift 2 ;;
+    *)
+      echo "Unknown argument: $1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -z "$VERSION" ]]; then
+  echo "Usage: $0 --version <semver> [--arch <x86_64|aarch64>] [--target-dir <dir>] [--output-dir <dir>]" >&2
+  exit 2
+fi
+
+BUNDLE_NAME="omasium-${VERSION}-linux-${ARCH}"
+STAGE_ROOT="$(mktemp -d)"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+
+BUNDLE="${STAGE_ROOT}/${BUNDLE_NAME}"
+mkdir -p \
+  "${BUNDLE}/bin" \
+  "${BUNDLE}/lib/omasium" \
+  "${BUNDLE}/share/applications" \
+  "${BUNDLE}/share/icons/hicolor/scalable/apps" \
+  "${BUNDLE}/share/licenses/omasium" \
+  "${OUTPUT_DIR}"
+
+# 1. Core executables
+for bin in omasium omasium-cef omasium-ctl omasium-mcp; do
+  if [[ ! -x "${TARGET_DIR}/${bin}" ]]; then
+    echo "Missing required release binary: ${TARGET_DIR}/${bin}" >&2
+    exit 1
+  fi
+done
+
+install -m755 "${TARGET_DIR}/omasium" "${BUNDLE}/lib/omasium/omasium"
+install -m755 "${TARGET_DIR}/omasium-cef" "${BUNDLE}/lib/omasium/omasium-cef"
+ln -s "../lib/omasium/omasium" "${BUNDLE}/bin/omasium"
+install -m755 "${TARGET_DIR}/omasium-ctl" "${BUNDLE}/bin/omasium-ctl"
+install -m755 "${TARGET_DIR}/omasium-mcp" "${BUNDLE}/bin/omasium-mcp"
+
+# 2. CEF runtime libraries, resources, and locales staged by cef-dll-sys
+CEF_FILES=(
+  libcef.so
+  libEGL.so
+  libGLESv2.so
+  libvk_swiftshader.so
+  libvulkan.so.1
+  vk_swiftshader_icd.json
+  chrome-sandbox
+  icudtl.dat
+  v8_context_snapshot.bin
+  snapshot_blob.bin
+  chrome_100_percent.pak
+  chrome_200_percent.pak
+  resources.pak
+)
+
+for f in "${CEF_FILES[@]}"; do
+  if [[ -f "${TARGET_DIR}/${f}" ]]; then
+    cp -a "${TARGET_DIR}/${f}" "${BUNDLE}/lib/omasium/${f}"
+  fi
+done
+
+if [[ -d "${TARGET_DIR}/locales" ]]; then
+  cp -a "${TARGET_DIR}/locales" "${BUNDLE}/lib/omasium/locales"
+fi
+
+# Locate Chromium CREDITS.html from target/cef cache if present
+CREDITS_SRC="$(find target/cef -maxdepth 4 -name CREDITS.html -print -quit 2>/dev/null || true)"
+if [[ -n "$CREDITS_SRC" && -f "$CREDITS_SRC" ]]; then
+  install -m644 "$CREDITS_SRC" "${BUNDLE}/share/licenses/omasium/CHROMIUM_CREDITS.html"
+fi
+
+# Strip debug info from binaries and unstripped libcef.so (~2.5 GiB -> ~200 MiB)
+if command -v strip >/dev/null 2>&1; then
+  for elf in \
+    "${BUNDLE}/lib/omasium/omasium" \
+    "${BUNDLE}/lib/omasium/omasium-cef" \
+    "${BUNDLE}/bin/omasium-ctl" \
+    "${BUNDLE}/bin/omasium-mcp"; do
+    strip --strip-unneeded "$elf" || true
+  done
+  for so in "${BUNDLE}/lib/omasium/"*.so "${BUNDLE}/lib/omasium/"*.so.*; do
+    [[ -f "$so" ]] || continue
+    strip --strip-unneeded "$so" || true
+  done
+fi
+
+# 3. Desktop integration & docs
+install -m644 packaging/omasium.desktop "${BUNDLE}/share/applications/omasium.desktop"
+install -m644 packaging/omasium.svg "${BUNDLE}/share/icons/hicolor/scalable/apps/omasium.svg"
+install -m644 README.md "${BUNDLE}/README.md"
+install -m644 SECURITY.md "${BUNDLE}/SECURITY.md"
+if [[ -f LICENSE ]]; then
+  install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
+fi
+
+# 4. Reproducible BUILD_MANIFEST.json recording exact revisions & checksums
+python3 - "$VERSION" "$ARCH" "${BUNDLE}/BUILD_MANIFEST.json" <<'PY'
+import datetime, hashlib, json, pathlib, subprocess, sys, tomllib
+
+version, arch, out_path = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+lock_bytes = pathlib.Path("Cargo.lock").read_bytes()
+lock = tomllib.loads(lock_bytes.decode("utf-8"))
+deps = {
+    p["name"]: p["version"]
+    for p in lock.get("package", [])
+    if p.get("name") in ("gpui", "gpui_renderer_wgpu", "cef", "cef-dll-sys", "adblock", "mlua", "ring")
+}
+git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+rustc = subprocess.check_output(["rustc", "-V"], text=True).strip()
+
+manifest = {
+    "name": "omasium",
+    "version": version,
+    "arch": arch,
+    "git_sha": git_sha,
+    "built_utc": datetime.datetime.now(datetime.UTC).isoformat(),
+    "rustc": rustc,
+    "cargo_lock_sha256": hashlib.sha256(lock_bytes).hexdigest(),
+    "pinned_dependencies": deps,
+}
+out_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY
+
+cp "${BUNDLE}/BUILD_MANIFEST.json" "${OUTPUT_DIR}/${BUNDLE_NAME}.manifest.json"
+
+# 5. Deterministic compressed archives (.tar.zst primary + .tar.gz fallback)
+TAR_OPTS=(--sort=name --owner=0 --group=0 --numeric-owner -C "${STAGE_ROOT}" "${BUNDLE_NAME}")
+tar "${TAR_OPTS[@]}" | zstd -T0 -19 -o "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.zst"
+tar "${TAR_OPTS[@]}" | gzip -9n > "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.gz"
+
+echo "Staged release bundles:"
+ls -lh "${OUTPUT_DIR}/${BUNDLE_NAME}".*
