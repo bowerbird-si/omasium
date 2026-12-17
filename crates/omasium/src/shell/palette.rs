@@ -625,6 +625,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         subtitle: "Reload config.lua settings",
         shortcut: None,
     },
+    ShellCommandDef {
+        id: "passkey.preview",
+        title: "Preview Passkey Modal",
+        subtitle: "Open integrated passkey prompt with live QR code and security key",
+        shortcut: None,
+    },
 ];
 
 fn humanize_action_id(id: &str) -> String {
@@ -1874,6 +1880,14 @@ mod tests {
             user_cmds
                 .iter()
                 .any(|c| c.action == PaletteAction::RunCommand("user.deploy_docs".into()))
+        );
+
+        // Owner-only `> Preview Passkey Modal` command is discoverable via `>`.
+        let passkey_cmds = build_palette_results("> Preview Passkey", &sources);
+        assert!(
+            passkey_cmds
+                .iter()
+                .any(|c| c.action == PaletteAction::RunCommand("passkey.preview".into()))
         );
 
         // `@` narrows strictly to agents; unconnected has ONLY local Omarchy default agent.

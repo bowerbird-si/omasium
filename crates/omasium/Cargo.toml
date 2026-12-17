@@ -43,6 +43,7 @@ omasium-routing = { path = "../omasium-routing" }
 omasium-shield = { path = "../omasium-shield", optional = true }
 omasium-store = { path = "../omasium-store" }
 omasium-vault = { path = "../omasium-vault" }
+omasium-webauthn = { path = "../omasium-webauthn" }
 
 [build-dependencies]
 sha2 = "0.11"

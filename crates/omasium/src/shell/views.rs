@@ -37,6 +37,7 @@ use super::icons::{Icon, icon_svg, keybind_tooltip};
 use super::layout::{TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement};
 use super::origin::{OriginSecurity, classify_origin, host_from_url, tab_display_label};
 use super::palette::{PaletteItem, render_palette_card_with_scroll};
+use super::passkey_modal::render_passkey_modal;
 use super::shortcut_guide::render_shortcut_guide_modal;
 
 pub fn pointer_button(button: MouseButton) -> PointerButton {
@@ -65,6 +66,7 @@ pub enum OverlayKind {
     Palette,
     Dialog,
     PrivateReadingConsent,
+    PasskeyModal,
     Archive,
     TabOverview,
     ShortcutGuide,
@@ -78,7 +80,10 @@ impl OverlayKind {
     /// of the explicit 8-tier Escape stack (`docs/right-panel.md` §5).
     #[must_use]
     pub const fn is_decision_sheet(self) -> bool {
-        matches!(self, Self::Dialog | Self::PrivateReadingConsent)
+        matches!(
+            self,
+            Self::Dialog | Self::PrivateReadingConsent | Self::PasskeyModal
+        )
     }
 
     /// True when this view fills the main content viewport natively with zero modal
@@ -294,6 +299,13 @@ pub fn render_overlay(
         OverlayKind::PrivateReadingConsent => {
             render_private_reading_consent_card(committed_address, dialog_close_focus, theme, cx)
                 .into_any_element()
+        }
+        OverlayKind::PasskeyModal => {
+            if let Some(session) = shell.active_passkey_session() {
+                render_passkey_modal(session, shell.passkey_modal_focus(), theme, cx)
+            } else {
+                div().into_any_element()
+            }
         }
         OverlayKind::ShortcutGuide => {
             let host = host_from_url(committed_address);

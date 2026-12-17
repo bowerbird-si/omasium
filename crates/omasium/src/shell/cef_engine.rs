@@ -2552,7 +2552,9 @@ impl ShellController {
                 });
                 let _ = self.state.process_engine_events(&mut self.engine);
             }
-            HelperExtensionEvent::FaviconUpdated { .. } => {}
+            HelperExtensionEvent::FaviconUpdated { .. }
+            | HelperExtensionEvent::WebAuthnRequest { .. }
+            | HelperExtensionEvent::WebAuthnAborted { .. } => {}
         }
     }
 

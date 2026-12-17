@@ -159,6 +159,26 @@ pub enum HostCommand {
     CancelDownload { download_id: u32 },
     /// Mute or unmute a live CEF view via `CefBrowserHost::SetAudioMuted`.
     SetTabMuted { view_id: u64, muted: bool },
+
+    // --- Additive Phase 5 WebAuthn / Passkey Modal IPC (`BWB-1691`) ---
+    /// Resolve an in-flight WebAuthn ceremony Promise in `view_id` with a serialized
+    /// [`omasium_webauthn::WebAuthnResponse`] JSON payload.
+    WebAuthnResolve {
+        request_id: String,
+        view_id: u64,
+        response_json: String,
+    },
+    /// Reject an in-flight WebAuthn ceremony Promise in `view_id` with a spec-compliant
+    /// W3C `DOMException(message, dom_error_name)`.
+    WebAuthnReject {
+        request_id: String,
+        view_id: u64,
+        dom_error_name: String,
+        message: String,
+    },
+    /// Explicit human-triggered `"Use Chromium dialog…"` escape hatch: replay the
+    /// untouched original `navigator.credentials.create/get` call into Chromium's dialog.
+    WebAuthnFallbackToChromium { request_id: String, view_id: u64 },
 }
 
 /// Core view lifecycle and paint events emitted by `omasium-cef` back to the GPUI shell host.
@@ -272,6 +292,22 @@ pub enum HelperExtensionEvent {
         mime_type: String,
         bytes: Vec<u8>,
     },
+    /// Emitted when a page invokes `navigator.credentials.create/get({ publicKey })`
+    /// intercepted by the document-start WebAuthn bridge (`BWB-1691`).
+    ///
+    /// `frame_url`, `cross_origin`, and `permissions_policy_allowed` are strictly
+    /// populated by the trusted `omasium-cef` browser process — NEVER from page JS.
+    WebAuthnRequest {
+        request_id: String,
+        view_id: u64,
+        frame_url: String,
+        cross_origin: bool,
+        permissions_policy_allowed: bool,
+        request_json: String,
+    },
+    /// Emitted when the page aborts an in-flight WebAuthn ceremony via `AbortSignal`,
+    /// navigates away, or closes the view.
+    WebAuthnAborted { request_id: String, view_id: u64 },
 }
 
 /// Unified wire packet deserializing both core [`HelperMessage`] frames and
@@ -346,6 +382,27 @@ mod tests {
             },
         )
         .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::WebAuthnRequest {
+                request_id: "omw-req-1".into(),
+                view_id: 9,
+                frame_url: "https://nomad.watch/login".into(),
+                cross_origin: false,
+                permissions_policy_allowed: true,
+                request_json: r#"{"kind":"get","publicKey":{"challenge":"AAAA","rpId":"nomad.watch"}}"#
+                    .into(),
+            },
+        )
+        .unwrap();
+        send(
+            &mut buf,
+            &HelperExtensionEvent::WebAuthnAborted {
+                request_id: "omw-req-1".into(),
+                view_id: 9,
+            },
+        )
+        .unwrap();
 
         let mut slice = buf.as_slice();
         assert!(matches!(
@@ -381,6 +438,24 @@ mod tests {
                 ..
             })
         ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::WebAuthnRequest {
+                ref request_id,
+                view_id: 9,
+                ref frame_url,
+                cross_origin: false,
+                permissions_policy_allowed: true,
+                ..
+            }) if request_id == "omw-req-1" && frame_url == "https://nomad.watch/login"
+        ));
+        assert!(matches!(
+            receive::<HelperPacket>(&mut slice).unwrap(),
+            HelperPacket::Extended(HelperExtensionEvent::WebAuthnAborted {
+                ref request_id,
+                view_id: 9,
+            }) if request_id == "omw-req-1"
+        ));
     }
 
     #[test]
@@ -411,6 +486,21 @@ mod tests {
             HostCommand::SetTabMuted {
                 view_id: 1,
                 muted: true,
+            },
+            HostCommand::WebAuthnResolve {
+                request_id: "omw-1".into(),
+                view_id: 1,
+                response_json: r#"{"kind":"assertion","credential":{"id":"abc"}}"#.into(),
+            },
+            HostCommand::WebAuthnReject {
+                request_id: "omw-2".into(),
+                view_id: 1,
+                dom_error_name: "NotAllowedError".into(),
+                message: "WebAuthn ceremony cancelled by user".into(),
+            },
+            HostCommand::WebAuthnFallbackToChromium {
+                request_id: "omw-3".into(),
+                view_id: 1,
             },
         ];
         let mut buf = Vec::new();

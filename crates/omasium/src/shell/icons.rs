@@ -49,6 +49,10 @@ pub enum Icon {
     Workspace,
     Note,
     PrivateMask,
+    Key,
+    Phone,
+    UsbKey,
+    User,
 }
 
 impl Icon {
@@ -88,6 +92,10 @@ impl Icon {
         Self::Workspace,
         Self::Note,
         Self::PrivateMask,
+        Self::Key,
+        Self::Phone,
+        Self::UsbKey,
+        Self::User,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -129,6 +137,10 @@ impl Icon {
             Self::Workspace => "icons/workspace.svg",
             Self::Note => "icons/note.svg",
             Self::PrivateMask => "icons/private-mask.svg",
+            Self::Key => "icons/key.svg",
+            Self::Phone => "icons/phone.svg",
+            Self::UsbKey => "icons/usb-key.svg",
+            Self::User => "icons/user.svg",
         }
     }
 
@@ -240,6 +252,18 @@ impl Icon {
             }
             Self::PrivateMask => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5c3.5-2 14.5-2 18 0"/><path d="M6.5 10.5l1.3-5.2a1.4 1.4 0 0 1 1.7-1l2.5.8 2.5-.8a1.4 1.4 0 0 1 1.7 1l1.3 5.2"/><circle cx="8.5" cy="15.5" r="2.6"/><circle cx="15.5" cy="15.5" r="2.6"/><path d="M11.1 15.5h1.8"/></svg>"##
+            }
+            Self::Key => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="8.2" cy="14.2" r="4.2"/><path d="M11.4 11.2L20 3.8"/><path d="M17.2 6.2l2.3 2.3"/><path d="M14.6 8.5l2 2"/></svg>"##
+            }
+            Self::Phone => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="6.5" y="2.8" width="11" height="18.4" rx="2.2"/><line x1="10.5" y1="17.8" x2="13.5" y2="17.8"/></svg>"##
+            }
+            Self::UsbKey => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="8" width="11.5" height="8" rx="1.8"/><path d="M15.5 9.6H20v4.8h-4.5"/><circle cx="9.6" cy="12" r="1.4"/></svg>"##
+            }
+            Self::User => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8.2" r="3.6"/><path d="M5 19.5a7 7 0 0 1 14 0"/></svg>"##
             }
         }
     }
