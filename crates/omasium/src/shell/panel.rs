@@ -43,6 +43,7 @@ use crate::{Shell, Theme};
 use super::agent_tab::{AgentTabController, render_agent_tab};
 use super::archive::{ArchiveEntry, ArchiveScope, format_hhmm, strip_url_scheme};
 use super::cef_engine::{LiveDownloadItem, ProfileItem, ViewShieldSnapshot};
+use super::desktop_drag::{DownloadDragGhost, DownloadDragPayload};
 use super::extensions::{ExtensionsSnapshot, site_access_label};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
 use super::layout::{
@@ -676,6 +677,7 @@ pub struct RightPanelInfo {
     pub shield_snapshot: Option<ViewShieldSnapshot>,
     pub vault_backend_label: String,
     pub site_passthrough_summary: String,
+    pub site_routing_rule: Option<String>,
     pub reader_outline: Option<ReaderOutlineSummary>,
     pub reading_items: Vec<ReadingItemRecord>,
     pub bookmarks: Vec<BookmarkRecord>,
@@ -2095,11 +2097,64 @@ fn render_about_tab(
             )
             .into_any_element();
 
+        let routing_value = {
+            let has_host = !host_from_url(&info.url).is_empty()
+                && (info.url.starts_with("http://") || info.url.starts_with("https://"));
+            let has_rule = info.site_routing_rule.is_some();
+            let rule_label = info
+                .site_routing_rule
+                .clone()
+                .unwrap_or_else(|| "Default routing".to_owned());
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(if has_rule {
+                            theme.accent
+                        } else {
+                            theme.foreground
+                        }))
+                        .child(rule_label),
+                )
+                .when(has_host, |row| {
+                    row.child(
+                        div()
+                            .id("about-site-route-toggle")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .flex_none()
+                            .h(px(20.))
+                            .px(px(6.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.accent))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.toggle_site_routing_rule_for_active(window, cx);
+                            }))
+                            .child(if has_rule { "Clear" } else { "Always here" }),
+                    )
+                })
+                .into_any_element()
+        };
+
         kit::card(theme)
             .gap(px(2.))
             .child(kit::kv_row("Workspace", info.workspace.clone(), theme))
             .child(kit::kv_row_custom("Profile", profile_value, theme))
             .child(kit::kv_row_custom("Vault", vault_value, theme))
+            .child(kit::kv_row_custom("Routing", routing_value, theme))
             .child(kit::kv_row(
                 "Shortcuts",
                 info.site_passthrough_summary.clone(),
@@ -5338,6 +5393,9 @@ fn render_downloads_tab(
                                 let meta_line = meta_parts.join(" · ");
                                 let open_path = item.path.clone();
                                 let reveal_path = item.path.clone();
+                                let drag_path = item.path.clone();
+                                let drag_name = item.filename.clone();
+                                let uri_export_path = item.path.clone();
                                 let copy_url = item.url.clone();
                                 let row_group: SharedString = format!("panel-dl-row-{idx}").into();
                                 let act_group = row_group.clone();
@@ -5366,6 +5424,15 @@ fn render_downloads_tab(
                                             this.open_download_file(open_path.clone(), window, cx);
                                         }
                                     }))
+                                    .when(!drag_path.is_empty(), |el| {
+                                        let payload =
+                                            DownloadDragPayload::from_path(drag_name.clone(), drag_path.clone());
+                                        el.on_drag(payload, move |p, _, _, cx| {
+                                            cx.new(|_| DownloadDragGhost {
+                                                filename: p.filename.clone(),
+                                            })
+                                        })
+                                    })
                                     .child(
                                         div()
                                             .flex_none()
@@ -5432,6 +5499,23 @@ fn render_downloads_tab(
                                             })
                                             .when(!reveal_path.is_empty(), |bar| {
                                                 bar.child(kit::icon_btn(
+                                                    ("panel-dl-uri", idx),
+                                                    Icon::ExternalLink,
+                                                    "Copy file URI (Wayland drag/paste)",
+                                                    None,
+                                                    false,
+                                                    true,
+                                                    move |this, window, cx| {
+                                                        this.export_download_uri_live(
+                                                            uri_export_path.clone(),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                    theme,
+                                                    cx,
+                                                ))
+                                                .child(kit::icon_btn(
                                                     ("panel-dl-reveal", idx),
                                                     Icon::Folder,
                                                     "Show in folder",

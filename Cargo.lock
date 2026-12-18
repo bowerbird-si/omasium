@@ -4367,6 +4367,7 @@ dependencies = [
  "omasium-extract",
  "omasium-notes",
  "omasium-protocol",
+ "omasium-routing",
  "omasium-sync",
  "omasium-vault",
  "serde",

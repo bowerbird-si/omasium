@@ -883,6 +883,25 @@ impl Shell {
                 &live_downloads,
             )
         };
+        let site_routing_rule =
+            if !host.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
+                let store = omasium_routing::RoutingTomlStore::new(
+                    self.config_manager.config_dir().join("routing.toml"),
+                );
+                store
+                    .load_rules()
+                    .ok()
+                    .and_then(|rules| {
+                        rules.into_iter().find(|r| {
+                            r.host
+                                .as_deref()
+                                .is_some_and(|h| h.eq_ignore_ascii_case(&host))
+                        })
+                    })
+                    .map(|r| format!("Always → {}", r.workspace))
+            } else {
+                None
+            };
         RightPanelInfo {
             title: view
                 .filter(|v| !v.title.is_empty())
@@ -910,6 +929,7 @@ impl Shell {
             shield_snapshot: live_shield,
             vault_backend_label,
             site_passthrough_summary,
+            site_routing_rule,
             reader_outline,
             reading_items: self.list_reading_items_live(),
             bookmarks: self.list_bookmarks_live(),

@@ -17,6 +17,7 @@ omasium-config = { path = "../omasium-config" }
 omasium-extract = { path = "../omasium-extract" }
 omasium-notes = { path = "../omasium-notes" }
 omasium-protocol = { path = "../omasium-protocol" }
+omasium-routing = { path = "../omasium-routing" }
 omasium-sync = { path = "../omasium-sync" }
 omasium-vault = { path = "../omasium-vault" }
 serde = { version = "1", features = ["derive"] }
