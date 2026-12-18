@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use gpui::{
     AnyElement, Context, Entity, FocusHandle, FontWeight, Image, KeyDownEvent, MouseButton,
-    MouseDownEvent, Role, SharedString, div, prelude::*, px, rgb,
+    MouseDownEvent, Render, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 use gpui_base::input::{Input as RailInput, InputState};
 use omasium_core::{FolderId, FolderKind, PinId, RailEntry, TabId};
@@ -27,11 +27,105 @@ use omasium_engine::ViewId;
 
 use crate::{Shell, Theme};
 
-use super::cef_engine::ShellController;
+use super::cef_engine::{RailDropTarget, ShellController};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon, workspace_icon};
 use super::layout::{PanelPresentation, RAIL_WIDTH, WorkspaceSwitcherPlacement};
 use super::origin::{classify_origin, tab_display_label};
 use super::views::{OverlayKind, RailFolderPrompt};
+
+/// Payload carried while dragging a tab or pin in the left rail.
+#[derive(Clone, Debug)]
+pub enum RailDragItem {
+    Tab {
+        tab_id: TabId,
+        label: String,
+        bg: u32,
+        fg: u32,
+        border: u32,
+        accent: u32,
+    },
+    Pin {
+        pin_id: PinId,
+        label: String,
+        bg: u32,
+        fg: u32,
+        border: u32,
+        accent: u32,
+    },
+}
+
+struct RailDragGhost {
+    label: String,
+    is_pin: bool,
+    bg: u32,
+    fg: u32,
+    border: u32,
+    accent: u32,
+}
+
+impl Render for RailDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.))
+            .py(px(5.))
+            .max_w(px(210.))
+            .rounded(px(6.))
+            .bg(rgb(self.bg))
+            .border_1()
+            .border_color(rgb(self.border))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .child(icon_svg(
+                if self.is_pin { Icon::Pin } else { Icon::Globe },
+                12.,
+                self.accent,
+            ))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(self.fg))
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+fn spawn_rail_drag_ghost(
+    item: &RailDragItem,
+    _offset: gpui::Point<gpui::Pixels>,
+    _window: &mut Window,
+    cx: &mut gpui::App,
+) -> Entity<RailDragGhost> {
+    let (label, is_pin, bg, fg, border, accent) = match item {
+        RailDragItem::Tab {
+            label,
+            bg,
+            fg,
+            border,
+            accent,
+            ..
+        } => (label.clone(), false, *bg, *fg, *border, *accent),
+        RailDragItem::Pin {
+            label,
+            bg,
+            fg,
+            border,
+            accent,
+            ..
+        } => (label.clone(), true, *bg, *fg, *border, *accent),
+    };
+    cx.new(move |_| RailDragGhost {
+        label,
+        is_pin,
+        bg,
+        fg,
+        border,
+        accent,
+    })
+}
 
 struct PinRow {
     slot: usize,
@@ -464,6 +558,16 @@ pub fn render_left_rail(
             muted,
         } = row;
         let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
+        let drag_pin = RailDragItem::Pin {
+            pin_id,
+            label: label.clone(),
+            bg: theme.field,
+            fg: theme.foreground,
+            border: theme.accent,
+            accent: theme.accent,
+        };
+        let drag_accent = theme.accent;
+        let drag_wash = theme.wash;
         div()
             .id(("rail-pin", slot))
             .role(Role::Button)
@@ -484,6 +588,16 @@ pub fn render_left_rail(
                 theme.secondary
             }))
             .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .on_drag(drag_pin, spawn_rail_drag_ghost)
+            .drag_over::<RailDragItem>(move |style, _, _, _| {
+                style
+                    .bg(rgb(drag_wash))
+                    .border_t_2()
+                    .border_color(rgb(drag_accent))
+            })
+            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
+                this.handle_rail_drop(item, RailDropTarget::PinnedZone, cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -580,6 +694,16 @@ pub fn render_left_rail(
         let row_group: SharedString = format!("rail-tab-row-{slot}").into();
         let close_group = row_group.clone();
         let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
+        let drag_tab = RailDragItem::Tab {
+            tab_id,
+            label: label.clone(),
+            bg: theme.field,
+            fg: theme.foreground,
+            border: theme.accent,
+            accent: theme.accent,
+        };
+        let drag_accent = theme.accent;
+        let drag_wash = theme.wash;
 
         div()
             .id(("rail-tab", slot))
@@ -602,6 +726,16 @@ pub fn render_left_rail(
                 theme.secondary
             }))
             .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .on_drag(drag_tab, spawn_rail_drag_ghost)
+            .drag_over::<RailDragItem>(move |style, _, _, _| {
+                style
+                    .bg(rgb(drag_wash))
+                    .border_t_2()
+                    .border_color(rgb(drag_accent))
+            })
+            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
+                this.handle_rail_drop(item, RailDropTarget::BeforeTab(tab_id), cx);
+            }))
             .on_mouse_down(
                 MouseButton::Middle,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -740,6 +874,8 @@ pub fn render_left_rail(
         let has_children =
             !folder.pins.is_empty() || !folder.tabs.is_empty() || !folder.children.is_empty();
 
+        let folder_drag_accent = theme.accent;
+        let folder_drag_wash = theme.wash;
         let header = div()
             .id(("rail-folder", folder.slot))
             .group(folder_group)
@@ -760,6 +896,15 @@ pub fn render_left_rail(
                 theme.secondary
             }))
             .hover(move |s| s.bg(rgb(hover_bg)).text_color(rgb(theme.foreground)))
+            .drag_over::<RailDragItem>(move |style, _, _, _| {
+                style
+                    .bg(rgb(folder_drag_wash))
+                    .border_1()
+                    .border_color(rgb(folder_drag_accent))
+            })
+            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
+                this.handle_rail_drop(item, RailDropTarget::IntoFolder(folder_id), cx);
+            }))
             .on_mouse_down(
                 MouseButton::Right,
                 cx.listener(move |this, event: &MouseDownEvent, window, cx| {
@@ -1051,9 +1196,20 @@ pub fn render_left_rail(
         // Ungrouped ordered open-tab list driven directly by `BrowserState`.
         .children(tab_rows.into_iter().map(&render_tab_row))
         // Centered `+` directly underneath the open tabs + quiet new-folder icon beside it.
+        // Also serves as a clean unfiled-open drop target for pulling tabs out of folders or pins.
         .child(
             div()
+                .id("rail-open-drop-zone")
                 .mt(px(4.))
+                .rounded(px(5.))
+                .drag_over::<RailDragItem>({
+                    let accent = theme.accent;
+                    let wash = theme.wash;
+                    move |style, _, _, _| style.bg(rgb(wash)).border_t_2().border_color(rgb(accent))
+                })
+                .on_drop(cx.listener(|this, item: &RailDragItem, _, cx| {
+                    this.handle_rail_drop(item, RailDropTarget::OpenUnfiledZone, cx);
+                }))
                 .flex()
                 .items_center()
                 .gap(px(3.))

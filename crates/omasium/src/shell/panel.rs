@@ -33,6 +33,7 @@ use omasium_extract::{Confidence, DocumentAst, HeadingOutlineEntry};
 use omasium_notes::{NoteAccessContext, NoteDocument, NoteKey, NoteScope, NotesError, NotesStore};
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, ReadingItemRecord, ReadingStatus, ShieldMode,
+    SitePermissionDecision, SitePermissionRecord,
 };
 use omasium_vault::registrable_domain_for_host;
 
@@ -40,7 +41,7 @@ use crate::{Shell, Theme};
 
 use super::agent_tab::{AgentTabController, render_agent_tab};
 use super::archive::{ArchiveEntry, ArchiveScope, format_hhmm, strip_url_scheme};
-use super::cef_engine::{LiveDownloadItem, ViewShieldSnapshot};
+use super::cef_engine::{LiveDownloadItem, ProfileItem, ViewShieldSnapshot};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
 use super::layout::{
     PanelPresentation, RIGHT_PANEL_AGENT_WIDTH, RIGHT_PANEL_WIDTH, clamp_right_panel_width,
@@ -48,6 +49,7 @@ use super::layout::{
 use super::origin::{
     OriginSecurity, canonical_url, classify_origin, host_from_url, tab_display_label,
 };
+use super::permissions::{permission_display_label, permission_icon};
 use super::reader_view::{parse_markdown_to_extract_result, render_document_ast_blocks};
 use super::shortcuts::catalog_action_summary;
 
@@ -627,6 +629,11 @@ pub struct RightPanelInfo {
     pub visited_entries: Vec<ArchiveEntry>,
     pub live_downloads: Vec<LiveDownloadItem>,
     pub persisted_downloads: Vec<DownloadRecord>,
+    pub devtools_open: bool,
+    pub profiles: Vec<ProfileItem>,
+    pub workspace_assigned_profile_id: Option<omasium_core::ProfileId>,
+    pub active_workspace_is_named: bool,
+    pub site_permissions: Vec<SitePermissionRecord>,
 }
 
 /// Convert `omasium-config`'s `ShieldMode` to `omasium-store`'s `ShieldMode`.
@@ -1578,6 +1585,46 @@ fn render_about_tab(
                     !info.url.is_empty(),
                     false,
                     |this, _, cx| this.copy_active_address(cx),
+                ))
+                .child(ghost_btn(
+                    "panel-devtools",
+                    Icon::Crosshair,
+                    if info.devtools_open {
+                        "Close DevTools"
+                    } else {
+                        "Inspect"
+                    },
+                    Some("F12"),
+                    info.document > 0 || !is_internal_page,
+                    info.devtools_open,
+                    |this, window, cx| this.toggle_devtools(window, cx),
+                ))
+                .child(ghost_btn(
+                    "panel-find",
+                    Icon::Search,
+                    "Find",
+                    Some("Ctrl F"),
+                    true,
+                    false,
+                    |this, window, cx| this.open_find_in_page(window, cx),
+                ))
+                .child(ghost_btn(
+                    "panel-source",
+                    Icon::Code,
+                    "Source",
+                    Some("Ctrl U"),
+                    info.url.starts_with("http://") || info.url.starts_with("https://"),
+                    false,
+                    |this, window, cx| this.open_active_view_source(window, cx),
+                ))
+                .child(ghost_btn(
+                    "panel-print-pdf",
+                    Icon::Printer,
+                    "Save PDF",
+                    Some("Ctrl P"),
+                    info.document > 0 || !is_internal_page,
+                    false,
+                    |this, window, cx| this.print_active_page_to_pdf(window, cx),
                 )),
         )
         .child(shield_section);
@@ -1661,7 +1708,86 @@ fn render_about_tab(
                         info.profile.clone()
                     },
                     theme,
-                )),
+                ))
+                .when(!info.is_private && !info.profiles.is_empty(), |col| {
+                    let assigned = info.workspace_assigned_profile_id;
+                    let is_named_ws = info.active_workspace_is_named;
+                    let profiles = info.profiles.clone();
+                    col.child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(4.))
+                            .children(profiles.into_iter().enumerate().map(|(idx, prof)| {
+                                let is_selected = if prof.is_default {
+                                    assigned.is_none() || assigned == Some(prof.id)
+                                } else {
+                                    assigned == Some(prof.id)
+                                };
+                                let target_pid = if prof.is_default { None } else { Some(prof.id) };
+                                let pname = prof.name.clone();
+                                div()
+                                    .id(("about-profile-chip", idx))
+                                    .role(Role::Button)
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.hairline
+                                    }))
+                                    .when(is_selected, |el| el.bg(rgb(theme.wash)))
+                                    .text_size(px(10.5))
+                                    .font_weight(if is_selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(if is_selected {
+                                        theme.accent
+                                    } else {
+                                        theme.muted
+                                    }))
+                                    .when(is_named_ws, |el| {
+                                        el.cursor_pointer()
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.assign_active_workspace_profile(
+                                                    target_pid, window, cx,
+                                                );
+                                            }))
+                                    })
+                                    .child(pname)
+                            }))
+                            .child(
+                                div()
+                                    .id("about-create-profile-work")
+                                    .role(Role::Button)
+                                    .px(px(7.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .text_size(px(10.5))
+                                    .text_color(rgb(theme.muted))
+                                    .tooltip(keybind_tooltip(
+                                        "Create an isolated cookie/login profile",
+                                        None,
+                                        theme,
+                                    ))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.quick_create_isolated_profile(window, cx);
+                                    }))
+                                    .child("+ New profile"),
+                            ),
+                    )
+                }),
         )
         // Site group
         .child(
@@ -1686,7 +1812,117 @@ fn render_about_tab(
                     "Shortcuts",
                     info.site_passthrough_summary.clone(),
                     theme,
-                )),
+                ))
+                .when(!info.site_permissions.is_empty(), |col| {
+                    let perms = info.site_permissions.clone();
+                    col.child(
+                        div()
+                            .pt(px(6.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .text_size(px(theme.text_meta()))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(theme.muted))
+                                    .child("Site permissions"),
+                            )
+                            .children(perms.into_iter().enumerate().map(|(idx, rec)| {
+                                let allowed = rec.decision == SitePermissionDecision::Allow;
+                                let pid = rec.profile_id.clone();
+                                let orig = rec.origin.clone();
+                                let perm = rec.permission.clone();
+                                let pid_rev = pid.clone();
+                                let orig_rev = orig.clone();
+                                let perm_rev = perm.clone();
+                                let next_decision = if allowed {
+                                    SitePermissionDecision::Deny
+                                } else {
+                                    SitePermissionDecision::Allow
+                                };
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .py(px(2.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .child(icon_svg(
+                                                permission_icon(&perm),
+                                                12.,
+                                                if allowed { theme.accent } else { theme.danger },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(theme.text_meta()))
+                                                    .text_color(rgb(theme.foreground))
+                                                    .child(permission_display_label(&perm)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("about-perm-toggle", idx))
+                                                    .role(Role::Button)
+                                                    .px(px(6.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(rgb(theme.hairline))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(if allowed {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.danger
+                                                    }))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.update_saved_site_permission(
+                                                            &pid,
+                                                            &orig,
+                                                            &perm,
+                                                            next_decision,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child(if allowed {
+                                                        "Allowed"
+                                                    } else {
+                                                        "Blocked"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("about-perm-reset", idx))
+                                                    .role(Role::Button)
+                                                    .px(px(4.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .cursor_pointer()
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme.muted))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.revoke_saved_site_permission(
+                                                            &pid_rev, &orig_rev, &perm_rev, cx,
+                                                        );
+                                                    }))
+                                                    .child("Reset"),
+                                            ),
+                                    )
+                            })),
+                    )
+                }),
         )
         // Engine diagnostics disclosure (collapsed by default in drawer, expanded in Maximized!)
         .child(

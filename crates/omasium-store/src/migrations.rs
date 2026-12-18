@@ -6,7 +6,7 @@ use rusqlite::{Connection, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 /// Latest shipped schema version.
-pub const LATEST_SCHEMA_VERSION: u32 = 1;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
 /// Single immutable SQL migration step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -304,6 +304,30 @@ CREATE TABLE IF NOT EXISTS bookmark_folders (
 );
 "#;
 
+/// Migration v3: add per-profile site permission grants (`site_permissions`)
+/// and per-profile per-host zoom levels (`site_zoom_levels`).
+pub const MIGRATION_V3_SQL: &str = r#"
+CREATE TABLE IF NOT EXISTS site_permissions (
+    profile_id TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    permission TEXT NOT NULL,
+    decision TEXT NOT NULL CHECK(decision IN ('allow', 'deny')),
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, origin, permission)
+);
+
+CREATE INDEX IF NOT EXISTS idx_site_permissions_origin
+    ON site_permissions(profile_id, origin);
+
+CREATE TABLE IF NOT EXISTS site_zoom_levels (
+    profile_id TEXT NOT NULL,
+    host TEXT NOT NULL,
+    zoom_level REAL NOT NULL,
+    updated_at_ms INTEGER NOT NULL,
+    PRIMARY KEY (profile_id, host)
+);
+"#;
+
 /// All standard ordered schema migrations.
 pub const STANDARD_MIGRATIONS: &[Migration] = &[
     Migration {
@@ -315,6 +339,11 @@ pub const STANDARD_MIGRATIONS: &[Migration] = &[
         version: 2,
         name: "workspace_icons_preferences_and_bookmark_folders",
         sql: MIGRATION_V2_SQL,
+    },
+    Migration {
+        version: 3,
+        name: "site_permissions_and_zoom_levels",
+        sql: MIGRATION_V3_SQL,
     },
 ];
 

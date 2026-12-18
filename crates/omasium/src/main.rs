@@ -57,6 +57,8 @@ use shell::broker_bridge::{
 };
 use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
 use shell::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
+use shell::devtools::{DevToolsDock, DevToolsDrawerState, render_devtools_header};
+use shell::find_bar::{FindBarState, count_text_matches, render_find_bar};
 use shell::host_protocol::{
     ContextMenuEditAction, ContextMenuRequest, HostCommand, MAX_READER_IMAGE_BYTES, base64_decode,
     validate_reader_image_url,
@@ -80,6 +82,8 @@ use shell::panel::{
 use shell::passkey_modal::{
     PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
 };
+use shell::permissions::{PendingPermissionPrompt, render_permission_prompt_card};
+use shell::rail::RailDragItem;
 use shell::rail::render_left_rail;
 use shell::reader_view::{
     CachedDomSnapshot, PendingReaderNavigation, PendingSnapshotIntent, READER_LINE_SCROLL_PX,
@@ -119,6 +123,12 @@ actions!(
         ZoomIn,
         ZoomOut,
         ZoomReset,
+        ToggleDevTools,
+        FindInPage,
+        FindNext,
+        FindPrev,
+        ViewSource,
+        PrintPage,
         ToggleRail,
         ToggleRightPanel,
         MaximizeRightPanel,
@@ -214,6 +224,7 @@ pub(crate) struct Shell {
     rail_folder_input: Entity<InputState>,
     bookmark_folder_input: Entity<InputState>,
     zap_selector_input: Entity<InputState>,
+    find_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
     note_syncing_programmatically: bool,
     page_input: Entity<PageInput>,
@@ -234,6 +245,11 @@ pub(crate) struct Shell {
     pending_reader_navigations: BTreeMap<ViewId, PendingReaderNavigation>,
     pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
     split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
+    devtools_drawer: Option<DevToolsDrawerState>,
+    devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
+    find_bar: FindBarState,
+    pending_permissions: Vec<PendingPermissionPrompt>,
+    next_pdf_request_id: u64,
     held_ctrl: HeldCtrlHints,
     ctrl_hint_task: Option<Task<()>>,
     switcher_delay_task: Option<Task<()>>,
@@ -417,6 +433,15 @@ impl Shell {
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Element Zapper CSS selector".into())),
+            );
+            field
+        });
+
+        let find_input = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Find in page…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Find in page".into())),
             );
             field
         });
@@ -646,6 +671,33 @@ impl Shell {
         .detach();
 
         cx.subscribe_in(
+            &find_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Focus => {
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
+                    InputEvent::Change => {
+                        if this.find_bar.open {
+                            this.run_find_in_page(true, false, cx);
+                        }
+                    }
+                    InputEvent::PressEnter { .. } => {
+                        if this.find_bar.open {
+                            this.step_find_in_page(true, cx);
+                        }
+                    }
+                    InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &zap_selector_input,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -811,6 +863,7 @@ impl Shell {
             rail_folder_input,
             bookmark_folder_input,
             zap_selector_input,
+            find_input,
             note_textarea,
             note_syncing_programmatically: false,
             page_input,
@@ -831,6 +884,11 @@ impl Shell {
             pending_reader_navigations: BTreeMap::new(),
             pending_reader_nav_timeouts: BTreeMap::new(),
             split_resize_drag: None,
+            devtools_drawer: None,
+            devtools_resize_drag: None,
+            find_bar: FindBarState::default(),
+            pending_permissions: Vec::new(),
+            next_pdf_request_id: 1,
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
             switcher_delay_task: None,
@@ -1635,6 +1693,7 @@ impl Shell {
                 .is_focused(window)
             || self.history_filter.focus_handle(cx).is_focused(window)
             || self.zap_selector_input.focus_handle(cx).is_focused(window)
+            || self.find_input.focus_handle(cx).is_focused(window)
             || self.agent_focus.is_focused(window)
             || self.right_panel_focus.is_focused(window)
     }
@@ -4369,6 +4428,11 @@ impl Shell {
             "split.close" => self.unsplit_active_view(window, cx),
             "split.swap" => self.swap_split_panes(cx),
             "split.flip" => self.flip_split_axis(cx),
+            "devtools.toggle" => self.toggle_devtools(window, cx),
+            "devtools.picker" => self.toggle_inspect_picker(window, cx),
+            "page.find" => self.open_find_in_page(window, cx),
+            "page.view_source" => self.open_active_view_source(window, cx),
+            "page.print_pdf" => self.print_active_page_to_pdf(window, cx),
             "rail.toggle" => self.toggle_rail(window, cx),
             "pin.toggle" | "pin.add" => self.toggle_pin_active(cx),
             "tab.open" => self.open_new_tab(window, cx),
@@ -4621,6 +4685,24 @@ impl Shell {
     ) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
+        if self.find_bar.open {
+            self.close_find_in_page(window, cx);
+            return;
+        }
+        if let Some(dt) = &mut self.devtools_drawer
+            && dt.inspect_picker_active
+        {
+            let target_vid = dt.target_view_id;
+            dt.inspect_picker_active = false;
+            if let Some(host) = &self.host {
+                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                    target_view_id: target_vid.raw(),
+                    active: false,
+                });
+            }
+            cx.notify();
+            return;
+        }
         if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown) {
             self.chrome.overlay = None;
         }
@@ -5309,6 +5391,18 @@ impl Shell {
             ContextMenuAction::OpenPageDetails => {
                 self.open_right_panel_tab(PanelTab::About, window, cx);
             }
+            ContextMenuAction::InspectElement { view_id, x, y } => {
+                self.inspect_element_at(ViewId::new(view_id), x, y, window, cx);
+            }
+            ContextMenuAction::FindInPage => {
+                self.open_find_in_page(window, cx);
+            }
+            ContextMenuAction::ViewPageSource(url) => {
+                self.open_view_source_url(&url, window, cx);
+            }
+            ContextMenuAction::PrintPagePdf => {
+                self.print_active_page_to_pdf(window, cx);
+            }
             ContextMenuAction::TogglePinTab(tab_id) => {
                 let _ = self.controller.toggle_pin_tab(tab_id);
                 self.controller.save_session_snapshot();
@@ -5764,10 +5858,46 @@ impl Shell {
     /// Explicit 8-tier Escape Stack (`BWB-1515`, `docs/right-panel.md` §5).
     fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
+        if self.find_bar.open {
+            self.close_find_in_page(window, cx);
+            return;
+        }
+        if let Some(dt) = &mut self.devtools_drawer
+            && dt.inspect_picker_active
+        {
+            let target_vid = dt.target_view_id;
+            dt.inspect_picker_active = false;
+            if let Some(host) = &self.host {
+                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                    target_view_id: target_vid.raw(),
+                    active: false,
+                });
+            }
+            cx.notify();
+            return;
+        }
         if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown)
             && self.chrome.creating_workspace
         {
             self.cancel_new_workspace_input(window, cx);
+            return;
+        }
+        if self.find_bar.open {
+            self.close_find_in_page(window, cx);
+            return;
+        }
+        if let Some(dt) = &mut self.devtools_drawer
+            && dt.inspect_picker_active
+        {
+            let target_vid = dt.target_view_id;
+            dt.inspect_picker_active = false;
+            if let Some(host) = &self.host {
+                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                    target_view_id: target_vid.raw(),
+                    active: false,
+                });
+            }
+            cx.notify();
             return;
         }
         if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown)
@@ -6289,6 +6419,24 @@ impl Shell {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
         self.cancel_reader_scroll_inertia();
+        if self.find_bar.open {
+            self.close_find_in_page(window, cx);
+            return;
+        }
+        if let Some(dt) = &mut self.devtools_drawer
+            && dt.inspect_picker_active
+        {
+            let target_vid = dt.target_view_id;
+            dt.inspect_picker_active = false;
+            if let Some(host) = &self.host {
+                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                    target_view_id: target_vid.raw(),
+                    active: false,
+                });
+            }
+            cx.notify();
+            return;
+        }
         if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown) {
             self.chrome.overlay = None;
         }
@@ -6712,6 +6860,655 @@ impl Shell {
             .child(divider)
             .child(secondary_pane)
             .into_any_element()
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 1 · Docked Chromium DevTools, Inspect Element, Find, Source, Print/PDF,
+    //          Rail Drag-and-Drop, Site Permissions & Multi-Profile Isolation
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn toggle_devtools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_vid) = self.controller.active_view_id() else {
+            self.show_toast("DevTools requires an active web page", window, cx);
+            return;
+        };
+        if self
+            .devtools_drawer
+            .is_some_and(|d| d.target_view_id == target_vid)
+        {
+            self.close_devtools(window, cx);
+            return;
+        }
+        self.open_devtools_for_view(target_vid, None, window, cx);
+    }
+
+    pub(crate) fn inspect_element_at(
+        &mut self,
+        target_vid: ViewId,
+        x: i32,
+        y: i32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_devtools_for_view(target_vid, Some((x, y)), window, cx);
+    }
+
+    fn open_devtools_for_view(
+        &mut self,
+        target_vid: ViewId,
+        inspect_at: Option<(i32, i32)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.views.contains_key(&target_vid) {
+            self.show_toast("DevTools requires a live web page", window, cx);
+            return;
+        }
+        // Exit Reader Mode automatically when inspecting the underlying web page.
+        if self.is_active_tab_in_reader() {
+            self.toggle_reader_mode(window, cx);
+        }
+        if let Some(existing) = self.devtools_drawer {
+            if existing.target_view_id == target_vid {
+                if let (Some((x, y)), Some(host)) = (inspect_at, &self.host) {
+                    host.send_command(&shell::host_protocol::HostCommand::InspectElementAt {
+                        target_view_id: target_vid.raw(),
+                        x,
+                        y,
+                    });
+                }
+                if let Some(dt) = &mut self.devtools_drawer {
+                    dt.focused = true;
+                }
+                self.bind_page_input_for_active_view(window, cx);
+                cx.notify();
+                return;
+            }
+            // Switching DevTools to a different tab: close previous target's DevTools cleanly.
+            self.close_devtools(window, cx);
+        }
+
+        let dock = DevToolsDock::Bottom;
+        let bounds = self.chrome_layout(window).page_bounds;
+        let dt_layout = omasium::PageLayout::new(1, bounds, window.scale_factor());
+        let devtools_vid = self.controller.allocate_auxiliary_view_id();
+        let target_fps = omasium::DEFAULT_FRAME_RATE;
+        let mut drawer = DevToolsDrawerState::new(target_vid, devtools_vid, dock);
+        drawer.focused = false;
+        self.devtools_drawer = Some(drawer);
+        if let Some(host) = &self.host {
+            host.send_command(&shell::host_protocol::HostCommand::OpenDevTools {
+                target_view_id: target_vid.raw(),
+                devtools_view_id: devtools_vid.raw(),
+                layout: dt_layout,
+                target_fps,
+                inspect_at,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_devtools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(dt) = self.devtools_drawer.take() else {
+            return;
+        };
+        self.devtools_resize_drag = None;
+        if let Some(host) = &self.host {
+            if dt.inspect_picker_active {
+                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                    target_view_id: dt.target_view_id.raw(),
+                    active: false,
+                });
+            }
+            host.send_command(&shell::host_protocol::HostCommand::CloseDevTools {
+                target_view_id: dt.target_view_id.raw(),
+            });
+        }
+        self.teardown_devtools_surface(dt.devtools_view_id, window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_devtools_dock(&mut self, dock: DevToolsDock, cx: &mut Context<Self>) {
+        if let Some(dt) = &mut self.devtools_drawer {
+            dt.dock = dock;
+            dt.size_px = dock.default_size_px();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_inspect_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(target_vid) = self.controller.active_view_id() else {
+            return;
+        };
+        if self
+            .devtools_drawer
+            .is_none_or(|d| d.target_view_id != target_vid)
+        {
+            self.open_devtools_for_view(target_vid, None, window, cx);
+        }
+        let next_active = if let Some(dt) = &mut self.devtools_drawer {
+            dt.inspect_picker_active = !dt.inspect_picker_active;
+            if dt.inspect_picker_active {
+                dt.focused = false;
+            }
+            dt.inspect_picker_active
+        } else {
+            false
+        };
+        if let Some(host) = &self.host {
+            host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
+                target_view_id: target_vid.raw(),
+                active: next_active,
+            });
+        }
+        self.bind_page_input_for_active_view(window, cx);
+        if next_active {
+            self.show_toast("Click any element on the page to inspect it", window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn handle_devtools_state_changed(
+        &mut self,
+        target_vid: ViewId,
+        devtools_vid: ViewId,
+        open: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !open {
+            if self.devtools_drawer.is_some_and(|d| {
+                d.devtools_view_id == devtools_vid || d.target_view_id == target_vid
+            }) {
+                self.devtools_drawer = None;
+                self.devtools_resize_drag = None;
+            }
+            self.teardown_devtools_surface(devtools_vid, window, cx);
+            cx.notify();
+            return;
+        }
+        if let Some(dt) = &mut self.devtools_drawer
+            && dt.target_view_id == target_vid
+        {
+            dt.devtools_view_id = devtools_vid;
+            self.bind_page_input_for_active_view(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn update_devtools_divider_drag(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((start_coord, start_size, dock)) = self.devtools_resize_drag else {
+            return false;
+        };
+        let current = match dock {
+            DevToolsDock::Bottom => f32::from(pos.y),
+            DevToolsDock::Right => f32::from(pos.x),
+        };
+        let delta = start_coord - current;
+        if let Some(dt) = &mut self.devtools_drawer {
+            let max_px = match dock {
+                DevToolsDock::Bottom => 720.0,
+                DevToolsDock::Right => 960.0,
+            };
+            dt.size_px = (start_size + delta).clamp(dock.min_size_px(), max_px);
+            cx.notify();
+        }
+        true
+    }
+
+    pub(crate) fn finish_devtools_divider_drag(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.devtools_resize_drag.take().is_some() {
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn render_with_devtools_drawer(
+        &mut self,
+        page_content: AnyElement,
+        dt: DevToolsDrawerState,
+        _page_bounds: omasium::geometry::PageBounds,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let target_host = self
+            .controller
+            .active_tab()
+            .map(|t| host_from_url(&t.current_url))
+            .unwrap_or_default();
+        let header = render_devtools_header(dt, &target_host, theme, cx);
+
+        div()
+            .id("viewport-with-devtools")
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(header)
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .h_full()
+                    .w_full()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(page_content),
+            )
+            .into_any_element()
+    }
+
+    pub(crate) fn open_find_in_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_bar.open = true;
+        let existing = self.find_bar.query.clone();
+        self.find_input.update(cx, |input, cx| {
+            input.set_value(existing.clone(), window, cx);
+            input.focus(window, cx);
+        });
+        if !existing.is_empty() {
+            self.run_find_in_page(true, false, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_find_in_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.find_bar.open {
+            return;
+        }
+        self.find_bar.open = false;
+        self.find_bar.reset_results();
+        if let Some(vid) = self.controller.active_view_id()
+            && let Some(host) = &self.host
+        {
+            host.send_command(&shell::host_protocol::HostCommand::StopFinding {
+                view_id: vid.raw(),
+                clear_selection: true,
+            });
+        }
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn run_find_in_page(
+        &mut self,
+        forward: bool,
+        find_next: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let query = self.find_input.read(cx).value().to_string();
+        self.find_bar.query = query.clone();
+        if query.is_empty() {
+            self.find_bar.reset_results();
+            if let Some(vid) = self.controller.active_view_id()
+                && let Some(host) = &self.host
+            {
+                host.send_command(&shell::host_protocol::HostCommand::StopFinding {
+                    view_id: vid.raw(),
+                    clear_selection: true,
+                });
+            }
+            cx.notify();
+            return;
+        }
+        if self.is_active_tab_in_reader()
+            && let Some(tid) = self.controller.active_tab_id()
+            && let Some(rt) = self.reader_tabs.get(&tid)
+        {
+            let count = count_text_matches(&rt.result.markdown, &query, self.find_bar.match_case);
+            self.find_bar.total_matches = count;
+            self.find_bar.has_result = true;
+            self.find_bar.active_match = if count == 0 {
+                0
+            } else if !find_next || self.find_bar.active_match == 0 {
+                1
+            } else if forward {
+                (self.find_bar.active_match % count) + 1
+            } else if self.find_bar.active_match <= 1 {
+                count
+            } else {
+                self.find_bar.active_match - 1
+            };
+            cx.notify();
+            return;
+        }
+        if let Some(vid) = self.controller.active_view_id()
+            && let Some(host) = &self.host
+        {
+            host.send_command(&shell::host_protocol::HostCommand::FindInPage {
+                view_id: vid.raw(),
+                search_text: query,
+                forward,
+                match_case: self.find_bar.match_case,
+                find_next,
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn step_find_in_page(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if !self.find_bar.open || self.find_bar.query.is_empty() {
+            return;
+        }
+        self.run_find_in_page(forward, true, cx);
+    }
+
+    pub(crate) fn toggle_find_match_case(&mut self, cx: &mut Context<Self>) {
+        self.find_bar.match_case = !self.find_bar.match_case;
+        if self.find_bar.open && !self.find_bar.query.is_empty() {
+            self.run_find_in_page(true, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn open_active_view_source(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(url) = self.controller.active_tab().map(|t| t.current_url.clone()) else {
+            return;
+        };
+        self.open_view_source_url(&url, window, cx);
+    }
+
+    pub(crate) fn open_view_source_url(
+        &mut self,
+        raw_url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = raw_url.trim();
+        let target = if trimmed.starts_with("view-source:") {
+            trimmed.to_owned()
+        } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+            format!("view-source:{trimmed}")
+        } else {
+            self.show_toast("View Source is available on web pages", window, cx);
+            return;
+        };
+        if let Some(route) = Route::resolve_navigable(&target) {
+            self.open_page_in_new_tab(Page::Web(route), window, cx);
+        }
+    }
+
+    pub(crate) fn print_active_page_to_pdf(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(vid) = self.controller.active_view_id() else {
+            self.show_toast("Print to PDF requires an active web page", window, cx);
+            return;
+        };
+        let Some(host) = &self.host else {
+            self.show_toast("CEF engine is not active", window, cx);
+            return;
+        };
+        let title_slug: String = self
+            .controller
+            .active_tab()
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "page".to_owned())
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() {
+                    c.to_ascii_lowercase()
+                } else {
+                    '-'
+                }
+            })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(48)
+            .collect();
+        let stem = if title_slug.is_empty() {
+            "omasium-page"
+        } else {
+            title_slug.as_str()
+        };
+        let downloads_dir = std::env::var_os("OMASIUM_DOWNLOADS_DIR")
+            .map(std::path::PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(|| std::path::PathBuf::from("/tmp"));
+        let ts = self.now_wall_ms() / 1000;
+        let out_path = downloads_dir.join(format!("{stem}-{ts}.pdf"));
+        let req_id = self.next_pdf_request_id;
+        self.next_pdf_request_id = self.next_pdf_request_id.saturating_add(1);
+        host.send_command(&shell::host_protocol::HostCommand::PrintToPdf {
+            view_id: vid.raw(),
+            request_id: req_id,
+            path: out_path.to_string_lossy().into_owned(),
+            landscape: false,
+            print_background: true,
+        });
+        self.show_toast(
+            format!(
+                "Exporting PDF to {}…",
+                out_path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Downloads")
+            ),
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_site_permission_requested(
+        &mut self,
+        prompt_id: u64,
+        view_id: ViewId,
+        origin: String,
+        permissions: Vec<String>,
+        is_media: bool,
+        raw_mask: u32,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (profile_id, profile_name, is_private) = self.controller.profile_info_for_view(view_id);
+        // Auto-answer immediately when all requested permissions already have a saved decision.
+        if !is_private && !permissions.is_empty() {
+            let mut all_allowed = true;
+            let mut any_denied = false;
+            for perm in &permissions {
+                match self
+                    .controller
+                    .site_permission_for_view(view_id, &origin, perm)
+                {
+                    Some(omasium_store::SitePermissionDecision::Allow) => {}
+                    Some(omasium_store::SitePermissionDecision::Deny) => {
+                        any_denied = true;
+                        all_allowed = false;
+                    }
+                    None => {
+                        all_allowed = false;
+                    }
+                }
+            }
+            if any_denied || all_allowed {
+                if let Some(host) = &self.host {
+                    host.send_command(&shell::host_protocol::HostCommand::RespondPermission {
+                        prompt_id,
+                        allow: all_allowed && !any_denied,
+                        granted_media_mask: if all_allowed && is_media { raw_mask } else { 0 },
+                    });
+                }
+                return;
+            }
+        }
+        self.pending_permissions
+            .retain(|p| p.prompt_id != prompt_id);
+        self.pending_permissions.push(PendingPermissionPrompt {
+            prompt_id,
+            view_id,
+            profile_id,
+            profile_name,
+            origin,
+            permissions,
+            is_media,
+            raw_mask,
+            is_private,
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn resolve_permission_prompt(
+        &mut self,
+        prompt_id: u64,
+        allow: bool,
+        persist: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self
+            .pending_permissions
+            .iter()
+            .position(|p| p.prompt_id == prompt_id)
+        else {
+            return;
+        };
+        let prompt = self.pending_permissions.remove(pos);
+        if persist && !prompt.is_private {
+            let decision = if allow {
+                omasium_store::SitePermissionDecision::Allow
+            } else {
+                omasium_store::SitePermissionDecision::Deny
+            };
+            for perm in &prompt.permissions {
+                self.controller.record_site_permission(
+                    &prompt.profile_id,
+                    &prompt.origin,
+                    perm,
+                    decision,
+                    prompt.is_private,
+                );
+            }
+        }
+        if let Some(host) = &self.host {
+            host.send_command(&shell::host_protocol::HostCommand::RespondPermission {
+                prompt_id,
+                allow,
+                granted_media_mask: if allow && prompt.is_media {
+                    prompt.raw_mask
+                } else {
+                    0
+                },
+            });
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn update_saved_site_permission(
+        &mut self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+        decision: omasium_store::SitePermissionDecision,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller
+            .record_site_permission(profile_id, origin, permission, decision, false);
+        cx.notify();
+    }
+
+    pub(crate) fn revoke_saved_site_permission(
+        &mut self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller
+            .revoke_site_permission(profile_id, origin, permission);
+        cx.notify();
+    }
+
+    pub(crate) fn handle_rail_drop(
+        &mut self,
+        item: &RailDragItem,
+        target: shell::cef_engine::RailDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        let result = match item {
+            RailDragItem::Tab { tab_id, .. } => {
+                self.controller.handle_rail_tab_drop(*tab_id, target)
+            }
+            RailDragItem::Pin { pin_id, .. } => {
+                self.controller.handle_rail_pin_drop(*pin_id, target)
+            }
+        };
+        if result.is_ok() {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn assign_active_workspace_profile(
+        &mut self,
+        profile_id: Option<omasium_core::ProfileId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.controller.assign_active_workspace_profile(profile_id) {
+            Ok(label) => {
+                self.show_toast(
+                    format!("New tabs in this workspace will use profile \"{label}\""),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                self.show_toast(err, window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn quick_create_isolated_profile(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let existing_names: Vec<String> = self
+            .controller
+            .profiles()
+            .into_iter()
+            .map(|p| p.name)
+            .collect();
+        let candidates = ["Work", "Studio", "Personal", "Dev", "Research"];
+        let chosen = candidates
+            .iter()
+            .map(|s| (*s).to_owned())
+            .find(|c| !existing_names.iter().any(|e| e.eq_ignore_ascii_case(c)))
+            .unwrap_or_else(|| format!("Profile {}", existing_names.len() + 1));
+        match self.controller.create_profile(&chosen) {
+            Ok(pid) => {
+                if self.controller.active_workspace_id().is_some() {
+                    let _ = self.controller.assign_active_workspace_profile(Some(pid));
+                    self.show_toast(
+                        format!("Created & assigned isolated profile \"{chosen}\""),
+                        window,
+                        cx,
+                    );
+                } else {
+                    self.show_toast(
+                        format!(
+                            "Created isolated profile \"{chosen}\" (assign in any named workspace)"
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
+            Err(err) => self.show_toast(err, window, cx),
+        }
     }
 
     pub(crate) fn toggle_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -7383,7 +8180,8 @@ impl Render for Shell {
         let viewport_w = f32::from(viewport_size.width);
         let viewport_h = f32::from(viewport_size.height);
 
-        let viewport_content = if self.chrome.overlay == Some(OverlayKind::Archive) {
+        let active_zoom_percent = self.active_zoom_percent();
+        let viewport_base = if self.chrome.overlay == Some(OverlayKind::Archive) {
             let archive_entries = self.archive_entries(cx);
             let archive_focused = self.archive_filter.focus_handle(cx).is_focused(window);
             render_archive_page(
@@ -7430,6 +8228,51 @@ impl Render for Shell {
                 Page::Web(_) => self.render_active_web_viewport(&theme, window, cx),
             }
         };
+
+        let show_devtools_for_active = self.chrome.overlay.is_none()
+            && self
+                .devtools_drawer
+                .is_some_and(|d| self.controller.active_view_id() == Some(d.target_view_id));
+        let main_plus_devtools =
+            if show_devtools_for_active && let Some(dt_state) = self.devtools_drawer {
+                self.render_with_devtools_drawer(
+                    viewport_base,
+                    dt_state,
+                    layout.page_bounds,
+                    &theme,
+                    cx,
+                )
+            } else {
+                viewport_base
+            };
+
+        let active_permission_prompt = self.controller.active_view_id().and_then(|vid| {
+            self.pending_permissions
+                .iter()
+                .find(|p| p.view_id == vid)
+                .cloned()
+        });
+        let viewport_content = div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .child(main_plus_devtools)
+            .when(self.find_bar.open, |wrap| {
+                wrap.child(render_find_bar(
+                    &self.find_bar,
+                    &self.find_input,
+                    &theme,
+                    cx,
+                ))
+            })
+            .when_some(active_permission_prompt, |wrap, prompt| {
+                wrap.child(render_permission_prompt_card(&prompt, &theme, cx))
+            })
+            .into_any_element();
 
         let right_panel_info = if layout.right_panel_presentation.is_open() {
             Some(self.active_right_panel_info(cx))
@@ -7653,17 +8496,41 @@ impl Render for Shell {
                 if this.is_active_tab_in_reader() {
                     this.adjust_reader_font_size(1.0, cx);
                 } else {
-                    this.zoom(Some(0.5));
+                    this.zoom_and_persist(Some(0.5), cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
                 if this.is_active_tab_in_reader() {
                     this.adjust_reader_font_size(-1.0, cx);
                 } else {
-                    this.zoom(Some(-0.5));
+                    this.zoom_and_persist(Some(-0.5), cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ZoomReset, _, _| this.zoom(None)))
+            .on_action(cx.listener(|this, _: &ZoomReset, _, cx| {
+                this.zoom_and_persist(None, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDevTools, window, cx| {
+                this.toggle_devtools(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindInPage, window, cx| {
+                this.open_find_in_page(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FindNext, _, cx| {
+                if this.find_bar.open {
+                    this.step_find_in_page(true, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &FindPrev, _, cx| {
+                if this.find_bar.open {
+                    this.step_find_in_page(false, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ViewSource, window, cx| {
+                this.open_active_view_source(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrintPage, window, cx| {
+                this.print_active_page_to_pdf(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleRail, window, cx| this.toggle_rail(window, cx)))
             .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
                 this.toggle_right_panel(window, cx)
@@ -7829,6 +8696,7 @@ impl Render for Shell {
                     downloads_panel_open,
                     media_popover_open,
                     reader_active,
+                    active_zoom_percent,
                     editing,
                     self.invalid,
                     nav_state,
@@ -8208,7 +9076,13 @@ fn main() {
                 KeyBinding::new("ctrl-alt-b", ToggleRightPanel, None),
                 KeyBinding::new("ctrl-shift-.", ToggleRightPanel, None),
                 KeyBinding::new("ctrl-shift->", ToggleRightPanel, None),
-                KeyBinding::new("ctrl-shift-i", ToggleRightPanel, None),
+                KeyBinding::new("f12", ToggleDevTools, None),
+                KeyBinding::new("ctrl-shift-i", ToggleDevTools, None),
+                KeyBinding::new("ctrl-f", FindInPage, None),
+                KeyBinding::new("f3", FindNext, None),
+                KeyBinding::new("shift-f3", FindPrev, None),
+                KeyBinding::new("ctrl-u", ViewSource, Some("Browser")),
+                KeyBinding::new("ctrl-p", PrintPage, Some("Browser")),
                 KeyBinding::new("ctrl-alt-e", MaximizeRightPanel, None),
                 KeyBinding::new("ctrl-alt-n", OpenNoteTab, Some("Browser")),
                 KeyBinding::new("ctrl-alt-a", OpenAgentTab, Some("Browser")),

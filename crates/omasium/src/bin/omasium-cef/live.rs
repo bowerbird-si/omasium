@@ -59,8 +59,9 @@ use omasium::{
 };
 
 use host_protocol::{
-    ContextMenuEditAction, ContextMenuRequest, EXTENDED_EVENTS_ENV, HelperExtensionEvent,
-    HelperMessage, HostCommand, INITIAL_BG_RGB_ENV, INITIAL_DARK_MODE_ENV, MULTI_TAB_ENV,
+    CEF_ROOT_CACHE_ENV, ContextMenuEditAction, ContextMenuRequest, EXTENDED_EVENTS_ENV,
+    HelperExtensionEvent, HelperMessage, HostCommand, INITIAL_BG_RGB_ENV, INITIAL_DARK_MODE_ENV,
+    MULTI_TAB_ENV,
 };
 
 #[cfg(target_os = "linux")]
@@ -2159,6 +2160,9 @@ struct MultiTabRegistry {
     views: HashMap<u64, LiveViewEntry>,
     private_views: std::collections::BTreeSet<u64>,
     private_request_context: Option<RequestContext>,
+    profile_request_contexts: HashMap<String, RequestContext>,
+    devtools_for_target: HashMap<u64, u64>,
+    devtools_target_for_view: HashMap<u64, u64>,
     shutting_down: bool,
 }
 
@@ -2173,9 +2177,74 @@ struct MultiTabContext {
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     color_scheme: Mutex<(bool, u32)>,
     next_cdp_id: AtomicI32,
+    root_cache_dir: Option<std::path::PathBuf>,
+    pending_media_perms: Arc<Mutex<HashMap<u64, (u64, MediaAccessCallback)>>>,
+    pending_browser_perms: Arc<Mutex<HashMap<u64, (u64, PermissionPromptCallback)>>>,
+    next_perm_prompt_id: AtomicU64,
     #[cfg(target_os = "linux")]
     accel: Option<Arc<Mutex<MultiTabAccel>>>,
     shared_texture_enabled: bool,
+}
+
+fn sanitize_profile_storage_key(raw: &str) -> Option<String> {
+    let clean: String = raw
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .take(64)
+        .collect();
+    (!clean.is_empty()).then_some(clean)
+}
+
+fn decode_media_permission_names(mask: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    if (mask & MediaAccessPermissionTypes::DEVICE_VIDEO_CAPTURE.get_raw()) != 0 {
+        names.push("camera".to_owned());
+    }
+    if (mask & MediaAccessPermissionTypes::DEVICE_AUDIO_CAPTURE.get_raw()) != 0 {
+        names.push("microphone".to_owned());
+    }
+    if (mask
+        & (MediaAccessPermissionTypes::DESKTOP_VIDEO_CAPTURE.get_raw()
+            | MediaAccessPermissionTypes::DESKTOP_AUDIO_CAPTURE.get_raw()))
+        != 0
+    {
+        names.push("screen_share".to_owned());
+    }
+    if names.is_empty() {
+        names.push("media".to_owned());
+    }
+    names
+}
+
+fn decode_browser_permission_names(mask: u32) -> Vec<String> {
+    let mut names = Vec::new();
+    let checks: &[(PermissionRequestTypes, &str)] = &[
+        (PermissionRequestTypes::CAMERA_STREAM, "camera"),
+        (PermissionRequestTypes::CAMERA_PAN_TILT_ZOOM, "camera"),
+        (PermissionRequestTypes::MIC_STREAM, "microphone"),
+        (PermissionRequestTypes::GEOLOCATION, "geolocation"),
+        (PermissionRequestTypes::NOTIFICATIONS, "notifications"),
+        (PermissionRequestTypes::CLIPBOARD, "clipboard"),
+        (PermissionRequestTypes::MIDI_SYSEX, "midi"),
+        (PermissionRequestTypes::LOCAL_FONTS, "local_fonts"),
+        (PermissionRequestTypes::IDLE_DETECTION, "idle_detection"),
+        (PermissionRequestTypes::POINTER_LOCK, "pointer_lock"),
+        (PermissionRequestTypes::KEYBOARD_LOCK, "keyboard_lock"),
+        (
+            PermissionRequestTypes::MULTIPLE_DOWNLOADS,
+            "multiple_downloads",
+        ),
+    ];
+    for (flag, slug) in checks {
+        if (mask & flag.get_raw()) != 0 && !names.iter().any(|s| s == slug) {
+            names.push((*slug).to_owned());
+        }
+    }
+    if names.is_empty() {
+        names.push("site_permission".to_owned());
+    }
+    names
 }
 
 fn apply_color_scheme_cdp(host: &BrowserHost, cdp_id: &AtomicI32, dark: bool, background_rgb: u32) {
@@ -2281,6 +2350,9 @@ wrap_context_menu_handler! {
             if let Some(model) = model {
                 model.clear();
             }
+            if self.state.devtools_target.is_some() {
+                return;
+            }
             let Some(params) = params else { return };
             let fallback_url = browser
                 .and_then(|b| b.main_frame())
@@ -2310,6 +2382,7 @@ wrap_context_menu_handler! {
 
 struct MultiViewBridge {
     view_id: u64,
+    devtools_target: Option<u64>,
     ctx: Arc<MultiTabContext>,
     state: Mutex<LayoutState>,
     popup: Mutex<PopupState>,
@@ -2379,6 +2452,227 @@ impl MultiViewBridge {
     }
 }
 
+wrap_find_handler! {
+    struct MultiFindHandler { state: Arc<MultiViewBridge> }
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            identifier: i32,
+            count: i32,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: i32,
+            final_update: i32,
+        ) {
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::FindResultUpdated {
+                    view_id: self.state.view_id,
+                    identifier,
+                    count,
+                    active_match_ordinal,
+                    final_update: final_update != 0,
+                },
+            );
+        }
+    }
+}
+
+wrap_permission_handler! {
+    struct MultiPermissionHandler { state: Arc<MultiViewBridge> }
+    impl PermissionHandler {
+        fn on_request_media_access_permission(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut MediaAccessCallback>,
+        ) -> i32 {
+            if self.state.devtools_target.is_some() {
+                return 0;
+            }
+            let Some(callback) = callback else { return 0; };
+            let origin = requesting_origin
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let prompt_id = self
+                .state
+                .ctx
+                .next_perm_prompt_id
+                .fetch_add(1, Ordering::Relaxed);
+            self.state
+                .ctx
+                .pending_media_perms
+                .lock()
+                .unwrap()
+                .insert(prompt_id, (self.state.view_id, callback.clone()));
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::PermissionRequested {
+                    prompt_id,
+                    view_id: self.state.view_id,
+                    origin,
+                    permissions: decode_media_permission_names(requested_permissions),
+                    is_media: true,
+                    raw_mask: requested_permissions,
+                },
+            );
+            1
+        }
+        fn on_show_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            requesting_origin: Option<&CefString>,
+            requested_permissions: u32,
+            callback: Option<&mut PermissionPromptCallback>,
+        ) -> i32 {
+            if self.state.devtools_target.is_some() {
+                return 0;
+            }
+            let Some(callback) = callback else { return 0; };
+            let origin = requesting_origin
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            let effective_id = if prompt_id != 0 {
+                prompt_id
+            } else {
+                self.state
+                    .ctx
+                    .next_perm_prompt_id
+                    .fetch_add(1, Ordering::Relaxed)
+            };
+            self.state
+                .ctx
+                .pending_browser_perms
+                .lock()
+                .unwrap()
+                .insert(effective_id, (self.state.view_id, callback.clone()));
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::PermissionRequested {
+                    prompt_id: effective_id,
+                    view_id: self.state.view_id,
+                    origin,
+                    permissions: decode_browser_permission_names(requested_permissions),
+                    is_media: false,
+                    raw_mask: requested_permissions,
+                },
+            );
+            1
+        }
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            self.state
+                .ctx
+                .pending_browser_perms
+                .lock()
+                .unwrap()
+                .remove(&prompt_id);
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::PermissionPromptDismissed {
+                    prompt_id,
+                    view_id: self.state.view_id,
+                },
+            );
+        }
+    }
+}
+
+wrap_pdf_print_callback! {
+    struct MultiPdfPrintCallback {
+        ctx: Arc<MultiTabContext>,
+        view_id: u64,
+        request_id: u64,
+    }
+    impl PdfPrintCallback {
+        fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: i32) {
+            let path_str = path.map(ToString::to_string).unwrap_or_default();
+            write_extension_event_force(
+                &self.ctx.socket,
+                &HelperExtensionEvent::PdfPrintFinished {
+                    view_id: self.view_id,
+                    request_id: self.request_id,
+                    path: path_str,
+                    ok: ok != 0,
+                },
+            );
+        }
+    }
+}
+
+wrap_life_span_handler! {
+    struct MultiDevToolsLifetime {
+        ctx: Arc<MultiTabContext>,
+        target_view_id: u64,
+        devtools_view_id: u64,
+    }
+    impl LifeSpanHandler {
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            {
+                let mut reg = self.ctx.registry.lock().unwrap();
+                reg.devtools_for_target
+                    .insert(self.target_view_id, self.devtools_view_id);
+                reg.devtools_target_for_view
+                    .insert(self.devtools_view_id, self.target_view_id);
+            }
+            write_extension_event_force(
+                &self.ctx.socket,
+                &HelperExtensionEvent::DevToolsStateChanged {
+                    target_view_id: self.target_view_id,
+                    devtools_view_id: self.devtools_view_id,
+                    open: true,
+                },
+            );
+        }
+        fn on_before_close(&self, _browser: Option<&mut Browser>) {
+            {
+                let mut reg = self.ctx.registry.lock().unwrap();
+                if reg.devtools_for_target.get(&self.target_view_id) == Some(&self.devtools_view_id)
+                {
+                    reg.devtools_for_target.remove(&self.target_view_id);
+                }
+                reg.devtools_target_for_view.remove(&self.devtools_view_id);
+            }
+            write_extension_event_force(
+                &self.ctx.socket,
+                &HelperExtensionEvent::DevToolsStateChanged {
+                    target_view_id: self.target_view_id,
+                    devtools_view_id: self.devtools_view_id,
+                    open: false,
+                },
+            );
+        }
+    }
+}
+
+wrap_client! {
+    struct MultiDevToolsClient {
+        ctx: Arc<MultiTabContext>,
+        target_view_id: u64,
+        devtools_view_id: u64,
+    }
+    impl Client {
+        fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+            Some(MultiDevToolsLifetime::new(
+                Arc::clone(&self.ctx),
+                self.target_view_id,
+                self.devtools_view_id,
+            ))
+        }
+    }
+}
+
 wrap_client! {
     struct MultiClient { state: Arc<MultiViewBridge> }
     impl Client {
@@ -2386,6 +2680,10 @@ wrap_client! {
         fn display_handler(&self) -> Option<DisplayHandler> { Some(MultiDisplay::new(self.state.clone())) }
         fn download_handler(&self) -> Option<DownloadHandler> {
             Some(self.state.ctx.downloads_media.download_handler(self.state.view_id))
+        }
+        fn find_handler(&self) -> Option<FindHandler> { Some(MultiFindHandler::new(self.state.clone())) }
+        fn permission_handler(&self) -> Option<PermissionHandler> {
+            Some(MultiPermissionHandler::new(self.state.clone()))
         }
         fn load_handler(&self) -> Option<LoadHandler> { Some(MultiLoads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(MultiRequests::new(self.state.clone())) }
@@ -2428,6 +2726,56 @@ wrap_life_span_handler! {
             }
             1
         }
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
+            let Some(target_view_id) = self.state.devtools_target else {
+                return;
+            };
+            let Some(browser) = browser else { return };
+            let bid = browser.identifier();
+            let (scheme_dark, scheme_bg_rgb) = *self.state.ctx.color_scheme.lock().unwrap();
+            if let Some(host) = browser.host() {
+                apply_color_scheme_cdp(&host, &self.state.ctx.next_cdp_id, scheme_dark, scheme_bg_rgb);
+                host.notify_screen_info_changed();
+                host.was_hidden(0);
+                host.set_focus(1);
+                host.invalidate(PaintElementType::VIEW);
+            }
+            self.state.schedule_fallback_check(bid, self.state.layout());
+            {
+                let mut reg = self.state.ctx.registry.lock().unwrap();
+                reg.views.insert(
+                    self.state.view_id,
+                    LiveViewEntry {
+                        browser_id: bid,
+                        bridge: Arc::clone(&self.state),
+                        _cdp_observer: None,
+                        _shield_cdp_observer: None,
+                        _media_cdp_observer: None,
+                        _webauthn_cdp_observer: None,
+                        _reader_cdp_observer: None,
+                    },
+                );
+                reg.devtools_for_target
+                    .insert(target_view_id, self.state.view_id);
+                reg.devtools_target_for_view
+                    .insert(self.state.view_id, target_view_id);
+            }
+            write_helper_message(
+                &self.state.ctx.socket,
+                &HelperMessage::ViewCreated {
+                    view_id: self.state.view_id,
+                },
+                &[],
+            );
+            write_extension_event_force(
+                &self.state.ctx.socket,
+                &HelperExtensionEvent::DevToolsStateChanged {
+                    target_view_id,
+                    devtools_view_id: self.state.view_id,
+                    open: true,
+                },
+            );
+        }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
             self.state.ctx.shield.unregister_view(self.state.view_id);
             self.state
@@ -2439,19 +2787,64 @@ wrap_life_span_handler! {
                 .ctx
                 .reader
                 .fail_pending_for_view(self.state.view_id, "view closed");
+            // Cancel any pending permission callbacks owned by this view.
+            {
+                let mut media = self.state.ctx.pending_media_perms.lock().unwrap();
+                let stale: Vec<u64> = media
+                    .iter()
+                    .filter_map(|(&id, (vid, _))| (*vid == self.state.view_id).then_some(id))
+                    .collect();
+                for id in stale {
+                    if let Some((_, cb)) = media.remove(&id) {
+                        cb.cancel();
+                    }
+                }
+            }
+            {
+                let mut perms = self.state.ctx.pending_browser_perms.lock().unwrap();
+                let stale: Vec<u64> = perms
+                    .iter()
+                    .filter_map(|(&id, (vid, _))| (*vid == self.state.view_id).then_some(id))
+                    .collect();
+                for id in stale {
+                    if let Some((_, cb)) = perms.remove(&id) {
+                        cb.cont(PermissionRequestResult::DISMISS);
+                    }
+                }
+            }
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.ctx.accel {
                 accel.lock().unwrap().remove_view(self.state.view_id);
             }
+            let mut closed_devtools_pair: Option<(u64, u64)> = None;
             let should_quit = {
                 let mut reg = self.state.ctx.registry.lock().unwrap();
                 reg.views.remove(&self.state.view_id);
                 reg.private_views.remove(&self.state.view_id);
+                if let Some(target_vid) = reg.devtools_target_for_view.remove(&self.state.view_id) {
+                    if reg.devtools_for_target.get(&target_vid) == Some(&self.state.view_id) {
+                        reg.devtools_for_target.remove(&target_vid);
+                    }
+                    closed_devtools_pair = Some((target_vid, self.state.view_id));
+                } else if let Some(dt_vid) = reg.devtools_for_target.remove(&self.state.view_id) {
+                    reg.devtools_target_for_view.remove(&dt_vid);
+                    closed_devtools_pair = Some((self.state.view_id, dt_vid));
+                }
                 if reg.private_views.is_empty() {
                     reg.private_request_context = None;
                 }
                 reg.shutting_down && reg.views.is_empty()
             };
+            if let Some((target_view_id, devtools_view_id)) = closed_devtools_pair {
+                write_extension_event_force(
+                    &self.state.ctx.socket,
+                    &HelperExtensionEvent::DevToolsStateChanged {
+                        target_view_id,
+                        devtools_view_id,
+                        open: false,
+                    },
+                );
+            }
             write_helper_message(
                 &self.state.ctx.socket,
                 &HelperMessage::ViewClosed {
@@ -2480,6 +2873,14 @@ wrap_request_handler! {
             let Some(frame) = frame else { return 1; };
             let Some(request) = request else { return 1; };
             let url = CefString::from(&request.url()).to_string();
+            if self.state.devtools_target.is_some() {
+                let dt_allowed = url.starts_with("devtools://")
+                    || url.starts_with("chrome-devtools://")
+                    || url == "about:blank"
+                    || url.starts_with("data:")
+                    || url.starts_with("blob:");
+                return i32::from(!dt_allowed);
+            }
             let is_main = frame.is_main() != 0;
             let allowed = if is_main {
                 Route::resolve_navigable(&url).is_some()
@@ -2514,7 +2915,7 @@ wrap_request_handler! {
             request_initiator: Option<&CefString>,
             _disable_default_handling: Option<&mut i32>,
         ) -> Option<ResourceRequestHandler> {
-            if is_download != 0 {
+            if is_download != 0 || self.state.devtools_target.is_some() {
                 return None;
             }
             let request = request?;
@@ -2623,8 +3024,17 @@ wrap_load_handler! {
                 .ctx
                 .shield
                 .on_load_start_main_frame(self.state.view_id, frame, &url);
-            let resolved = Route::resolve_navigable(&url);
-            let is_local = resolved.as_ref().is_none_or(Route::is_local);
+            let resolved = if self.state.devtools_target.is_some()
+                && (url.starts_with("devtools://")
+                    || url.starts_with("chrome-devtools://")
+                    || url == "about:blank")
+            {
+                Some(Route::Web(url.clone()))
+            } else {
+                Route::resolve_navigable(&url)
+            };
+            let is_local = self.state.devtools_target.is_some()
+                || resolved.as_ref().is_none_or(Route::is_local);
             #[cfg(target_os = "linux")]
             if let Some(accel) = &self.state.ctx.accel {
                 accel
@@ -3204,13 +3614,14 @@ wrap_task! {
                     initially_hidden,
                     a11y_enabled,
                     is_private,
+                    profile_storage_key,
                 } => {
                     let view_id = *view_id;
                     let is_private = *is_private;
                     if is_private {
                         self.ctx.downloads_media.set_view_private(view_id, true);
                     }
-                    let mut private_ctx: Option<RequestContext> = if is_private {
+                    let mut custom_ctx: Option<RequestContext> = if is_private {
                         let mut reg = self.ctx.registry.lock().unwrap();
                         if reg.private_request_context.is_none() {
                             let settings = RequestContextSettings {
@@ -3222,6 +3633,33 @@ wrap_task! {
                                 request_context_create_context(Some(&settings), None);
                         }
                         reg.private_request_context.clone()
+                    } else if let Some(key) = profile_storage_key
+                        .as_deref()
+                        .and_then(sanitize_profile_storage_key)
+                    {
+                        let mut reg = self.ctx.registry.lock().unwrap();
+                        if !reg.profile_request_contexts.contains_key(&key) {
+                            let cache_path = if let Some(root) = &self.ctx.root_cache_dir {
+                                let dir = root.join("profiles").join(&key);
+                                let _ = std::fs::create_dir_all(&dir);
+                                CefString::from(dir.to_string_lossy().as_ref())
+                            } else {
+                                CefString::default()
+                            };
+                            let persist_session_cookies =
+                                i32::from(self.ctx.root_cache_dir.is_some());
+                            let settings = RequestContextSettings {
+                                cache_path,
+                                persist_session_cookies,
+                                ..Default::default()
+                            };
+                            if let Some(rc) =
+                                request_context_create_context(Some(&settings), None)
+                            {
+                                reg.profile_request_contexts.insert(key.clone(), rc);
+                            }
+                        }
+                        reg.profile_request_contexts.get(&key).cloned()
                     } else {
                         None
                     };
@@ -3235,6 +3673,7 @@ wrap_task! {
                     }));
                     let bridge = Arc::new(MultiViewBridge {
                         view_id,
+                        devtools_target: None,
                         ctx: Arc::clone(&self.ctx),
                         state: Mutex::new(LayoutState::new(*layout)),
                         popup: Mutex::new(PopupState::default()),
@@ -3268,7 +3707,7 @@ wrap_task! {
                             ..Default::default()
                         }),
                         None,
-                        private_ctx.as_mut(),
+                        custom_ctx.as_mut(),
                     ) {
                         Some(browser) => {
                             let bid = browser.identifier();
@@ -3817,6 +4256,292 @@ wrap_task! {
                         browser.as_ref(),
                     );
                 }
+                HostCommand::OpenDevTools {
+                    target_view_id,
+                    devtools_view_id,
+                    inspect_at,
+                    ..
+                } => {
+                    let (target_bid, existing_dt) = {
+                        let reg = self.ctx.registry.lock().unwrap();
+                        (
+                            reg.views.get(target_view_id).map(|e| e.browser_id),
+                            reg.devtools_for_target.get(target_view_id).copied(),
+                        )
+                    };
+                    let Some(target_bid) = target_bid else {
+                        return;
+                    };
+                    let Some(target_browser) = browser_host_get_browser_by_identifier(target_bid)
+                    else {
+                        return;
+                    };
+                    let Some(target_host) = target_browser.host() else {
+                        return;
+                    };
+                    let inspect_pt = inspect_at.map(|(x, y)| Point { x, y });
+                    if target_host.has_dev_tools() != 0
+                        && let Some(existing_dt_id) = existing_dt
+                    {
+                        if let Some(pt) = inspect_pt.as_ref() {
+                            target_host.show_dev_tools(None, None, None, Some(pt));
+                        }
+                        write_extension_event_force(
+                            &self.ctx.socket,
+                            &HelperExtensionEvent::DevToolsStateChanged {
+                                target_view_id: *target_view_id,
+                                devtools_view_id: existing_dt_id,
+                                open: true,
+                            },
+                        );
+                        return;
+                    }
+                    let mut client = MultiDevToolsClient::new(
+                        Arc::clone(&self.ctx),
+                        *target_view_id,
+                        *devtools_view_id,
+                    );
+                    let window_info = WindowInfo {
+                        window_name: CefString::from("DevTools — Omasium"),
+                        ..Default::default()
+                    };
+                    let settings = BrowserSettings::default();
+                    target_host.show_dev_tools(
+                        Some(&window_info),
+                        Some(&mut client),
+                        Some(&settings),
+                        inspect_pt.as_ref(),
+                    );
+                }
+                HostCommand::CloseDevTools { target_view_id } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(target_view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        host.close_dev_tools();
+                    }
+                }
+                HostCommand::InspectElementAt {
+                    target_view_id,
+                    x,
+                    y,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(target_view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        let pt = Point { x: *x, y: *y };
+                        host.show_dev_tools(None, None, None, Some(&pt));
+                    }
+                }
+                HostCommand::SetInspectPicker {
+                    target_view_id,
+                    active,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(target_view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        let enable_id = self.ctx.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+                        let enable_msg = serde_json::json!({
+                            "id": enable_id,
+                            "method": "Overlay.enable",
+                            "params": {}
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&enable_msg) {
+                            let _ = host.send_dev_tools_message(Some(&bytes));
+                        }
+                        let mode_id = self.ctx.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+                        let mode_msg = if *active {
+                            serde_json::json!({
+                                "id": mode_id,
+                                "method": "Overlay.setInspectMode",
+                                "params": {
+                                    "mode": "searchForNode",
+                                    "highlightConfig": {
+                                        "showInfo": true,
+                                        "showStyles": true,
+                                        "showAccessibilityInfo": true,
+                                        "showRulers": false,
+                                        "contentColor": { "r": 136, "g": 192, "b": 208, "a": 0.28 },
+                                        "paddingColor": { "r": 163, "g": 190, "b": 140, "a": 0.25 },
+                                        "borderColor": { "r": 235, "g": 203, "b": 139, "a": 0.45 },
+                                        "marginColor": { "r": 208, "g": 135, "b": 112, "a": 0.25 }
+                                    }
+                                }
+                            })
+                        } else {
+                            serde_json::json!({
+                                "id": mode_id,
+                                "method": "Overlay.setInspectMode",
+                                "params": { "mode": "none" }
+                            })
+                        };
+                        if let Ok(bytes) = serde_json::to_vec(&mode_msg) {
+                            let _ = host.send_dev_tools_message(Some(&bytes));
+                        }
+                    }
+                }
+                HostCommand::FindInPage {
+                    view_id,
+                    search_text,
+                    forward,
+                    match_case,
+                    find_next,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        if search_text.is_empty() {
+                            host.stop_finding(1);
+                        } else {
+                            let query = CefString::from(search_text.as_str());
+                            host.find(
+                                Some(&query),
+                                i32::from(*forward),
+                                i32::from(*match_case),
+                                i32::from(*find_next),
+                            );
+                        }
+                    }
+                }
+                HostCommand::StopFinding {
+                    view_id,
+                    clear_selection,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        host.stop_finding(i32::from(*clear_selection));
+                    }
+                }
+                HostCommand::PrintToPdf {
+                    view_id,
+                    request_id,
+                    path,
+                    landscape,
+                    print_background,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        if let Some(parent) = std::path::Path::new(path).parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        let settings = PdfPrintSettings {
+                            size: std::mem::size_of::<cef::sys::_cef_pdf_print_settings_t>(),
+                            landscape: i32::from(*landscape),
+                            print_background: i32::from(*print_background),
+                            scale: 1.0,
+                            prefer_css_page_size: 1,
+                            margin_type: PdfPrintMarginType::DEFAULT,
+                            generate_tagged_pdf: 1,
+                            generate_document_outline: 1,
+                            ..Default::default()
+                        };
+                        let mut cb = MultiPdfPrintCallback::new(
+                            Arc::clone(&self.ctx),
+                            *view_id,
+                            *request_id,
+                        );
+                        let cef_path = CefString::from(path.as_str());
+                        host.print_to_pdf(Some(&cef_path), Some(&settings), Some(&mut cb));
+                    } else {
+                        write_extension_event_force(
+                            &self.ctx.socket,
+                            &HelperExtensionEvent::PdfPrintFinished {
+                                view_id: *view_id,
+                                request_id: *request_id,
+                                path: path.clone(),
+                                ok: false,
+                            },
+                        );
+                    }
+                }
+                HostCommand::RespondPermission {
+                    prompt_id,
+                    allow,
+                    granted_media_mask,
+                } => {
+                    let media_cb = self
+                        .ctx
+                        .pending_media_perms
+                        .lock()
+                        .unwrap()
+                        .remove(prompt_id);
+                    if let Some((_, cb)) = media_cb {
+                        if *allow {
+                            cb.cont(*granted_media_mask);
+                        } else {
+                            cb.cancel();
+                        }
+                        return;
+                    }
+                    let browser_cb = self
+                        .ctx
+                        .pending_browser_perms
+                        .lock()
+                        .unwrap()
+                        .remove(prompt_id);
+                    if let Some((_, cb)) = browser_cb {
+                        cb.cont(if *allow {
+                            PermissionRequestResult::ACCEPT
+                        } else {
+                            PermissionRequestResult::DENY
+                        });
+                    }
+                }
             }
         }
     }
@@ -3882,6 +4607,9 @@ fn run_multi_tab() -> Result<()> {
         .map(|rgb| rgb & 0x00FF_FFFF)
         .unwrap_or(if initial_dark { 0x282828 } else { 0xFFFCF0 });
 
+    let root_cache_dir = std::env::var_os(CEF_ROOT_CACHE_ENV)
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
     let ctx = Arc::new(MultiTabContext {
         socket,
         extended_events,
@@ -3893,11 +4621,18 @@ fn run_multi_tab() -> Result<()> {
             views: HashMap::new(),
             private_views: std::collections::BTreeSet::new(),
             private_request_context: None,
+            profile_request_contexts: HashMap::new(),
+            devtools_for_target: HashMap::new(),
+            devtools_target_for_view: HashMap::new(),
             shutting_down: false,
         })),
         favicon_cache: Arc::new(Mutex::new(HashMap::new())),
         color_scheme: Mutex::new((initial_dark, initial_bg_rgb)),
         next_cdp_id: AtomicI32::new(600_000),
+        root_cache_dir,
+        pending_media_perms: Arc::new(Mutex::new(HashMap::new())),
+        pending_browser_perms: Arc::new(Mutex::new(HashMap::new())),
+        next_perm_prompt_id: AtomicU64::new(1000),
         #[cfg(target_os = "linux")]
         accel,
         shared_texture_enabled,

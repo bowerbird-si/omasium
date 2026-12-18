@@ -701,6 +701,36 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
+        id: "devtools.toggle",
+        title: "Inspect / Toggle DevTools",
+        subtitle: "Open or close docked Chromium DevTools (Elements, Console, Network)",
+        shortcut: Some("F12"),
+    },
+    ShellCommandDef {
+        id: "devtools.picker",
+        title: "Inspect element on page",
+        subtitle: "Hover and click any DOM node to inspect it in DevTools",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "page.find",
+        title: "Find in page",
+        subtitle: "Search text on the active web page or Reader Mode article",
+        shortcut: Some("Ctrl+F"),
+    },
+    ShellCommandDef {
+        id: "page.view_source",
+        title: "View page source",
+        subtitle: "Open syntax-highlighted HTML source in a new tab",
+        shortcut: Some("Ctrl+U"),
+    },
+    ShellCommandDef {
+        id: "page.print_pdf",
+        title: "Print / Save page as PDF",
+        subtitle: "Export the current page as a tagged PDF into ~/Downloads",
+        shortcut: Some("Ctrl+P"),
+    },
+    ShellCommandDef {
         id: "passkey.preview",
         title: "Preview Passkey Modal",
         subtitle: "Open integrated passkey prompt with live QR code and security key",

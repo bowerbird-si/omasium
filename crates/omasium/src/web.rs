@@ -912,6 +912,13 @@ impl Shell {
             visited_entries,
             live_downloads,
             persisted_downloads,
+            devtools_open: self
+                .devtools_drawer
+                .is_some_and(|d| self.controller.active_view_id() == Some(d.target_view_id)),
+            profiles: self.controller.profiles(),
+            workspace_assigned_profile_id: self.controller.active_workspace_assigned_profile_id(),
+            active_workspace_is_named: self.controller.active_workspace_id().is_some(),
+            site_permissions: self.controller.site_permissions_for_active_origin().2,
         }
     }
 
@@ -1298,10 +1305,16 @@ impl Shell {
         }
     }
 
-    fn bind_page_input_for_active_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn bind_page_input_for_active_view(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active_vid = self
-            .controller
-            .active_view_id()
+            .devtools_drawer
+            .filter(|d| d.focused && self.views.contains_key(&d.devtools_view_id))
+            .map(|d| d.devtools_view_id)
+            .or_else(|| self.controller.active_view_id())
             .filter(|vid| self.views.contains_key(vid) && self.host.is_some());
         if self.bound_input_view == active_vid {
             return;
@@ -1372,6 +1385,8 @@ impl Shell {
                             let route_host = host_from_url(route.url());
                             self.ensure_shield_override_synced_for_host(&route_host);
                             let is_private = self.controller.view_is_private(view_id);
+                            let profile_storage_key =
+                                self.controller.view_profile_storage_key(view_id);
                             if let Some(host) = &self.host {
                                 host.session.send(&HostCommand::CreateView {
                                     view_id: view_id.raw(),
@@ -1381,6 +1396,7 @@ impl Shell {
                                     initially_hidden,
                                     a11y_enabled,
                                     is_private,
+                                    profile_storage_key,
                                 });
                                 if is_private {
                                     host.set_view_privacy(view_id, true);
@@ -2021,8 +2037,16 @@ impl Shell {
         if !self.views.contains_key(&view_id) {
             return false;
         }
-        let is_active = self.controller.active_view_id() == Some(view_id);
-        let is_visible = self.controller.is_view_visible(view_id);
+        let is_devtools = self
+            .devtools_drawer
+            .is_some_and(|d| d.devtools_view_id == view_id);
+        let is_active = if is_devtools {
+            self.devtools_drawer.is_some_and(|d| d.focused)
+        } else {
+            self.controller.active_view_id() == Some(view_id)
+                && !self.devtools_drawer.is_some_and(|d| d.focused)
+        };
+        let is_visible = self.controller.is_view_visible(view_id) || is_devtools;
         let tab_num = self.controller.tab_number_for_view(view_id);
 
         if event.document < self.views[&view_id].surface.document {
@@ -2072,6 +2096,22 @@ impl Shell {
                     deferred
                 };
 
+                if is_devtools {
+                    if self.bound_input_view == Some(view_id) {
+                        self.page_input.update(cx, |p, cx| {
+                            p.on_document_committed(event.document, window, cx)
+                        });
+                    }
+                    if let Some(frame) = deferred_frame {
+                        self.update_gpu_frames(
+                            vec![ProducerMessage::FrameReady(frame)],
+                            window,
+                            cx,
+                        );
+                    }
+                    return true;
+                }
+
                 let prev_host = self
                     .controller
                     .tab_by_view(view_id)
@@ -2086,6 +2126,17 @@ impl Shell {
                     .on_cef_committed(view_id, event.document, &route);
                 self.controller.save_session_snapshot();
                 self.on_reader_nav_committed(view_id, event.document, route.url(), window, cx);
+                // Reapply persisted per-host zoom level (or reset to 100% on host change).
+                let target_zoom = self
+                    .controller
+                    .saved_zoom_for_view_url(view_id, route.url())
+                    .unwrap_or(0.0);
+                if let Some(view) = self.views.get_mut(&view_id)
+                    && (view.surface.zoom_level - target_zoom).abs() > 0.001
+                {
+                    view.surface.zoom_level = target_zoom;
+                    self.send_to_view(view_id, Control::SetZoom(target_zoom));
+                }
                 eprintln!(
                     "omasium: tab {tab_num} document {} · committed {}",
                     event.document,
@@ -2115,6 +2166,9 @@ impl Shell {
                     if event.document != view.surface.document || view.surface.error.is_some() {
                         return false;
                     }
+                }
+                if is_devtools {
+                    return false;
                 }
                 let prev_url = self
                     .controller
@@ -2178,6 +2232,9 @@ impl Shell {
                     view.back = back;
                     view.forward = forward;
                 }
+                if is_devtools {
+                    return false;
+                }
                 self.controller
                     .on_cef_loading_state(view_id, busy, back, forward);
                 if !busy {
@@ -2191,6 +2248,9 @@ impl Shell {
                         return false;
                     }
                     view.title = title.clone();
+                }
+                if is_devtools {
+                    return false;
                 }
                 self.controller
                     .on_cef_title(view_id, event.document, &title);
@@ -2525,6 +2585,74 @@ impl Shell {
                 height,
                 error,
             ),
+            HelperExtensionEvent::DevToolsStateChanged {
+                target_view_id,
+                devtools_view_id,
+                open,
+            } => {
+                self.handle_devtools_state_changed(
+                    ViewId::new(target_view_id),
+                    ViewId::new(devtools_view_id),
+                    open,
+                    window,
+                    cx,
+                );
+                true
+            }
+            HelperExtensionEvent::FindResultUpdated {
+                view_id,
+                count,
+                active_match_ordinal,
+                ..
+            } => {
+                if self.controller.active_view_id() == Some(ViewId::new(view_id))
+                    && self.find_bar.open
+                {
+                    self.find_bar.total_matches = count.max(0) as usize;
+                    self.find_bar.active_match = active_match_ordinal.max(0) as usize;
+                    self.find_bar.has_result = true;
+                    return true;
+                }
+                false
+            }
+            HelperExtensionEvent::PdfPrintFinished { path, ok, .. } => {
+                if ok {
+                    let fname = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(&path);
+                    self.show_toast(format!("Saved PDF: {fname}"), window, cx);
+                } else {
+                    self.show_toast("Failed to export PDF", window, cx);
+                }
+                true
+            }
+            HelperExtensionEvent::PermissionRequested {
+                prompt_id,
+                view_id,
+                origin,
+                permissions,
+                is_media,
+                raw_mask,
+            } => {
+                self.handle_site_permission_requested(
+                    prompt_id,
+                    ViewId::new(view_id),
+                    origin,
+                    permissions,
+                    is_media,
+                    raw_mask,
+                    window,
+                    cx,
+                );
+                true
+            }
+            HelperExtensionEvent::PermissionPromptDismissed { prompt_id, .. } => {
+                let before = self.pending_permissions.len();
+                self.pending_permissions
+                    .retain(|p| p.prompt_id != prompt_id);
+                self.pending_permissions.len() != before
+            }
             other => {
                 let event = other;
                 let mut toast_msg: Option<String> = None;
@@ -2614,7 +2742,75 @@ impl Shell {
             };
             view.surface.zoom_level
         };
+        if let Some(url) = self.controller.active_tab().map(|t| t.current_url.clone()) {
+            self.controller.save_zoom_for_view(vid, &url, level);
+        }
         self.send_to_view(vid, Control::SetZoom(level));
+    }
+
+    pub(super) fn zoom_and_persist(&mut self, delta: Option<f64>, cx: &mut Context<Self>) {
+        self.zoom(delta);
+        cx.notify();
+    }
+
+    pub(super) fn active_zoom_percent(&self) -> u32 {
+        let level = self
+            .controller
+            .active_view_id()
+            .and_then(|vid| self.views.get(&vid))
+            .map_or(0.0, |v| v.surface.zoom_level);
+        (omasium::zoom_factor_for_level(level) * 100.0)
+            .round()
+            .clamp(25.0, 500.0) as u32
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn spawn_devtools_surface_if_needed(
+        &mut self,
+        devtools_vid: ViewId,
+        layout: PageLayout,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> u32 {
+        let mode = self.effective_render_mode();
+        let _ = self.ensure_host(mode, window, cx);
+        let (wake_tx, host_unavail, target_fps) = match &self.host {
+            Some(host) => (
+                host.release_wake_tx.clone(),
+                host.accelerated_unavailable.clone(),
+                host.target_fps,
+            ),
+            None => (None, None, omasium::DEFAULT_FRAME_RATE),
+        };
+        self.views.entry(devtools_vid).or_insert_with(|| {
+            TabSurface::new(
+                devtools_vid,
+                layout,
+                mode,
+                false,
+                wake_tx.as_ref(),
+                host_unavail,
+            )
+        });
+        target_fps
+    }
+
+    pub(super) fn teardown_devtools_surface(
+        &mut self,
+        devtools_vid: ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.bound_input_view == Some(devtools_vid) {
+            self.page_input.update(cx, |p, _| p.detach_sink());
+            self.bound_input_view = None;
+        }
+        if let Some(mut view) = self.views.remove(&devtools_vid) {
+            view.a11y.clear();
+            view.clear_popup(window);
+            view.clear_surface(self.host.as_ref(), window);
+        }
+        self.bind_page_input_for_active_view(window, cx);
     }
 
     fn dispatch_pointer_out_for_view(&self, vid: ViewId, out: PointerEventOut) {
@@ -2689,12 +2885,64 @@ impl Shell {
     fn handle_mouse_down_for_view(
         &mut self,
         vid: ViewId,
-        tab_id: omasium_core::TabId,
+        tab_id: Option<omasium_core::TabId>,
         event: &MouseDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.focus_tab_pane_if_split(tab_id, window, cx);
+        let is_devtools = tab_id.is_none();
+        if is_devtools {
+            if let Some(dt) = &mut self.devtools_drawer
+                && dt.devtools_view_id == vid
+            {
+                dt.focused = true;
+                self.bind_page_input_for_active_view(window, cx);
+            }
+        } else {
+            if let Some(tid) = tab_id {
+                self.focus_tab_pane_if_split(tid, window, cx);
+            }
+            // If Chromium Inspect Element picker is active on this page, a left click
+            // inspects the clicked DOM element directly instead of clicking links!
+            if event.button == gpui::MouseButton::Left
+                && let Some(dt) = self.devtools_drawer
+                && dt.inspect_picker_active
+                && dt.target_view_id == vid
+                && let Some(routing) = self.routing_context_for_view(vid)
+            {
+                let local_x = (f32::from(event.position.x) - routing.geometry.snapped.x)
+                    .round()
+                    .max(0.0) as i32;
+                let local_y = (f32::from(event.position.y) - routing.geometry.snapped.y)
+                    .round()
+                    .max(0.0) as i32;
+                if let Some(drawer) = &mut self.devtools_drawer {
+                    drawer.inspect_picker_active = false;
+                    drawer.focused = true;
+                }
+                if let Some(host) = &self.host {
+                    host.session.send(&HostCommand::SetInspectPicker {
+                        target_view_id: vid.raw(),
+                        active: false,
+                    });
+                    host.session.send(&HostCommand::InspectElementAt {
+                        target_view_id: vid.raw(),
+                        x: local_x,
+                        y: local_y,
+                    });
+                }
+                self.bind_page_input_for_active_view(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+                return;
+            }
+            if let Some(dt) = &mut self.devtools_drawer
+                && dt.focused
+            {
+                dt.focused = false;
+                self.bind_page_input_for_active_view(window, cx);
+            }
+        }
         self.cancel_scroll_inertia_for_view(vid);
         let Some(routing) = self.routing_context_for_view(vid) else {
             return;
@@ -2739,7 +2987,9 @@ impl Shell {
             cx.notify();
             return;
         }
-        if self.update_split_divider_drag(event.position, cx) {
+        if self.update_split_divider_drag(event.position, cx)
+            || self.update_devtools_divider_drag(event.position, cx)
+        {
             return;
         }
         let Some(routing) = self.routing_context_for_view(vid) else {
@@ -2787,7 +3037,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.finish_right_panel_resize(window, cx) || self.finish_split_divider_drag(window, cx)
+        if self.finish_right_panel_resize(window, cx)
+            || self.finish_split_divider_drag(window, cx)
+            || self.finish_devtools_divider_drag(cx)
         {
             return true;
         }
@@ -2956,6 +3208,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.modifiers.control
+            && !event.modifiers.alt
+            && !event.modifiers.platform
+            && self.controller.active_view_id() == Some(vid)
+        {
+            let dy = match event.delta {
+                ScrollDelta::Pixels(p) => f32::from(p.y),
+                ScrollDelta::Lines(l) => l.y * 40.0,
+            };
+            if dy.abs() > 0.5 {
+                self.zoom_and_persist(Some(if dy > 0.0 { 0.5 } else { -0.5 }), cx);
+                return;
+            }
+        }
         let Some(routing) = self.routing_context_for_view(vid) else {
             return;
         };
@@ -3059,7 +3325,7 @@ impl Shell {
     fn page_surface_for_view(
         &self,
         vid: ViewId,
-        tab_id: omasium_core::TabId,
+        tab_id: Option<omasium_core::TabId>,
         is_focused_pane: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
@@ -3462,8 +3728,9 @@ impl Shell {
         if let Some(vid) = view_id
             && self.views.contains_key(&vid)
         {
+            let dt_focused = self.devtools_drawer.is_some_and(|d| d.focused);
             return self
-                .page_surface_for_view(vid, tab_id, is_focused_pane, cx)
+                .page_surface_for_view(vid, Some(tab_id), is_focused_pane && !dt_focused, cx)
                 .into_any_element();
         }
 
@@ -3495,6 +3762,33 @@ impl Shell {
                 .into_any_element();
         };
         self.render_web_viewport_for_tab(tab_id, true, theme, window, cx)
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn render_devtools_surface(
+        &mut self,
+        devtools_vid: ViewId,
+        is_focused: bool,
+        theme: &Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if self.views.contains_key(&devtools_vid) {
+            self.page_surface_for_view(devtools_vid, None, is_focused, cx)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(theme.text_meta()))
+                .text_color(rgb(theme.muted))
+                .child("Opening Chromium DevTools…")
+                .into_any_element()
+        }
     }
 }
 

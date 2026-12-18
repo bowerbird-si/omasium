@@ -10,7 +10,7 @@ use crate::migrations::{
 use crate::records::{
     BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, NoteScopeKind,
     ReadingItemRecord, ReadingStatus, SearchHit, ShieldMode, ShieldOverrideRecord,
-    VisitedHistoryRecord,
+    SitePermissionDecision, SitePermissionRecord, VisitedHistoryRecord,
 };
 use crate::snapshot::{
     RestoredSession, RestoredSplitPair, SavedFolder, SavedGlobalPin, SavedPin, SavedProfile,
@@ -2283,6 +2283,182 @@ impl Store {
             params![clean],
         )?;
         Ok(())
+    }
+
+    /// Look up a persisted per-profile, per-origin site permission decision.
+    pub fn get_site_permission(
+        &self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+    ) -> Result<Option<SitePermissionDecision>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT decision FROM site_permissions
+             WHERE profile_id = ?1 AND origin = ?2 AND permission = ?3",
+        )?;
+        let raw: Option<String> = stmt
+            .query_row(params![profile_id, origin, permission], |row| row.get(0))
+            .optional()?;
+        Ok(raw.and_then(|v| SitePermissionDecision::parse(&v)))
+    }
+
+    /// Persist a per-profile, per-origin site permission decision (`allow` or `deny`).
+    pub fn set_site_permission(
+        &mut self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+        decision: SitePermissionDecision,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "INSERT INTO site_permissions (profile_id, origin, permission, decision, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(profile_id, origin, permission)
+             DO UPDATE SET decision = excluded.decision, updated_at_ms = excluded.updated_at_ms",
+            params![profile_id, origin, permission, decision.as_str(), now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// Revoke a saved per-profile site permission (returns to prompt-on-request).
+    pub fn delete_site_permission(
+        &mut self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+    ) -> Result<(), StoreError> {
+        self.conn.execute(
+            "DELETE FROM site_permissions
+             WHERE profile_id = ?1 AND origin = ?2 AND permission = ?3",
+            params![profile_id, origin, permission],
+        )?;
+        Ok(())
+    }
+
+    /// List persisted site permissions for `profile_id` (optionally filtered to `origin`).
+    pub fn list_site_permissions(
+        &self,
+        profile_id: &str,
+        origin: Option<&str>,
+    ) -> Result<Vec<SitePermissionRecord>, StoreError> {
+        let mut out = Vec::new();
+        if let Some(origin) = origin {
+            let mut stmt = self.conn.prepare(
+                "SELECT profile_id, origin, permission, decision, updated_at_ms
+                 FROM site_permissions
+                 WHERE profile_id = ?1 AND origin = ?2
+                 ORDER BY permission ASC",
+            )?;
+            let rows = stmt.query_map(params![profile_id, origin], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (pid, orig, perm, dec, ts) = r?;
+                if let Some(decision) = SitePermissionDecision::parse(&dec) {
+                    out.push(SitePermissionRecord {
+                        profile_id: pid,
+                        origin: orig,
+                        permission: perm,
+                        decision,
+                        updated_at_ms: ts,
+                    });
+                }
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT profile_id, origin, permission, decision, updated_at_ms
+                 FROM site_permissions
+                 WHERE profile_id = ?1
+                 ORDER BY origin ASC, permission ASC",
+            )?;
+            let rows = stmt.query_map(params![profile_id], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            })?;
+            for r in rows {
+                let (pid, orig, perm, dec, ts) = r?;
+                if let Some(decision) = SitePermissionDecision::parse(&dec) {
+                    out.push(SitePermissionRecord {
+                        profile_id: pid,
+                        origin: orig,
+                        permission: perm,
+                        decision,
+                        updated_at_ms: ts,
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Look up a persisted per-profile, per-host zoom level (`0.0` = 100%).
+    pub fn get_site_zoom(&self, profile_id: &str, host: &str) -> Result<Option<f64>, StoreError> {
+        let host_norm = host.trim().to_ascii_lowercase();
+        if host_norm.is_empty() {
+            return Ok(None);
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT zoom_level FROM site_zoom_levels WHERE profile_id = ?1 AND host = ?2",
+        )?;
+        Ok(stmt
+            .query_row(params![profile_id, host_norm], |row| row.get(0))
+            .optional()?)
+    }
+
+    /// Persist a per-profile, per-host zoom level (deletes the row when `zoom_level` is `0.0`).
+    pub fn set_site_zoom(
+        &mut self,
+        profile_id: &str,
+        host: &str,
+        zoom_level: f64,
+        now_ms: i64,
+    ) -> Result<(), StoreError> {
+        let host_norm = host.trim().to_ascii_lowercase();
+        if host_norm.is_empty() {
+            return Ok(());
+        }
+        if !zoom_level.is_finite() || zoom_level.abs() < 0.001 {
+            self.conn.execute(
+                "DELETE FROM site_zoom_levels WHERE profile_id = ?1 AND host = ?2",
+                params![profile_id, host_norm],
+            )?;
+            return Ok(());
+        }
+        self.conn.execute(
+            "INSERT INTO site_zoom_levels (profile_id, host, zoom_level, updated_at_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(profile_id, host)
+             DO UPDATE SET zoom_level = excluded.zoom_level, updated_at_ms = excluded.updated_at_ms",
+            params![profile_id, host_norm, zoom_level.clamp(-8.0, 9.0), now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// List all persisted non-default per-host zoom levels for `profile_id`.
+    pub fn list_site_zooms(&self, profile_id: &str) -> Result<Vec<(String, f64)>, StoreError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT host, zoom_level FROM site_zoom_levels WHERE profile_id = ?1 ORDER BY host ASC",
+        )?;
+        let rows = stmt.query_map(params![profile_id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 }
 

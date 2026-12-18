@@ -74,6 +74,13 @@ pub enum Icon {
     Heart,
     Star,
     Compass,
+    Crosshair,
+    DockBottom,
+    DockRight,
+    Printer,
+    Camera,
+    Mic,
+    Bell,
 }
 
 impl Icon {
@@ -138,6 +145,13 @@ impl Icon {
         Self::Heart,
         Self::Star,
         Self::Compass,
+        Self::Crosshair,
+        Self::DockBottom,
+        Self::DockRight,
+        Self::Printer,
+        Self::Camera,
+        Self::Mic,
+        Self::Bell,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -204,6 +218,13 @@ impl Icon {
             Self::Heart => "icons/heart.svg",
             Self::Star => "icons/star.svg",
             Self::Compass => "icons/compass.svg",
+            Self::Crosshair => "icons/crosshair.svg",
+            Self::DockBottom => "icons/dock-bottom.svg",
+            Self::DockRight => "icons/dock-right.svg",
+            Self::Printer => "icons/printer.svg",
+            Self::Camera => "icons/camera.svg",
+            Self::Mic => "icons/mic.svg",
+            Self::Bell => "icons/bell.svg",
         }
     }
 
@@ -390,6 +411,27 @@ impl Icon {
             }
             Self::Compass => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><polygon points="15.5 8.5 13.5 13.5 8.5 15.5 10.5 10.5 15.5 8.5"/></svg>"##
+            }
+            Self::Crosshair => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 9V5a1 1 0 0 1 1-1h4"/><path d="M15 4h4a1 1 0 0 1 1 1v4"/><path d="M4 15v4a1 1 0 0 0 1 1h4"/><path d="M12 12l7.5 2.8-3.4 1.3-1.3 3.4L12 12z"/></svg>"##
+            }
+            Self::DockBottom => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="3" y1="14" x2="21" y2="14"/></svg>"##
+            }
+            Self::DockRight => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="14" y1="4" x2="14" y2="20"/></svg>"##
+            }
+            Self::Printer => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9V4h10v5"/><rect x="4" y="9" width="16" height="8" rx="2"/><path d="M7 14h10v6H7z"/></svg>"##
+            }
+            Self::Camera => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="13" height="10" rx="2"/><path d="M16 10l5-2.5v9L16 14z"/></svg>"##
+            }
+            Self::Mic => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="3.5" width="6" height="10.5" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0"/><path d="M12 18v3"/><path d="M8.5 21h7"/></svg>"##
+            }
+            Self::Bell => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>"##
             }
         }
     }

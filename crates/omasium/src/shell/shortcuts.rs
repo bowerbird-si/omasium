@@ -408,6 +408,9 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
                     | "j"
                     | "d"
                     | "b"
+                    | "f"
+                    | "u"
+                    | "p"
                     | "?"
                     | "1"
                     | "2"
@@ -441,10 +444,10 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
         );
     }
     if shift && !control && !alt && !platform {
-        return matches!(key.as_str(), "f6");
+        return matches!(key.as_str(), "f3" | "f6");
     }
     if !control && !alt && !shift && !platform {
-        return matches!(key.as_str(), "f5" | "f6" | "f11");
+        return matches!(key.as_str(), "f3" | "f5" | "f6" | "f11" | "f12");
     }
     false
 }
