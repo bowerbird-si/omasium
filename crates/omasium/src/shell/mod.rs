@@ -44,5 +44,6 @@ pub mod shortcuts;
 pub mod switcher;
 pub mod sync_bridge;
 pub mod topbar;
+pub mod trust_surfaces;
 pub mod vault_picker;
 pub mod views;
