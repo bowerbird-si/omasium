@@ -314,11 +314,25 @@ impl HostSession {
         initial_dark: bool,
         initial_bg_rgb: u32,
         capabilities: Option<ConsumerCapabilities>,
-    ) -> io::Result<(Self, HostChannels)> {
+        extension_launch_plan: Option<&omasium_extensions::CefExtensionLaunchPlan>,
+        read_chromium_native_hosts: bool,
+    ) -> io::Result<(Self, HostChannels, usize)> {
         let (mut command, home) = launch("--live")?;
+        let mut projected_native_hosts = 0usize;
         if let Some(root_cache) = persistent_cef_root_cache_dir() {
             let _ = fs::create_dir_all(&root_cache);
+            let sources = omasium_extensions::NativeMessagingSources::system_default(
+                read_chromium_native_hosts,
+            );
+            if let Ok(audit) =
+                omasium_extensions::project_native_messaging_hosts(&root_cache, &sources)
+            {
+                projected_native_hosts = audit.projected.len();
+            }
             command.env(CEF_ROOT_CACHE_ENV, root_cache);
+        }
+        if let Some(plan) = extension_launch_plan {
+            command.args(plan.cli_args());
         }
         command
             .env(MULTI_TAB_ENV, "1")
@@ -429,6 +443,7 @@ impl HostSession {
                 },
                 frames: frame_rx,
             },
+            projected_native_hosts,
         ))
     }
 

@@ -40,6 +40,7 @@ use super::origin::{OriginSecurity, classify_origin, host_from_url, tab_display_
 use super::palette::{PaletteItem, render_palette_card_with_scroll};
 use super::passkey_modal::render_passkey_modal;
 use super::shortcut_guide::render_shortcut_guide_modal;
+use super::vault_picker::render_vault_picker_modal;
 
 pub fn pointer_button(button: MouseButton) -> PointerButton {
     match button {
@@ -68,6 +69,7 @@ pub enum OverlayKind {
     Dialog,
     PrivateReadingConsent,
     PasskeyModal,
+    VaultPicker,
     Archive,
     TabOverview,
     ShortcutGuide,
@@ -84,7 +86,7 @@ impl OverlayKind {
     pub const fn is_decision_sheet(self) -> bool {
         matches!(
             self,
-            Self::Dialog | Self::PrivateReadingConsent | Self::PasskeyModal
+            Self::Dialog | Self::PrivateReadingConsent | Self::PasskeyModal | Self::VaultPicker
         )
     }
 
@@ -366,6 +368,13 @@ pub fn render_overlay(
         OverlayKind::PasskeyModal => {
             if let Some(session) = shell.active_passkey_session() {
                 render_passkey_modal(session, shell.passkey_modal_focus(), theme, cx)
+            } else {
+                div().into_any_element()
+            }
+        }
+        OverlayKind::VaultPicker => {
+            if let Some(session) = shell.active_vault_session() {
+                render_vault_picker_modal(session, shell.vault_modal_focus(), theme, cx)
             } else {
                 div().into_any_element()
             }

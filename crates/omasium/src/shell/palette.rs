@@ -617,6 +617,42 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Alt+Shift+M"),
     },
     ShellCommandDef {
+        id: "vault.autofill",
+        title: "Vault: Autofill login",
+        subtitle: "Open zero-storage GPUI Vault picker for this origin",
+        shortcut: Some("Ctrl+Shift+\\"),
+    },
+    ShellCommandDef {
+        id: "memory.freeze_idle",
+        title: "Memory: Freeze idle tabs now",
+        subtitle: "Freeze unprotected background tabs (T2 -> T3, zero reload wake)",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "memory.preset.light",
+        title: "Memory: Preset Light",
+        subtitle: "Aggressive RAM reclamation tuned for 8 GiB hosts",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "memory.preset.balanced",
+        title: "Memory: Preset Balanced",
+        subtitle: "Balanced RAM preset tuned for 16 GiB laptops",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "memory.preset.performance",
+        title: "Memory: Preset Performance",
+        subtitle: "Generous live-tab headroom for 32 GiB+ workstations",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "extensions.manage",
+        title: "Extensions: Manage profile extensions",
+        subtitle: "Install, pin (max 2), and inspect MV3 extensions in About",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "shield.zap",
         title: "Element Zapper (Shield)",
         subtitle: "Open About tab Element Zapper to hide CSS selectors permanently",

@@ -53,6 +53,7 @@ use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layou
 use super::shell::origin::host_from_url;
 use super::shell::panel::{ReaderOutlineSummary, RightPanelInfo, config_shield_to_store};
 use super::shell::shortcuts::{FocusRegion, is_shell_shortcut};
+use super::shell::vault_picker::vault_about_summary;
 use super::shell::views::{OverlayKind, pointer_button};
 use super::{RenderPreference, Shell, Theme};
 
@@ -820,7 +821,7 @@ impl Shell {
         } else {
             (config_shield_to_store(cfg.shield.mode), false)
         };
-        let vault_backend_label = format!("{:?}", cfg.vault.backend);
+        let vault_backend_label = vault_about_summary(&cfg.vault);
         let site_passthrough_summary = if self.is_ctrl_k_passthrough_active() {
             "Ctrl K passed to site".into()
         } else {
@@ -919,6 +920,11 @@ impl Shell {
             workspace_assigned_profile_id: self.controller.active_workspace_assigned_profile_id(),
             active_workspace_is_named: self.controller.active_workspace_id().is_some(),
             site_permissions: self.controller.site_permissions_for_active_origin().2,
+            memory_status: self.controller.memory_status(),
+            active_tab_memory: self.controller.active_tab_memory_explanation(),
+            extensions: self
+                .extensions_manager
+                .snapshot(tab.is_some_and(|t| t.is_private)),
         }
     }
 
@@ -1121,14 +1127,28 @@ impl Shell {
         let theme = cx.global::<Theme>();
         let initial_dark = theme.is_dark();
         let initial_bg_rgb = theme.background & 0x00FF_FFFF;
-        let (session, channels) = engine::HostSession::start(
+        let is_private_launch = self.controller.is_private_workspace_active();
+        let ext_plan = self
+            .extensions_manager
+            .build_cef_launch_plan(is_private_launch);
+        let read_chromium_native_hosts = self
+            .config_manager
+            .config()
+            .extensions
+            .read_chromium_native_hosts;
+        let (session, channels, projected_native_hosts) = engine::HostSession::start(
             mode,
             target_fps,
             initial_dark,
             initial_bg_rgb,
             capabilities,
+            Some(&ext_plan),
+            read_chromium_native_hosts,
         )
         .map_err(|err| err.to_string())?;
+        self.extensions_manager
+            .set_native_hosts_projected(projected_native_hosts);
+        self.extensions_manager.clear_restart_required();
 
         let rx = channels.control;
         let listener = cx.spawn_in(window, async move |this, cx| {
@@ -1514,6 +1534,14 @@ impl Shell {
                 }
                 EngineEffect::SetFocus { view_id, focused } => {
                     self.send_to_view(view_id, Control::Focus(focused));
+                }
+                EngineEffect::SetWebLifecycleState { view_id, frozen } => {
+                    if let Some(host) = &self.host {
+                        host.session.send(&HostCommand::SetWebLifecycleState {
+                            view_id: view_id.raw(),
+                            frozen,
+                        });
+                    }
                 }
                 EngineEffect::CloseCefView { view_id, forced } => {
                     if let Some(host) = &self.host {

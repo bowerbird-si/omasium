@@ -389,6 +389,8 @@ pub fn is_shell_shortcut(key: &str, control: bool, shift: bool, alt: bool, platf
                     | "j"
                     | "."
                     | ">"
+                    | "\\"
+                    | "|"
                     | "+"
                     | "/"
                     | "?"

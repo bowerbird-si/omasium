@@ -14,12 +14,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use omasium::Route;
-use omasium_config::{ReadingListConfig, WorkspaceConfig};
+use omasium_config::{MemoryConfig, ReadingListConfig, WorkspaceConfig};
 use omasium_core::{
     AttachMode, BrowserConfig, BrowserState, ContentSlot, CoreError, DesktopMapping, Folder,
     FolderId, FolderKind, MruCycleState, OpenTabOptions, OrgScope, Pin, PinId, ProfileId,
-    ProjectLink, RailEntry, SplitAxis, SplitOptions, SplitPane, SystemClock, Tab, TabId, Ulid,
-    UlidGenerator, WindowId, WorkspaceId,
+    ProjectLink, RailEntry, SplitAxis, SplitOptions, SplitPane, SystemClock, Tab, TabId,
+    TabLifecycleTier, Ulid, UlidGenerator, WindowId, WorkspaceId,
 };
 use omasium_engine::{
     BeforeUnloadDecision, CloseMode, ContextId, ContextKind, ContextSpec, CreateViewSpec,
@@ -32,6 +32,10 @@ use omasium_library::{
     NetscapeExportOptions, NetscapeImportOutcome, NetscapeParseOptions, ReadingDocument,
     ReadingListEntry, ReadingListFilter, ReadingListManager, SaveReadingRequest,
     collect_pinned_folders_from_state,
+};
+use omasium_ram::{
+    BrowserMemoryStatus, LinuxMemorySource, MemoryPreset, RamEngine, RamPolicy, RamPolicyOverrides,
+    RamTickReport, SystemMemorySource, TabMemoryExplanation, bytes_to_mib,
 };
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, ReadingItemRecord,
@@ -155,6 +159,12 @@ pub enum EngineEffect {
     SetFocus {
         view_id: ViewId,
         focused: bool,
+    },
+    /// Freeze or thaw a live CEF tab via CDP `Page.setWebLifecycleState` (Phase 3 E1;
+    /// NEVER emits synthetic `Memory.simulatePressureNotification`).
+    SetWebLifecycleState {
+        view_id: ViewId,
+        frozen: bool,
     },
     CloseCefView {
         view_id: ViewId,
@@ -495,6 +505,11 @@ impl Engine for ShellEngine {
                         current_revision: entry.activity_revision,
                     });
                 }
+                let frozen = matches!(state, WebLifecycleState::Frozen);
+                if entry.cef_backed {
+                    self.effects
+                        .push(EngineEffect::SetWebLifecycleState { view_id, frozen });
+                }
                 self.events.push(EngineEvent::WebLifecycleStateChanged {
                     view_id,
                     document_id: entry.last_document_id,
@@ -783,6 +798,9 @@ pub struct ShellController {
     view_nav: BTreeMap<ViewId, ViewNavState>,
     last_recorded_visit: BTreeMap<ViewId, RecordedVisit>,
     next_aux_view_id: u64,
+    ram_engine: RamEngine<LinuxMemorySource>,
+    memory_config: MemoryConfig,
+    machine_ram_mib: u64,
 }
 
 impl ShellController {
@@ -809,6 +827,8 @@ impl ShellController {
         let main_workspace_icon = store
             .as_ref()
             .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
+        let (ram_engine, memory_config, machine_ram_mib) = init_ram_engine(store.as_ref());
+        ram_engine.sync_policy_to_state(&mut state);
         let mut ctrl = Self {
             state,
             engine,
@@ -829,6 +849,9 @@ impl ShellController {
             view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
             next_aux_view_id: 0x4000_0000_0001,
+            ram_engine,
+            memory_config,
+            machine_ram_mib,
         };
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
@@ -855,6 +878,8 @@ impl ShellController {
         );
         let _ = state.process_engine_events(&mut engine);
         let effects = engine.drain_effects();
+        let (ram_engine, memory_config, machine_ram_mib) = init_ram_engine(None);
+        ram_engine.sync_policy_to_state(&mut state);
         let ctrl = Self {
             state,
             engine,
@@ -875,6 +900,9 @@ impl ShellController {
             view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
             next_aux_view_id: 0x4000_0000_0001,
+            ram_engine,
+            memory_config,
+            machine_ram_mib,
         };
         (ctrl, effects)
     }
@@ -917,6 +945,8 @@ impl ShellController {
                 let main_workspace_icon = store
                     .as_ref()
                     .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
+                let (ram_engine, memory_config, machine_ram_mib) = init_ram_engine(store.as_ref());
+                ram_engine.sync_policy_to_state(&mut state);
                 let mut ctrl = Self {
                     state,
                     engine,
@@ -937,6 +967,9 @@ impl ShellController {
                     view_nav: BTreeMap::new(),
                     last_recorded_visit: BTreeMap::new(),
                     next_aux_view_id: 0x4000_0000_0001,
+                    ram_engine,
+                    memory_config,
+                    machine_ram_mib,
                 };
                 let default_pid = ctrl.state.default_profile_id();
                 ctrl.ensure_profile_persisted(default_pid);
@@ -2293,14 +2326,162 @@ impl ShellController {
         Ok((tab_id, self.engine.drain_effects()))
     }
 
-    /// Switch focus to `tab_id`, retiring hidden GPU pools via `SetHidden(true)`.
+    /// Switch focus to `tab_id`, retiring hidden GPU pools via `SetHidden(true)` and
+    /// waking `T3: Frozen` tabs instantaneously via `Page.setWebLifecycleState("active")`.
     pub fn activate_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
         if self.active_tab_id() == Some(tab_id) {
             return Ok(Vec::new());
         }
-        self.state.activate_tab(tab_id, &mut self.engine)?;
+        let was_frozen = self
+            .state
+            .tab(tab_id)
+            .is_some_and(|t| t.tier() == TabLifecycleTier::T3Frozen);
+        if let Err(err) =
+            self.ram_engine
+                .wake_and_activate_tab(&mut self.state, tab_id, &mut self.engine)
+        {
+            match err {
+                omasium_ram::RamError::Core(c) => return Err(c),
+                omasium_ram::RamError::UnknownTab(id) => return Err(CoreError::UnknownTab(id)),
+                omasium_ram::RamError::Engine(e) => return Err(CoreError::Engine(e)),
+                omasium_ram::RamError::ForbiddenCdpMethod { .. } => {
+                    self.state.activate_tab(tab_id, &mut self.engine)?;
+                }
+            }
+        }
+        if was_frozen
+            && let Some(vid) = self.state.tab(tab_id).and_then(|t| t.view_id)
+            && let Some(rev) = self
+                .state
+                .tab(tab_id)
+                .map(|t| t.lifecycle.activity_revision)
+        {
+            let _ = self.engine.apply_lifecycle_op(
+                vid,
+                TabLifecycleOp::SetWebLifecycleState {
+                    state: WebLifecycleState::Active,
+                    expected_revision: rev,
+                },
+            );
+        }
         let _ = self.state.process_engine_events(&mut self.engine);
         Ok(self.engine.drain_effects())
+    }
+
+    /// Apply `MemoryConfig` from `config.lua` (preserving any user-persisted preset choice).
+    pub fn apply_memory_config(&mut self, config: &MemoryConfig) {
+        self.memory_config = config.clone();
+        let preset = self.ram_engine.policy().preset;
+        let policy = RamPolicy::from_config(
+            &self.memory_config,
+            preset,
+            self.machine_ram_mib,
+            &RamPolicyOverrides::default(),
+        );
+        self.ram_engine.set_policy(policy);
+        self.ram_engine.sync_policy_to_state(&mut self.state);
+    }
+
+    /// Switch the live RAM management preset (`Light | Balanced | Performance`) without
+    /// discarding any live tabs, and persist the user's choice in SQLite preferences.
+    pub fn set_memory_preset(&mut self, preset: MemoryPreset) {
+        let policy = RamPolicy::from_config(
+            &self.memory_config,
+            preset,
+            self.machine_ram_mib,
+            &RamPolicyOverrides::default(),
+        );
+        self.ram_engine.set_policy(policy);
+        self.ram_engine.sync_policy_to_state(&mut self.state);
+        let now_ms = self.state.now_wall_ms() as i64;
+        if let Some(ref mut store) = self.store {
+            let slug = match preset {
+                MemoryPreset::Light => "light",
+                MemoryPreset::Balanced => "balanced",
+                MemoryPreset::Performance => "performance",
+                MemoryPreset::Custom => "custom",
+            };
+            let _ = store.set_preference("memory_preset", Some(slug), now_ms);
+        }
+    }
+
+    /// Current active RAM preset.
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn memory_preset(&self) -> MemoryPreset {
+        self.ram_engine.policy().preset
+    }
+
+    /// Execute one periodic `omasium-ram` Linux PSI / headroom / freeze-first tick.
+    pub fn tick_ram_engine(&mut self) -> (Vec<EngineEffect>, Option<RamTickReport>) {
+        match self
+            .ram_engine
+            .tick_and_process(&mut self.state, &mut self.engine)
+        {
+            Ok((report, _events)) => {
+                let effects = self.engine.drain_effects();
+                (effects, Some(report))
+            }
+            Err(_) => (self.engine.drain_effects(), None),
+        }
+    }
+
+    /// Immediately freeze eligible unprotected hidden `T2: Hidden` tabs (`T2 -> T3`) via
+    /// CDP `Page.setWebLifecycleState("frozen")`, preserving active, split, audible, and
+    /// draft-protected tabs untouched.
+    pub fn freeze_idle_tabs_now(&mut self) -> (usize, Vec<EngineEffect>) {
+        let now = self.state.now_monotonic();
+        let candidates: Vec<(TabId, ViewId, u64)> = self
+            .state
+            .tabs()
+            .into_iter()
+            .filter_map(|tab| {
+                if tab.tier() != TabLifecycleTier::T2Hidden {
+                    return None;
+                }
+                let vid = tab.view_id?;
+                let protections = self.ram_engine.tab_protections(&self.state, tab, now);
+                if protections.iter().any(|p| {
+                    p.blocks_freeze()
+                        && !matches!(p, omasium_ram::TabProtection::RecentUserInteraction { .. })
+                }) {
+                    return None;
+                }
+                Some((tab.id, vid, tab.lifecycle.activity_revision))
+            })
+            .collect();
+
+        let mut frozen_count = 0usize;
+        for (_tab_id, vid, rev) in candidates {
+            if self
+                .engine
+                .apply_lifecycle_op(
+                    vid,
+                    TabLifecycleOp::SetWebLifecycleState {
+                        state: WebLifecycleState::Frozen,
+                        expected_revision: rev,
+                    },
+                )
+                .is_ok()
+            {
+                frozen_count += 1;
+            }
+        }
+        let _ = self.state.process_engine_events(&mut self.engine);
+        (frozen_count, self.engine.drain_effects())
+    }
+
+    /// Full browser-wide RAM status snapshot (`PressureLevel`, headroom, `T0`–`T5` counts, tabs).
+    #[must_use]
+    pub fn memory_status(&self) -> BrowserMemoryStatus {
+        self.ram_engine.memory_status(&self.state)
+    }
+
+    /// Detailed memory tier & protection explanation for the currently focused tab.
+    #[must_use]
+    pub fn active_tab_memory_explanation(&self) -> Option<TabMemoryExplanation> {
+        let tid = self.active_tab_id()?;
+        self.ram_engine.explain_tab_memory(&self.state, tid).ok()
     }
 
     /// Activate a rail entry by 1-based position (`Ctrl+1`..`Ctrl+9`).
@@ -4190,6 +4371,31 @@ fn current_wall_ms_i64() -> i64 {
         .unwrap_or(0)
 }
 
+fn init_ram_engine(store: Option<&Store>) -> (RamEngine<LinuxMemorySource>, MemoryConfig, u64) {
+    let source = LinuxMemorySource::new();
+    let sample = source.sample(Duration::ZERO);
+    let total_mib =
+        (bytes_to_mib(sample.effective_headroom().mem_total_bytes).round() as u64).max(4096);
+    let saved_preset = store
+        .and_then(|s| s.get_preference("memory_preset").ok().flatten())
+        .and_then(|slug| match slug.as_str() {
+            "light" => Some(MemoryPreset::Light),
+            "balanced" => Some(MemoryPreset::Balanced),
+            "performance" => Some(MemoryPreset::Performance),
+            "custom" => Some(MemoryPreset::Custom),
+            _ => None,
+        })
+        .unwrap_or_else(|| MemoryPreset::recommended_for_ram_mib(total_mib));
+    let memory_config = MemoryConfig::default();
+    let policy = RamPolicy::from_config(
+        &memory_config,
+        saved_preset,
+        total_mib,
+        &RamPolicyOverrides::default(),
+    );
+    (RamEngine::new(source, policy), memory_config, total_mib)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5180,5 +5386,47 @@ mod tests {
         // view-source: URLs resolve cleanly while dangerous schemes stay rejected.
         assert!(Route::resolve_navigable("view-source:https://example.com").is_some());
         assert!(Route::resolve_navigable("view-source:file:///etc/passwd").is_none());
+    }
+
+    #[test]
+    fn ram_engine_ticks_switches_presets_and_freezes_and_wakes_background_tabs() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let (bg_tab, _) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), None, false)
+            .unwrap();
+        let bg_vid = ctrl.tab(bg_tab).unwrap().view_id.expect("bg view");
+
+        // Switch presets cleanly and confirm synthetic CDP pressure stays forbidden.
+        ctrl.set_memory_preset(MemoryPreset::Light);
+        assert_eq!(ctrl.memory_preset(), MemoryPreset::Light);
+        let status = ctrl.memory_status();
+        assert!(status.synthetic_cdp_pressure_disabled);
+        assert_eq!(status.policy_preset, MemoryPreset::Light);
+
+        // Live Linux tick returns telemetry report and populates headroom.
+        let (_tick_effects, report) = ctrl.tick_ram_engine();
+        assert!(report.is_some());
+
+        // Manual freeze puts eligible hidden tab into T3Frozen and emits CDP freeze effect.
+        let (frozen_count, freeze_effects) = ctrl.freeze_idle_tabs_now();
+        assert_eq!(frozen_count, 1);
+        assert_eq!(ctrl.tab(bg_tab).unwrap().tier(), TabLifecycleTier::T3Frozen);
+        assert!(
+            freeze_effects.contains(&EngineEffect::SetWebLifecycleState {
+                view_id: bg_vid,
+                frozen: true,
+            })
+        );
+
+        // Activating the frozen tab wakes it instantaneously (zero reload) and emits thaw effect.
+        let wake_effects = ctrl.activate_tab(bg_tab).unwrap();
+        assert_eq!(
+            ctrl.tab(bg_tab).unwrap().tier(),
+            TabLifecycleTier::T0Focused
+        );
+        assert!(wake_effects.contains(&EngineEffect::SetWebLifecycleState {
+            view_id: bg_vid,
+            frozen: false,
+        }));
     }
 }

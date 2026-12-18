@@ -31,6 +31,9 @@ use omasium_config::{PanelConfig, PanelDockMode, PanelTab, ShieldMode as ConfigS
 use omasium_core::{PinId, Ulid};
 use omasium_extract::{Confidence, DocumentAst, HeadingOutlineEntry};
 use omasium_notes::{NoteAccessContext, NoteDocument, NoteKey, NoteScope, NotesError, NotesStore};
+use omasium_ram::{
+    BrowserMemoryStatus, MemoryPreset, PressureLevel, TabMemoryExplanation, bytes_to_mib,
+};
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, ReadingItemRecord, ReadingStatus, ShieldMode,
     SitePermissionDecision, SitePermissionRecord,
@@ -42,6 +45,7 @@ use crate::{Shell, Theme};
 use super::agent_tab::{AgentTabController, render_agent_tab};
 use super::archive::{ArchiveEntry, ArchiveScope, format_hhmm, strip_url_scheme};
 use super::cef_engine::{LiveDownloadItem, ProfileItem, ViewShieldSnapshot};
+use super::extensions::{ExtensionsSnapshot, site_access_label};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon};
 use super::layout::{
     PanelPresentation, RIGHT_PANEL_AGENT_WIDTH, RIGHT_PANEL_WIDTH, clamp_right_panel_width,
@@ -634,6 +638,9 @@ pub struct RightPanelInfo {
     pub workspace_assigned_profile_id: Option<omasium_core::ProfileId>,
     pub active_workspace_is_named: bool,
     pub site_permissions: Vec<SitePermissionRecord>,
+    pub memory_status: BrowserMemoryStatus,
+    pub active_tab_memory: Option<TabMemoryExplanation>,
+    pub extensions: ExtensionsSnapshot,
 }
 
 /// Convert `omasium-config`'s `ShieldMode` to `omasium-store`'s `ShieldMode`.
@@ -709,6 +716,7 @@ pub fn render_right_panel(
     bookmark_folder_input: &Entity<InputState>,
     history_filter: &Entity<InputState>,
     zap_selector_input: &Entity<InputState>,
+    extension_path_input: &Entity<InputState>,
     agent: &AgentTabController,
     agent_focus: &FocusHandle,
     theme: &Theme,
@@ -862,9 +870,15 @@ pub fn render_right_panel(
         );
 
     let body: AnyElement = match active_surface {
-        RightPanelSurface::Tab(PanelTab::About) => {
-            render_about_tab(info, panel, is_maximized, zap_selector_input, theme, cx)
-        }
+        RightPanelSurface::Tab(PanelTab::About) => render_about_tab(
+            info,
+            panel,
+            is_maximized,
+            zap_selector_input,
+            extension_path_input,
+            theme,
+            cx,
+        ),
         RightPanelSurface::Tab(PanelTab::Note) => {
             render_note_tab(info, panel, is_maximized, note_textarea, theme, cx)
         }
@@ -972,6 +986,7 @@ fn render_about_tab(
     panel: &RightPanelState,
     is_maximized: bool,
     zap_selector_input: &Entity<InputState>,
+    extension_path_input: &Entity<InputState>,
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> AnyElement {
@@ -1807,7 +1822,39 @@ fn render_about_tab(
                     },
                     theme,
                 ))
-                .child(meta_row("Vault", info.vault_backend_label.clone(), theme))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(meta_row("Vault", info.vault_backend_label.clone(), theme))
+                        .child(
+                            div()
+                                .id("about-vault-autofill")
+                                .role(Role::Button)
+                                .aria_label("Open Vault Autofill picker")
+                                .flex_none()
+                                .cursor_pointer()
+                                .px(px(7.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(theme.hairline))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .tooltip(keybind_tooltip(
+                                    "Vault autofill",
+                                    Some("Ctrl ⇧ \\"),
+                                    theme,
+                                ))
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme.accent))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vault_picker(window, cx);
+                                }))
+                                .child("Autofill"),
+                        ),
+                )
                 .child(meta_row(
                     "Shortcuts",
                     info.site_passthrough_summary.clone(),
@@ -1924,6 +1971,464 @@ fn render_about_tab(
                     )
                 }),
         )
+        // Memory & RAM Engine section (live Linux PSI, headroom, tier breakdown, presets)
+        .child({
+            let mem = &info.memory_status;
+            let tc = mem.tier_counts;
+            let (p_label, p_color) = match mem.pressure_level {
+                PressureLevel::Normal => ("P0 Normal", theme.success),
+                PressureLevel::Elevated => ("P1 Elevated", theme.warning),
+                PressureLevel::High => ("P2 High", theme.warning),
+                PressureLevel::Critical => ("P3 Critical", theme.danger),
+            };
+            let headroom_line = if let Some(ref hr) = mem.headroom {
+                let avail_gib = bytes_to_mib(hr.effective_available_bytes) as f64 / 1024.0;
+                let avail_pct = (hr.effective_available_ratio * 100.0).round() as u32;
+                format!(
+                    "{avail_gib:.1} GiB free ({avail_pct}%) · PSI {:.1}%",
+                    hr.psi_some_avg10
+                )
+            } else {
+                format!(
+                    "Budget {} MiB · max {} live",
+                    mem.budget_mb, mem.max_active_renderers
+                )
+            };
+            let active_cnt = tc.t0_focused + tc.t1_visible_unfocused;
+            let tier_summary = format!(
+                "{active_cnt} active · {} hidden · {} frozen · {} cold",
+                tc.t2_hidden,
+                tc.t3_frozen,
+                tc.t4_hibernated + tc.t5_cold
+            );
+            let active_explain = info
+                .active_tab_memory
+                .as_ref()
+                .map(|exp| exp.summary.clone())
+                .unwrap_or_else(|| "Active tab live in foreground".to_owned());
+            let cur_preset = mem.policy_preset;
+
+            let preset_seg = |id: &'static str, target: MemoryPreset, label: &'static str| {
+                let active = cur_preset == target;
+                div()
+                    .id(id)
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .flex_1()
+                    .py(px(3.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(active, |el| el.bg(rgb(theme.selection)))
+                    .text_size(px(10.5))
+                    .when(active, |t| t.font_weight(FontWeight::MEDIUM))
+                    .text_color(rgb(if active {
+                        theme.foreground
+                    } else {
+                        theme.muted
+                    }))
+                    .hover(|s| s.text_color(rgb(theme.foreground)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_memory_preset(target, cx);
+                    }))
+                    .child(label)
+            };
+
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.text_meta()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.foreground))
+                                        .child("Memory"),
+                                )
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .py(px(1.))
+                                        .rounded(px(3.))
+                                        .bg(rgb(theme.wash))
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(9.5))
+                                        .text_color(rgb(p_color))
+                                        .child(p_label),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("about-memory-freeze-idle")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .px(px(6.))
+                                .py(px(2.))
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(rgb(theme.hairline))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .tooltip(keybind_tooltip(
+                                    "Freeze unprotected background tabs (zero reload wake)",
+                                    None,
+                                    theme,
+                                ))
+                                .text_size(px(10.))
+                                .text_color(rgb(theme.muted))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.freeze_idle_tabs_now(window, cx);
+                                }))
+                                .child("Freeze idle"),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(2.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.background))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(preset_seg("about-mem-light", MemoryPreset::Light, "Light"))
+                        .child(preset_seg(
+                            "about-mem-balanced",
+                            MemoryPreset::Balanced,
+                            "Balanced",
+                        ))
+                        .child(preset_seg(
+                            "about-mem-perf",
+                            MemoryPreset::Performance,
+                            "Performance",
+                        )),
+                )
+                .child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.foreground))
+                        .child(headroom_line),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.muted))
+                        .child(tier_summary),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.5))
+                        .text_color(rgb(theme.muted))
+                        .child(active_explain),
+                )
+        })
+        // Profile-scoped MV3 Extensions section (0-default, max-2 top-bar pins, zero in Private)
+        .child({
+            let exts = info.extensions.clone();
+            let pin_badge = format!("{}/{} pinned", exts.pinned_count, exts.max_pinned);
+            div()
+                .pt(px(10.))
+                .border_t_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(icon_svg(Icon::Puzzle, 12., theme.muted))
+                                .child(
+                                    div()
+                                        .text_size(px(theme.text_meta()))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(theme.foreground))
+                                        .child(format!("Extensions ({})", exts.items.len())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .font_family(theme.font_mono.clone())
+                                        .text_size(px(10.))
+                                        .text_color(rgb(theme.muted))
+                                        .child(pin_badge),
+                                )
+                                .when(exts.restart_required && !exts.is_private, |row| {
+                                    row.child(
+                                        div()
+                                            .id("about-ext-restart")
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(rgb(theme.accent))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.background))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.restart_engine_for_extensions(window, cx);
+                                            }))
+                                            .child("Apply"),
+                                    )
+                                }),
+                        ),
+                )
+                .when(exts.is_private, |col| {
+                    col.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.muted))
+                            .child(
+                                "Extensions are unconditionally disabled in Private workspaces.",
+                            ),
+                    )
+                })
+                .when_some(exts.passkey_conflict.clone(), |col, conflict| {
+                    col.child(
+                        div()
+                            .px(px(8.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme.wash))
+                            .border_1()
+                            .border_color(rgb(theme.warning))
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.warning))
+                            .child(format!("Passkey conflict: {conflict}")),
+                    )
+                })
+                .when(!exts.is_private, |col| {
+                    col.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(4.))
+                                    .bg(rgb(theme.background))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .child(FilterInput::new(extension_path_input)),
+                            )
+                            .child(
+                                div()
+                                    .id("about-ext-install")
+                                    .role(Role::Button)
+                                    .aria_label("Install extension from path")
+                                    .cursor_pointer()
+                                    .px(px(7.))
+                                    .py(px(3.))
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(theme.hairline))
+                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.foreground))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.install_extension_from_input(window, cx);
+                                    }))
+                                    .child("Load"),
+                            ),
+                    )
+                })
+                .when_some(exts.last_error.clone(), |col, err| {
+                    col.child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(rgb(theme.danger))
+                            .child(err),
+                    )
+                })
+                .when(exts.native_hosts_projected > 0, |col| {
+                    col.child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(theme.muted))
+                            .child(format!(
+                                "{} native messaging host(s) projected for this profile",
+                                exts.native_hosts_projected
+                            )),
+                    )
+                })
+                .when(!exts.is_private && !exts.items.is_empty(), |col| {
+                    col.children(exts.items.into_iter().enumerate().map(|(idx, ext)| {
+                        let id_en = ext.id.clone();
+                        let id_pin = ext.id.clone();
+                        let id_acc = ext.id.clone();
+                        let id_rm = ext.id.clone();
+                        div()
+                            .id(("about-ext-row", idx))
+                            .px(px(6.))
+                            .py(px(5.))
+                            .rounded(px(5.))
+                            .bg(rgb(theme.background))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(theme.text_meta()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if ext.enabled {
+                                                theme.foreground
+                                            } else {
+                                                theme.muted
+                                            }))
+                                            .child(format!("{} · v{}", ext.name, ext.version)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("about-ext-toggle", idx))
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(rgb(theme.hairline))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .text_size(px(10.))
+                                            .text_color(rgb(if ext.enabled {
+                                                theme.accent
+                                            } else {
+                                                theme.muted
+                                            }))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.toggle_extension_enabled(&id_en, cx);
+                                            }))
+                                            .child(if ext.enabled { "On" } else { "Off" }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                div()
+                                                    .id(("about-ext-pin", idx))
+                                                    .role(Role::Button)
+                                                    .cursor_pointer()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(rgb(if ext.pinned {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.hairline
+                                                    }))
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(if ext.pinned {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.muted
+                                                    }))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.toggle_extension_pinned(&id_pin, cx);
+                                                    }))
+                                                    .child(if ext.pinned {
+                                                        "Pinned"
+                                                    } else {
+                                                        "Pin"
+                                                    }),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("about-ext-site", idx))
+                                                    .role(Role::Button)
+                                                    .cursor_pointer()
+                                                    .px(px(5.))
+                                                    .py(px(1.))
+                                                    .rounded(px(4.))
+                                                    .border_1()
+                                                    .border_color(rgb(theme.hairline))
+                                                    .hover(move |s| s.bg(rgb(hover_bg)))
+                                                    .text_size(px(10.))
+                                                    .text_color(rgb(theme.muted))
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.cycle_extension_site_access(
+                                                            &id_acc, cx,
+                                                        );
+                                                    }))
+                                                    .child(site_access_label(ext.site_access)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("about-ext-remove", idx))
+                                            .role(Role::Button)
+                                            .aria_label("Remove extension")
+                                            .cursor_pointer()
+                                            .w(px(20.))
+                                            .h(px(20.))
+                                            .rounded(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.remove_extension(&id_rm, cx);
+                                            }))
+                                            .child(icon_svg(Icon::Trash, 11., theme.muted)),
+                                    ),
+                            )
+                    }))
+                })
+        })
         // Engine diagnostics disclosure (collapsed by default in drawer, expanded in Maximized!)
         .child(
             div()

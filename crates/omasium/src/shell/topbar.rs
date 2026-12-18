@@ -31,6 +31,7 @@ use omasium_store::DownloadState;
 use crate::{Shell, Theme};
 
 use super::cef_engine::ShellController;
+use super::extensions::PinnedExtensionBadge;
 use super::icons::{Icon, icon_svg, keybind_tooltip, workspace_icon};
 use super::layout::{
     TOP_BAR_BUTTON_HEIGHT, TOP_BAR_BUTTON_WIDTH, TOP_BAR_GAP, TOP_BAR_HEIGHT, TOP_BAR_PADDING_X,
@@ -228,6 +229,7 @@ pub fn render_top_bar(
     media_popover_open: bool,
     reader_active: bool,
     active_zoom_percent: u32,
+    pinned_extensions: Vec<PinnedExtensionBadge>,
     editing: bool,
     invalid: bool,
     nav_state: TopbarNavState,
@@ -951,6 +953,54 @@ pub fn render_top_bar(
         .child(search_trigger)
         .child(archive_trigger)
         .child(overview_trigger)
+        .children(pinned_extensions.into_iter().enumerate().map(|(idx, ext)| {
+            let ext_id = ext.id.clone();
+            let ext_name = ext.name.clone();
+            let ext_popup = ext.popup_url.clone();
+            let short = ext.short_label.clone();
+            let color = if ext.enabled {
+                theme.foreground
+            } else {
+                theme.muted
+            };
+            div()
+                .id(("topbar-pinned-ext", idx))
+                .role(Role::Button)
+                .aria_label(format!("Extension: {ext_name}"))
+                .flex_none()
+                .h(px(TOP_BAR_BUTTON_HEIGHT))
+                .px(px(5.))
+                .rounded(px(4.))
+                .border_1()
+                .border_color(rgb(theme.hairline))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(3.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .tooltip(keybind_tooltip(ext_name, None, theme))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.activate_pinned_extension(&ext_id, ext_popup.as_deref(), window, cx);
+                }))
+                .child(icon_svg(
+                    Icon::Puzzle,
+                    12.,
+                    if ext.enabled {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    },
+                ))
+                .child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(color))
+                        .child(short),
+                )
+        }))
         .child(right_panel_toggle);
 
     div()

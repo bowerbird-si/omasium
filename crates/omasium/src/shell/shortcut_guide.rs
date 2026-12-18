@@ -153,6 +153,10 @@ const PANEL_GROUP: ShortcutGroup = ShortcutGroup {
             keys: &["Ctrl", "Alt", "D"],
         },
         ShortcutEntry {
+            label: "Vault autofill",
+            keys: &["Ctrl", "⇧", "\\"],
+        },
+        ShortcutEntry {
             label: "Keyboard shortcuts",
             keys: &["Ctrl", "?"],
         },
