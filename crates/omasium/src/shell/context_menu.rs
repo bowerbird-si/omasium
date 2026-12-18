@@ -61,6 +61,8 @@ pub enum ContextMenuAction {
     OpenTabInSplitView(TabId),
     CloseSplitView,
     DuplicateTab(TabId),
+    DetachTabToWindow(TabId),
+    OpenInPeek(String),
     MoveTabToWorkspace {
         tab_id: TabId,
         workspace_index: usize,
@@ -779,6 +781,24 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                 enabled: true,
                 destructive: false,
                 action: ContextMenuAction::DuplicateTab(tab_id),
+            });
+            primary.push(ContextMenuItem {
+                id: "ctx-tab-detach",
+                label: "Detach to new window".into(),
+                icon: Icon::Maximize,
+                shortcut: None,
+                enabled: true,
+                destructive: false,
+                action: ContextMenuAction::DetachTabToWindow(tab_id),
+            });
+            primary.push(ContextMenuItem {
+                id: "ctx-tab-peek",
+                label: "Open in Little Omasium Peek".into(),
+                icon: Icon::ExternalLink,
+                shortcut: Some("Ctrl+Alt+O"),
+                enabled: !url.trim().is_empty(),
+                destructive: false,
+                action: ContextMenuAction::OpenInPeek(url.clone()),
             });
             primary.push(ContextMenuItem {
                 id: "ctx-tab-mute",
@@ -1874,6 +1894,8 @@ mod tests {
                 "ctx-tab-pin",
                 "ctx-tab-split",
                 "ctx-tab-duplicate",
+                "ctx-tab-detach",
+                "ctx-tab-peek",
                 "ctx-tab-mute",
                 "ctx-tab-copy-url",
                 "ctx-tab-new-folder",

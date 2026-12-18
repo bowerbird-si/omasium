@@ -101,6 +101,12 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: SyncCommand,
     },
+
+    /// Inspect, test, and manage declarative external link (`xdg-open`) site-routing rules.
+    Route {
+        #[command(subcommand)]
+        subcommand: RouteCommand,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -438,6 +444,31 @@ pub enum SyncCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum RouteCommand {
+    /// Dry-run the 4-stage external URL routing pipeline (hygiene -> OAuth guard -> rules -> reuse).
+    Test {
+        url: String,
+        #[arg(long)]
+        source_app: Option<String>,
+    },
+    /// List effective site-routing rules (`config.lua` + `routing.toml`).
+    List,
+    /// Add or update a persistent site-routing rule in `~/.config/omasium/routing.toml`.
+    Add {
+        #[arg(long)]
+        host: String,
+        #[arg(long)]
+        workspace: String,
+        #[arg(long)]
+        profile: Option<String>,
+        #[arg(long)]
+        path: Option<String>,
+    },
+    /// Remove a saved rule by ID from `~/.config/omasium/routing.toml`.
+    Remove { id: String },
+}
+
 /// Execute a parsed [`Cli`] command, writing data to `stdout` and diagnostics to `stderr`.
 ///
 /// Returns a stable process exit code from `omasium-protocol` (`EXIT_OK`, `EXIT_INVALID_REQUEST`,
@@ -465,6 +496,9 @@ pub fn execute<W1: Write, W2: Write>(cli: Cli, stdout: &mut W1, stderr: &mut W2)
         Command::Run(args) => cmd_run(&config_dir, args, json_mode, stdout, stderr),
         Command::Sync { subcommand } => {
             cmd_sync(&config_dir, subcommand, json_mode, stdout, stderr)
+        }
+        Command::Route { subcommand } => {
+            cmd_route(&config_dir, subcommand, json_mode, stdout, stderr)
         }
     }
 }
@@ -1672,5 +1706,141 @@ fn cmd_sync<W1: Write, W2: Write>(
                 stderr,
             )
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 8. Declarative Site Routing CLI (`route test|list|add|remove`)
+// ---------------------------------------------------------------------------
+
+fn cmd_route<W1: Write, W2: Write>(
+    config_dir: &Path,
+    subcommand: RouteCommand,
+    json_mode: bool,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> i32 {
+    let mut cfg_mgr = ConfigManager::new(config_dir.to_path_buf());
+    let _ = cfg_mgr.load_initial();
+    let cfg = cfg_mgr.config().clone();
+    let mut toml_store = omasium_routing::RoutingTomlStore::new(config_dir.join("routing.toml"));
+
+    match subcommand {
+        RouteCommand::Test { url, source_app } => {
+            let stored = toml_store.load_rules().unwrap_or_default();
+            let engine = omasium_routing::RoutingEngine::new(cfg.clone(), stored);
+            let mut req = omasium_routing::ExternalLinkRequest::new(url);
+            if let Some(app) = source_app {
+                req = req.with_source_app(app);
+            }
+            let ctx = omasium_routing::RoutingContext::default();
+            match engine.evaluate_external_link(&req, &ctx) {
+                Ok(expl) => {
+                    if json_mode {
+                        write_json(stdout, &expl)
+                    } else {
+                        let _ = writeln!(stdout, "Decision: {:?}", expl.decision);
+                        EXIT_OK
+                    }
+                }
+                Err(err) => emit_error(
+                    json_mode,
+                    EXIT_INVALID_REQUEST,
+                    "route_test_failed",
+                    &err.to_string(),
+                    stdout,
+                    stderr,
+                ),
+            }
+        }
+        RouteCommand::List => {
+            let stored = toml_store.load_rules().unwrap_or_default();
+            let engine = omasium_routing::RoutingEngine::new(cfg.clone(), stored);
+            let rules = engine.effective_rules();
+            if json_mode {
+                write_json(stdout, &rules)
+            } else if rules.is_empty() {
+                let _ = writeln!(stdout, "No site-routing rules configured.");
+                EXIT_OK
+            } else {
+                for r in rules {
+                    let _ = writeln!(
+                        stdout,
+                        "{:<24} host={:<24} -> workspace={}",
+                        format!("{:?}", r.source),
+                        r.rule.host.as_deref().unwrap_or("*"),
+                        r.rule.workspace,
+                    );
+                }
+                EXIT_OK
+            }
+        }
+        RouteCommand::Add {
+            host,
+            workspace,
+            profile,
+            path,
+        } => {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let rule = omasium_config::RoutingRuleConfig {
+                host: Some(host),
+                path,
+                source_app: None,
+                scheme: None,
+                workspace,
+                profile,
+                focus: None,
+            };
+            match toml_store.add_rule(rule, now_ms) {
+                Ok(saved) => {
+                    if json_mode {
+                        write_json(stdout, &saved)
+                    } else {
+                        let _ = writeln!(
+                            stdout,
+                            "Saved routing rule {} -> workspace '{}'",
+                            saved.id, saved.workspace
+                        );
+                        EXIT_OK
+                    }
+                }
+                Err(err) => emit_error(
+                    json_mode,
+                    EXIT_INVALID_REQUEST,
+                    "route_add_failed",
+                    &err.to_string(),
+                    stdout,
+                    stderr,
+                ),
+            }
+        }
+        RouteCommand::Remove { id } => match toml_store.remove_rule(&id) {
+            Ok(removed) => {
+                if json_mode {
+                    write_json(stdout, &json!({ "id": id, "removed": removed }))
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "{}",
+                        if removed {
+                            format!("Removed routing rule {id}")
+                        } else {
+                            format!("No routing rule found with id {id}")
+                        }
+                    );
+                    EXIT_OK
+                }
+            }
+            Err(err) => emit_error(
+                json_mode,
+                EXIT_INVALID_REQUEST,
+                "route_remove_failed",
+                &err.to_string(),
+                stdout,
+                stderr,
+            ),
+        },
     }
 }

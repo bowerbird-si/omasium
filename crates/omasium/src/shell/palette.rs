@@ -767,6 +767,36 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+P"),
     },
     ShellCommandDef {
+        id: "window.new",
+        title: "New browser window",
+        subtitle: "Open a new independent Omasium window (app_id = omasium)",
+        shortcut: Some("Ctrl+N"),
+    },
+    ShellCommandDef {
+        id: "tab.detach",
+        title: "Detach tab to new window",
+        subtitle: "Move the active tab into its own Omasium window",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "peek.open",
+        title: "Open in Little Omasium Peek",
+        subtitle: "Open active page in ephemeral floating Peek popup (Ctrl+O promotes to Main)",
+        shortcut: Some("Ctrl+Alt+O"),
+    },
+    ShellCommandDef {
+        id: "pip.toggle",
+        title: "Toggle Picture-in-Picture",
+        subtitle: "Open compact floating Picture-in-Picture window (app_id = omasium-pip)",
+        shortcut: Some("Ctrl+Alt+P"),
+    },
+    ShellCommandDef {
+        id: "route.always_here",
+        title: "Always open this site in current workspace",
+        subtitle: "Save a 1-click xdg-open site routing rule in ~/.config/omasium/routing.toml",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "passkey.preview",
         title: "Preview Passkey Modal",
         subtitle: "Open integrated passkey prompt with live QR code and security key",
