@@ -11,11 +11,13 @@ path = "src/main.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+omasium-automation = { path = "../omasium-automation" }
 omasium-broker = { path = "../omasium-broker" }
 omasium-config = { path = "../omasium-config" }
 omasium-extract = { path = "../omasium-extract" }
 omasium-notes = { path = "../omasium-notes" }
 omasium-protocol = { path = "../omasium-protocol" }
+omasium-sync = { path = "../omasium-sync" }
 omasium-vault = { path = "../omasium-vault" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

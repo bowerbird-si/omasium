@@ -151,6 +151,10 @@ impl BrokerBridgeServer {
         let owner_token = PairingToken::generate()?;
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        let token_path = PathBuf::from(format!("{}.token", socket_path.display()));
+        if fs::write(&token_path, format!("{}\n", owner_token.as_str())).is_ok() {
+            let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
+        }
 
         let (request_tx, request_rx) = async_channel::bounded::<BrokerRequestEnvelope>(64);
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -275,6 +279,8 @@ impl BrokerBridgeServer {
             let _ = handle.join();
         }
         let _ = fs::remove_file(&self.socket_path);
+        let token_path = PathBuf::from(format!("{}.token", self.socket_path.display()));
+        let _ = fs::remove_file(token_path);
     }
 }
 

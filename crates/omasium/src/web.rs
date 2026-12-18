@@ -425,6 +425,10 @@ impl LiveHost {
             url,
         });
     }
+
+    pub(crate) fn sender(&self) -> crate::engine::HostSender {
+        self.session.sender()
+    }
 }
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
@@ -932,6 +936,7 @@ impl Shell {
             extensions: self
                 .extensions_manager
                 .snapshot(tab.is_some_and(|t| t.is_private)),
+            sync: self.sync_manager.snapshot(),
         }
     }
 
@@ -1567,6 +1572,7 @@ impl Shell {
                         view.clear_surface(self.host.as_ref(), window);
                     }
                     self.abort_passkey_for_view(view_id, window, cx);
+                    self.cdp_bridge.fail_view(view_id.raw(), "view closed");
                     self.remove_mpris_for_view(view_id);
                 }
             }
@@ -2687,6 +2693,24 @@ impl Shell {
                 self.pending_permissions
                     .retain(|p| p.prompt_id != prompt_id);
                 self.pending_permissions.len() != before
+            }
+            HelperExtensionEvent::CdpResponse {
+                view_id,
+                request_id,
+                ok,
+                result,
+                error,
+            } => {
+                self.cdp_bridge.complete(
+                    request_id,
+                    super::shell::automation_bridge::CdpCallReply {
+                        view_id,
+                        ok,
+                        result,
+                        error,
+                    },
+                );
+                false
             }
             other => {
                 let event = other;

@@ -17,6 +17,7 @@
 
 pub mod agent_tab;
 pub mod archive;
+pub mod automation_bridge;
 pub mod broker_bridge;
 pub mod cef_engine;
 pub mod context_menu;
@@ -39,6 +40,7 @@ pub mod reader_view;
 pub mod shortcut_guide;
 pub mod shortcuts;
 pub mod switcher;
+pub mod sync_bridge;
 pub mod topbar;
 pub mod vault_picker;
 pub mod views;

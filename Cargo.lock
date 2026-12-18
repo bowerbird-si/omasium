@@ -4292,6 +4292,7 @@ dependencies = [
  "image",
  "libc",
  "notify",
+ "omasium-automation",
  "omasium-broker",
  "omasium-config",
  "omasium-core",
@@ -4306,6 +4307,7 @@ dependencies = [
  "omasium-routing",
  "omasium-shield",
  "omasium-store",
+ "omasium-sync",
  "omasium-vault",
  "omasium-webauthn",
  "serde",
@@ -4357,6 +4359,7 @@ name = "omasium-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "omasium-automation",
  "omasium-broker",
  "omasium-config",
  "omasium-core",
@@ -4364,6 +4367,7 @@ dependencies = [
  "omasium-extract",
  "omasium-notes",
  "omasium-protocol",
+ "omasium-sync",
  "omasium-vault",
  "serde",
  "serde_json",

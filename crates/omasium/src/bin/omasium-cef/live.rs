@@ -7,6 +7,8 @@
 //!   multiple windowless `CefBrowser` tabs inside one `omasium-cef` process with
 //!   Phase 3 E4 mandatory immediate GPU slot pool retirement on `WasHidden(true)`.
 
+#[path = "cdp_bridge.rs"]
+mod cdp_bridge;
 #[path = "downloads_media.rs"]
 mod downloads_media;
 #[path = "../../shell/host_protocol.rs"]
@@ -2154,6 +2156,7 @@ struct LiveViewEntry {
     _media_cdp_observer: Option<Registration>,
     _webauthn_cdp_observer: Option<Registration>,
     _reader_cdp_observer: Option<Registration>,
+    _automation_cdp_observer: Option<Registration>,
 }
 
 struct MultiTabRegistry {
@@ -2173,6 +2176,7 @@ struct MultiTabContext {
     downloads_media: Arc<downloads_media::DownloadMediaRuntime>,
     webauthn: Arc<webauthn_bridge::WebAuthnRuntime>,
     reader: Arc<reader_bridge::ReaderBridgeRuntime>,
+    cdp: Arc<cdp_bridge::AutomationCdpRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     color_scheme: Mutex<(bool, u32)>,
@@ -2753,6 +2757,7 @@ wrap_life_span_handler! {
                         _media_cdp_observer: None,
                         _webauthn_cdp_observer: None,
                         _reader_cdp_observer: None,
+                        _automation_cdp_observer: None,
                     },
                 );
                 reg.devtools_for_target
@@ -2786,6 +2791,10 @@ wrap_life_span_handler! {
             self.state
                 .ctx
                 .reader
+                .fail_pending_for_view(self.state.view_id, "view closed");
+            self.state
+                .ctx
+                .cdp
                 .fail_pending_for_view(self.state.view_id, "view closed");
             // Cancel any pending permission callbacks owned by this view.
             {
@@ -3717,6 +3726,7 @@ wrap_task! {
                                 media_cdp_observer,
                                 webauthn_cdp_observer,
                                 reader_cdp_observer,
+                                automation_cdp_observer,
                             ) = match browser.host() {
                                 Some(host) => {
                                     apply_color_scheme_cdp(
@@ -3738,6 +3748,8 @@ wrap_task! {
                                         .attach_observer(view_id, route.url(), &host);
                                     let reader_obs =
                                         self.ctx.reader.attach_observer(view_id, &host);
+                                    let automation_obs =
+                                        self.ctx.cdp.attach_observer(view_id, &host);
                                     self.ctx.shield.register_view(
                                         view_id,
                                         route.url(),
@@ -3753,11 +3765,18 @@ wrap_task! {
                                     } else {
                                         host.set_focus(1);
                                     }
-                                    (obs, shield_obs, media_obs, webauthn_obs, reader_obs)
+                                    (
+                                        obs,
+                                        shield_obs,
+                                        media_obs,
+                                        webauthn_obs,
+                                        reader_obs,
+                                        automation_obs,
+                                    )
                                 }
                                 None => {
                                     self.ctx.shield.register_view(view_id, route.url(), None);
-                                    (None, None, None, None, None)
+                                    (None, None, None, None, None, None)
                                 }
                             };
                             bridge.schedule_fallback_check(bid, *layout);
@@ -3773,6 +3792,7 @@ wrap_task! {
                                         _media_cdp_observer: media_cdp_observer,
                                         _webauthn_cdp_observer: webauthn_cdp_observer,
                                         _reader_cdp_observer: reader_cdp_observer,
+                                        _automation_cdp_observer: automation_cdp_observer,
                                     },
                                 );
                                 if is_private {
@@ -4625,6 +4645,31 @@ wrap_task! {
                         }
                     }
                 }
+                HostCommand::ExecuteCdp {
+                    view_id,
+                    request_id,
+                    method,
+                    params,
+                    session_id,
+                } => {
+                    let browser = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id)
+                        .and_then(browser_host_get_browser_by_identifier);
+                    self.ctx.cdp.execute_cdp(
+                        *view_id,
+                        *request_id,
+                        method,
+                        params,
+                        session_id.as_deref(),
+                        browser.as_ref(),
+                    );
+                }
             }
         }
     }
@@ -4679,6 +4724,11 @@ fn run_multi_tab() -> Result<()> {
         write_extension_event_force(&reader_socket, &event);
     });
     let reader = reader_bridge::ReaderBridgeRuntime::new(reader_emitter);
+    let cdp_socket = Arc::clone(&socket);
+    let cdp_emitter: cdp_bridge::CdpEmitter = Arc::new(move |event| {
+        write_extension_event_force(&cdp_socket, &event);
+    });
+    let cdp = cdp_bridge::AutomationCdpRuntime::new(cdp_emitter);
 
     let initial_dark = std::env::var(INITIAL_DARK_MODE_ENV)
         .ok()
@@ -4700,6 +4750,7 @@ fn run_multi_tab() -> Result<()> {
         downloads_media,
         webauthn,
         reader,
+        cdp,
         registry: Arc::new(Mutex::new(MultiTabRegistry {
             views: HashMap::new(),
             private_views: std::collections::BTreeSet::new(),
