@@ -83,6 +83,7 @@ pub enum Icon {
     Bell,
     Puzzle,
     Moon,
+    Archive,
 }
 
 impl Icon {
@@ -156,6 +157,7 @@ impl Icon {
         Self::Bell,
         Self::Puzzle,
         Self::Moon,
+        Self::Archive,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -231,6 +233,7 @@ impl Icon {
             Self::Bell => "icons/bell.svg",
             Self::Puzzle => "icons/puzzle.svg",
             Self::Moon => "icons/moon.svg",
+            Self::Archive => "icons/archive.svg",
         }
     }
 
@@ -444,6 +447,9 @@ impl Icon {
             }
             Self::Moon => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7z"/></svg>"##
+            }
+            Self::Archive => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4.5" rx="1.2"/><path d="M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10"/><path d="M10 13h4"/></svg>"##
             }
         }
     }

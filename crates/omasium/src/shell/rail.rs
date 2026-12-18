@@ -1328,7 +1328,7 @@ pub fn render_left_rail(
                     this.toggle_overlay(OverlayKind::Archive, window, cx);
                 }))
                 .child(icon_svg(
-                    Icon::History,
+                    Icon::Archive,
                     14.,
                     if archive_active {
                         theme.accent
