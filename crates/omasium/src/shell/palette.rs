@@ -623,6 +623,30 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+Shift+\\"),
     },
     ShellCommandDef {
+        id: "supervision.lend_tab",
+        title: "Agent: Lend this tab (read-only)",
+        subtitle: "Preview redacted text and share one-shot or 10-minute loan with an external agent",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "supervision.request_grant",
+        title: "Agent: Approve external agent session",
+        subtitle: "Open browser-owned scoped grant approval sheet for an external CLI/MCP client",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "supervision.private_handoff",
+        title: "Agent: Enter Private Hand-off",
+        subtitle: "Suspend all external agent commands and capture during login, 2FA, or payment",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "supervision.disconnect_all",
+        title: "Agent: Disconnect all external sessions",
+        subtitle: "Immediately revoke every attached external agent and hide the desktop bar chip",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "memory.freeze_idle",
         title: "Memory: Freeze idle tabs now",
         subtitle: "Freeze unprotected background tabs (T2 -> T3, zero reload wake)",

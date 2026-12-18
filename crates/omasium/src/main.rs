@@ -107,6 +107,9 @@ use shell::sync_bridge::LiveSyncManager;
 use shell::topbar::{
     TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
 };
+use shell::trust_surfaces::{
+    LoanDuration, SupervisionManager, TrustModalState, render_connected_tab_banner,
+};
 use shell::vault_picker::VaultPickerSession;
 use shell::views::{
     OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
@@ -227,6 +230,7 @@ pub(crate) struct Shell {
     dialog_close_focus: FocusHandle,
     passkey_modal_focus: FocusHandle,
     vault_modal_focus: FocusHandle,
+    trust_modal_focus: FocusHandle,
     focus_region: FocusRegion,
     address: Entity<InputState>,
     address_editing: bool,
@@ -280,6 +284,7 @@ pub(crate) struct Shell {
     passkey_session: Option<PasskeyModalSession>,
     passkey_poll_task: Option<Task<()>>,
     vault_session: Option<VaultPickerSession>,
+    supervision: SupervisionManager,
     extensions_manager: ExtensionsManager,
     cdp_bridge: Arc<LiveCdpBridge>,
     sync_manager: LiveSyncManager,
@@ -333,6 +338,7 @@ impl Shell {
         let dialog_close_focus = cx.focus_handle();
         let passkey_modal_focus = cx.focus_handle();
         let vault_modal_focus = cx.focus_handle();
+        let trust_modal_focus = cx.focus_handle();
         focus.focus(window, cx);
 
         // Load Lua configuration cleanly (falls back to built-in defaults if no config.lua exists).
@@ -997,6 +1003,7 @@ impl Shell {
             dialog_close_focus,
             passkey_modal_focus,
             vault_modal_focus,
+            trust_modal_focus,
             focus_region: FocusRegion::Page,
             address,
             address_editing: false,
@@ -1050,6 +1057,7 @@ impl Shell {
             passkey_session: None,
             passkey_poll_task: None,
             vault_session: None,
+            supervision: SupervisionManager::new(),
             extensions_manager,
             cdp_bridge,
             sync_manager,
@@ -1382,6 +1390,29 @@ impl Shell {
         ) {
             let resp =
                 self.handle_window_broker_action(&envelope.caller, &envelope.request, window, cx);
+            let _ = envelope.reply_tx.send(resp);
+            cx.notify();
+            return;
+        }
+
+        // Wave 5 · External Agent Trust Surfaces, Lending, Private Hand-off & Supervision.
+        if matches!(
+            action_name.as_str(),
+            "supervision.request_grant"
+                | "supervision.request_loan"
+                | "supervision.private_step_enter"
+                | "supervision.private_step_resume"
+                | "supervision.decision_approve"
+                | "supervision.decision_deny"
+                | "supervision.status"
+                | "loan.read"
+        ) {
+            let resp = self.handle_supervision_broker_action(
+                &envelope.caller,
+                &envelope.request,
+                window,
+                cx,
+            );
             let _ = envelope.reply_tx.send(resp);
             cx.notify();
             return;
@@ -1855,11 +1886,478 @@ impl Shell {
             .as_ref()
             .is_some_and(PasskeyModalSession::is_private_step_active)
             || self.chrome.overlay == Some(OverlayKind::PasskeyModal)
+            || self.supervision.is_private_step_active()
     }
 
     fn sync_broker_private_step(&self) {
         if let Some(ref server) = self.broker_server {
             server.set_private_step_suspended(self.is_private_step_active());
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Wave 5 · External Agent Trust Surfaces, Lending, Private Hand-off & Bar Chip
+    // -------------------------------------------------------------------------
+
+    #[must_use]
+    pub(crate) fn active_trust_modal(&self) -> Option<&TrustModalState> {
+        self.supervision.active_modal.as_ref()
+    }
+
+    #[must_use]
+    pub(crate) fn trust_modal_focus(&self) -> &FocusHandle {
+        &self.trust_modal_focus
+    }
+
+    fn active_tab_loan_preview_text(&self) -> (String, String, String) {
+        let url = self.committed_address().to_owned();
+        let title = self
+            .active_view()
+            .map(|v| v.title.clone())
+            .filter(|t| !t.is_empty())
+            .or_else(|| self.controller.active_tab().map(|t| t.title.clone()))
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| tab_display_label("", &url));
+        if let Some(reader) = self.active_reader_state()
+            && !reader.loading
+        {
+            return (
+                title,
+                url,
+                reader.markdown_for_copy(omasium_config::ReaderCopyFormat::Body),
+            );
+        }
+        let source = self.build_reader_source_for_active_tab();
+        let extracted =
+            ReaderTabState::from_source(source, &self.config_manager.config().reader, false);
+        let md = extracted.markdown_for_copy(omasium_config::ReaderCopyFormat::Body);
+        (title, url, md)
+    }
+
+    pub(crate) fn open_lend_tab_modal_for_active(
+        &mut self,
+        client_label: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab_id) = self.controller.active_tab_id() else {
+            self.show_toast("No active tab to lend", window, cx);
+            return;
+        };
+        if self.controller.is_private_workspace_active() {
+            self.show_toast("Private tabs cannot be lent to external agents", window, cx);
+            return;
+        }
+        let (title, url, raw_text) = self.active_tab_loan_preview_text();
+        let origin = host_from_url(&url);
+        let origin_display = if origin.is_empty() { url } else { origin };
+        self.supervision.open_lend_tab_modal(
+            tab_id,
+            client_label.unwrap_or_else(|| "External CLI / MCP Client".to_owned()),
+            title,
+            origin_display,
+            &raw_text,
+        );
+        self.chrome.open_overlay(OverlayKind::TrustModal);
+        self.suspend_page_interaction(window, cx);
+        self.trust_modal_focus.focus(window, cx);
+        self.sync_broker_private_step();
+        if let (Some(vid), Some(sender)) = (
+            self.controller.active_view_id(),
+            self.host.as_ref().map(LiveHost::sender),
+        ) {
+            let bridge = Arc::clone(&self.cdp_bridge);
+            let view_raw = vid.raw();
+            cx.spawn(async move |this, cx| {
+                let fetched = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let val = bridge
+                            .call(
+                                &sender,
+                                view_raw,
+                                "Runtime.evaluate",
+                                serde_json::json!({
+                                    "expression": "document.body ? document.body.innerText : ''",
+                                    "returnByValue": true
+                                }),
+                                None,
+                                Duration::from_secs(2),
+                            )
+                            .ok()?;
+                        val.pointer("/result/value")
+                            .and_then(serde_json::Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .await;
+                if let Some(live_text) = fetched
+                    && !live_text.trim().is_empty()
+                {
+                    let _ = this.update(cx, |shell, cx| {
+                        shell
+                            .supervision
+                            .update_lend_tab_preview(tab_id, &live_text);
+                        cx.notify();
+                    });
+                }
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn open_pairing_consent_modal(
+        &mut self,
+        client_label: String,
+        requested_action: String,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let tab_id = self
+            .controller
+            .active_tab_id()
+            .unwrap_or_else(|| TabId::from_ulid(omasium_core::Ulid::from_u128(1)));
+        let url = self.committed_address().to_owned();
+        let host = host_from_url(&url);
+        let origin = if host.is_empty() { url } else { host };
+        let decision_id = self.supervision.request_grant_modal(
+            tab_id,
+            client_label,
+            requested_action,
+            origin,
+            reason,
+        );
+        self.chrome.open_overlay(OverlayKind::TrustModal);
+        self.suspend_page_interaction(window, cx);
+        self.trust_modal_focus.focus(window, cx);
+        self.sync_broker_private_step();
+        cx.notify();
+        decision_id
+    }
+
+    pub(crate) fn enter_private_handoff_modal(
+        &mut self,
+        tab_id: TabId,
+        origin: String,
+        reason: omasium_omarchy::WaitingReason,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        let session_id = self
+            .supervision
+            .enter_private_handoff(tab_id, origin, reason);
+        self.chrome.toast_message = None;
+        self.chrome.open_overlay(OverlayKind::TrustModal);
+        self.suspend_page_interaction(window, cx);
+        self.trust_modal_focus.focus(window, cx);
+        self.sync_broker_private_step();
+        cx.notify();
+        session_id
+    }
+
+    pub(crate) fn set_lend_modal_duration(
+        &mut self,
+        duration: LoanDuration,
+        cx: &mut Context<Self>,
+    ) {
+        self.supervision.set_lend_duration(duration);
+        cx.notify();
+    }
+
+    pub(crate) fn approve_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let approved = self.supervision.approve_active_modal();
+        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        if let Some(sess) = approved {
+            self.show_toast(
+                format!("Approved {} · {}", sess.client_label, sess.state.summary()),
+                window,
+                cx,
+            );
+        }
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn deny_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.supervision.deny_active_modal();
+        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn take_over_agent_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.supervision.take_over_session(&session_id);
+        if self.chrome.overlay == Some(OverlayKind::TrustModal)
+            && self.supervision.active_modal.is_none()
+        {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        self.show_toast("You took over control (external agent paused)", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn hand_back_agent_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.supervision.hand_back_session(&session_id);
+        self.sync_broker_private_step();
+        self.show_toast("Handed control back to connected agent", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn disconnect_agent_session(
+        &mut self,
+        session_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.supervision.disconnect_session(&session_id);
+        if self.chrome.overlay == Some(OverlayKind::TrustModal)
+            && self.supervision.active_modal.is_none()
+        {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        self.show_toast("Disconnected external agent session", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn disconnect_all_agent_sessions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.supervision.disconnect_all();
+        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
+            self.chrome.overlay = None;
+        }
+        self.sync_broker_private_step();
+        self.show_toast("Revoked all connected external agents", window, cx);
+        cx.notify();
+    }
+
+    fn handle_supervision_broker_action(
+        &mut self,
+        caller: &omasium_broker::CallerIdentity,
+        req: &omasium_protocol::ActionRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> omasium_protocol::ActionResponse {
+        match req.action.as_str() {
+            "supervision.status" => {
+                let sessions: Vec<_> = self
+                    .supervision
+                    .sessions()
+                    .into_iter()
+                    .map(|s| {
+                        serde_json::json!({
+                            "session_id": s.session_id,
+                            "client_label": s.client_label,
+                            "tab_id": s.tab_id.to_string(),
+                            "origin": s.origin,
+                            "state": s.state.state_label(),
+                            "summary": s.state.summary(),
+                        })
+                    })
+                    .collect();
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "private_step_active": self.is_private_step_active(),
+                        "bar_chip": self.supervision.bar_chip_state(),
+                        "sessions": sessions,
+                    }),
+                )
+            }
+            "supervision.request_grant" => {
+                let requested_action = req
+                    .args
+                    .get("requested_action")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("page.snapshot")
+                    .to_owned();
+                let reason = req
+                    .args
+                    .get("reason")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("External client requested scoped access to this tab.")
+                    .to_owned();
+                let caller_sum = caller.summary();
+                let client_label = req
+                    .args
+                    .get("client_label")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or(caller_sum.label)
+                    .unwrap_or(caller_sum.id);
+                let decision_id = self.open_pairing_consent_modal(
+                    client_label,
+                    requested_action,
+                    reason,
+                    window,
+                    cx,
+                );
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "pending_decision": true,
+                        "decision_id": decision_id,
+                    }),
+                )
+            }
+            "supervision.request_loan" => {
+                let caller_sum = caller.summary();
+                let client_label = req
+                    .args
+                    .get("client_label")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .or(caller_sum.label)
+                    .or(Some(caller_sum.id));
+                self.open_lend_tab_modal_for_active(client_label, window, cx);
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "pending_decision": true,
+                        "modal": "lend_tab",
+                    }),
+                )
+            }
+            "supervision.private_step_enter" => {
+                if !caller.is_owner() {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Denied,
+                        "owner_only_action",
+                        "entering Private Hand-off requires owner authority",
+                    );
+                }
+                let Some(tab_id) = self.controller.active_tab_id() else {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::StaleTarget,
+                        "no_active_tab",
+                        "no active tab available for Private Hand-off",
+                    );
+                };
+                let url = self.committed_address().to_owned();
+                let host = host_from_url(&url);
+                let origin = if host.is_empty() { url } else { host };
+                let reason = match req.args.get("reason").and_then(serde_json::Value::as_str) {
+                    Some("two_factor") | Some("2fa") => omasium_omarchy::WaitingReason::TwoFactor,
+                    Some("passkey") => omasium_omarchy::WaitingReason::Passkey,
+                    Some("payment") => omasium_omarchy::WaitingReason::Payment,
+                    Some("captcha") => omasium_omarchy::WaitingReason::Captcha,
+                    _ => omasium_omarchy::WaitingReason::PrivateHandoff,
+                };
+                let sid = self.enter_private_handoff_modal(tab_id, origin, reason, window, cx);
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "session_id": sid,
+                        "private_step_active": true,
+                    }),
+                )
+            }
+            "supervision.decision_approve" | "supervision.private_step_resume" => {
+                if !caller.is_owner() {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Denied,
+                        "human_decision_required",
+                        "external clients cannot self-approve decisions or resume from Private Hand-off",
+                    );
+                }
+                self.approve_trust_modal(window, cx);
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "resolved": "approved",
+                        "bar_chip": self.supervision.bar_chip_state(),
+                    }),
+                )
+            }
+            "supervision.decision_deny" => {
+                if !caller.is_owner() {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Denied,
+                        "human_decision_required",
+                        "external clients cannot resolve broker trust decisions",
+                    );
+                }
+                self.deny_trust_modal(window, cx);
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::json!({
+                        "resolved": "denied",
+                        "bar_chip": self.supervision.bar_chip_state(),
+                    }),
+                )
+            }
+            "loan.read" => {
+                if self.is_private_step_active() {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Denied,
+                        "private_step_suspended",
+                        "loan reads are suspended during an active Private Step",
+                    );
+                }
+                let tab_id = req
+                    .target
+                    .tab_id
+                    .as_deref()
+                    .and_then(|s| s.parse::<TabId>().ok())
+                    .or_else(|| self.controller.active_tab_id());
+                let Some(tid) = tab_id else {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::StaleTarget,
+                        "no_active_tab",
+                        "no active tab available for loan.read",
+                    );
+                };
+                match self.supervision.consume_loan_for_tab(tid) {
+                    Some((loan_id, text, duration)) => omasium_protocol::ActionResponse::ok(
+                        req,
+                        serde_json::json!({
+                            "loan_id": loan_id,
+                            "duration": duration.label(),
+                            "ttl_secs": duration.ttl_secs(),
+                            "text": text,
+                        }),
+                    ),
+                    None => omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Denied,
+                        "no_active_loan",
+                        "no human-approved read-only loan exists for this tab",
+                    ),
+                }
+            }
+            _ => omasium_protocol::ActionResponse::err(
+                req,
+                omasium_protocol::ActionStatus::Unsupported,
+                "unknown_supervision_action",
+                "unsupported supervision action",
+            ),
         }
     }
 
@@ -5285,13 +5783,24 @@ impl Shell {
 
     pub(crate) fn palette_items(&self, cx: &App) -> Vec<PaletteItem> {
         let query = self.palette_input.read(cx).value();
+        let connected_agents: Vec<shell::palette::ConnectedAgentSession> = self
+            .supervision
+            .sessions()
+            .into_iter()
+            .map(|s| shell::palette::ConnectedAgentSession {
+                id: s.session_id.clone(),
+                label: format!("{} ({})", s.client_label, s.state.state_label()),
+                origin: s.origin.clone(),
+                tab_id: Some(s.tab_id),
+            })
+            .collect();
         let sources = PaletteSources::collect(
             &self.controller,
             self.controller.store(),
             &self.notes_store,
             self.config_manager.config(),
             detect_omarchy_default_agent(),
-            Vec::new(),
+            connected_agents,
         );
         build_palette_results(&query, &sources)
     }
@@ -5478,6 +5987,32 @@ impl Shell {
             "tab.forward" => self.navigate_forward(window, cx),
             "media.mute" => self.toggle_active_tab_mute(cx),
             "vault.autofill" => self.open_vault_picker(window, cx),
+            "supervision.lend_tab" => self.open_lend_tab_modal_for_active(None, window, cx),
+            "supervision.request_grant" => {
+                let _ = self.open_pairing_consent_modal(
+                    "External CLI / MCP Client".to_owned(),
+                    "page.snapshot".to_owned(),
+                    "Inspect page accessibility snapshot and visible text on this origin."
+                        .to_owned(),
+                    window,
+                    cx,
+                );
+            }
+            "supervision.private_handoff" => {
+                if let Some(tid) = self.controller.active_tab_id() {
+                    let url = self.committed_address().to_owned();
+                    let host = host_from_url(&url);
+                    let origin = if host.is_empty() { url } else { host };
+                    let _ = self.enter_private_handoff_modal(
+                        tid,
+                        origin,
+                        omasium_omarchy::WaitingReason::TwoFactor,
+                        window,
+                        cx,
+                    );
+                }
+            }
+            "supervision.disconnect_all" => self.disconnect_all_agent_sessions(window, cx),
             "memory.freeze_idle" => self.freeze_idle_tabs_now(window, cx),
             "memory.preset.light" => {
                 self.set_memory_preset(omasium_ram::MemoryPreset::Light, cx);
@@ -8670,6 +9205,8 @@ impl Shell {
             self.passkey_modal_focus.focus(window, cx);
         } else if kind == OverlayKind::VaultPicker {
             self.vault_modal_focus.focus(window, cx);
+        } else if kind == OverlayKind::TrustModal {
+            self.trust_modal_focus.focus(window, cx);
         } else if kind.is_decision_sheet() {
             self.dialog_close_focus.focus(window, cx);
         } else {
@@ -8707,6 +9244,10 @@ impl Shell {
         }
         if previous == OverlayKind::VaultPicker {
             self.vault_session = None;
+        }
+        if previous == OverlayKind::TrustModal {
+            self.supervision.deny_active_modal();
+            self.sync_broker_private_step();
         }
         if let (Some(btn), Some(view)) = (button, self.active_view_mut()) {
             view.suppress_pointer_until_release(btn);
@@ -9339,6 +9880,11 @@ impl Render for Shell {
                 .find(|p| p.view_id == vid)
                 .cloned()
         });
+        let active_connected_session = self
+            .controller
+            .active_tab_id()
+            .and_then(|tid| self.supervision.session_for_tab(tid))
+            .cloned();
         let viewport_content = div()
             .relative()
             .flex_1()
@@ -9347,6 +9893,9 @@ impl Render for Shell {
             .h_full()
             .flex()
             .flex_col()
+            .when_some(active_connected_session, |wrap, sess| {
+                wrap.child(render_connected_tab_banner(&sess, &theme, cx))
+            })
             .child(main_plus_devtools)
             .when(self.find_bar.open, |wrap| {
                 wrap.child(render_find_bar(
@@ -9560,6 +10109,9 @@ impl Render for Shell {
                     }
                     "enter" if kind == OverlayKind::Dialog => {
                         this.dismiss_overlay(None, window, cx);
+                    }
+                    "enter" if kind == OverlayKind::TrustModal => {
+                        this.approve_trust_modal(window, cx);
                     }
                     _ => return,
                 }

@@ -37,7 +37,7 @@
 Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust on [GPUI](https://www.gpui.rs/). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
 
 > [!NOTE]
-> **Pre-1.0 and moving fast.** The workspace is at `0.1.0` and no release has been tagged, so today you [build from source](#install--build). This page describes code that is in the repository now. Four crates are implemented and tested but not yet linked into the shell; the [crate map](#crate-map) marks them.
+> **Pre-1.0 and moving fast.** The workspace is at `0.1.0` and no release or root `LICENSE` has been tagged yet, so today you [build from source](#install--build). Every one of the 21 workspace crates is now linked live into the shipped binaries; see the [crate map](#crate-map).
 
 ## Features
 
@@ -54,7 +54,7 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 **At home on Omarchy**
 
-Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig, and reapply live when you switch themes. Workspaces sit at the top of a collapsible tab rail. Tab Overview and the Archive (visits, reading list, bookmarks, notes, downloads) take the whole viewport instead of a cramped popup, and one palette handles switching, navigation and commands. MPRIS media controls and external-link routing come from the same desktop bridge.
+Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig, and reapply live when you switch themes. Workspaces sit at the top of a collapsible tab rail with two-pane split view, multi-window (`Ctrl+N`), floating Little Omasium Peek (`Ctrl+Alt+O`, `app_id=omasium-peek`), and Picture-in-Picture (`Ctrl+Alt+P`, `app_id=omasium-pip`). Tab Overview and the Archive take the whole viewport instead of a cramped popup, one palette handles switching, navigation and commands, and 1-click `xdg-open` routing, MPRIS2 controls, and Wayland `text/uri-list` download drag-out come from the same desktop bridge.
 
 </td>
 </tr>
@@ -63,36 +63,36 @@ Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig,
 
 **A reader that is not a web page**
 
-Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with a dedicated Wikipedia adapter and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The right panel holds `About · Note · Read · Saved · Agent` and can be maximized into a full workspace.
+Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with a dedicated Wikipedia adapter and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
 
 </td>
 <td width="50%" valign="top">
 
-**Shield and passkeys, built in**
+**Shield, passkeys, vault & RAM engine**
 
-`omasium-shield` runs Brave's `adblock-rust` behind an `ArcSwap` inside the engine process: EasyList, EasyPrivacy and uBlock Origin lists, cosmetic and scriptlet filtering, and YouTube player-response pruning. Passkey prompts are a native, themed GPUI modal (hybrid caBLE v2 QR drawn as vectors, USB CTAP2, PIN entry, account chooser) with origin and `rpId` checked in the browser process, never trusted from page script.
+`omasium-shield` runs Brave's `adblock-rust` behind an `ArcSwap` inside the engine process with an interactive Element Zapper. Passkey prompts are a native GPUI modal (hybrid caBLE v2 vector QR, USB CTAP2, PIN entry, account chooser) with `rpId` checked in the browser process. `omasium-vault` passes through to 1Password, Bitwarden, KeePassXC or `pass` via a zero-storage GPUI Vault picker (`Ctrl+Shift+\`), while `omasium-extensions` verifies CRX3 signatures and `omasium-ram` tracks Linux PSI, zram, and cgroup v2 headroom live.
 
 </td>
 </tr>
 <tr>
 <td width="50%" valign="top">
 
-**Programmable, with hard limits**
+**Human-owned agent trust & supervision**
 
-The shell exposes a local broker socket (`0600`, `SO_PEERCRED` same-UID check). `omasium-ctl` and the optional `omasium-mcp` stdio adapter speak to it through one action catalog. Notes, vault access, passkey prompts and Private sessions are human-owner-only: external callers cannot reach them, and an open passkey modal pauses external actions until you finish.
+The shell exposes a local broker socket (`0600`, `SO_PEERCRED` same-UID check) consumed by `omasium-ctl` and `omasium-mcp` through one action catalog. External clients can never self-approve grants or touch notes, vault, passkeys, or Private sessions. Browser-owned GPUI trust sheets handle **Pairing Consent**, **Lend This Tab** (live credential redaction preview + one-shot / 10-minute loan), **Private Hand-off** (suspending all external commands during 2FA/login), a 30 px **Connected Tab Supervision Banner**, and an atomic Hyprland/Quickshell `bar-chip.json` feed.
 
 </td>
 <td width="50%" valign="top">
 
-**Crates ahead of the shell**
+**In-process automation & local-first sync**
 
-Implemented and tested, not yet linked into the shell: `omasium-sync` (HLC CRDT merge over a folder or Git, Tailscale P2P, or a zero-knowledge AEAD relay), `omasium-automation` (Playwright-style locators and sandboxed Lua 5.4 workflows), `omasium-extensions` (MV3 lifecycle with CRX3 signature verification) and `omasium-ram` (PSI, zram and cgroup v2 pressure engine). Two-pane splits and Hyprland tab detach exist in the window model, not yet in the UI.
+`omasium-automation` drives live CEF tabs over an internal in-process DevTools bridge (zero `--remote-debugging-port` or TCP listener) with Playwright-grade 5-step actionability, ARIA `@eN` snapshots, and sandboxed Lua 5.4 workflows (`omasium-ctl run`). `omasium-sync` merges bookmarks, pins, workspaces, reading list, and notes with HLC CRDTs over a local synced folder (`omasium-ctl sync`) with optional encrypted bundles.
 
 </td>
 </tr>
 </table>
 
-`omasium-vault` deserves its own line: Omasium has no password database. The crate passes through to 1Password, Bitwarden, KeePassXC or `pass`, with strict origin matching. Its setup diagnostics ship in `omasium-ctl` today; in-page autofill is not wired yet.
+`omasium-vault` deserves its own line: Omasium stores zero passwords. Press `Ctrl+Shift+\` to open the native GPUI Vault picker backed by 1Password, Bitwarden, KeePassXC, or `pass` with strict browser-process origin matching, or run `omasium-ctl setup vault` for read-only diagnostics.
 
 ## Screenshots
 
@@ -108,10 +108,20 @@ All captures are real Wayland sessions at 1440×900, not mockups.
 | ![Native passkey modal with a hybrid QR code and a USB security key option](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-34/01-passkey-qr.png) | ![Full-viewport tab overview grid with search and filters](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/08-tab-overview.png) |
 | Scan the vector QR with a phone or touch a USB FIDO2 key. No Chromium popup. | Every tab and pin as a searchable, filterable grid you can drive with the arrow keys. |
 
-| Archive · `Ctrl+H` / `Ctrl+J` | Maximized note · `Ctrl+Alt+E` |
+| Archive · `Ctrl+H` / `Ctrl+J` | Redesigned right panel · `Ctrl+Alt+B` |
 | :---: | :---: |
-| ![Full-page archive listing visits by day](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/07-unified-archive.png) | ![Right panel maximized over the page, showing the Note tab](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/04-right-panel-maximized-note.png) |
-| Visits, reading list, bookmarks, notes and downloads in one searchable full-page view, grouped by day. | The right panel maximized over the page, here on the Note tab with Page and Workspace scopes. Notes are plain Markdown files you own. |
+| ![Full-page archive listing visits by day](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/07-unified-archive.png) | ![Redesigned right panel with two-line semantic tile deck and Shield, RAM, Sync and Extensions controls](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-panel-redesign/01-about-after.png) |
+| Visits, reading list, bookmarks, notes and downloads in one searchable full-page view, grouped by day. | Two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`), with live Shield, RAM, Sync and Routing disclosures. |
+
+| Little Omasium Peek · `Ctrl+Alt+O` | Floating Picture-in-Picture · `Ctrl+Alt+P` |
+| :---: | :---: |
+| ![Floating Little Omasium Peek window with app_id omasium-peek over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/02-little-omasium-peek.png) | ![Floating Picture-in-Picture window with app_id omasium-pip over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/03-floating-pip-over-browser.png) |
+| Ephemeral floating quick-view window (`omasium-peek`) with `Ctrl+O` to promote into your main workspace. | Minimal frameless floating media window (`omasium-pip`) that follows Hyprland window rules. |
+
+| Lend this tab (live redaction) | Connected agent supervision banner |
+| :---: | :---: |
+| ![Browser-owned Lend This Tab modal previewing live redacted text and token stripping badges](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave5/01-lend-tab-modal.png) | ![30 px Connected Tab Supervision Banner with Working status, Take Over, Private Step and Disconnect controls](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave5/02-connected-agent-banner.png) |
+| Preview the exact text shared with an external agent before approving — bearer tokens, cookies and passwords are stripped automatically. | Appears strictly when an external agent attaches to a tab, with 1-click Take Over, Private Step (2FA hand-off), and Disconnect. |
 
 ## Keyboard
 
@@ -138,6 +148,9 @@ Every surface is reachable without a pointer. `Ctrl+?` shows this list in the ap
 | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>R</kbd> | Reader mode |
 | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>M</kbd> / <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>M</kbd> | Raw Markdown / copy Markdown |
 | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>D</kbd> / <kbd>Ctrl</kbd> <kbd>D</kbd> | Save to Reading List / bookmark |
+| <kbd>Ctrl</kbd> <kbd>F</kbd> / <kbd>F12</kbd> | Find in page / docked DevTools |
+| <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>\\</kbd> | Zero-storage Vault autofill picker |
+| <kbd>Ctrl</kbd> <kbd>N</kbd> / <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>O</kbd> / <kbd>P</kbd> | New window / Little Omasium Peek / Floating PiP |
 | <kbd>Ctrl</kbd> <kbd>W</kbd> / <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>T</kbd> | Close tab / reopen it |
 | <kbd>F6</kbd> / <kbd>⇧</kbd> <kbd>F6</kbd> | Cycle focus: rail, page, panel |
 
@@ -205,13 +218,13 @@ A workspace of 21 crates, Rust 1.100.1, Edition 2024. **Linked into** shows whic
 | `omasium-notes` | Owner-only Markdown page and workspace notes | shell, ctl |
 | `omasium-shield` | `adblock-rust` engine, cosmetics, scriptlets, URL hygiene | `omasium-cef` |
 | `omasium-webauthn` | Passkey ceremonies: caBLE v2, CTAP2 over `hidraw`, QR matrix | shell |
-| `omasium-routing` | External-link pipeline: URL hygiene, OAuth callback guard, rules | shell |
-| `omasium-omarchy` | Hyprland IPC, appearance, MPRIS, launcher and status hooks | shell |
-| `omasium-vault` | Passthrough to external password managers, host diagnostics | ctl; shell (origin helper) |
-| `omasium-automation` | Locators, actionability, waiters, sandboxed Lua 5.4 workflows | not yet |
-| `omasium-extensions` | MV3 lifecycle, CRX3 verification, native messaging projection | not yet |
-| `omasium-ram` | PSI, zram and cgroup v2 pressure engine, tab memory accounting | not yet |
-| `omasium-sync` | HLC CRDT op-log with folder/Git, Tailscale and E2EE transports | not yet |
+| `omasium-routing` | External-link pipeline: URL hygiene, OAuth callback guard, `routing.toml` rules | shell, ctl |
+| `omasium-omarchy` | Hyprland IPC, appearance, MPRIS2, launcher and `bar-chip.json` status hooks | shell |
+| `omasium-vault` | Zero-storage passthrough to 1Password / Bitwarden / KeePassXC / `pass` | shell, ctl |
+| `omasium-automation` | Internal CEF CDP locators, 5-step actionability, sandboxed Lua 5.4 workflows | shell, ctl |
+| `omasium-extensions` | MV3 lifecycle, CRX3 signature verification, native messaging projection | shell |
+| `omasium-ram` | Live PSI, zram and cgroup v2 pressure engine, tab freezing & RAM telemetry | shell |
+| `omasium-sync` | Local-first HLC CRDT op-log, synced folder transport & encrypted bundles | shell, ctl |
 
 ## Install & Build
 
@@ -309,8 +322,11 @@ External control goes through one action catalog, and the catalog is the only wa
 
 ```sh
 omasium-ctl commands --domain tab        # list actions
-omasium-ctl describe tab.open            # parameters, authority, examples
-omasium-ctl call tab.list --json         # act on the live browser
+omasium-ctl describe page.snapshot       # parameters, authority, examples
+omasium-ctl call page.snapshot --focused --json
+omasium-ctl run workflow.lua             # sandboxed Lua 5.4 browser workflow
+omasium-ctl sync status                  # inspect HLC CRDT sync state
+omasium-ctl route test https://github.com/omacom/omarchy
 omasium-ctl extract page.html --mode article --base-url https://example.com
 omasium-ctl config check                 # validate config.lua without applying it
 omasium-ctl setup vault                  # read-only password-manager diagnostics
@@ -318,15 +334,15 @@ omasium-ctl auth passkey-check           # hidraw, BlueZ and extension conflicts
 ```
 
 - **Transport.** A Unix socket at `$XDG_RUNTIME_DIR/omasium/broker.sock` (override with `OMASIUM_SOCKET`), created `0600` and checked with `SO_PEERCRED`.
-- **Authority.** The shell mints an owner token on each launch and hands it to the Agent tab through `OMASIUM_SESSION_TOKEN`. Clients without it connect as external callers with scoped access. The live shell answers a subset of the catalog today; unsupported actions say so.
-- **MCP.** `omasium-mcp` derives its tools from the same catalog and adds no authority of its own. `omasium-mcp --print-tools` prints the schema without a running browser.
-- **Boundaries.** Owner notes, vault, passkey prompts and Private sessions are never exposed to external callers.
+- **Authority.** The shell mints a per-session owner token (`0600` sibling `.token` file + `OMASIUM_SESSION_TOKEN` inside the Agent tab). External clients without it connect with scoped access and cannot self-approve grants or bypass Private Hand-off.
+- **MCP.** `omasium-mcp` derives its tools 1:1 from the same catalog and adds no authority of its own. `omasium-mcp --print-tools` prints the schema without a running browser.
+- **Boundaries.** Owner notes, vault, passkey prompts, Private Hand-off, and Private sessions are never exposed to external callers.
 
 ```json
 { "mcpServers": { "omasium": { "command": "omasium-mcp" } } }
 ```
 
-The [CLI design](docs/cli.md) covers the full command surface, including the Lua workflow runtime in `omasium-automation` that the CLI does not expose yet.
+The [CLI design](docs/cli.md) covers the full command catalog, supervision surfaces, and Lua 5.4 workflow runtime.
 
 ## Security
 
