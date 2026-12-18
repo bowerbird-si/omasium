@@ -218,13 +218,26 @@ fn main() -> Result<()> {
         return ram_probe::run_e5_coordinator();
     }
     let temp = tempfile::Builder::new().prefix("omasium-cef-").tempdir()?;
+    let persistent_root = env::var_os("OMASIUM_CEF_ROOT_CACHE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let root_cache_dir = if let Some(ref persistent) = persistent_root {
+        fs::create_dir_all(persistent).with_context(|| {
+            format!(
+                "failed to create persistent CEF root cache {}",
+                persistent.display()
+            )
+        })?;
+        persistent.as_path()
+    } else {
+        temp.path()
+    };
     let settings = cef::Settings {
         browser_subprocess_path: exe.to_string_lossy().as_ref().into(),
         resources_dir_path: dir.to_string_lossy().as_ref().into(),
         locales_dir_path: dir.join("locales").to_string_lossy().as_ref().into(),
-        root_cache_path: temp.path().to_string_lossy().as_ref().into(),
-        log_file: temp
-            .path()
+        root_cache_path: root_cache_dir.to_string_lossy().as_ref().into(),
+        log_file: root_cache_dir
             .join("cef.log")
             .to_string_lossy()
             .as_ref()

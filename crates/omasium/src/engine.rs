@@ -1,7 +1,7 @@
 //! The GPUI process can still start if the optional CEF package fails to load.
 use crate::shell::host_protocol::{
-    EXTENDED_EVENTS_ENV, HelperMessage, HelperPacket, HostCommand, INITIAL_BG_RGB_ENV,
-    INITIAL_DARK_MODE_ENV, MULTI_TAB_ENV,
+    CEF_ROOT_CACHE_ENV, EXTENDED_EVENTS_ENV, HelperMessage, HelperPacket, HostCommand,
+    INITIAL_BG_RGB_ENV, INITIAL_DARK_MODE_ENV, MULTI_TAB_ENV,
 };
 use omasium::diagnostics::{CefObservation, FrameCaseRequest, ObservedCallback};
 use omasium::frame_channel::FrameChannel;
@@ -16,6 +16,7 @@ use std::io::{BufReader, Read};
 use std::net::Shutdown;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -43,6 +44,40 @@ pub fn version() -> String {
 
 pub fn installed() -> bool {
     helper().is_ok()
+}
+
+fn persistent_cef_root_cache_dir() -> Option<PathBuf> {
+    if env::var_os("OMASIUM_EPHEMERAL_CEF").is_some_and(|v| v != "0" && !v.is_empty()) {
+        return None;
+    }
+    if let Some(explicit) = env::var_os(CEF_ROOT_CACHE_ENV).filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(explicit));
+    }
+    let base = if let Some(xdg) = env::var_os("XDG_DATA_HOME") {
+        let p = PathBuf::from(xdg);
+        if p.is_absolute() {
+            Some(p.join("omasium/cef-profiles"))
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+    .or_else(|| env::home_dir().map(|h| h.join(".local/share/omasium/cef-profiles")))?;
+
+    // Avoid failing with CEF SingletonLock when a second Omasium instance runs
+    // concurrently (e.g. a screenshot verification harness alongside a live browser).
+    let lock_path = base.join("SingletonLock");
+    if let Ok(target) = fs::read_link(&lock_path) {
+        let target_str = target.to_string_lossy();
+        if let Some((_, pid_str)) = target_str.rsplit_once('-')
+            && let Ok(pid) = pid_str.parse::<u32>()
+            && PathBuf::from(format!("/proc/{pid}")).exists()
+        {
+            return None;
+        }
+    }
+    Some(base)
 }
 
 fn launch(mode: &str) -> io::Result<(Command, tempfile::TempDir)> {
@@ -281,6 +316,10 @@ impl HostSession {
         capabilities: Option<ConsumerCapabilities>,
     ) -> io::Result<(Self, HostChannels)> {
         let (mut command, home) = launch("--live")?;
+        if let Some(root_cache) = persistent_cef_root_cache_dir() {
+            let _ = fs::create_dir_all(&root_cache);
+            command.env(CEF_ROOT_CACHE_ENV, root_cache);
+        }
         command
             .env(MULTI_TAB_ENV, "1")
             .env(EXTENDED_EVENTS_ENV, "1")

@@ -7,7 +7,7 @@ use omasium_engine::FakeEngine;
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, HlcClock, HlcTimestamp, Migration,
     NoteMetaRecord, NoteScopeKind, ReadingItemRecord, ReadingStatus, ShieldMode,
-    ShieldOverrideRecord, Store, StoreError, VisitedHistoryRecord,
+    ShieldOverrideRecord, SitePermissionDecision, Store, StoreError, VisitedHistoryRecord,
 };
 use rusqlite::TransactionBehavior;
 use std::sync::Arc;
@@ -23,9 +23,10 @@ fn wal_mode_foreign_keys_sync_ready_schema_and_fts5_tables() {
     assert!(store.foreign_keys_enabled().unwrap());
     store.check_integrity().unwrap();
     let migrations = store.applied_migrations().unwrap();
-    assert_eq!(migrations.len(), 2);
+    assert_eq!(migrations.len(), 3);
     assert_eq!(migrations[0].version, 1);
     assert_eq!(migrations[1].version, 2);
+    assert_eq!(migrations[2].version, 3);
 
     // Verify all required syncable tables have ULID `id`, `hlc_ts`, and `deleted_at`.
     let syncable_tables = [
@@ -660,22 +661,22 @@ fn transactional_migration_rollback_and_interrupted_write_recovery() {
     let mut store = Store::open(&db_path, "mbp").unwrap();
     store.save_session_snapshot(&state).unwrap();
 
-    // 2. Interrupted / failing v3 migration must roll back atomically!
-    let faulty_v3 = [Migration {
-        version: 3,
+    // 2. Interrupted / failing v4 migration must roll back atomically!
+    let faulty_v4 = [Migration {
+        version: 4,
         name: "interrupted_migration",
         sql: "CREATE TABLE partial_should_rollback (id TEXT PRIMARY KEY);
               THIS IS INVALID SQL SIMULATING MID-MIGRATION FAILURE;",
     }];
     let err = store
-        .apply_migrations(&faulty_v3, 1_797_465_610_000)
+        .apply_migrations(&faulty_v4, 1_797_465_610_000)
         .unwrap_err();
     assert!(matches!(
         err,
-        StoreError::MigrationFailed { version: 3, .. }
+        StoreError::MigrationFailed { version: 4, .. }
     ));
 
-    // Partial table must NOT exist, schema_migrations stays at v2, existing rows preserved!
+    // Partial table must NOT exist, schema_migrations stays at v3, existing rows preserved!
     let partial_exists: i64 = store
         .connection()
         .query_row(
@@ -685,19 +686,19 @@ fn transactional_migration_rollback_and_interrupted_write_recovery() {
         )
         .unwrap();
     assert_eq!(partial_exists, 0);
-    assert_eq!(store.applied_migrations().unwrap().len(), 2);
+    assert_eq!(store.applied_migrations().unwrap().len(), 3);
     assert_eq!(store.load_session_snapshot().unwrap().tabs.len(), 1);
 
-    // Subsequent valid v3 migration succeeds cleanly.
-    let valid_v3 = [Migration {
-        version: 3,
+    // Subsequent valid v4 migration succeeds cleanly.
+    let valid_v4 = [Migration {
+        version: 4,
         name: "add_device_metadata",
         sql: "CREATE TABLE device_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
     }];
     let applied = store
-        .apply_migrations(&valid_v3, 1_797_465_611_000)
+        .apply_migrations(&valid_v4, 1_797_465_611_000)
         .unwrap();
-    assert_eq!(applied.len(), 3);
+    assert_eq!(applied.len(), 4);
 
     // 3. Interrupted write transaction (dropped without commit) preserves previous data cleanly!
     {
@@ -718,4 +719,82 @@ fn transactional_migration_rollback_and_interrupted_write_recovery() {
     assert_eq!(snap.tabs.len(), 1);
     assert_ne!(snap.tabs[0].title, "CORRUPT_UNCOMMITTED");
     assert_eq!(snap.tabs[0].url, "https://omasium.dev/important");
+}
+
+#[test]
+fn site_permissions_and_zoom_levels_persist_per_profile() {
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("perms.sqlite");
+    let mut store = Store::open(&db_path, "mbp").unwrap();
+
+    store
+        .set_site_permission(
+            "main",
+            "https://meet.example.com",
+            "camera",
+            SitePermissionDecision::Allow,
+            1000,
+        )
+        .unwrap();
+    store
+        .set_site_permission(
+            "main",
+            "https://meet.example.com",
+            "notifications",
+            SitePermissionDecision::Deny,
+            1001,
+        )
+        .unwrap();
+    store
+        .set_site_permission(
+            "studio",
+            "https://meet.example.com",
+            "camera",
+            SitePermissionDecision::Deny,
+            1002,
+        )
+        .unwrap();
+
+    assert_eq!(
+        store
+            .get_site_permission("main", "https://meet.example.com", "camera")
+            .unwrap(),
+        Some(SitePermissionDecision::Allow)
+    );
+    assert_eq!(
+        store
+            .get_site_permission("studio", "https://meet.example.com", "camera")
+            .unwrap(),
+        Some(SitePermissionDecision::Deny)
+    );
+    assert_eq!(
+        store
+            .list_site_permissions("main", Some("https://meet.example.com"))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    store
+        .delete_site_permission("main", "https://meet.example.com", "notifications")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_site_permission("main", "https://meet.example.com", "notifications")
+            .unwrap(),
+        None
+    );
+
+    store
+        .set_site_zoom("main", "Example.COM", 1.5, 2000)
+        .unwrap();
+    assert_eq!(
+        store.get_site_zoom("main", "example.com").unwrap(),
+        Some(1.5)
+    );
+    assert_eq!(store.get_site_zoom("studio", "example.com").unwrap(), None);
+    store
+        .set_site_zoom("main", "example.com", 0.0, 2001)
+        .unwrap();
+    assert_eq!(store.get_site_zoom("main", "example.com").unwrap(), None);
 }

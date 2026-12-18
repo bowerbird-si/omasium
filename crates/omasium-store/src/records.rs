@@ -221,6 +221,42 @@ pub struct VisitedHistoryRecord {
     pub deleted_at: Option<HlcTimestamp>,
 }
 
+/// Persisted per-profile per-origin site permission decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SitePermissionDecision {
+    Allow,
+    Deny,
+}
+
+impl SitePermissionDecision {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "allow" => Some(Self::Allow),
+            "deny" => Some(Self::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted site permission entry (`site_permissions` table).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SitePermissionRecord {
+    pub profile_id: String,
+    pub origin: String,
+    pub permission: String,
+    pub decision: SitePermissionDecision,
+    pub updated_at_ms: i64,
+}
+
 /// Ranked FTS5 search hit returned from `visited_fts`, `reading_fts`, or `notes_fts`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchHit {

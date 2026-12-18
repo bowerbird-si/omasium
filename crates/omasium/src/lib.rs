@@ -106,12 +106,18 @@ impl Route {
     }
 
     /// Resolve any navigable main-frame URL: compiled local `omasium://`
-    /// fixtures or validated `http://` / `https://` web URLs.
+    /// fixtures, validated `http://` / `https://` web URLs, or
+    /// `view-source:http(s)://...` page source URLs.
     pub fn resolve_navigable(url: &str) -> Option<Self> {
         if let Some(local) = Self::resolve(url) {
             return Some(local);
         }
         if is_valid_http_url(url) {
+            return Some(Self::Web(url.to_owned()));
+        }
+        if let Some(inner) = url.strip_prefix("view-source:")
+            && is_valid_http_url(inner)
+        {
             return Some(Self::Web(url.to_owned()));
         }
         None
@@ -142,6 +148,18 @@ impl Route {
                 let rest = &trimmed[scheme.len()..];
                 let normalized = format!("{lower}{rest}");
                 return is_valid_http_url(&normalized).then_some(Self::Web(normalized));
+            }
+            if lower == "view-source" {
+                let inner = trimmed[scheme.len() + 1..].trim();
+                if let Some(inner_scheme) = extract_explicit_scheme(inner) {
+                    let inner_lower = inner_scheme.to_ascii_lowercase();
+                    if inner_lower == "http" || inner_lower == "https" {
+                        let inner_norm = format!("{inner_lower}{}", &inner[inner_scheme.len()..]);
+                        if is_valid_http_url(&inner_norm) {
+                            return Some(Self::Web(format!("view-source:{inner_norm}")));
+                        }
+                    }
+                }
             }
             return None;
         }

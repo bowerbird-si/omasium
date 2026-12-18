@@ -227,6 +227,7 @@ pub fn render_top_bar(
     downloads_panel_open: bool,
     media_popover_open: bool,
     reader_active: bool,
+    active_zoom_percent: u32,
     editing: bool,
     invalid: bool,
     nav_state: TopbarNavState,
@@ -650,6 +651,42 @@ pub fn render_top_bar(
                                 this.open_right_panel_tab(PanelTab::About, window, cx);
                             }))
                             .child(icon_svg(Icon::ShieldOff, 13., theme.warning)),
+                    )
+                })
+                .when(active_zoom_percent != 100, |pill| {
+                    let zoom_text = format!("{active_zoom_percent}%");
+                    pill.child(
+                        div()
+                            .id("origin-zoom-pill")
+                            .role(Role::Button)
+                            .aria_label(format!("Page zoom {zoom_text}, click to reset"))
+                            .flex_none()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(px(3.))
+                            .bg(rgb(theme.wash))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip("Reset zoom", Some("Ctrl 0"), theme))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.zoom_and_persist(None, cx);
+                            }))
+                            .child(
+                                div()
+                                    .font_family(theme.font_mono.clone())
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(theme.accent))
+                                    .child(zoom_text),
+                            ),
                     )
                 })
                 .when(nav_state.is_loading, |pill| {

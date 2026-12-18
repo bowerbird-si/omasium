@@ -35,8 +35,8 @@ use omasium_library::{
 };
 use omasium_store::{
     BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, ReadingItemRecord,
-    ReadingStatus, ShieldMode as StoreShieldMode, ShieldOverrideRecord, Store,
-    VisitedHistoryRecord,
+    ReadingStatus, ShieldMode as StoreShieldMode, ShieldOverrideRecord, SitePermissionDecision,
+    SitePermissionRecord, Store, VisitedHistoryRecord,
 };
 
 use super::host_protocol::{
@@ -723,6 +723,25 @@ pub struct WorkspaceItem {
     pub desktop_slot: Option<u32>,
 }
 
+/// Summary of a persistent human browser profile (distinct CEF `RequestContext`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileItem {
+    pub id: ProfileId,
+    pub name: String,
+    pub storage_key: Option<String>,
+    pub is_default: bool,
+    pub tab_count: usize,
+}
+
+/// Drop target for left-rail drag-and-drop tab/pin organization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailDropTarget {
+    BeforeTab(TabId),
+    IntoFolder(FolderId),
+    PinnedZone,
+    OpenUnfiledZone,
+}
+
 /// Summary of a tab or pinned folder in the active workspace/window scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderSummary {
@@ -763,6 +782,7 @@ pub struct ShellController {
     view_audio: BTreeMap<ViewId, ViewAudioState>,
     view_nav: BTreeMap<ViewId, ViewNavState>,
     last_recorded_visit: BTreeMap<ViewId, RecordedVisit>,
+    next_aux_view_id: u64,
 }
 
 impl ShellController {
@@ -808,6 +828,7 @@ impl ShellController {
             view_audio: BTreeMap::new(),
             view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
+            next_aux_view_id: 0x4000_0000_0001,
         };
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
@@ -853,6 +874,7 @@ impl ShellController {
             view_audio: BTreeMap::new(),
             view_nav: BTreeMap::new(),
             last_recorded_visit: BTreeMap::new(),
+            next_aux_view_id: 0x4000_0000_0001,
         };
         (ctrl, effects)
     }
@@ -914,6 +936,7 @@ impl ShellController {
                     view_audio: BTreeMap::new(),
                     view_nav: BTreeMap::new(),
                     last_recorded_visit: BTreeMap::new(),
+                    next_aux_view_id: 0x4000_0000_0001,
                 };
                 let default_pid = ctrl.state.default_profile_id();
                 ctrl.ensure_profile_persisted(default_pid);
@@ -1845,6 +1868,395 @@ impl ShellController {
             .profile(pid)
             .map(|p| p.name.clone())
             .unwrap_or_else(|| "Main".into())
+    }
+
+    /// Allocate a non-colliding auxiliary `ViewId` (used for offscreen DevTools views).
+    pub fn allocate_auxiliary_view_id(&mut self) -> ViewId {
+        let id = ViewId::new(self.next_aux_view_id);
+        self.next_aux_view_id = self.next_aux_view_id.saturating_add(1);
+        id
+    }
+
+    /// Active workspace's `WorkspaceId` (or `None` when on default `"Main"` / Private window).
+    #[must_use]
+    pub fn active_workspace_id(&self) -> Option<WorkspaceId> {
+        self.state.window(self.window_id)?.workspace_id
+    }
+
+    /// Optional persistent CEF storage key (`Some("studio-...")` for non-default profiles,
+    /// `None` for the default `Main` profile or Private views).
+    #[must_use]
+    pub fn view_profile_storage_key(&self, view_id: ViewId) -> Option<String> {
+        if self.engine.view_is_private(view_id) {
+            return None;
+        }
+        let tab = self.state.tab_by_view(view_id)?;
+        let profile = self.state.profile(tab.profile_id)?;
+        (!profile.is_default)
+            .then(|| profile.storage_key.clone())
+            .flatten()
+    }
+
+    /// Return `(profile_id_str, profile_name, is_private)` for `view_id`.
+    #[must_use]
+    pub fn profile_info_for_view(&self, view_id: ViewId) -> (String, String, bool) {
+        if self.engine.view_is_private(view_id) {
+            return ("private".to_owned(), "Private".to_owned(), true);
+        }
+        let pid = self
+            .state
+            .tab_by_view(view_id)
+            .map(|t| t.profile_id)
+            .unwrap_or_else(|| self.state.default_profile_id());
+        let name = self
+            .state
+            .profile(pid)
+            .map(|p| p.name.clone())
+            .unwrap_or_else(|| "Main".to_owned());
+        (pid.as_ulid().to_string(), name, false)
+    }
+
+    /// Active tab's `ProfileId` (falling back to the default `Main` profile).
+    #[must_use]
+    pub fn active_profile_id(&self) -> ProfileId {
+        self.active_tab()
+            .map(|t| t.profile_id)
+            .unwrap_or_else(|| self.state.default_profile_id())
+    }
+
+    /// Profile explicitly assigned to the active workspace (or `None` when inheriting `Main`).
+    #[must_use]
+    pub fn active_workspace_assigned_profile_id(&self) -> Option<ProfileId> {
+        let ws_id = self.state.window(self.window_id)?.workspace_id?;
+        self.state.workspace(ws_id)?.assigned_profile_id
+    }
+
+    /// All human browser profiles in creation order, with live open-tab counts.
+    #[must_use]
+    pub fn profiles(&self) -> Vec<ProfileItem> {
+        self.state
+            .profiles()
+            .into_iter()
+            .map(|p| {
+                let tab_count = self
+                    .state
+                    .windows()
+                    .iter()
+                    .flat_map(|w| w.tabs.iter())
+                    .filter(|&&tid| self.state.tab(tid).is_some_and(|t| t.profile_id == p.id))
+                    .count();
+                ProfileItem {
+                    id: p.id,
+                    name: p.name.clone(),
+                    storage_key: p.storage_key.clone(),
+                    is_default: p.is_default,
+                    tab_count,
+                }
+            })
+            .collect()
+    }
+
+    /// Create a new persistent isolated human profile (e.g. `"Work"`, `"Studio"`).
+    pub fn create_profile(&mut self, name: &str) -> Result<ProfileId, String> {
+        let pid = self
+            .state
+            .create_profile(name.trim().to_owned())
+            .map_err(|e| e.to_string())?;
+        self.ensure_profile_persisted(pid);
+        self.save_session_snapshot();
+        Ok(pid)
+    }
+
+    /// Assign an existing profile (or `None` to inherit `Main`) to the active workspace.
+    /// Affects all newly opened tabs in this workspace while preserving existing tabs' profiles.
+    pub fn assign_active_workspace_profile(
+        &mut self,
+        profile_id: Option<ProfileId>,
+    ) -> Result<String, String> {
+        let ws_id = self
+            .state
+            .window(self.window_id)
+            .and_then(|w| w.workspace_id)
+            .ok_or_else(|| {
+                "Create or switch to a named workspace to assign a separate profile".to_owned()
+            })?;
+        self.state
+            .assign_workspace_profile(ws_id, profile_id)
+            .map_err(|e| e.to_string())?;
+        if let Some(pid) = profile_id {
+            self.ensure_profile_persisted(pid);
+        }
+        self.save_session_snapshot();
+        let label = profile_id
+            .and_then(|pid| self.state.profile(pid).map(|p| p.name.clone()))
+            .unwrap_or_else(|| "Main".to_owned());
+        Ok(label)
+    }
+
+    /// Create a new named workspace with optional icon and profile assignment, then switch to it.
+    #[allow(dead_code)]
+    pub fn create_and_activate_workspace_with_profile(
+        &mut self,
+        raw_name: &str,
+        icon: Option<String>,
+        profile_id: Option<ProfileId>,
+    ) -> Result<(WorkspaceId, String, Vec<EngineEffect>), CoreError> {
+        let (ws_id, created_name, mut effects) =
+            self.create_and_activate_workspace_with_icon(raw_name, icon)?;
+        if let Some(pid) = profile_id {
+            self.state.assign_workspace_profile(ws_id, Some(pid))?;
+            self.ensure_profile_persisted(pid);
+            self.save_session_snapshot();
+            effects.extend(self.engine.drain_effects());
+        }
+        Ok((ws_id, created_name, effects))
+    }
+
+    /// Handle a left-rail drag-and-drop operation for a dragged open tab.
+    pub fn handle_rail_tab_drop(
+        &mut self,
+        dragged_tab_id: TabId,
+        target: RailDropTarget,
+    ) -> Result<Vec<EngineEffect>, String> {
+        if self.state.tab(dragged_tab_id).is_none() {
+            return Err("tab no longer exists".into());
+        }
+        match target {
+            RailDropTarget::BeforeTab(target_tab_id) => {
+                if dragged_tab_id == target_tab_id {
+                    return Ok(Vec::new());
+                }
+                let target_folder = self.state.tab(target_tab_id).and_then(|t| t.folder_id);
+                let current_folder = self.state.tab(dragged_tab_id).and_then(|t| t.folder_id);
+                if current_folder != target_folder {
+                    let _ = self.state.move_tab_to_folder(dragged_tab_id, target_folder);
+                }
+                if let Some(target_idx) = self
+                    .state
+                    .window(self.window_id)
+                    .and_then(|w| w.tab_index(target_tab_id))
+                {
+                    self.state
+                        .reorder_tab(self.window_id, dragged_tab_id, target_idx)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+            RailDropTarget::IntoFolder(folder_id) => {
+                let kind = self
+                    .state
+                    .folder(folder_id)
+                    .map(|f| f.kind)
+                    .ok_or_else(|| "folder not found".to_owned())?;
+                if kind == FolderKind::Pinned {
+                    if self.is_private_workspace_active() {
+                        return Err("Cannot pin tabs in an ephemeral Private workspace".into());
+                    }
+                    let _pin_id = self
+                        .state
+                        .pin_tab(dragged_tab_id, Some(folder_id))
+                        .map_err(|e| e.to_string())?;
+                } else {
+                    self.state
+                        .move_tab_to_folder(dragged_tab_id, Some(folder_id))
+                        .map_err(|e| e.to_string())?;
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+            RailDropTarget::PinnedZone => {
+                if self.is_private_workspace_active() {
+                    return Err("Cannot pin tabs in an ephemeral Private workspace".into());
+                }
+                if let Some(pin_id) = self.state.tab(dragged_tab_id).and_then(|t| t.pin_id) {
+                    let _ = self.move_pin_to_folder(pin_id, None);
+                } else {
+                    self.state
+                        .pin_tab(dragged_tab_id, None)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+            RailDropTarget::OpenUnfiledZone => {
+                if let Some(pin_id) = self.state.tab(dragged_tab_id).and_then(|t| t.pin_id) {
+                    self.state.unpin(pin_id).map_err(|e| e.to_string())?;
+                }
+                if self
+                    .state
+                    .tab(dragged_tab_id)
+                    .and_then(|t| t.folder_id)
+                    .is_some()
+                {
+                    self.state
+                        .move_tab_to_folder(dragged_tab_id, None)
+                        .map_err(|e| e.to_string())?;
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Handle a left-rail drag-and-drop operation for a dragged pinned item.
+    pub fn handle_rail_pin_drop(
+        &mut self,
+        dragged_pin_id: PinId,
+        target: RailDropTarget,
+    ) -> Result<Vec<EngineEffect>, String> {
+        if self.state.pin(dragged_pin_id).is_none() {
+            return Err("pin no longer exists".into());
+        }
+        match target {
+            RailDropTarget::IntoFolder(folder_id) => {
+                let kind = self
+                    .state
+                    .folder(folder_id)
+                    .map(|f| f.kind)
+                    .ok_or_else(|| "folder not found".to_owned())?;
+                if kind == FolderKind::Pinned {
+                    self.move_pin_to_folder(dragged_pin_id, Some(folder_id))
+                        .map_err(|e| e.to_string())?;
+                } else if let Some(tid) = self.state.pin(dragged_pin_id).and_then(|p| p.tab_id) {
+                    self.state
+                        .unpin(dragged_pin_id)
+                        .map_err(|e| e.to_string())?;
+                    self.state
+                        .move_tab_to_folder(tid, Some(folder_id))
+                        .map_err(|e| e.to_string())?;
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+            RailDropTarget::PinnedZone => {
+                self.move_pin_to_folder(dragged_pin_id, None)
+                    .map_err(|e| e.to_string())?;
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+            RailDropTarget::OpenUnfiledZone | RailDropTarget::BeforeTab(_) => {
+                let tab_id = self.state.pin(dragged_pin_id).and_then(|p| p.tab_id);
+                self.state
+                    .unpin(dragged_pin_id)
+                    .map_err(|e| e.to_string())?;
+                if let (RailDropTarget::BeforeTab(target_tid), Some(tid)) = (target, tab_id) {
+                    let target_folder = self.state.tab(target_tid).and_then(|t| t.folder_id);
+                    let _ = self.state.move_tab_to_folder(tid, target_folder);
+                    if let Some(target_idx) = self
+                        .state
+                        .window(self.window_id)
+                        .and_then(|w| w.tab_index(target_tid))
+                    {
+                        let _ = self.state.reorder_tab(self.window_id, tid, target_idx);
+                    }
+                }
+                self.save_session_snapshot();
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    /// Look up a persisted site permission decision for `view_id` + `origin` + `permission`.
+    /// Private views never read or write persisted decisions.
+    #[must_use]
+    pub fn site_permission_for_view(
+        &self,
+        view_id: ViewId,
+        origin: &str,
+        permission: &str,
+    ) -> Option<SitePermissionDecision> {
+        let (profile_id, _, is_private) = self.profile_info_for_view(view_id);
+        if is_private {
+            return None;
+        }
+        self.store
+            .as_ref()?
+            .get_site_permission(&profile_id, origin, permission)
+            .ok()
+            .flatten()
+    }
+
+    /// Persist a site permission decision (ignored for Private views).
+    pub fn record_site_permission(
+        &mut self,
+        profile_id: &str,
+        origin: &str,
+        permission: &str,
+        decision: SitePermissionDecision,
+        is_private: bool,
+    ) {
+        if is_private || profile_id == "private" {
+            return;
+        }
+        let now_ms = current_wall_ms_i64();
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.set_site_permission(profile_id, origin, permission, decision, now_ms);
+        }
+    }
+
+    /// Revoke a saved site permission decision so the site prompts again next time.
+    pub fn revoke_site_permission(&mut self, profile_id: &str, origin: &str, permission: &str) {
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.delete_site_permission(profile_id, origin, permission);
+        }
+    }
+
+    /// List persisted site permissions for the active tab's `(profile_id, origin)`.
+    #[must_use]
+    pub fn site_permissions_for_active_origin(
+        &self,
+    ) -> (String, Option<String>, Vec<SitePermissionRecord>) {
+        if self.is_private_workspace_active() {
+            return ("private".to_owned(), None, Vec::new());
+        }
+        let pid = self.active_profile_id().as_ulid().to_string();
+        let origin = self
+            .active_tab()
+            .and_then(|t| origin_from_url(&t.current_url));
+        let Some(ref origin_str) = origin else {
+            return (pid, None, Vec::new());
+        };
+        let records = self
+            .store
+            .as_ref()
+            .and_then(|s| s.list_site_permissions(&pid, Some(origin_str)).ok())
+            .unwrap_or_default();
+        (pid, origin, records)
+    }
+
+    /// Look up saved per-host zoom level (`0.0` = 100%) for the given `(view_id, url)`.
+    #[must_use]
+    pub fn saved_zoom_for_view_url(&self, view_id: ViewId, url: &str) -> Option<f64> {
+        let (profile_id, _, is_private) = self.profile_info_for_view(view_id);
+        if is_private {
+            return None;
+        }
+        let host = host_from_url(url);
+        if host.is_empty() {
+            return None;
+        }
+        self.store
+            .as_ref()?
+            .get_site_zoom(&profile_id, &host)
+            .ok()
+            .flatten()
+    }
+
+    /// Persist per-host zoom level for the active view (skipped in Private windows).
+    pub fn save_zoom_for_view(&mut self, view_id: ViewId, url: &str, zoom_level: f64) {
+        let (profile_id, _, is_private) = self.profile_info_for_view(view_id);
+        if is_private {
+            return;
+        }
+        let host = host_from_url(url);
+        if host.is_empty() {
+            return;
+        }
+        let now_ms = current_wall_ms_i64();
+        if let Some(store) = self.store.as_mut() {
+            let _ = store.set_site_zoom(&profile_id, &host, zoom_level, now_ms);
+        }
     }
 
     /// 1-based ordinal for a `ViewId` (used for Phase 1/2 log compatibility: `"tab 1"`).
@@ -3682,7 +4094,12 @@ impl ShellController {
             | HelperExtensionEvent::WebAuthnAborted { .. }
             | HelperExtensionEvent::ContextMenuRequested(_)
             | HelperExtensionEvent::DomSnapshotReady { .. }
-            | HelperExtensionEvent::ReaderImageReady { .. } => {}
+            | HelperExtensionEvent::ReaderImageReady { .. }
+            | HelperExtensionEvent::DevToolsStateChanged { .. }
+            | HelperExtensionEvent::FindResultUpdated { .. }
+            | HelperExtensionEvent::PdfPrintFinished { .. }
+            | HelperExtensionEvent::PermissionRequested { .. }
+            | HelperExtensionEvent::PermissionPromptDismissed { .. } => {}
         }
     }
 
@@ -3739,6 +4156,38 @@ pub const fn store_to_wire_shield_mode(mode: StoreShieldMode) -> WireShieldMode 
         StoreShieldMode::Standard => WireShieldMode::Standard,
         StoreShieldMode::Strict => WireShieldMode::Strict,
     }
+}
+
+/// Extract canonical `scheme://host[:port]` origin from an HTTP(S) URL.
+#[must_use]
+pub fn origin_from_url(url: &str) -> Option<String> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        let r = trimmed.strip_prefix("http://")?;
+        ("http", r)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest[..end].trim();
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
+}
+
+fn current_wall_ms_i64() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
+        .unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -4628,5 +5077,108 @@ mod tests {
         assert_eq!(moved, 1);
         assert_eq!(ctrl.active_bookmark_record().unwrap().path_tags, "");
         assert_eq!(ctrl.bookmark_folders(), vec!["dev/rust".to_owned()]);
+    }
+
+    #[test]
+    fn rail_drag_drop_reorders_groups_pins_and_unpins_tabs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("dnd.sqlite");
+        let store = Store::open(&db, "test-dev").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let (t2, _) = ctrl
+            .open_new_tab(
+                Page::Web(Route::Web("https://rust-lang.org".into())),
+                None,
+                false,
+            )
+            .unwrap();
+        let (t3, _) = ctrl
+            .open_new_tab(Page::Web(Route::Web("https://docs.rs".into())), None, false)
+            .unwrap();
+
+        // Reorder t3 before t2.
+        ctrl.handle_rail_tab_drop(t3, RailDropTarget::BeforeTab(t2))
+            .unwrap();
+        let tabs = ctrl
+            .state()
+            .window(ctrl.window_id())
+            .map(|w| w.tabs.clone())
+            .unwrap_or_default();
+        assert!(tabs.iter().position(|&id| id == t3) < tabs.iter().position(|&id| id == t2));
+
+        // Drop t2 into a tab-group folder, then pull it back out to OpenUnfiledZone.
+        let t1 = ctrl.active_tab_id().unwrap();
+        let fid = ctrl.create_folder_with_tab("Docs", t1, false).unwrap();
+        ctrl.handle_rail_tab_drop(t2, RailDropTarget::IntoFolder(fid))
+            .unwrap();
+        assert_eq!(ctrl.tab(t2).unwrap().folder_id, Some(fid));
+        ctrl.handle_rail_tab_drop(t2, RailDropTarget::OpenUnfiledZone)
+            .unwrap();
+        assert_eq!(ctrl.tab(t2).unwrap().folder_id, None);
+
+        // Drop t3 onto PinnedZone -> pins it; drop pin onto OpenUnfiledZone -> unpins it.
+        ctrl.handle_rail_tab_drop(t3, RailDropTarget::PinnedZone)
+            .unwrap();
+        let pin_id = ctrl.tab(t3).unwrap().pin_id.expect("pinned via drop");
+        ctrl.handle_rail_pin_drop(pin_id, RailDropTarget::OpenUnfiledZone)
+            .unwrap();
+        assert_eq!(ctrl.tab(t3).unwrap().pin_id, None);
+    }
+
+    #[test]
+    fn multi_profile_isolation_site_permissions_and_zoom_persist_per_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("profiles.sqlite");
+        let store = Store::open(&db, "test-dev").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+
+        // Create isolated "Work" profile and assign to a new named workspace.
+        let work_pid = ctrl.create_profile("Work").unwrap();
+        let (_, _, _) = ctrl
+            .create_and_activate_workspace_with_profile(
+                "Engineering",
+                Some("code".into()),
+                Some(work_pid),
+            )
+            .unwrap();
+        let (work_tab, _) = ctrl
+            .open_new_tab(
+                Page::Web(Route::Web("https://meet.example.com/room".into())),
+                None,
+                true,
+            )
+            .unwrap();
+        let work_vid = ctrl.tab(work_tab).unwrap().view_id.expect("live view");
+        assert!(
+            ctrl.view_profile_storage_key(work_vid).is_some(),
+            "non-default Work profile must emit a distinct CEF storage_key"
+        );
+
+        // Site permission & per-host zoom persist scoped to the Work profile.
+        let (pid_str, pname, is_priv) = ctrl.profile_info_for_view(work_vid);
+        assert_eq!(pname, "Work");
+        assert!(!is_priv);
+        ctrl.record_site_permission(
+            &pid_str,
+            "https://meet.example.com",
+            "camera",
+            SitePermissionDecision::Allow,
+            false,
+        );
+        assert_eq!(
+            ctrl.site_permission_for_view(work_vid, "https://meet.example.com", "camera"),
+            Some(SitePermissionDecision::Allow)
+        );
+        ctrl.save_zoom_for_view(work_vid, "https://meet.example.com/room", 1.5);
+        assert_eq!(
+            ctrl.saved_zoom_for_view_url(work_vid, "https://meet.example.com/other"),
+            Some(1.5)
+        );
+
+        // view-source: URLs resolve cleanly while dangerous schemes stay rejected.
+        assert!(Route::resolve_navigable("view-source:https://example.com").is_some());
+        assert!(Route::resolve_navigable("view-source:file:///etc/passwd").is_none());
     }
 }

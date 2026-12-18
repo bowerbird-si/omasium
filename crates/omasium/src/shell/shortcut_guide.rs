@@ -111,6 +111,18 @@ const VIEW_GROUP: ShortcutGroup = ShortcutGroup {
             keys: &["Ctrl", "+/-/0"],
         },
         ShortcutEntry {
+            label: "Find in page",
+            keys: &["Ctrl", "F"],
+        },
+        ShortcutEntry {
+            label: "Inspect / DevTools",
+            keys: &["F12"],
+        },
+        ShortcutEntry {
+            label: "View source / Print PDF",
+            keys: &["Ctrl", "U / P"],
+        },
+        ShortcutEntry {
             label: "Fullscreen",
             keys: &["F11"],
         },

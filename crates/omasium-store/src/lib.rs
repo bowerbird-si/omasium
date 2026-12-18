@@ -18,7 +18,7 @@ pub use migrations::{LATEST_SCHEMA_VERSION, Migration, MigrationRecord, STANDARD
 pub use records::{
     BookmarkRecord, DownloadRecord, DownloadState, NoteMetaRecord, NoteScopeKind,
     ReadingItemRecord, ReadingStatus, SearchHit, ShieldMode, ShieldOverrideRecord,
-    VisitedHistoryRecord,
+    SitePermissionDecision, SitePermissionRecord, VisitedHistoryRecord,
 };
 pub use snapshot::{
     RestoredSession, RestoredSplitPair, SavedFolder, SavedGlobalPin, SavedPin, SavedProfile,

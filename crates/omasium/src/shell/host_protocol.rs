@@ -57,6 +57,12 @@ pub const INITIAL_DARK_MODE_ENV: &str = "OMASIUM_INITIAL_DARK_MODE";
 #[allow(dead_code)]
 pub const INITIAL_BG_RGB_ENV: &str = "OMASIUM_INITIAL_BG_RGB";
 
+/// Optional persistent CEF `root_cache_path` passed to `omasium-cef --live` in
+/// multi-tab mode so logins, cookies, and per-profile isolated `RequestContext`
+/// directories persist cleanly across browser restarts.
+#[allow(dead_code)]
+pub const CEF_ROOT_CACHE_ENV: &str = "OMASIUM_CEF_ROOT_CACHE";
+
 /// Context-menu parameters extracted from CEF's `CefContextMenuParams` on right-click
 /// in view-relative logical coordinates.
 #[allow(dead_code)]
@@ -169,6 +175,12 @@ pub enum HostCommand {
         /// shared only with the ephemeral Private workspace and purged when closed.
         #[serde(default)]
         is_private: bool,
+        /// Optional non-default persistent profile storage key (e.g. `"studio"`).
+        /// When `Some(key)` and `is_private == false`, CEF opens the view in a
+        /// dedicated persistent `CefRequestContext` under `<root_cache>/profiles/<key>`
+        /// so cookies, localStorage, IndexedDB, and sign-ins stay isolated from `Main`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile_storage_key: Option<String>,
     },
     /// Close an existing view cleanly (or forcefully during teardown).
     CloseView { view_id: u64, forced: bool },
@@ -262,6 +274,57 @@ pub enum HostCommand {
         request_id: u64,
         url: String,
     },
+
+    // --- Additive Wave 1: Docked DevTools, Inspect Element, Find, Print/PDF & Permissions ---
+    /// Open (or refocus) an offscreen Chromium DevTools view attached to `target_view_id`,
+    /// rendered directly into Omasium's GPUI viewport under `devtools_view_id`.
+    /// When `inspect_at` is `Some((x, y))`, highlights and selects the DOM node at `(x, y)`.
+    OpenDevTools {
+        target_view_id: u64,
+        devtools_view_id: u64,
+        layout: PageLayout,
+        target_fps: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        inspect_at: Option<(i32, i32)>,
+    },
+    /// Close the DevTools instance attached to `target_view_id`.
+    CloseDevTools { target_view_id: u64 },
+    /// Focus DevTools on the DOM element at logical coordinates `(x, y)` in `target_view_id`.
+    InspectElementAt { target_view_id: u64, x: i32, y: i32 },
+    /// Activate or cancel Chromium's live element-picker overlay (`Overlay.setInspectMode`)
+    /// on `target_view_id`.
+    SetInspectPicker { target_view_id: u64, active: bool },
+    /// Run or step an in-page text search via `CefBrowserHost::Find`.
+    FindInPage {
+        view_id: u64,
+        search_text: String,
+        forward: bool,
+        match_case: bool,
+        find_next: bool,
+    },
+    /// Stop in-page text search via `CefBrowserHost::StopFinding`.
+    StopFinding { view_id: u64, clear_selection: bool },
+    /// Export `view_id` as a tagged PDF with outline via `CefBrowserHost::PrintToPdf`.
+    PrintToPdf {
+        view_id: u64,
+        request_id: u64,
+        path: String,
+        #[serde(default)]
+        landscape: bool,
+        #[serde(default = "default_true")]
+        print_background: bool,
+    },
+    /// Answer an in-flight CEF `PermissionHandler` media or browser permission prompt.
+    RespondPermission {
+        prompt_id: u64,
+        allow: bool,
+        #[serde(default)]
+        granted_media_mask: u32,
+    },
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Core view lifecycle and paint events emitted by `omasium-cef` back to the GPUI shell host.
@@ -422,6 +485,39 @@ pub enum HelperExtensionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Emitted when an attached offscreen DevTools view opens or closes.
+    DevToolsStateChanged {
+        target_view_id: u64,
+        devtools_view_id: u64,
+        open: bool,
+    },
+    /// Emitted by `CefFindHandler::OnFindResult` during live `Ctrl+F` page search.
+    FindResultUpdated {
+        view_id: u64,
+        identifier: i32,
+        count: i32,
+        active_match_ordinal: i32,
+        final_update: bool,
+    },
+    /// Emitted by `CefPdfPrintCallback::OnPdfPrintFinished` after `Ctrl+P` PDF export.
+    PdfPrintFinished {
+        view_id: u64,
+        request_id: u64,
+        path: String,
+        ok: bool,
+    },
+    /// Emitted by `CefPermissionHandler` when a site requests camera, mic, screen share,
+    /// geolocation, notifications, clipboard, or other browser permissions.
+    PermissionRequested {
+        prompt_id: u64,
+        view_id: u64,
+        origin: String,
+        permissions: Vec<String>,
+        is_media: bool,
+        raw_mask: u32,
+    },
+    /// Emitted when CEF dismisses an in-flight permission prompt (e.g. navigation or close).
+    PermissionPromptDismissed { prompt_id: u64, view_id: u64 },
 }
 
 /// Validate a remote Reader Mode figure image URL against scheme and SSRF rules:
