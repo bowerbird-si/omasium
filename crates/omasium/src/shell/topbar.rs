@@ -380,6 +380,62 @@ pub fn render_top_bar(
         .child(forward_button)
         .child(reload_stop_button);
 
+    let archive_color = if archive_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    let archive_trigger = div()
+        .id("topbar-archive-toggle")
+        .role(Role::Button)
+        .aria_label("Archive")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Archive", Some("Ctrl H"), theme))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_overlay(OverlayKind::Archive, window, cx);
+        }))
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("H", theme).into_any_element()
+        } else {
+            icon_svg(Icon::Archive, 15., archive_color).into_any_element()
+        });
+
+    let overview_color = if overview_open {
+        theme.accent
+    } else {
+        theme.muted
+    };
+    let overview_trigger = div()
+        .id("topbar-overview-toggle")
+        .role(Role::Button)
+        .aria_label("Tab Overview")
+        .flex_none()
+        .w(px(TOP_BAR_BUTTON_WIDTH))
+        .h(px(TOP_BAR_BUTTON_HEIGHT))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(rgb(hover_bg)))
+        .tooltip(keybind_tooltip("Tab overview", Some("Ctrl ⇧ A"), theme))
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.toggle_overlay(OverlayKind::TabOverview, window, cx);
+        }))
+        .child(if ctrl_hints_visible {
+            ctrl_hint_chip("⇧A", theme).into_any_element()
+        } else {
+            icon_svg(Icon::Overview, 15., overview_color).into_any_element()
+        });
+
     let left_edge = div()
         .flex_none()
         .flex()
@@ -444,6 +500,9 @@ pub fn render_top_bar(
                     )
                     .child(icon_svg(Icon::ChevronDown, 12., theme.muted)),
             )
+        })
+        .when(!rail_open, |cluster| {
+            cluster.child(archive_trigger).child(overview_trigger)
         });
 
     let left_cluster = div()
@@ -748,62 +807,6 @@ pub fn render_top_bar(
             icon_svg(Icon::Search, 15., search_color).into_any_element()
         });
 
-    let archive_color = if archive_open {
-        theme.accent
-    } else {
-        theme.muted
-    };
-    let archive_trigger = div()
-        .id("topbar-archive-toggle")
-        .role(Role::Button)
-        .aria_label("Archive")
-        .flex_none()
-        .w(px(TOP_BAR_BUTTON_WIDTH))
-        .h(px(TOP_BAR_BUTTON_HEIGHT))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover_bg)))
-        .tooltip(keybind_tooltip("Archive", Some("Ctrl H"), theme))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.toggle_overlay(OverlayKind::Archive, window, cx);
-        }))
-        .child(if ctrl_hints_visible {
-            ctrl_hint_chip("H", theme).into_any_element()
-        } else {
-            icon_svg(Icon::History, 15., archive_color).into_any_element()
-        });
-
-    let overview_color = if overview_open {
-        theme.accent
-    } else {
-        theme.muted
-    };
-    let overview_trigger = div()
-        .id("topbar-overview-toggle")
-        .role(Role::Button)
-        .aria_label("Tab Overview")
-        .flex_none()
-        .w(px(TOP_BAR_BUTTON_WIDTH))
-        .h(px(TOP_BAR_BUTTON_HEIGHT))
-        .rounded(px(4.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover_bg)))
-        .tooltip(keybind_tooltip("Tab overview", Some("Ctrl ⇧ A"), theme))
-        .on_click(cx.listener(|this, _, window, cx| {
-            this.toggle_overlay(OverlayKind::TabOverview, window, cx);
-        }))
-        .child(if ctrl_hints_visible {
-            ctrl_hint_chip("⇧A", theme).into_any_element()
-        } else {
-            icon_svg(Icon::Overview, 15., overview_color).into_any_element()
-        });
-
     let right_icon_color = if right_panel_open {
         theme.accent
     } else {
@@ -818,6 +821,7 @@ pub fn render_top_bar(
         .w(px(TOP_BAR_BUTTON_WIDTH))
         .h(px(TOP_BAR_BUTTON_HEIGHT))
         .rounded(px(4.))
+        .when(right_panel_open, |b| b.bg(rgb(hover_bg)))
         .flex()
         .items_center()
         .justify_center()
@@ -950,9 +954,6 @@ pub fn render_top_bar(
                     .when(!compact_text.is_empty(), |el| el.child(compact_text)),
             )
         })
-        .child(search_trigger)
-        .child(archive_trigger)
-        .child(overview_trigger)
         .children(pinned_extensions.into_iter().enumerate().map(|(idx, ext)| {
             let ext_id = ext.id.clone();
             let ext_name = ext.name.clone();
@@ -1001,6 +1002,7 @@ pub fn render_top_bar(
                         .child(short),
                 )
         }))
+        .child(search_trigger)
         .child(right_panel_toggle);
 
     div()

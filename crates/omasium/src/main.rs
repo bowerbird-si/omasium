@@ -222,8 +222,10 @@ pub(crate) struct Shell {
     palette_input: Entity<InputState>,
     archive_filter: Entity<InputState>,
     overview_filter_input: Entity<InputState>,
+    read_filter: Entity<InputState>,
     saved_filter: Entity<InputState>,
     history_filter: Entity<InputState>,
+    downloads_filter: Entity<InputState>,
     new_workspace_input: Entity<InputState>,
     rail_folder_input: Entity<InputState>,
     bookmark_folder_input: Entity<InputState>,
@@ -395,20 +397,38 @@ impl Shell {
             field
         });
 
-        let saved_filter = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).placeholder("Filter saved bookmarks…");
+        let read_filter = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Search reading list…");
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
-                    .with_label(Some("Filter saved bookmarks".into())),
+                    .with_label(Some("Search reading list".into())),
+            );
+            field
+        });
+
+        let saved_filter = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Search bookmarks…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Search bookmarks".into())),
             );
             field
         });
 
         let history_filter = cx.new(|cx| {
-            let mut field = InputState::new(window, cx).placeholder("Filter…");
+            let mut field = InputState::new(window, cx).placeholder("Search history…");
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
-                    .with_label(Some("Filter history and downloads".into())),
+                    .with_label(Some("Search history".into())),
+            );
+            field
+        });
+
+        let downloads_filter = cx.new(|cx| {
+            let mut field = InputState::new(window, cx).placeholder("Search downloads…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Search downloads".into())),
             );
             field
         });
@@ -583,6 +603,24 @@ impl Shell {
         .detach();
 
         cx.subscribe_in(
+            &read_filter,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::RightPanel;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
             &saved_filter,
             window,
             |this, _, event: &InputEvent, window, cx| {
@@ -602,6 +640,24 @@ impl Shell {
 
         cx.subscribe_in(
             &history_filter,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Focus => {
+                        this.focus_region = FocusRegion::RightPanel;
+                        this.suspend_page_interaction(window, cx);
+                        this.page_input
+                            .update(cx, |p, cx| p.suspend_for_address(cx));
+                    }
+                    InputEvent::Change | InputEvent::PressEnter { .. } | InputEvent::Blur => {}
+                }
+                cx.notify();
+            },
+        )
+        .detach();
+
+        cx.subscribe_in(
+            &downloads_filter,
             window,
             |this, _, event: &InputEvent, window, cx| {
                 match event {
@@ -905,8 +961,10 @@ impl Shell {
             palette_input,
             archive_filter,
             overview_filter_input,
+            read_filter,
             saved_filter,
             history_filter,
+            downloads_filter,
             new_workspace_input,
             rail_folder_input,
             bookmark_folder_input,
@@ -2011,12 +2069,14 @@ impl Shell {
 
     pub(crate) fn is_right_panel_text_focused(&self, window: &Window, cx: &App) -> bool {
         self.note_textarea.focus_handle(cx).is_focused(window)
+            || self.read_filter.focus_handle(cx).is_focused(window)
             || self.saved_filter.focus_handle(cx).is_focused(window)
             || self
                 .bookmark_folder_input
                 .focus_handle(cx)
                 .is_focused(window)
             || self.history_filter.focus_handle(cx).is_focused(window)
+            || self.downloads_filter.focus_handle(cx).is_focused(window)
             || self.zap_selector_input.focus_handle(cx).is_focused(window)
             || self
                 .extension_path_input
@@ -2049,12 +2109,20 @@ impl Shell {
                 self.note_textarea
                     .update(cx, |area, cx| area.focus(window, cx));
             }
+            RightPanelSurface::Tab(PanelTab::Read) => {
+                self.read_filter
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
             RightPanelSurface::Tab(PanelTab::Saved) => {
                 self.saved_filter
                     .update(cx, |input, cx| input.focus(window, cx));
             }
-            RightPanelSurface::History | RightPanelSurface::Downloads => {
+            RightPanelSurface::History => {
                 self.history_filter
+                    .update(cx, |input, cx| input.focus(window, cx));
+            }
+            RightPanelSurface::Downloads => {
+                self.downloads_filter
                     .update(cx, |input, cx| input.focus(window, cx));
             }
             RightPanelSurface::Tab(PanelTab::Agent) => {
@@ -3615,10 +3683,14 @@ impl Shell {
         let opened = self.right_panel.toggle();
         if opened {
             self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
-            if self.right_panel.active_tab == PanelTab::Note {
-                self.sync_note_editor_for_active_tab(window, cx);
-            } else if self.right_panel.active_tab == PanelTab::Agent {
-                self.ensure_agent_started_if_active(window, cx);
+            match self.right_panel.active_surface {
+                RightPanelSurface::Tab(PanelTab::Note) => {
+                    self.sync_note_editor_for_active_tab(window, cx);
+                }
+                RightPanelSurface::Tab(PanelTab::Agent) => {
+                    self.ensure_agent_started_if_active(window, cx);
+                }
+                _ => {}
             }
         } else if self.focus_region == FocusRegion::RightPanel {
             self.focus_page(window, cx);
@@ -3660,10 +3732,14 @@ impl Shell {
         self.cancel_held_ctrl_hints(cx);
         self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
         let maximized = self.right_panel.toggle_maximize();
-        if self.right_panel.active_tab == PanelTab::Note {
-            self.sync_note_editor_for_active_tab(window, cx);
-        } else if self.right_panel.active_tab == PanelTab::Agent {
-            self.ensure_agent_started_if_active(window, cx);
+        match self.right_panel.active_surface {
+            RightPanelSurface::Tab(PanelTab::Note) => {
+                self.sync_note_editor_for_active_tab(window, cx);
+            }
+            RightPanelSurface::Tab(PanelTab::Agent) => {
+                self.ensure_agent_started_if_active(window, cx);
+            }
+            _ => {}
         }
         if maximized {
             self.focus_right_panel_surface(window, cx);
@@ -3682,13 +3758,43 @@ impl Shell {
     /// while inside the Note editor to close (`docs/right-panel.md` §6).
     fn open_or_toggle_note_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.right_panel.open
-            && self.right_panel.active_tab == PanelTab::Note
+            && self.right_panel.active_surface == RightPanelSurface::Tab(PanelTab::Note)
             && self.note_textarea.focus_handle(cx).is_focused(window)
         {
             self.close_right_panel(window, cx);
             return;
         }
         self.open_right_panel_tab(PanelTab::Note, window, cx);
+    }
+
+    pub(crate) fn clear_read_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.right_panel.read_status_filter = None;
+        self.read_filter
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_history_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history_filter
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn clear_downloads_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.downloads_filter
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn filter_history_by_host(
+        &mut self,
+        host: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history_filter
+            .update(cx, |input, cx| input.set_value(host, window, cx));
+        cx.notify();
     }
 
     pub(crate) fn select_right_panel_surface(
@@ -8670,9 +8776,11 @@ impl Render for Shell {
                         layout.effective_right_panel_width,
                         &self.right_panel_focus,
                         &self.note_textarea,
+                        &self.read_filter,
                         &self.saved_filter,
                         &self.bookmark_folder_input,
                         &self.history_filter,
+                        &self.downloads_filter,
                         &self.zap_selector_input,
                         &self.extension_path_input,
                         &self.agent_tab,
@@ -8716,9 +8824,11 @@ impl Render for Shell {
                         layout.effective_right_panel_width,
                         &self.right_panel_focus,
                         &self.note_textarea,
+                        &self.read_filter,
                         &self.saved_filter,
                         &self.bookmark_folder_input,
                         &self.history_filter,
+                        &self.downloads_filter,
                         &self.zap_selector_input,
                         &self.extension_path_input,
                         &self.agent_tab,

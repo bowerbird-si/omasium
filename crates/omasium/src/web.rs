@@ -854,7 +854,10 @@ impl Shell {
             ),
             None => "Native GPUI".into(),
         };
+        let read_query = self.read_filter.read(cx).value().to_string();
         let history_query = self.history_filter.read(cx).value().to_string();
+        let downloads_query = self.downloads_filter.read(cx).value().to_string();
+        let now_wall_ms = self.now_wall_ms() as i64;
         let fallback_visits = self.controller.recent_visits(60);
         let persisted_downloads = self.controller.downloads();
         let live_downloads: Vec<_> = self
@@ -888,6 +891,7 @@ impl Shell {
             is_private: tab.is_some_and(|t| t.is_private),
             is_pinned: tab.is_some_and(|t| t.is_pinned()),
             is_bookmarked: self.is_active_bookmarked_live(),
+            has_note: self.active_has_note(),
             can_go_back: view.is_some_and(|v| v.back),
             can_go_forward: view.is_some_and(|v| v.forward),
             document: view.map_or(0, |v| v.surface.document),
@@ -908,8 +912,11 @@ impl Shell {
             bookmark_folders: self.controller.bookmark_folders(),
             active_bookmark: self.controller.active_bookmark_record(),
             note_text: self.note_textarea.read(cx).value().to_string(),
+            read_query,
             saved_query: self.saved_filter.read(cx).value().to_string(),
             history_query,
+            downloads_query,
+            now_wall_ms,
             visited_entries,
             live_downloads,
             persisted_downloads,
