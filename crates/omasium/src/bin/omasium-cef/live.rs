@@ -4542,6 +4542,89 @@ wrap_task! {
                         });
                     }
                 }
+                HostCommand::SetWebLifecycleState { view_id, frozen } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        let cdp_id = self.ctx.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+                        let state = if *frozen { "frozen" } else { "active" };
+                        let payload = serde_json::json!({
+                            "id": cdp_id,
+                            "method": "Page.setWebLifecycleState",
+                            "params": { "state": state }
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&payload) {
+                            let _ = host.send_dev_tools_message(Some(&bytes));
+                        }
+                    }
+                }
+                HostCommand::FillVaultCredentials {
+                    view_id,
+                    username,
+                    password,
+                    submit,
+                } => {
+                    let bid = self
+                        .ctx
+                        .registry
+                        .lock()
+                        .unwrap()
+                        .views
+                        .get(view_id)
+                        .map(|e| e.browser_id);
+                    if let Some(bid) = bid
+                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
+                        && let Some(host) = browser.host()
+                    {
+                        let user_json = serde_json::to_string(username).unwrap_or_else(|_| "\"\"".into());
+                        let pass_json = serde_json::to_string(password).unwrap_or_else(|_| "\"\"".into());
+                        let do_submit = if *submit { "true" } else { "false" };
+                        let expr = format!(
+                            r#"(function(u, p, sub) {{
+                                const setVal = (el, val) => {{
+                                    if (!el) return false;
+                                    const proto = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value');
+                                    if (proto && proto.set) proto.set.call(el, val); else el.value = val;
+                                    el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+                                    el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                                    return true;
+                                }};
+                                const visible = (el) => el && !el.disabled && !el.readOnly && el.offsetParent !== null;
+                                const pw = Array.from(document.querySelectorAll('input[type="password"]')).find(visible);
+                                const form = pw ? pw.form : (document.activeElement && document.activeElement.form);
+                                const scope = form || document;
+                                const userEl = Array.from(scope.querySelectorAll('input[autocomplete*="username"],input[type="email"],input[name*="user" i],input[name*="login" i],input[name*="email" i],input[type="text"]'))
+                                    .find(el => visible(el) && el !== pw);
+                                if (u && userEl) setVal(userEl, u);
+                                if (p && pw) setVal(pw, p);
+                                if (sub && form && typeof form.requestSubmit === 'function') form.requestSubmit();
+                                return Boolean((u && userEl) || (p && pw));
+                            }})({user_json}, {pass_json}, {do_submit})"#
+                        );
+                        let cdp_id = self.ctx.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+                        let payload = serde_json::json!({
+                            "id": cdp_id,
+                            "method": "Runtime.evaluate",
+                            "params": {
+                                "expression": expr,
+                                "userGesture": true,
+                                "returnByValue": true
+                            }
+                        });
+                        if let Ok(bytes) = serde_json::to_vec(&payload) {
+                            let _ = host.send_dev_tools_message(Some(&bytes));
+                        }
+                    }
+                }
             }
         }
     }

@@ -58,6 +58,7 @@ use shell::broker_bridge::{
 use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
 use shell::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
 use shell::devtools::{DevToolsDock, DevToolsDrawerState, render_devtools_header};
+use shell::extensions::ExtensionsManager;
 use shell::find_bar::{FindBarState, count_text_matches, render_find_bar};
 use shell::host_protocol::{
     ContextMenuEditAction, ContextMenuRequest, HostCommand, MAX_READER_IMAGE_BYTES, base64_decode,
@@ -100,6 +101,7 @@ use shell::shortcuts::{
 use shell::topbar::{
     TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
 };
+use shell::vault_picker::VaultPickerSession;
 use shell::views::{
     OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
 };
@@ -175,7 +177,8 @@ actions!(
         SelectWorkspace7,
         SelectWorkspace8,
         SelectWorkspace9,
-        OpenPrivateWorkspace
+        OpenPrivateWorkspace,
+        OpenVaultPicker
     ]
 );
 
@@ -212,6 +215,7 @@ pub(crate) struct Shell {
     agent_focus: FocusHandle,
     dialog_close_focus: FocusHandle,
     passkey_modal_focus: FocusHandle,
+    vault_modal_focus: FocusHandle,
     focus_region: FocusRegion,
     address: Entity<InputState>,
     address_editing: bool,
@@ -224,6 +228,7 @@ pub(crate) struct Shell {
     rail_folder_input: Entity<InputState>,
     bookmark_folder_input: Entity<InputState>,
     zap_selector_input: Entity<InputState>,
+    extension_path_input: Entity<InputState>,
     find_input: Entity<InputState>,
     note_textarea: Entity<TextareaState>,
     note_syncing_programmatically: bool,
@@ -261,6 +266,9 @@ pub(crate) struct Shell {
     _broker_task: Option<Task<()>>,
     passkey_session: Option<PasskeyModalSession>,
     passkey_poll_task: Option<Task<()>>,
+    vault_session: Option<VaultPickerSession>,
+    extensions_manager: ExtensionsManager,
+    _ram_ticker_task: Option<Task<()>>,
     host: Option<LiveHost>,
     views: BTreeMap<ViewId, TabSurface>,
     favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
@@ -306,6 +314,7 @@ impl Shell {
         let agent_focus = cx.focus_handle();
         let dialog_close_focus = cx.focus_handle();
         let passkey_modal_focus = cx.focus_handle();
+        let vault_modal_focus = cx.focus_handle();
         focus.focus(window, cx);
 
         // Load Lua configuration cleanly (falls back to built-in defaults if no config.lua exists).
@@ -334,7 +343,10 @@ impl Shell {
         let (mut controller, initial_effects) =
             ShellController::new_restoring_or_default(initial_page, store, allow_restore);
         controller.set_reading_list_config(&cfg.reading_list);
+        controller.apply_memory_config(&cfg.memory);
         controller.sync_configured_workspaces(&cfg.workspaces);
+        let active_profile_key = controller.active_profile_name();
+        let extensions_manager = ExtensionsManager::open_default(&active_profile_key);
         if !allow_restore && !cfg.rail.visible {
             controller.set_rail_folded(true);
         }
@@ -433,6 +445,16 @@ impl Shell {
             field.set_accessibility(
                 InputAccessibility::new(Some(Role::TextInput))
                     .with_label(Some("Element Zapper CSS selector".into())),
+            );
+            field
+        });
+
+        let extension_path_input = cx.new(|cx| {
+            let mut field =
+                InputState::new(window, cx).placeholder("Path to unpacked extension dir or .crx…");
+            field.set_accessibility(
+                InputAccessibility::new(Some(Role::TextInput))
+                    .with_label(Some("Extension path".into())),
             );
             field
         });
@@ -839,6 +861,31 @@ impl Shell {
                 })
             });
 
+        cx.subscribe_in(
+            &extension_path_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.install_extension_from_input(window, cx);
+                }
+            },
+        )
+        .detach();
+
+        let ram_ticker_task = cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(5)).await;
+                let keep_going = this
+                    .update_in(cx, |shell, window, cx| {
+                        shell.tick_ram_engine(window, cx);
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
         let mut shell = Self {
             controller,
             config_manager,
@@ -851,6 +898,7 @@ impl Shell {
             agent_focus,
             dialog_close_focus,
             passkey_modal_focus,
+            vault_modal_focus,
             focus_region: FocusRegion::Page,
             address,
             address_editing: false,
@@ -863,6 +911,7 @@ impl Shell {
             rail_folder_input,
             bookmark_folder_input,
             zap_selector_input,
+            extension_path_input,
             find_input,
             note_textarea,
             note_syncing_programmatically: false,
@@ -900,6 +949,9 @@ impl Shell {
             _broker_task: broker_task,
             passkey_session: None,
             passkey_poll_task: None,
+            vault_session: None,
+            extensions_manager,
+            _ram_ticker_task: Some(ram_ticker_task),
             host: None,
             views: BTreeMap::new(),
             favicons_by_view: BTreeMap::new(),
@@ -910,6 +962,7 @@ impl Shell {
             synthetic_surface: None,
         };
         shell.apply_engine_effects(initial_effects, window, cx);
+        shell.tick_ram_engine(window, cx);
         shell.sync_active_native_page(window, cx);
         shell.sync_note_editor_for_active_tab(window, cx);
         shell.focus_page(window, cx);
@@ -1576,6 +1629,278 @@ impl Shell {
         cx.notify();
     }
 
+    // -------------------------------------------------------------------------
+    // Wave 2 · Native GPUI Vault Autofill, Live RAM Engine & MV3 Extensions
+    // -------------------------------------------------------------------------
+
+    pub(crate) fn active_vault_session(&self) -> Option<&VaultPickerSession> {
+        self.vault_session.as_ref()
+    }
+
+    pub(crate) fn vault_modal_focus(&self) -> &FocusHandle {
+        &self.vault_modal_focus
+    }
+
+    pub(crate) fn open_vault_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.chrome.overlay == Some(OverlayKind::VaultPicker) {
+            self.close_vault_picker(window, cx);
+            return;
+        }
+        let committed_url = self.committed_address().to_owned();
+        let profile_name = self.controller.active_profile_name();
+        let is_private = self.controller.is_private_workspace_active();
+        let vault_cfg = self.config_manager.config().vault.clone();
+        let session = VaultPickerSession::evaluate_for_page(
+            &committed_url,
+            &profile_name,
+            is_private,
+            &vault_cfg,
+        );
+        self.vault_session = Some(session);
+        self.cancel_held_ctrl_hints(cx);
+        self.cancel_mru_cycle();
+        self.address_editing = false;
+        self.cancel_passkey_if_active();
+        self.chrome.open_overlay(OverlayKind::VaultPicker);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.vault_modal_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn close_vault_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vault_session = None;
+        if self.chrome.overlay == Some(OverlayKind::VaultPicker) {
+            self.dismiss_overlay(None, window, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn step_vault_picker_selection(&mut self, reverse: bool, cx: &mut Context<Self>) {
+        if let Some(session) = self.vault_session.as_mut() {
+            session.step_selection(reverse);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn confirm_vault_autofill_selected(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let idx = self.vault_session.as_ref().map_or(0, |s| s.selected);
+        self.confirm_vault_autofill_index(idx, window, cx);
+    }
+
+    pub(crate) fn confirm_vault_autofill_index(
+        &mut self,
+        idx: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.vault_session.as_mut() else {
+            return;
+        };
+        session.selected = idx;
+        let Some(matched) = session.selected_credential().cloned() else {
+            return;
+        };
+        let Some(view_id) = self.controller.active_view_id() else {
+            self.close_vault_picker(window, cx);
+            return;
+        };
+        let username = matched.credential.username.clone();
+        let password = matched.credential.password.expose_secret().to_owned();
+        let title = matched.credential.title.clone();
+        self.send_host_command(HostCommand::FillVaultCredentials {
+            view_id: view_id.raw(),
+            username,
+            password,
+            submit: false,
+        });
+        self.close_vault_picker(window, cx);
+        self.show_toast(format!("Filled credentials for {title}"), window, cx);
+    }
+
+    pub(crate) fn copy_vault_totp(&mut self, item_id: &str, cx: &mut Context<Self>) {
+        let vault_cfg = self.config_manager.config().vault.clone();
+        let result = self
+            .vault_session
+            .as_ref()
+            .map(|s| s.fetch_totp_for_item(item_id, &vault_cfg));
+        match result {
+            Some(Ok(Some((code, clear_secs)))) => {
+                cx.write_to_clipboard(ClipboardItem::new_string(code));
+                if let Some(session) = self.vault_session.as_mut() {
+                    session.notice = Some(if clear_secs > 0 {
+                        format!("TOTP copied (auto-clears in {clear_secs}s)")
+                    } else {
+                        "TOTP copied to clipboard".to_owned()
+                    });
+                }
+                if clear_secs > 0 {
+                    cx.spawn(async move |_this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(clear_secs))
+                            .await;
+                        cx.update(|cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                        });
+                    })
+                    .detach();
+                }
+                cx.notify();
+            }
+            Some(Ok(None)) => {
+                if let Some(session) = self.vault_session.as_mut() {
+                    session.notice = Some("No TOTP code configured on this item".to_owned());
+                }
+                cx.notify();
+            }
+            Some(Err(err)) => {
+                if let Some(session) = self.vault_session.as_mut() {
+                    session.notice = Some(format!("TOTP error: {err}"));
+                }
+                cx.notify();
+            }
+            None => {}
+        }
+    }
+
+    pub(crate) fn set_memory_preset(
+        &mut self,
+        preset: omasium_ram::MemoryPreset,
+        cx: &mut Context<Self>,
+    ) {
+        self.controller.set_memory_preset(preset);
+        cx.notify();
+    }
+
+    pub(crate) fn freeze_idle_tabs_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (count, effects) = self.controller.freeze_idle_tabs_now();
+        self.apply_engine_effects(effects, window, cx);
+        if count == 0 {
+            self.show_toast("No unprotected idle tabs to freeze", window, cx);
+        } else {
+            self.show_toast(
+                format!("Froze {count} idle tab(s) · click any to wake with zero reload"),
+                window,
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn tick_ram_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (effects, report) = self.controller.tick_ram_engine();
+        if !effects.is_empty() {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        if let Some(rep) = report
+            && (!rep.freeze_requested.is_empty()
+                || !rep.hibernation_requested.is_empty()
+                || rep.pressure.changed)
+        {
+            cx.notify();
+        } else if self.right_panel.open
+            && self.right_panel.active_surface == RightPanelSurface::Tab(PanelTab::About)
+        {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn sync_extensions_for_active_profile(&mut self) {
+        let profile_key = self.controller.active_profile_name();
+        self.extensions_manager.switch_profile(&profile_key);
+    }
+
+    pub(crate) fn install_extension_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.is_private_workspace_active() {
+            self.show_toast("Extensions are disabled in Private workspaces", window, cx);
+            return;
+        }
+        self.sync_extensions_for_active_profile();
+        let raw_path = self.extension_path_input.read(cx).value().to_string();
+        match self.extensions_manager.install_from_path(&raw_path) {
+            Ok(label) => {
+                self.extension_path_input.update(cx, |input, cx| {
+                    input.set_value(String::new(), window, cx);
+                });
+                self.show_toast(
+                    format!("Installed extension {label} · click Apply to load in engine"),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(err, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_extension_enabled(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_extensions_for_active_profile();
+        let _ = self.extensions_manager.toggle_enabled(id);
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_extension_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_extensions_for_active_profile();
+        let _ = self.extensions_manager.toggle_pinned(id);
+        cx.notify();
+    }
+
+    pub(crate) fn cycle_extension_site_access(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_extensions_for_active_profile();
+        let active_host = host_from_url(self.committed_address());
+        let host_opt = (!active_host.is_empty()).then_some(active_host.as_str());
+        let _ = self.extensions_manager.cycle_site_access(id, host_opt);
+        cx.notify();
+    }
+
+    pub(crate) fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.sync_extensions_for_active_profile();
+        let _ = self.extensions_manager.remove(id);
+        cx.notify();
+    }
+
+    pub(crate) fn restart_engine_for_extensions(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_extensions_for_active_profile();
+        self.shutdown_all_views(window, cx);
+        self.extensions_manager.clear_restart_required();
+        let page = self.controller.active_page();
+        self.navigate_to(page, window, cx);
+        self.show_toast("Engine relaunched with updated extensions", window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn activate_pinned_extension(
+        &mut self,
+        _id: &str,
+        popup_url: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(url) = popup_url
+            && let Some(page) = Page::resolve(url)
+        {
+            self.navigate_to(page, window, cx);
+            return;
+        }
+        self.open_right_panel_tab(PanelTab::About, window, cx);
+    }
+
     fn apply_broker_ui_effects(
         &mut self,
         fx: BrokerUiEffects,
@@ -1693,6 +2018,10 @@ impl Shell {
                 .is_focused(window)
             || self.history_filter.focus_handle(cx).is_focused(window)
             || self.zap_selector_input.focus_handle(cx).is_focused(window)
+            || self
+                .extension_path_input
+                .focus_handle(cx)
+                .is_focused(window)
             || self.find_input.focus_handle(cx).is_focused(window)
             || self.agent_focus.is_focused(window)
             || self.right_panel_focus.is_focused(window)
@@ -4441,6 +4770,23 @@ impl Shell {
             "tab.back" => self.navigate_back(window, cx),
             "tab.forward" => self.navigate_forward(window, cx),
             "media.mute" => self.toggle_active_tab_mute(cx),
+            "vault.autofill" => self.open_vault_picker(window, cx),
+            "memory.freeze_idle" => self.freeze_idle_tabs_now(window, cx),
+            "memory.preset.light" => {
+                self.set_memory_preset(omasium_ram::MemoryPreset::Light, cx);
+                self.show_toast("RAM preset: Light", window, cx);
+            }
+            "memory.preset.balanced" => {
+                self.set_memory_preset(omasium_ram::MemoryPreset::Balanced, cx);
+                self.show_toast("RAM preset: Balanced", window, cx);
+            }
+            "memory.preset.performance" => {
+                self.set_memory_preset(omasium_ram::MemoryPreset::Performance, cx);
+                self.show_toast("RAM preset: Performance", window, cx);
+            }
+            "extensions.manage" => {
+                self.open_right_panel_tab(PanelTab::About, window, cx);
+            }
             "shield.zap" => {
                 self.open_right_panel_tab(PanelTab::About, window, cx);
                 self.zap_selector_input
@@ -4473,6 +4819,7 @@ impl Shell {
             self.right_panel.apply_config(&cfg.panel);
             self.notes_store = NotesStore::from_config(&cfg.notes);
             self.controller.set_reading_list_config(&cfg.reading_list);
+            self.controller.apply_memory_config(&cfg.memory);
             self.controller.sync_configured_workspaces(&cfg.workspaces);
             self.mpris.update_config(cfg.media.clone());
             self.send_host_command(HostCommand::ConfigureDownloads {
@@ -7586,6 +7933,8 @@ impl Shell {
             });
         } else if kind == OverlayKind::PasskeyModal {
             self.passkey_modal_focus.focus(window, cx);
+        } else if kind == OverlayKind::VaultPicker {
+            self.vault_modal_focus.focus(window, cx);
         } else if kind.is_decision_sheet() {
             self.dialog_close_focus.focus(window, cx);
         } else {
@@ -7620,6 +7969,9 @@ impl Shell {
                 self.send_host_command(cmd);
             }
             self.sync_broker_private_step();
+        }
+        if previous == OverlayKind::VaultPicker {
+            self.vault_session = None;
         }
         if let (Some(btn), Some(view)) = (button, self.active_view_mut()) {
             view.suppress_pointer_until_release(btn);
@@ -8322,6 +8674,7 @@ impl Render for Shell {
                         &self.bookmark_folder_input,
                         &self.history_filter,
                         &self.zap_selector_input,
+                        &self.extension_path_input,
                         &self.agent_tab,
                         &self.agent_focus,
                         &theme,
@@ -8367,6 +8720,7 @@ impl Render for Shell {
                         &self.bookmark_folder_input,
                         &self.history_filter,
                         &self.zap_selector_input,
+                        &self.extension_path_input,
                         &self.agent_tab,
                         &self.agent_focus,
                         &theme,
@@ -8678,13 +9032,18 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenPrivateWorkspace, window, cx| {
                 this.open_private_workspace(None, window, cx)
             }))
+            .on_action(cx.listener(|this, _: &OpenVaultPicker, window, cx| {
+                this.open_vault_picker(window, cx)
+            }))
             .when(layout.top_bar_visible, |root| {
                 let workspace_icon_key = self.controller.active_workspace_icon();
+                let is_private_ws = self.controller.is_private_workspace_active();
+                let pinned_extensions = self.extensions_manager.pinned_badges(is_private_ws);
                 root.child(render_top_bar(
                     &committed_url,
                     &workspace_label,
                     workspace_icon_key.as_deref(),
-                    self.controller.is_private_workspace_active(),
+                    is_private_ws,
                     self.chrome.workspace_switcher_placement,
                     &self.address,
                     rail_open,
@@ -8697,6 +9056,7 @@ impl Render for Shell {
                     media_popover_open,
                     reader_active,
                     active_zoom_percent,
+                    pinned_extensions,
                     editing,
                     self.invalid,
                     nav_state,
@@ -9096,6 +9456,8 @@ fn main() {
                 KeyBinding::new("ctrl-j", ToggleDownloadsArchive, Some("Browser")),
                 KeyBinding::new("ctrl-shift-j", ToggleWorkspaceDropdown, Some("Browser")),
                 KeyBinding::new("ctrl-shift-n", OpenPrivateWorkspace, Some("Browser")),
+                KeyBinding::new("ctrl-shift-\\", OpenVaultPicker, Some("Browser")),
+                KeyBinding::new("ctrl-shift-|", OpenVaultPicker, Some("Browser")),
                 KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
                 KeyBinding::new("ctrl-shift-/", ToggleShortcutGuide, None),
                 KeyBinding::new("ctrl-?", ToggleShortcutGuide, None),

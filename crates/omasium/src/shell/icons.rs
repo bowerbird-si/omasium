@@ -81,6 +81,8 @@ pub enum Icon {
     Camera,
     Mic,
     Bell,
+    Puzzle,
+    Moon,
 }
 
 impl Icon {
@@ -152,6 +154,8 @@ impl Icon {
         Self::Camera,
         Self::Mic,
         Self::Bell,
+        Self::Puzzle,
+        Self::Moon,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -225,6 +229,8 @@ impl Icon {
             Self::Camera => "icons/camera.svg",
             Self::Mic => "icons/mic.svg",
             Self::Bell => "icons/bell.svg",
+            Self::Puzzle => "icons/puzzle.svg",
+            Self::Moon => "icons/moon.svg",
         }
     }
 
@@ -432,6 +438,12 @@ impl Icon {
             }
             Self::Bell => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 9a6 6 0 0 1 12 0c0 5 2 6.5 2 6.5H4S6 14 6 9z"/><path d="M9.5 19a2.5 2.5 0 0 0 5 0"/></svg>"##
+            }
+            Self::Puzzle => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19.4 12.9a2.1 2.1 0 0 0 0-3.8V6.5a1.5 1.5 0 0 0-1.5-1.5h-2.6a2.1 2.1 0 0 0-3.8 0H8.5A1.5 1.5 0 0 0 7 6.5v2.6a2.1 2.1 0 0 1 0 3.8v2.6A1.5 1.5 0 0 0 8.5 17h2.6a2.1 2.1 0 0 0 3.8 0h3a1.5 1.5 0 0 0 1.5-1.5z"/></svg>"##
+            }
+            Self::Moon => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20.5 14.2A8.5 8.5 0 1 1 9.8 3.5a6.8 6.8 0 0 0 10.7 10.7z"/></svg>"##
             }
         }
     }

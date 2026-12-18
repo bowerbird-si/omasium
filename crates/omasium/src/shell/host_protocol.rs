@@ -321,6 +321,20 @@ pub enum HostCommand {
         #[serde(default)]
         granted_media_mask: u32,
     },
+
+    // --- Additive Wave 2: Live RAM Freeze/Thaw & Vault Autofill ---
+    /// Freeze or thaw a background tab via CDP `Page.setWebLifecycleState("frozen"|"active")`
+    /// (Phase 3 `E1`: `0` CPU ticks, `12 ms` wake, `100%` draft intact).
+    SetWebLifecycleState { view_id: u64, frozen: bool },
+    /// Fill owner-approved vault credentials into the active page's login form
+    /// (strictly browser-process origin-verified; credentials never logged or stored).
+    FillVaultCredentials {
+        view_id: u64,
+        username: String,
+        password: String,
+        #[serde(default)]
+        submit: bool,
+    },
 }
 
 fn default_true() -> bool {

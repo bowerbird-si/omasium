@@ -22,7 +22,7 @@ use gpui::{
     MouseDownEvent, Render, Role, SharedString, Window, div, prelude::*, px, rgb,
 };
 use gpui_base::input::{Input as RailInput, InputState};
-use omasium_core::{FolderId, FolderKind, PinId, RailEntry, TabId};
+use omasium_core::{FolderId, FolderKind, PinId, RailEntry, TabId, TabLifecycleTier};
 use omasium_engine::ViewId;
 
 use crate::{Shell, Theme};
@@ -167,6 +167,8 @@ struct TabRow {
     crashed: bool,
     insecure: bool,
     is_cold: bool,
+    is_frozen: bool,
+    is_hibernated: bool,
     audible: bool,
     muted: bool,
 }
@@ -309,6 +311,7 @@ pub fn render_left_rail(
         let favicon = shell
             .favicon_for_tab(tab.view_id, &tab.current_url)
             .cloned();
+        let tier = tab.tier();
         Some(TabRow {
             slot,
             tab_id,
@@ -323,6 +326,8 @@ pub fn render_left_rail(
             crashed: tab.crashed,
             insecure,
             is_cold: tab.view_id.is_none(),
+            is_frozen: tier == TabLifecycleTier::T3Frozen,
+            is_hibernated: tier == TabLifecycleTier::T4Hibernated,
             audible: audio.audible,
             muted: audio.muted,
         })
@@ -688,6 +693,8 @@ pub fn render_left_rail(
             crashed,
             insecure,
             is_cold,
+            is_frozen,
+            is_hibernated,
             audible,
             muted,
         } = row;
@@ -720,7 +727,7 @@ pub fn render_left_rail(
             .when(is_active, |r| r.bg(rgb(theme.selection)))
             .text_color(rgb(if is_active {
                 theme.foreground
-            } else if is_cold {
+            } else if is_cold || is_frozen || is_hibernated {
                 theme.muted
             } else {
                 theme.secondary
@@ -779,6 +786,20 @@ pub fn render_left_rail(
                     .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
                     .child(label),
             )
+            .when(!is_active && (is_frozen || is_hibernated), |row| {
+                let tip = if is_frozen {
+                    "Frozen to save RAM · click to wake instantly"
+                } else {
+                    "Hibernated to save RAM · click to restore"
+                };
+                row.child(
+                    div()
+                        .id(("rail-tab-snoozed", slot))
+                        .flex_none()
+                        .tooltip(keybind_tooltip(tip, None, theme))
+                        .child(icon_svg(Icon::Moon, 11., theme.muted)),
+                )
+            })
             .when(is_split_member, |row| {
                 row.child(
                     div()
