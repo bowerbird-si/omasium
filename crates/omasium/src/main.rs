@@ -51,6 +51,9 @@ use shell::archive::{
     ArchiveAction, ArchiveEntry, ArchiveScope, forget_archive_entry, query_archive_entries,
     render_archive_page,
 };
+use shell::automation_bridge::{
+    LiveCdpBridge, LiveTabTarget, is_live_automation_action, spawn_live_automation_action,
+};
 use shell::broker_bridge::{
     BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects,
     dispatch_broker_action_with_private_step,
@@ -98,6 +101,7 @@ use shell::shortcuts::{
     EscapeAction, EscapeContext, FocusRegion, HELD_CTRL_HINT_DELAY, HeldCtrlHints,
     HeldCtrlTransition, cycle_focus_region, resolve_escape_action,
 };
+use shell::sync_bridge::LiveSyncManager;
 use shell::topbar::{
     TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
 };
@@ -270,6 +274,8 @@ pub(crate) struct Shell {
     passkey_poll_task: Option<Task<()>>,
     vault_session: Option<VaultPickerSession>,
     extensions_manager: ExtensionsManager,
+    cdp_bridge: Arc<LiveCdpBridge>,
+    sync_manager: LiveSyncManager,
     _ram_ticker_task: Option<Task<()>>,
     host: Option<LiveHost>,
     views: BTreeMap<ViewId, TabSurface>,
@@ -349,6 +355,21 @@ impl Shell {
         controller.sync_configured_workspaces(&cfg.workspaces);
         let active_profile_key = controller.active_profile_name();
         let extensions_manager = ExtensionsManager::open_default(&active_profile_key);
+        let sync_data_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("omasium");
+        let sync_manager =
+            LiveSyncManager::open(cfg.sync.clone(), &sync_data_dir).unwrap_or_else(|_| {
+                LiveSyncManager::ephemeral(cfg.sync.clone(), sync_data_dir.join("sync"))
+            });
+        let cdp_bridge = Arc::new(LiveCdpBridge::new());
         if !allow_restore && !cfg.rail.visible {
             controller.set_rail_folded(true);
         }
@@ -1009,6 +1030,8 @@ impl Shell {
             passkey_poll_task: None,
             vault_session: None,
             extensions_manager,
+            cdp_bridge,
+            sync_manager,
             _ram_ticker_task: Some(ram_ticker_task),
             host: None,
             views: BTreeMap::new(),
@@ -1232,6 +1255,99 @@ impl Shell {
         let cfg = self.config_manager.config().clone();
         let cfg_dir = self.config_manager.config_dir().to_path_buf();
         let private_step_suspended = self.is_private_step_active();
+        let action_name = envelope.request.action.as_str().to_owned();
+
+        // Wave 3 · Live internal CEF CDP automation actions (`page.snapshot`, `page.click`,
+        // `page.fill`, `page.press`, `page.wait`, `page.eval`, `page.extract_markdown`, `workflow.run`).
+        if is_live_automation_action(&action_name) {
+            if private_step_suspended && !envelope.caller.is_owner() {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::Denied,
+                        "private_step_suspended",
+                        "automation is suspended during an active Private Step",
+                    ));
+                return;
+            }
+            let target_tab = envelope
+                .request
+                .target
+                .tab_id
+                .as_deref()
+                .and_then(|raw| raw.parse::<TabId>().ok())
+                .and_then(|tid| self.controller.tab(tid))
+                .or_else(|| self.controller.active_tab());
+            let Some(tab) = target_tab else {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::StaleTarget,
+                        "no_active_tab",
+                        "no live tab available for automation",
+                    ));
+                return;
+            };
+            let Some(view_id) = tab.view_id else {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "tab_not_web_view",
+                        "target tab does not have a live CEF web view",
+                    ));
+                return;
+            };
+            let Some(sender) = self.host.as_ref().map(LiveHost::sender) else {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::Disconnected,
+                        "cef_host_unavailable",
+                        "CEF live host is not running",
+                    ));
+                return;
+            };
+            let doc_rev = self
+                .views
+                .get(&view_id)
+                .map_or(1, |v| v.document_id().max(1));
+            let target = LiveTabTarget {
+                tab_id: tab.id.to_string(),
+                view_id: view_id.raw(),
+                url: tab.current_url.clone(),
+                title: tab.title.clone(),
+                document_revision: doc_rev,
+                is_private: tab.is_private,
+                profile_name: self.controller.active_profile_name(),
+            };
+            spawn_live_automation_action(
+                envelope.caller,
+                envelope.request,
+                target,
+                Arc::clone(&self.cdp_bridge),
+                sender,
+                Some(cfg_dir.join("workflows")),
+                envelope.reply_tx,
+            );
+            return;
+        }
+
+        // Wave 3 · Live local-first CRDT multi-device sync actions (`sync.status`, `sync.now`, `sync.export`, `sync.import`).
+        if matches!(
+            action_name.as_str(),
+            "sync.status" | "sync.now" | "sync.export" | "sync.import"
+        ) {
+            let resp = self.handle_sync_broker_action(&envelope.caller, &envelope.request);
+            let _ = envelope.reply_tx.send(resp);
+            cx.notify();
+            return;
+        }
+
         let (resp, ui_fx) = dispatch_broker_action_with_private_step(
             &envelope.caller,
             &envelope.request,
@@ -1244,6 +1360,145 @@ impl Shell {
         );
         self.apply_broker_ui_effects(ui_fx, window, cx);
         let _ = envelope.reply_tx.send(resp);
+        cx.notify();
+    }
+
+    fn handle_sync_broker_action(
+        &mut self,
+        caller: &omasium_broker::CallerIdentity,
+        req: &omasium_protocol::ActionRequest,
+    ) -> omasium_protocol::ActionResponse {
+        if !caller.is_owner() {
+            return omasium_protocol::ActionResponse::err(
+                req,
+                omasium_protocol::ActionStatus::Denied,
+                "owner_only_action",
+                "sync actions are strictly owner-only",
+            );
+        }
+        let now_ms = self.now_wall_ms();
+        match req.action.as_str() {
+            "sync.status" => {
+                let snap = self.sync_manager.snapshot();
+                omasium_protocol::ActionResponse::ok(
+                    req,
+                    serde_json::to_value(snap).unwrap_or_default(),
+                )
+            }
+            "sync.now" => {
+                match self
+                    .sync_manager
+                    .sync_now(self.controller.store_mut(), now_ms, true)
+                {
+                    Ok(report) => omasium_protocol::ActionResponse::ok(
+                        req,
+                        serde_json::json!({
+                            "report": report,
+                            "status": self.sync_manager.snapshot(),
+                        }),
+                    ),
+                    Err(err) => omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "sync_failed",
+                        err.to_string(),
+                    ),
+                }
+            }
+            "sync.export" => {
+                let Some(path) = req.args.get("path").and_then(serde_json::Value::as_str) else {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "sync.export requires string parameter 'path'",
+                    );
+                };
+                let pass = req
+                    .args
+                    .get("passphrase")
+                    .and_then(serde_json::Value::as_str);
+                match self.sync_manager.export_bundle_to_path(
+                    std::path::Path::new(path),
+                    pass,
+                    now_ms,
+                ) {
+                    Ok(ops) => omasium_protocol::ActionResponse::ok(
+                        req,
+                        serde_json::json!({ "path": path, "ops_exported": ops }),
+                    ),
+                    Err(err) => omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "sync_export_failed",
+                        err.to_string(),
+                    ),
+                }
+            }
+            "sync.import" => {
+                let Some(path) = req.args.get("path").and_then(serde_json::Value::as_str) else {
+                    return omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "missing_parameter",
+                        "sync.import requires string parameter 'path'",
+                    );
+                };
+                let pass = req
+                    .args
+                    .get("passphrase")
+                    .and_then(serde_json::Value::as_str);
+                match self.sync_manager.import_bundle_from_path(
+                    std::path::Path::new(path),
+                    pass,
+                    self.controller.store_mut(),
+                    now_ms,
+                ) {
+                    Ok(ops) => omasium_protocol::ActionResponse::ok(
+                        req,
+                        serde_json::json!({
+                            "path": path,
+                            "ops_imported": ops,
+                            "status": self.sync_manager.snapshot(),
+                        }),
+                    ),
+                    Err(err) => omasium_protocol::ActionResponse::err(
+                        req,
+                        omasium_protocol::ActionStatus::Unsupported,
+                        "sync_import_failed",
+                        err.to_string(),
+                    ),
+                }
+            }
+            _ => omasium_protocol::ActionResponse::err(
+                req,
+                omasium_protocol::ActionStatus::Unsupported,
+                "unknown_sync_action",
+                "unsupported sync action",
+            ),
+        }
+    }
+
+    pub(crate) fn sync_now_live(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now_ms = self.now_wall_ms();
+        match self
+            .sync_manager
+            .sync_now(self.controller.store_mut(), now_ms, true)
+        {
+            Ok(report) => {
+                self.show_toast(
+                    format!(
+                        "Synced: +{} pushed, {} merged",
+                        report.ops_appended, report.ops_read
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("Sync failed: {err}"), window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -3607,12 +3862,14 @@ impl Shell {
     }
 
     pub(crate) fn delete_reading_item(&mut self, id: Ulid, cx: &mut Context<Self>) {
-        if self.controller.delete_reading_item(id).is_err() {
-            let now_ms = self.now_wall_ms();
-            if let Some(store) = self.controller.store_mut() {
-                let _ = store.soft_delete_reading_item(id, now_ms);
-            }
+        let now_ms = self.now_wall_ms();
+        if self.controller.delete_reading_item(id).is_err()
+            && let Some(store) = self.controller.store_mut()
+        {
+            let _ = store.soft_delete_reading_item(id, now_ms);
         }
+        self.sync_manager
+            .record_reading_item_delete(&id.to_string(), now_ms);
         cx.notify();
     }
 
@@ -4056,6 +4313,8 @@ impl Shell {
         if let Some(store) = self.controller.store_mut() {
             let _ = store.soft_delete_bookmark(id, now_ms);
         }
+        self.sync_manager
+            .record_bookmark_delete(&id.to_string(), now_ms);
         cx.notify();
     }
 
@@ -4927,6 +5186,18 @@ impl Shell {
             self.controller.set_reading_list_config(&cfg.reading_list);
             self.controller.apply_memory_config(&cfg.memory);
             self.controller.sync_configured_workspaces(&cfg.workspaces);
+            let sync_data_dir = std::env::var_os("XDG_DATA_HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| {
+                    std::env::var_os("HOME")
+                        .filter(|v| !v.is_empty())
+                        .map(|h| PathBuf::from(h).join(".local/share"))
+                })
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("omasium");
+            self.sync_manager
+                .reload_config(cfg.sync.clone(), &sync_data_dir);
             self.mpris.update_config(cfg.media.clone());
             self.send_host_command(HostCommand::ConfigureDownloads {
                 download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
@@ -7982,7 +8253,17 @@ impl Shell {
     }
 
     pub(crate) fn toggle_bookmark_active(&mut self, cx: &mut Context<Self>) {
+        let prev_bm_id = self.controller.active_bookmark_record().map(|b| b.id);
         let saved = self.controller.toggle_bookmark_active();
+        let now_ms = self.now_wall_ms();
+        if saved {
+            if let Some(rec) = self.controller.active_bookmark_record() {
+                self.sync_manager.record_bookmark_upsert(&rec, now_ms);
+            }
+        } else if let Some(id) = prev_bm_id {
+            self.sync_manager
+                .record_bookmark_delete(&id.to_string(), now_ms);
+        }
         self.show_toast_bg(
             if saved {
                 "Saved to Bookmarks"

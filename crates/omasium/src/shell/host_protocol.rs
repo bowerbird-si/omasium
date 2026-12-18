@@ -335,6 +335,20 @@ pub enum HostCommand {
         #[serde(default)]
         submit: bool,
     },
+
+    // --- Additive Wave 3: Internal In-Process CEF CDP Bridge (Zero Debug Port) ---
+    /// Execute a single in-process Chromium DevTools Protocol method against `view_id`
+    /// via `CefBrowserHost::SendDevToolsMessage` + `DevToolsMessageObserver`.
+    /// Never opens an external TCP/WebSocket debug port.
+    ExecuteCdp {
+        view_id: u64,
+        request_id: u64,
+        method: String,
+        #[serde(default)]
+        params: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<String>,
+    },
 }
 
 fn default_true() -> bool {
@@ -532,6 +546,16 @@ pub enum HelperExtensionEvent {
     },
     /// Emitted when CEF dismisses an in-flight permission prompt (e.g. navigation or close).
     PermissionPromptDismissed { prompt_id: u64, view_id: u64 },
+    /// Reply to [`HostCommand::ExecuteCdp`] carrying the JSON result payload or CDP error.
+    CdpResponse {
+        view_id: u64,
+        request_id: u64,
+        ok: bool,
+        #[serde(default)]
+        result: serde_json::Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
 }
 
 /// Validate a remote Reader Mode figure image URL against scheme and SSRF rules:

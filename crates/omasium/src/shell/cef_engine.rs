@@ -4280,7 +4280,8 @@ impl ShellController {
             | HelperExtensionEvent::FindResultUpdated { .. }
             | HelperExtensionEvent::PdfPrintFinished { .. }
             | HelperExtensionEvent::PermissionRequested { .. }
-            | HelperExtensionEvent::PermissionPromptDismissed { .. } => {}
+            | HelperExtensionEvent::PermissionPromptDismissed { .. }
+            | HelperExtensionEvent::CdpResponse { .. } => {}
         }
     }
 

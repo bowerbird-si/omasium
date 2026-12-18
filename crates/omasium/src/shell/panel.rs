@@ -57,6 +57,7 @@ use super::panel_kit::{
 use super::permissions::{permission_display_label, permission_icon};
 use super::reader_view::{parse_markdown_to_extract_result, render_document_ast_blocks};
 use super::shortcuts::catalog_action_summary;
+use super::sync_bridge::LiveSyncSnapshot;
 
 /// Human-readable short label for each configured Right Panel tab.
 #[must_use]
@@ -253,6 +254,7 @@ pub struct RightPanelState {
     pub engine_diagnostics_expanded: bool,
     pub about_memory_expanded: bool,
     pub about_extensions_expanded: bool,
+    pub about_sync_expanded: bool,
     pub about_zapper_expanded: bool,
     pub about_blocked_expanded: bool,
     pub about_permissions_expanded: bool,
@@ -302,6 +304,7 @@ impl RightPanelState {
             engine_diagnostics_expanded: false,
             about_memory_expanded: false,
             about_extensions_expanded: false,
+            about_sync_expanded: false,
             about_zapper_expanded: false,
             about_blocked_expanded: false,
             about_permissions_expanded: false,
@@ -695,6 +698,7 @@ pub struct RightPanelInfo {
     pub memory_status: BrowserMemoryStatus,
     pub active_tab_memory: Option<TabMemoryExplanation>,
     pub extensions: ExtensionsSnapshot,
+    pub sync: LiveSyncSnapshot,
 }
 
 #[must_use]
@@ -2103,9 +2107,10 @@ fn render_about_tab(
             ))
     };
 
-    // Card 3: System (Memory · Extensions · Engine collapsible disclosures)
+    // Card 3: System (Memory · Extensions · Sync · Engine collapsible disclosures)
     let show_memory = is_maximized || panel.about_memory_expanded;
     let show_extensions = is_maximized || panel.about_extensions_expanded;
+    let show_sync = is_maximized || panel.about_sync_expanded;
     let show_engine = is_maximized || panel.engine_diagnostics_expanded;
 
     let system_card = {
@@ -2651,7 +2656,116 @@ fn render_about_tab(
                     }),
             )
             .child(div().h(px(1.)).bg(rgb(theme.hairline)))
-            // 3. Engine disclosure
+            // 3. Sync disclosure (HLC CRDT local-first multi-device sync)
+            .child({
+                let sync_info = info.sync.clone();
+                let sync_summary = format!(
+                    "{} · {} ops",
+                    if sync_info.mode_active {
+                        "Active"
+                    } else {
+                        "Local"
+                    },
+                    sync_info.local_seq
+                );
+                let sync_badge_color = if sync_info.last_error.is_some() {
+                    Some(theme.danger)
+                } else if sync_info.mode_active {
+                    Some(theme.accent)
+                } else {
+                    None
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(kit::disclosure_header(
+                        "about-sync-disclosure",
+                        show_sync,
+                        "Sync",
+                        sync_summary,
+                        sync_badge_color,
+                        |this, _, cx| {
+                            this.right_panel.about_sync_expanded =
+                                !this.right_panel.about_sync_expanded;
+                            cx.notify();
+                        },
+                        theme,
+                        cx,
+                    ))
+                    .when(show_sync, |col| {
+                        col.child(
+                            div()
+                                .pt(px(6.))
+                                .pb(px(4.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_size(px(theme.text_meta()))
+                                                .text_color(rgb(theme.foreground))
+                                                .child(sync_info.mode_label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("about-sync-now")
+                                                .role(Role::Button)
+                                                .cursor_pointer()
+                                                .flex_none()
+                                                .h(px(22.))
+                                                .px(px(8.))
+                                                .rounded(px(5.))
+                                                .border_1()
+                                                .border_color(rgb(theme.border))
+                                                .bg(rgb(theme.field))
+                                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                                .flex()
+                                                .items_center()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(theme.accent))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.sync_now_live(window, cx);
+                                                }))
+                                                .child("Sync now"),
+                                        ),
+                                )
+                                .child(kit::kv_row("Device", sync_info.device_name.clone(), theme))
+                                .child(kit::kv_row(
+                                    "CRDT state",
+                                    format!(
+                                        "{} ops · {} live · {} tombstones",
+                                        sync_info.local_seq,
+                                        sync_info.live_entities,
+                                        sync_info.retained_tombstones
+                                    ),
+                                    theme,
+                                ))
+                                .when_some(sync_info.last_summary.clone(), |c, summary| {
+                                    c.child(kit::kv_row("Last sync", summary, theme))
+                                })
+                                .when_some(sync_info.last_error.clone(), |c, err| {
+                                    c.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(theme.danger))
+                                            .child(err),
+                                    )
+                                }),
+                        )
+                    })
+            })
+            .child(div().h(px(1.)).bg(rgb(theme.hairline)))
+            // 4. Engine disclosure
             .child(
                 div()
                     .flex()

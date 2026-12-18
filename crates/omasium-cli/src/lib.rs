@@ -92,6 +92,15 @@ pub enum Command {
         #[command(subcommand)]
         subcommand: AuthCommand,
     },
+
+    /// Run a sandboxed Lua 5.4 Playwright-style automation workflow (`workflow.run`) or list workflows.
+    Run(RunArgs),
+
+    /// Inspect or trigger local-first CRDT multi-device sync (`sync.status`, `sync.now`, `sync.export`, `sync.import`).
+    Sync {
+        #[command(subcommand)]
+        subcommand: SyncCommand,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -365,6 +374,70 @@ pub struct PasskeyCheckArgs {
     pub proc_dir: Option<PathBuf>,
 }
 
+#[derive(Debug, Args)]
+pub struct RunArgs {
+    /// Path to a `.lua` workflow file, `-` for stdin, or a discovered workflow name under `~/.config/omasium/workflows/`.
+    pub script: Option<String>,
+
+    /// List discovered workflows under `~/.config/omasium/workflows/*.lua` without running.
+    #[arg(long)]
+    pub list: bool,
+
+    /// Target tab ID (defaults to active focused tab when omitted).
+    #[arg(long)]
+    pub tab: Option<String>,
+
+    /// Unix domain socket path (defaults to $OMASIUM_SOCKET or $XDG_RUNTIME_DIR/omasium/broker.sock).
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+
+    /// Bearer token (`omap_*` owner pairing token; falls back to $OMASIUM_TOKEN).
+    #[arg(long)]
+    pub token: Option<String>,
+
+    /// Workflow timeout in milliseconds.
+    #[arg(long, default_value_t = 15_000)]
+    pub timeout_ms: u64,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCommand {
+    /// Show sync transport status, device ID, local op sequence, and live entity counts.
+    Status {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Trigger an immediate sync push/pull + HLC CRDT merge.
+    Now {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Export a verified plaintext or passphrase-encrypted delta sync bundle.
+    Export {
+        path: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// Import and CRDT-merge a delta sync bundle.
+    Import {
+        path: PathBuf,
+        #[arg(long)]
+        passphrase: Option<String>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        token: Option<String>,
+    },
+}
+
 /// Execute a parsed [`Cli`] command, writing data to `stdout` and diagnostics to `stderr`.
 ///
 /// Returns a stable process exit code from `omasium-protocol` (`EXIT_OK`, `EXIT_INVALID_REQUEST`,
@@ -389,6 +462,10 @@ pub fn execute<W1: Write, W2: Write>(cli: Cli, stdout: &mut W1, stderr: &mut W2)
         }
         Command::Setup { subcommand } => cmd_setup(subcommand, json_mode, stdout),
         Command::Auth { subcommand } => cmd_auth(subcommand, json_mode, stdout),
+        Command::Run(args) => cmd_run(&config_dir, args, json_mode, stdout, stderr),
+        Command::Sync { subcommand } => {
+            cmd_sync(&config_dir, subcommand, json_mode, stdout, stderr)
+        }
     }
 }
 
@@ -564,9 +641,23 @@ fn resolve_handshake(args: &CallArgs) -> ClientHandshake {
     let token = args.token.clone().or(env_token);
 
     match args.auth_kind {
-        Some(AuthKindArg::Owner) => ClientHandshake::Owner {
-            token: PairingToken::from_raw(token.unwrap_or_default()),
-        },
+        Some(AuthKindArg::Owner) => {
+            let resolved = token.or_else(|| {
+                let sock = args
+                    .socket
+                    .clone()
+                    .or_else(|| std::env::var_os("OMASIUM_SOCKET").map(PathBuf::from))
+                    .unwrap_or_else(default_socket_path);
+                let token_path = PathBuf::from(format!("{}.token", sock.display()));
+                fs::read_to_string(token_path)
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+            ClientHandshake::Owner {
+                token: PairingToken::from_raw(resolved.unwrap_or_default()),
+            }
+        }
         Some(AuthKindArg::Organize) => ClientHandshake::OrganizeGrant {
             token: GrantToken::from_raw(token.unwrap_or_default()),
         },
@@ -1315,6 +1406,271 @@ fn cmd_auth<W1: Write>(subcommand: AuthCommand, json_mode: bool, stdout: &mut W1
                 let _ = write!(stdout, "{}", report.format_human());
                 EXIT_OK
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 7. Sandboxed Lua 5.4 Workflows (`run`) & CRDT Multi-Device Sync (`sync`)
+// ---------------------------------------------------------------------------
+
+fn cmd_run<W1: Write, W2: Write>(
+    config_dir: &Path,
+    args: RunArgs,
+    json_mode: bool,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> i32 {
+    let workflows_dir = config_dir.join("workflows");
+    if args.list {
+        match omasium_automation::discover_workflows(&workflows_dir) {
+            Ok(entries) => {
+                if json_mode {
+                    return write_json(stdout, &entries);
+                }
+                if entries.is_empty() {
+                    let _ = writeln!(stdout, "No workflows found in {}", workflows_dir.display());
+                } else {
+                    for entry in entries {
+                        let _ = writeln!(
+                            stdout,
+                            "{:<24} {} ({})",
+                            entry.id,
+                            entry.summary,
+                            entry.path.display()
+                        );
+                    }
+                }
+                return EXIT_OK;
+            }
+            Err(err) => {
+                return emit_error(
+                    json_mode,
+                    EXIT_INVALID_REQUEST,
+                    "workflow_discovery_failed",
+                    &err.to_string(),
+                    stdout,
+                    stderr,
+                );
+            }
+        }
+    }
+
+    let Some(script_arg) = args.script else {
+        return emit_error(
+            json_mode,
+            EXIT_INVALID_REQUEST,
+            "missing_script",
+            "provide a workflow file path, '-' for stdin, workflow name, or --list",
+            stdout,
+            stderr,
+        );
+    };
+
+    let mut action_args = json!({ "timeout_ms": args.timeout_ms });
+    if script_arg == "-" {
+        let mut buf = String::new();
+        if let Err(err) = io::stdin().read_to_string(&mut buf) {
+            return emit_error(
+                json_mode,
+                EXIT_INVALID_REQUEST,
+                "stdin_read_failed",
+                &err.to_string(),
+                stdout,
+                stderr,
+            );
+        }
+        action_args["script"] = Value::String(buf);
+    } else if Path::new(&script_arg).is_file() {
+        match fs::read_to_string(&script_arg) {
+            Ok(src) => action_args["script"] = Value::String(src),
+            Err(err) => {
+                return emit_error(
+                    json_mode,
+                    EXIT_INVALID_REQUEST,
+                    "script_read_failed",
+                    &err.to_string(),
+                    stdout,
+                    stderr,
+                );
+            }
+        }
+    } else {
+        action_args["workflow"] = Value::String(script_arg);
+    }
+
+    let call = CallArgs {
+        action: "workflow.run".to_owned(),
+        socket: args.socket,
+        token: args.token,
+        auth_kind: Some(AuthKindArg::Owner),
+        client_id: "omasium-ctl".to_owned(),
+        args: action_args.to_string(),
+        request_id: None,
+        window: None,
+        tab: args.tab.clone(),
+        workspace: None,
+        profile: None,
+        folder: None,
+        pin: None,
+        split_pair: None,
+        batch: None,
+        host: None,
+        document: None,
+        session: None,
+        focused: args.tab.is_none(),
+        dry_run: false,
+        request_approval: false,
+        timeout_ms: Some(args.timeout_ms.saturating_add(2_000)),
+    };
+    cmd_call(call, json_mode, stdout, stderr)
+}
+
+fn cmd_sync<W1: Write, W2: Write>(
+    config_dir: &Path,
+    subcommand: SyncCommand,
+    json_mode: bool,
+    stdout: &mut W1,
+    stderr: &mut W2,
+) -> i32 {
+    let make_call = |action: &str,
+                     args_json: Value,
+                     socket: Option<PathBuf>,
+                     token: Option<String>|
+     -> CallArgs {
+        CallArgs {
+            action: action.to_owned(),
+            socket,
+            token,
+            auth_kind: Some(AuthKindArg::Owner),
+            client_id: "omasium-ctl".to_owned(),
+            args: args_json.to_string(),
+            request_id: None,
+            window: None,
+            tab: None,
+            workspace: None,
+            profile: None,
+            folder: None,
+            pin: None,
+            split_pair: None,
+            batch: None,
+            host: None,
+            document: None,
+            session: None,
+            focused: false,
+            dry_run: false,
+            request_approval: false,
+            timeout_ms: Some(10_000),
+        }
+    };
+
+    match subcommand {
+        SyncCommand::Status { socket, token } => {
+            let sock_path = socket
+                .clone()
+                .or_else(|| std::env::var_os("OMASIUM_SOCKET").map(PathBuf::from))
+                .unwrap_or_else(default_socket_path);
+            if sock_path.exists() {
+                cmd_call(
+                    make_call("sync.status", json!({}), socket, token),
+                    json_mode,
+                    stdout,
+                    stderr,
+                )
+            } else {
+                // Offline status fallback reading local config + sync shard directory cleanly.
+                let mut mgr = ConfigManager::new(config_dir.to_path_buf());
+                let _ = mgr.load_initial();
+                let sync_cfg = mgr.config().sync.clone();
+                let default_dir = std::env::var_os("XDG_DATA_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .or_else(|| {
+                        std::env::var_os("HOME")
+                            .filter(|v| !v.is_empty())
+                            .map(|h| PathBuf::from(h).join(".local/share"))
+                    })
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join("omasium/sync");
+                let raw_folder = sync_cfg.folder.path.trim();
+                let folder = if raw_folder.is_empty() {
+                    default_dir
+                } else if let Some(stripped) = raw_folder.strip_prefix("~/")
+                    && let Some(home) = std::env::var_os("HOME")
+                {
+                    PathBuf::from(home).join(stripped)
+                } else {
+                    PathBuf::from(raw_folder)
+                };
+                let shards = fs::read_dir(folder.join("devices"))
+                    .ok()
+                    .map(|rd| {
+                        rd.filter_map(Result::ok)
+                            .filter(|e| {
+                                e.path().extension().and_then(|s| s.to_str()) == Some("jsonl")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                let payload = json!({
+                    "offline": true,
+                    "mode": format!("{:?}", sync_cfg.mode).to_ascii_lowercase(),
+                    "folder_path": folder.display().to_string(),
+                    "device_shards": shards,
+                    "schema_version": omasium_sync::SYNC_SCHEMA_VERSION,
+                });
+                if json_mode {
+                    write_json(stdout, &payload)
+                } else {
+                    let _ = writeln!(
+                        stdout,
+                        "Sync (offline): mode={:?}, folder={}, shards={shards}",
+                        sync_cfg.mode,
+                        folder.display()
+                    );
+                    EXIT_OK
+                }
+            }
+        }
+        SyncCommand::Now { socket, token } => cmd_call(
+            make_call("sync.now", json!({}), socket, token),
+            json_mode,
+            stdout,
+            stderr,
+        ),
+        SyncCommand::Export {
+            path,
+            passphrase,
+            socket,
+            token,
+        } => {
+            let mut body = json!({ "path": path.display().to_string() });
+            if let Some(p) = passphrase {
+                body["passphrase"] = Value::String(p);
+            }
+            cmd_call(
+                make_call("sync.export", body, socket, token),
+                json_mode,
+                stdout,
+                stderr,
+            )
+        }
+        SyncCommand::Import {
+            path,
+            passphrase,
+            socket,
+            token,
+        } => {
+            let mut body = json!({ "path": path.display().to_string() });
+            if let Some(p) = passphrase {
+                body["passphrase"] = Value::String(p);
+            }
+            cmd_call(
+                make_call("sync.import", body, socket, token),
+                json_mode,
+                stdout,
+                stderr,
+            )
         }
     }
 }

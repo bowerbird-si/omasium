@@ -1082,8 +1082,104 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
             false,
             "article | full | selection",
         )
-        .availability(ActionAvailability::Gated)
+        .availability(ActionAvailability::Shipped)
         .capability("supports_accessibility_tree")
+        .build(),
+        // Playwright-Grade Live Page Automation & Sandboxed Lua 5.4 Workflows (Phase 9)
+        SpecBuilder::new(
+            "page.snapshot",
+            ActionDomain::Tab,
+            "Capture a compact revision-pinned @eN ARIA snapshot of a live tab via internal CDP",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .availability(ActionAvailability::Shipped)
+        .example("omasium-ctl call page.snapshot --focused --json")
+        .build(),
+        SpecBuilder::new(
+            "page.click",
+            ActionDomain::Tab,
+            "Click a live element using @eN ref, CSS selector, role+name, or text with 5-step actionability",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("ref", ParamType::String, false, "Revision-pinned snapshot ref (e.g. @e4)")
+        .param("selector", ParamType::String, false, "CSS selector (pierces open shadow DOM)")
+        .param("role", ParamType::String, false, "ARIA role (e.g. button, link, textbox)")
+        .param("name", ParamType::String, false, "Accessible name filter when using role")
+        .param("text", ParamType::String, false, "Visible text substring match")
+        .param("timeout_ms", ParamType::Integer, false, "Actionability timeout in milliseconds")
+        .param("force", ParamType::Boolean, false, "Bypass visibility/stability/hit-test checks")
+        .availability(ActionAvailability::Shipped)
+        .example("omasium-ctl call page.click --focused --args '{\"role\":\"button\",\"name\":\"Submit\"}'")
+        .build(),
+        SpecBuilder::new(
+            "page.fill",
+            ActionDomain::Tab,
+            "Fill an editable input or textarea using @eN ref, CSS selector, role+name, or label",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("value", ParamType::String, true, "Text value to fill into the element")
+        .param("ref", ParamType::String, false, "Revision-pinned snapshot ref (e.g. @e7)")
+        .param("selector", ParamType::String, false, "CSS selector")
+        .param("role", ParamType::String, false, "ARIA role (e.g. textbox, searchbox)")
+        .param("name", ParamType::String, false, "Accessible name or label")
+        .param("timeout_ms", ParamType::Integer, false, "Actionability timeout in milliseconds")
+        .availability(ActionAvailability::Shipped)
+        .example("omasium-ctl call page.fill --focused --args '{\"role\":\"textbox\",\"name\":\"Search\",\"value\":\"omasium\"}'")
+        .build(),
+        SpecBuilder::new(
+            "page.press",
+            ActionDomain::Tab,
+            "Press a key or chord on the active element or matched target",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("key", ParamType::String, true, "Key name (e.g. Enter, Escape, Tab, ArrowDown)")
+        .param("ref", ParamType::String, false, "Optional target @eN ref")
+        .param("selector", ParamType::String, false, "Optional CSS selector")
+        .param("role", ParamType::String, false, "Optional ARIA role")
+        .param("name", ParamType::String, false, "Optional accessible name")
+        .availability(ActionAvailability::Shipped)
+        .build(),
+        SpecBuilder::new(
+            "page.wait",
+            ActionDomain::Tab,
+            "Wait for a live element, visible text, or URL pattern on a tab",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("selector", ParamType::String, false, "CSS selector to wait for")
+        .param("text", ParamType::String, false, "Visible text substring to wait for")
+        .param("role", ParamType::String, false, "ARIA role to wait for")
+        .param("name", ParamType::String, false, "Accessible name to wait for")
+        .param("url", ParamType::String, false, "URL glob or substring to wait for")
+        .param("timeout_ms", ParamType::Integer, false, "Wait timeout in milliseconds")
+        .availability(ActionAvailability::Shipped)
+        .build(),
+        SpecBuilder::new(
+            "page.eval",
+            ActionDomain::Tab,
+            "Evaluate a bounded owner-only JavaScript expression on a live tab via internal CDP",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("expression", ParamType::String, true, "JavaScript expression to evaluate")
+        .availability(ActionAvailability::Shipped)
+        .build(),
+        SpecBuilder::new(
+            "workflow.run",
+            ActionDomain::Tab,
+            "Run a sandboxed Lua 5.4 Playwright-style automation workflow against live visible tabs",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Tab, TargetKind::Browser])
+        .param("script", ParamType::String, false, "Inline Lua 5.4 workflow source")
+        .param("workflow", ParamType::String, false, "Discovered workflow name under ~/.config/omasium/workflows/")
+        .param("timeout_ms", ParamType::Integer, false, "Wall-clock workflow deadline in milliseconds")
+        .availability(ActionAvailability::Shipped)
+        .example("omasium-ctl run workflow.lua --focused --json")
         .build(),
         // Reading List
         SpecBuilder::new(
@@ -1851,7 +1947,7 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser])
-        .availability(ActionAvailability::Planned)
+        .availability(ActionAvailability::Shipped)
         .build(),
         SpecBuilder::new(
             "sync.now",
@@ -1860,7 +1956,7 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser])
-        .availability(ActionAvailability::Planned)
+        .availability(ActionAvailability::Shipped)
         .build(),
         SpecBuilder::new(
             "sync.export",
@@ -1869,7 +1965,9 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser])
-        .availability(ActionAvailability::Planned)
+        .param("path", ParamType::String, true, "Destination sync bundle file path")
+        .param("passphrase", ParamType::String, false, "Optional encryption passphrase")
+        .availability(ActionAvailability::Shipped)
         .build(),
         SpecBuilder::new(
             "sync.import",
@@ -1878,7 +1976,9 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser])
-        .availability(ActionAvailability::Planned)
+        .param("path", ParamType::String, true, "Source sync bundle file path")
+        .param("passphrase", ParamType::String, false, "Optional decryption passphrase")
+        .availability(ActionAvailability::Shipped)
         .build(),
         SpecBuilder::new(
             "sync.send_tab",
