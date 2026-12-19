@@ -1,0 +1,27 @@
+html, body, main, article, dialog, table, tbody, td {
+  background-color: var(--omasium-bg) !important;
+  color: var(--omasium-fg) !important;
+}
+body, main, article, :is(main, article) :where(p, li, dd, dt, blockquote, h1, h2, h3, h4, h5, h6, figcaption) {
+  font-family: var(--omasium-prose) !important;
+}
+pre, code, kbd, samp, tt, pre code, pre code span {
+  font-family: var(--omasium-mono) !important;
+}
+pre, code, kbd, samp, thead, th, blockquote, textarea, select, option, button:not([class]),
+input:not([type=image],[type=color],[type=range],[type=checkbox],[type=radio]) {
+  background-color: var(--omasium-surface) !important;
+  color: var(--omasium-fg) !important;
+  border-color: var(--omasium-border) !important;
+}
+:where(main, article, body) :is(p, h1, h2, h3, h4, h5, h6, li):not(a *, button *, [role=button] *) {
+  color: var(--omasium-fg) !important;
+}
+:where(main, article, body) a:link { color: var(--omasium-link) !important; }
+:where(main, article, body) a:visited { color: var(--omasium-visited) !important; }
+a { text-underline-offset: .17em; text-decoration-thickness: .075em; }
+a:hover { text-decoration: underline !important; }
+input, progress { accent-color: var(--omasium-link); }
+:disabled, ::placeholder { color: var(--omasium-muted) !important; }
+:focus-visible { outline: 2px solid var(--omasium-link) !important; outline-offset: 2px; }
+::selection { color: var(--omasium-selection-fg) !important; background-color: var(--omasium-selection) !important; }

@@ -3,6 +3,7 @@ mod adapter;
 mod engine;
 mod host_router;
 mod page_input;
+mod presentation;
 mod shell;
 mod shell_auth;
 mod shell_context;
@@ -81,8 +82,7 @@ use shell::peek_pip::{WindowMode, render_peek_bar, render_pip_bar};
 use shell::permissions::{PendingPermissionPrompt, render_permission_prompt_card};
 use shell::rail::{RailDragItem, render_left_rail};
 use shell::reader_view::{
-    PendingReaderNavigation, ReaderImageCache, ReaderSnapshotManager, ReaderTabState,
-    render_reader_viewport,
+    ReaderImageCache, ReaderSnapshotManager, ReaderTabState, render_reader_viewport,
 };
 use shell::settings::{SettingsSection, SettingsSnapshot, render_settings_page};
 use shell::shortcuts::{
@@ -247,7 +247,7 @@ pub(crate) struct Shell {
     pub(crate) reader_kinetic: KineticScroller,
     pub(crate) reader_scroll_inertia_task: Option<Task<()>>,
     pub(crate) reader_scroll_tab: Option<TabId>,
-    pub(crate) pending_reader_navigations: BTreeMap<ViewId, PendingReaderNavigation>,
+    pub(crate) presentation: presentation::Presentations,
     pub(crate) pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
     pub(crate) split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
     pub(crate) devtools_drawer: Option<DevToolsDrawerState>,
@@ -337,6 +337,7 @@ impl Render for TopBarView {
                 downloads_panel_open,
                 media_popover_open,
                 reader_active,
+                shell.active_styler_font(),
                 active_zoom_percent,
                 pinned_extensions,
                 editing,
@@ -1110,6 +1111,7 @@ impl Shell {
             .detach();
         cx.observe_global::<Theme>(|this, cx| {
             this.sync_color_scheme_to_host(cx);
+            this.sync_page_styles(cx);
         })
         .detach();
         cx.observe_window_display(window, |this, window, cx| {
@@ -1260,7 +1262,7 @@ impl Shell {
             reader_kinetic: KineticScroller::default(),
             reader_scroll_inertia_task: None,
             reader_scroll_tab: None,
-            pending_reader_navigations: BTreeMap::new(),
+            presentation: Default::default(),
             pending_reader_nav_timeouts: BTreeMap::new(),
             split_resize_drag: None,
             devtools_drawer: None,
@@ -3608,6 +3610,9 @@ impl Shell {
     ) {
         match cmd_id {
             "page.copy_address" => self.copy_active_address(cx),
+            "page.typeface" => self.cycle_typeface(window, cx),
+            "styler.toggle" => self.toggle_styler(window, cx),
+            "reader.refresh" => self.refresh_reader(window, cx),
             "reader.toggle" => self.toggle_reader_mode(window, cx),
             "reader.view" => self.toggle_reader_view_mode(window, cx),
             "page.copy_markdown" => self.copy_active_markdown(cx),
@@ -3768,6 +3773,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let cfg = self.config_manager.config().clone();
+        self.sync_page_styles(cx);
         self.right_panel.apply_config(&cfg.panel);
         self.notes_store = NotesStore::from_config(&cfg.notes);
         self.controller.set_reading_list_config(&cfg.reading_list);
@@ -3800,6 +3806,9 @@ impl Shell {
         self.vault_probe_inflight = false;
         self.refresh_vault_summary_async(cx);
         for reader in self.reader_tabs.values_mut() {
+            if !reader.font_overridden {
+                reader.font_family = cfg.reader.font_family;
+            }
             reader.font_size = (cfg.reader.font_size as f32).clamp(12.0, 32.0);
         }
         self.sync_note_editor_for_active_tab(window, cx);
@@ -4503,7 +4512,7 @@ impl Shell {
             self.invalidate_reader_snapshot_for_view(vid);
         }
         if self.is_active_tab_in_reader() {
-            self.arm_sticky_reader_for_active_tab(window, cx);
+            self.exit_reader_mode(window, cx);
         }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_back_active() {
@@ -4522,7 +4531,7 @@ impl Shell {
             self.invalidate_reader_snapshot_for_view(vid);
         }
         if self.is_active_tab_in_reader() {
-            self.arm_sticky_reader_for_active_tab(window, cx);
+            self.exit_reader_mode(window, cx);
         }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.go_forward_active() {
@@ -4541,7 +4550,7 @@ impl Shell {
             self.invalidate_reader_snapshot_for_view(vid);
         }
         if self.is_active_tab_in_reader() {
-            self.arm_sticky_reader_for_active_tab(window, cx);
+            self.exit_reader_mode(window, cx);
         }
         self.suspend_page_interaction(window, cx);
         if let Ok(effects) = self.controller.reload_active() {
@@ -4721,7 +4730,6 @@ impl Shell {
             self.reader_snapshot_timeouts.remove(&req_id);
         }
         if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.remove(&vid);
             self.pending_reader_nav_timeouts.remove(&vid);
             self.remove_reader_state_for_view(vid);
         }
@@ -4791,7 +4799,6 @@ impl Shell {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_reader_scroll_inertia();
         if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.remove(&vid);
             self.pending_reader_nav_timeouts.remove(&vid);
         }
         self.suspend_page_interaction(window, cx);
@@ -4875,6 +4882,7 @@ impl Shell {
             self.mpris.remove_tab(*tid);
         }
         self.reader_images.clear_private();
+        self.presentation.private.clear();
         self.apply_engine_effects(effects, window, cx);
         self.sync_active_native_page(window, cx);
         self.sync_note_editor_for_active_tab(window, cx);

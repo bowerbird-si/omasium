@@ -208,7 +208,7 @@ def exercise(index, out, env):
                 app.wait(timeout=5)
 
 
-def main():
+def main(exercise=exercise, indices=(1, 2, 3)):
     os.chdir(ROOT)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
     for key in ("SWAYSOCK", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
@@ -234,7 +234,7 @@ def main():
             until(lambda: ipc.is_socket() and (runtime / "wayland-1").is_socket(), "private compositor failed")
             env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
             runs = []
-            for index in (1, 2, 3):
+            for index in indices:
                 runs.append(exercise(index, out, env))
                 print(index, runs[-1], flush=True)
             report = dict(arch=platform.machine(), page_bytes=os.sysconf("SC_PAGE_SIZE"),

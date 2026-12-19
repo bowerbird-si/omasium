@@ -9,9 +9,9 @@ use crate::schema::{
     PanelDockMode, PanelTab, PasskeyHardwareHost, PeekEscCloses, PipAutoMode, PipCorner,
     ProtectPinnedMode, RailNumbersMode, ReaderCopyFormat, ReaderDefaultMode, ReaderFontFamily,
     ReadingListAssetsMode, RoutingAmbiguousPolicy, RoutingInternalPolicy, RoutingRuleConfig,
-    SUPPORTED_CONFIG_VERSION, ShieldMode, SiteMemoryPolicy, SiteReaderConfig, SiteRuleConfig,
-    SplitAxis, SyncAssetsMode, SyncMode, SyncOpenTabsMode, TabDetailsMode, TopbarMode,
-    UserCommandConfig, VaultBackend, WorkspaceConfig, WorkspaceDesktopConfig, WorkspacePinConfig,
+    SUPPORTED_CONFIG_VERSION, ShieldMode, SiteMemoryPolicy, SiteReaderConfig, SplitAxis,
+    SyncAssetsMode, SyncMode, SyncOpenTabsMode, TabDetailsMode, TopbarMode, UserCommandConfig,
+    VaultBackend, WorkspaceConfig, WorkspaceDesktopConfig, WorkspacePinConfig,
     WorkspaceProjectConfig, parse_duration_secs, validate_reader_measure,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -373,6 +373,24 @@ fn apply_ui_overrides(
 ) {
     for (field, val) in overrides {
         let applied = match field.as_str() {
+            "reader.auto_tuned" => val.as_bool().map(|b| ctx.config.reader.auto_tuned = b),
+            "styler.auto_tuned" => val.as_bool().map(|b| ctx.config.styler.auto_tuned = b),
+            key if key.starts_with("sites.") => val.as_bool().and_then(|b| {
+                let (host, feature) = key
+                    .strip_prefix("sites.")?
+                    .strip_suffix(".auto")?
+                    .rsplit_once('.')?;
+                if host.is_empty() {
+                    return None;
+                }
+                let site = ctx.config.sites.entry(host.to_owned()).or_default();
+                match feature {
+                    "reader" => site.reader.get_or_insert_default().auto = Some(b),
+                    "styler" => site.styler.get_or_insert_default().auto = Some(b),
+                    _ => return None,
+                }
+                Some(())
+            }),
             "appearance.theme" => val.as_str().map(|s| {
                 ctx.config.appearance.theme = s.to_owned();
             }),
@@ -467,17 +485,16 @@ fn apply_ui_overrides(
                 ctx.config.reader.measure = s.to_owned();
                 Some(())
             }),
-            "reader.font_family" => val.as_str().and_then(|s| match s {
-                "sans" => {
-                    ctx.config.reader.font_family = ReaderFontFamily::Sans;
-                    Some(())
-                }
-                "serif" => {
-                    ctx.config.reader.font_family = ReaderFontFamily::Serif;
-                    Some(())
-                }
-                _ => None,
-            }),
+            "reader.font_family" | "styler.font_family" => val
+                .as_str()
+                .and_then(ReaderFontFamily::parse)
+                .map(|family| {
+                    if field == "reader.font_family" {
+                        ctx.config.reader.font_family = family;
+                    } else {
+                        ctx.config.styler.font_family = family;
+                    }
+                }),
             "reader.copy_format" => val.as_str().and_then(|s| match s {
                 "source_header" => {
                     ctx.config.reader.copy_format = ReaderCopyFormat::SourceHeader;
@@ -638,6 +655,7 @@ const ROOT_FIELDS: &[&str] = &[
     "cleanup",
     "memory",
     "reader",
+    "styler",
     "reading_list",
     "sync",
     "shield",
@@ -778,6 +796,20 @@ fn parse_root_table(ctx: &mut ParserCtx<'_>, root: &LuaTable) {
         parse_memory(ctx, t);
     }
 
+    if let Some(v) = root.entries.get("styler")
+        && let Some(t) = ctx.expect_table(v, "styler")
+    {
+        ctx.check_unknown_keys(t, "styler", &["auto_tuned", "font_family"]);
+        if let Some(family) = parse_font_family(ctx, t, "styler.font_family") {
+            ctx.config.styler.font_family = family;
+        }
+        if let Some(v) = t.entries.get("auto_tuned")
+            && let Some(b) = ctx.expect_bool(v, "styler.auto_tuned")
+        {
+            ctx.config.styler.auto_tuned = b;
+            ctx.record_lua_source("styler.auto_tuned");
+        }
+    }
     if let Some(v) = root.entries.get("reader")
         && let Some(t) = ctx.expect_table(v, "reader")
     {
@@ -1824,7 +1856,7 @@ fn parse_sites(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
         return;
     }
 
-    let mut parsed = BTreeMap::new();
+    let mut parsed = std::mem::take(&mut ctx.config.sites);
     for (host, val) in &t.entries {
         let field = format!("sites.{host}");
         if host.trim().is_empty() {
@@ -1846,12 +1878,13 @@ fn parse_sites(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
                 "shield",
                 "memory",
                 "reader",
+                "styler",
                 "workspace",
                 "profile",
             ],
         );
 
-        let mut rule = SiteRuleConfig::default();
+        let mut rule = parsed.remove(host).unwrap_or_default();
 
         if let Some(v) = st.entries.get("passthrough")
             && let Some(chords) = ctx.expect_string_list(v, &format!("{field}.passthrough"))
@@ -1905,7 +1938,23 @@ fn parse_sites(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
                 .get("strip")
                 .and_then(|x| ctx.expect_string_list(x, &format!("{field}.reader.strip")))
                 .unwrap_or_default();
+            if auto.is_some() {
+                ctx.record_lua_source(&format!("{field}.reader.auto"));
+            }
+            let auto = auto.or_else(|| rule.reader.as_ref()?.auto);
             rule.reader = Some(SiteReaderConfig { auto, strip });
+        }
+        if let Some(v) = st.entries.get("styler")
+            && let Some(t) = ctx.expect_table(v, &format!("{field}.styler"))
+        {
+            ctx.check_unknown_keys(t, &format!("{field}.styler"), &["auto"]);
+            let key = format!("{field}.styler.auto");
+            if let Some(v) = t.entries.get("auto")
+                && let Some(b) = ctx.expect_bool(v, &key)
+            {
+                rule.styler.get_or_insert_default().auto = Some(b);
+                ctx.record_lua_source(&key);
+            }
         }
 
         if let Some(v) = st.entries.get("workspace")
@@ -2223,11 +2272,31 @@ fn parse_memory(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
     }
 }
 
+fn parse_font_family(
+    ctx: &mut ParserCtx<'_>,
+    t: &LuaTable,
+    field: &str,
+) -> Option<ReaderFontFamily> {
+    let value = ctx.expect_string(t.entries.get("font_family")?, field)?;
+    if let Some(family) = ReaderFontFamily::parse(&value) {
+        ctx.record_lua_source(field);
+        Some(family)
+    } else {
+        ctx.error(
+            DiagnosticKind::InvalidValue,
+            field,
+            format!("expected `sans`, `serif` or `mono`, got `{value}`"),
+        );
+        None
+    }
+}
+
 fn parse_reader(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
     ctx.check_unknown_keys(
         t,
         "reader",
         &[
+            "auto_tuned",
             "measure",
             "font_size",
             "font_family",
@@ -2238,6 +2307,12 @@ fn parse_reader(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
         ],
     );
 
+    if let Some(v) = t.entries.get("auto_tuned")
+        && let Some(b) = ctx.expect_bool(v, "reader.auto_tuned")
+    {
+        ctx.config.reader.auto_tuned = b;
+        ctx.record_lua_source("reader.auto_tuned");
+    }
     if let Some(v) = t.entries.get("measure")
         && let Some(s) = ctx.expect_string(v, "reader.measure")
     {
@@ -2265,24 +2340,8 @@ fn parse_reader(ctx: &mut ParserCtx<'_>, t: &LuaTable) {
         }
     }
 
-    if let Some(v) = t.entries.get("font_family")
-        && let Some(s) = ctx.expect_string(v, "reader.font_family")
-    {
-        match s.as_str() {
-            "sans" => {
-                ctx.config.reader.font_family = ReaderFontFamily::Sans;
-                ctx.record_lua_source("reader.font_family");
-            }
-            "serif" => {
-                ctx.config.reader.font_family = ReaderFontFamily::Serif;
-                ctx.record_lua_source("reader.font_family");
-            }
-            _ => ctx.error(
-                DiagnosticKind::InvalidValue,
-                "reader.font_family",
-                format!("expected `sans` or `serif`, got `{s}`"),
-            ),
-        }
+    if let Some(family) = parse_font_family(ctx, t, "reader.font_family") {
+        ctx.config.reader.font_family = family;
     }
 
     if let Some(v) = t.entries.get("default_mode")

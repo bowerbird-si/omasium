@@ -1553,7 +1553,13 @@ fn extract_general_article(
     prune_high_link_density_nav_clusters(dom, &mut local_pruned, &mut extra_stripped);
 
     let body = dom.body_or_root();
-    let (best_node, best_score, link_density) = select_best_article_root(dom, body, &local_pruned);
+    let root = if base_url.and_then(crate::news::news_page) == Some(crate::news::NewsPage::Article)
+    {
+        crate::news::story_root(dom, &local_pruned).unwrap_or(body)
+    } else {
+        body
+    };
+    let (best_node, best_score, link_density) = select_best_article_root(dom, root, &local_pruned);
 
     // Count interactive controls on the chosen root BEFORE button stripping for honest SPA confidence.
     let interactive_controls = count_interactive_controls(dom, best_node, &controls_pruned);

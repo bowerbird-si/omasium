@@ -857,6 +857,13 @@ fn load_ui_prefs_toml(
 }
 
 fn lookup_json_path(root: &serde_json::Value, path: &str) -> Option<serde_json::Value> {
+    if let Some(site) = path.strip_prefix("sites.") {
+        for suffix in [".reader.auto", ".styler.auto"] {
+            if let Some(host) = site.strip_suffix(suffix) {
+                return lookup_json_path(root.get("sites")?.get(host)?, &suffix[1..]);
+            }
+        }
+    }
     let mut current = root;
     for seg in path.split('.') {
         match current {

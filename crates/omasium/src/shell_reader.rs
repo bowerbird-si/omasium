@@ -20,8 +20,8 @@ use crate::shell::host_protocol::{
 };
 use crate::shell::origin::{canonical_url, host_from_url, tab_display_label};
 use crate::shell::reader_view::{
-    CachedDomSnapshot, PendingReaderNavigation, PendingSnapshotIntent, READER_LINE_SCROLL_PX,
-    ReaderImageEntry, ReaderSource, ReaderTabState, ReaderViewMode, SnapshotResolution,
+    CachedDomSnapshot, PendingSnapshotIntent, READER_LINE_SCROLL_PX, ReaderImageEntry,
+    ReaderSource, ReaderTabState, ReaderViewMode, SnapshotResolution,
     apply_reader_vertical_scroll_delta, collect_figure_urls, decode_data_image_uri,
     decode_reader_image_bytes, embedded_fixture_html, format_copy_markdown, html_from_a11y_tree,
     resolve_local_fixture_figure_image, save_article_to_reading_list_file,
@@ -88,13 +88,16 @@ impl Shell {
         let html = if let Some(a11y) = view_id
             .and_then(|vid| self.views.get(&vid))
             .map(TabSurface::a11y_state)
-            .or_else(|| self.active_a11y_state())
-        {
+            .or_else(|| {
+                if self.controller.active_tab_id() == Some(tab_id) {
+                    self.active_a11y_state()
+                } else {
+                    None
+                }
+            }) {
             html_from_a11y_tree(&title, &url, a11y)
         } else {
-            format!(
-                "<!doctype html><html><head><title>{title}</title></head><body><article><h1>{title}</h1><p>Address: {url}</p></article></body></html>"
-            )
+            String::new()
         };
         ReaderSource::LiveHtml {
             url,
@@ -131,10 +134,13 @@ impl Shell {
     }
 
     pub(crate) fn remove_reader_state_for_view(&mut self, view_id: ViewId) {
+        self.presentation.pages.remove(&view_id);
+        self.pending_reader_nav_timeouts.remove(&view_id);
         self.reader_snapshots.remove_view(view_id);
         self.pending_reader_images
             .retain(|_, req| req.view_id != view_id);
         if !self.controller.any_private_tabs_open() {
+            self.presentation.private.clear();
             self.reader_images.clear_private();
         }
     }
@@ -198,6 +204,14 @@ impl Shell {
         };
         let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
         let active_vid = self.controller.active_view_id();
+        self.reader_snapshots.cancel_reader_for_tab(tab_id);
+        if let Some(vid) = active_vid {
+            self.presentation
+                .pages
+                .entry(vid)
+                .or_default()
+                .reader_decided = true;
+        }
         let page = self.controller.active_page();
         let (url, title) = self.tab_url_and_title_for_reader(tab_id, active_vid);
 
@@ -231,8 +245,6 @@ impl Shell {
             && self.host.is_some()
         {
             if let Some(cached) = self.reader_snapshots.lookup_cached(vid, &url) {
-                self.suspend_page_interaction(window, cx);
-                self.set_cef_view_hidden_for_reader(vid, true, window);
                 let mut reader_state = ReaderTabState::from_source(
                     ReaderSource::LiveHtml {
                         url: cached.url,
@@ -244,6 +256,12 @@ impl Shell {
                     true,
                 );
                 reader_state.view_mode = target_view_mode;
+                if reader_state.result.report.word_count == 0 {
+                    self.show_toast("No readable content found", window, cx);
+                    return;
+                }
+                self.suspend_page_interaction(window, cx);
+                self.set_cef_view_hidden_for_reader(vid, true, window);
                 reader_state.snapshot_truncated = cached.truncated;
                 reader_state.is_private = is_private;
                 self.reader_tabs.insert(tab_id, reader_state);
@@ -282,6 +300,10 @@ impl Shell {
 
         // 3. Native pages or unavailable CEF host fallback.
         let source = self.build_reader_source_for_active_tab();
+        if matches!(&source,ReaderSource::LiveHtml{html,..} if html.trim().is_empty()) {
+            self.show_toast("No readable content found", window, cx);
+            return;
+        }
         let cef_hidden = active_vid.is_some();
         if let Some(vid) = active_vid {
             self.suspend_page_interaction(window, cx);
@@ -335,7 +357,7 @@ impl Shell {
         let Some(request) = self.reader_snapshots.expire_request(request_id) else {
             return;
         };
-        eprintln!("omasium: live DOM snapshot timed out in GPUI; using AX fallback");
+        eprintln!("omasium: live DOM snapshot timed out in GPUI");
         self.complete_snapshot_fallback(request, window, cx);
     }
 
@@ -375,7 +397,7 @@ impl Shell {
                 self.complete_snapshot_ready(request, snapshot, Some(window), cx);
             }
             SnapshotResolution::Fallback { request, error } => {
-                eprintln!("omasium: live DOM snapshot failed ({error}); using AX fallback");
+                eprintln!("omasium: live DOM snapshot failed ({error})");
                 self.complete_snapshot_fallback(request, Some(window), cx);
             }
         }
@@ -389,22 +411,84 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match request.intent {
+            PendingSnapshotIntent::Automatic { tab_id } => {
+                let Some(window) = window else { return };
+                let vid = request.view_id;
+                if self.reader_tabs.contains_key(&tab_id)
+                    || !self.auto_reader_allowed(vid)
+                    || snapshot.truncated
+                    || snapshot.html.contains("data-omasium-skip-auto-reader")
+                {
+                    return;
+                }
+                let Some(tab) = self
+                    .controller
+                    .tab(tab_id)
+                    .filter(|tab| tab.view_id == Some(vid))
+                else {
+                    return;
+                };
+                let cfg = &self.config_manager.config().reader;
+                let mut article = cfg.clone();
+                article.default_mode = omasium_config::ReaderDefaultMode::Article;
+                let mut reader = ReaderTabState::from_source(
+                    ReaderSource::LiveHtml {
+                        url: snapshot.url,
+                        title: snapshot.title,
+                        html: snapshot.html,
+                        selection_html: snapshot.selection_html,
+                    },
+                    &article,
+                    true,
+                );
+                if !crate::presentation::suitable(&tab.current_url, &reader.result) {
+                    return;
+                }
+                if cfg.default_mode == omasium_config::ReaderDefaultMode::Full {
+                    reader.set_extract_mode(ExtractMode::Full, cfg);
+                }
+                reader.is_private = tab.is_private;
+                if self.controller.active_view_id() == Some(vid) {
+                    self.suspend_page_interaction(window, cx);
+                }
+                self.set_cef_view_hidden_for_reader(vid, true, window);
+                self.reader_tabs.insert(tab_id, reader);
+                if self.controller.active_view_id() == Some(vid)
+                    && self.chrome.overlay.is_none()
+                    && !self.editing(window, cx)
+                    && !self.is_right_panel_text_focused(window, cx)
+                {
+                    self.focus_page(window, cx);
+                }
+                self.request_reader_figures_for_tab(tab_id, Some(vid));
+                cx.notify();
+            }
             PendingSnapshotIntent::EnterReader {
                 tab_id,
                 target_view_mode,
             } => {
-                if !self.reader_tabs.contains_key(&tab_id) {
+                let Some(window) = window else { return };
+                let reader_cfg = &self.config_manager.config().reader;
+                let Some(reader) = self.reader_tabs.get_mut(&tab_id) else {
+                    return;
+                };
+                let was_hidden = reader.cef_hidden;
+                reader.apply_live_snapshot(snapshot, reader_cfg, true);
+                reader.view_mode = target_view_mode;
+                if reader.result.report.word_count == 0 {
+                    self.reader_tabs.remove(&tab_id);
+                    if was_hidden && self.controller.is_view_visible(request.view_id) {
+                        self.set_cef_view_hidden_for_reader(request.view_id, false, window);
+                    }
+                    if self.controller.active_tab_id() == Some(tab_id) {
+                        self.focus_page(window, cx);
+                        self.show_toast("No readable content found", window, cx);
+                    }
+                    cx.notify();
                     return;
                 }
-                let mut cef_hidden = self.reader_tabs.get(&tab_id).is_some_and(|r| r.cef_hidden);
-                if !cef_hidden && let Some(window) = window {
+                if !was_hidden {
                     self.set_cef_view_hidden_for_reader(request.view_id, true, window);
-                    cef_hidden = true;
-                }
-                let reader_cfg = self.config_manager.config().reader.clone();
-                if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-                    reader.apply_live_snapshot(snapshot, &reader_cfg, cef_hidden);
-                    reader.view_mode = target_view_mode;
                 }
                 self.request_reader_figures_for_tab(tab_id, Some(request.view_id));
                 cx.notify();
@@ -460,35 +544,25 @@ impl Shell {
         window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        let (tab_id, fallback_view_mode) = match request.intent {
-            PendingSnapshotIntent::EnterReader {
-                tab_id,
-                target_view_mode,
-            } => (tab_id, Some(target_view_mode)),
-            PendingSnapshotIntent::CopyMarkdown { tab_id, .. }
-            | PendingSnapshotIntent::SaveToReadingList { tab_id, .. } => (tab_id, None),
+        let tab_id = match request.intent {
+            PendingSnapshotIntent::Automatic { .. } => return,
+            PendingSnapshotIntent::EnterReader { tab_id, .. }
+            | PendingSnapshotIntent::CopyMarkdown { tab_id, .. }
+            | PendingSnapshotIntent::SaveToReadingList { tab_id, .. } => tab_id,
         };
         let source = self.build_fallback_reader_source_for_tab(tab_id, Some(request.view_id));
         match request.intent {
-            PendingSnapshotIntent::EnterReader { tab_id, .. } => {
-                if !self.reader_tabs.contains_key(&tab_id) {
-                    return;
-                }
-                let mut cef_hidden = self.reader_tabs.get(&tab_id).is_some_and(|r| r.cef_hidden);
-                if !cef_hidden && let Some(window) = window {
-                    self.set_cef_view_hidden_for_reader(request.view_id, true, window);
-                    cef_hidden = true;
-                }
-                let reader_cfg = self.config_manager.config().reader.clone();
+            PendingSnapshotIntent::Automatic { .. } => (),
+            PendingSnapshotIntent::EnterReader { .. } => {
                 if let ReaderSource::LiveHtml {
                     url,
                     title,
                     html,
                     selection_html,
                 } = source
-                    && let Some(reader) = self.reader_tabs.get_mut(&tab_id)
                 {
-                    reader.apply_live_snapshot(
+                    self.complete_snapshot_ready(
+                        request,
                         CachedDomSnapshot {
                             url,
                             title,
@@ -496,14 +570,10 @@ impl Shell {
                             selection_html,
                             truncated: false,
                         },
-                        &reader_cfg,
-                        cef_hidden,
+                        window,
+                        cx,
                     );
-                    if let Some(vm) = fallback_view_mode {
-                        reader.view_mode = vm;
-                    }
                 }
-                cx.notify();
             }
             PendingSnapshotIntent::CopyMarkdown { copy_format, .. } => {
                 let tmp = ReaderTabState::from_source(
@@ -601,7 +671,11 @@ impl Shell {
         self.cancel_reader_scroll_inertia();
         self.reader_snapshots.cancel_reader_for_tab(tab_id);
         if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.remove(&vid);
+            self.presentation
+                .pages
+                .entry(vid)
+                .or_default()
+                .reader_decided = true;
             self.pending_reader_nav_timeouts.remove(&vid);
         }
         if let Some(removed) = self.reader_tabs.remove(&tab_id) {
@@ -771,55 +845,20 @@ impl Shell {
         }
     }
 
-    pub(crate) fn dispatch_live_reader_snapshot_for_tab(
-        &mut self,
-        tab_id: TabId,
-        view_id: ViewId,
-        target_view_mode: ReaderViewMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.reader_tabs.contains_key(&tab_id) {
-            return;
-        }
-        let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
-        let (url, title) = self.tab_url_and_title_for_reader(tab_id, Some(view_id));
-
-        if let Some(Page::Web(route)) = self
-            .controller
-            .tab(tab_id)
-            .map(|t| Page::from_stored_url(&t.current_url))
-            && embedded_fixture_html(&route).is_some()
+    pub(crate) fn refresh_reader(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(vid) = self.controller.active_view_id()
+            && let Some(tab_id) = self.controller.active_tab_id()
+            && let Some(reader) = self.reader_tabs.get(&tab_id)
+            && let ReaderSource::LiveHtml { url, .. } = &reader.source
+            && Self::is_live_http_url(url)
+            && !reader.loading
+            && self.host.is_some()
         {
-            self.set_cef_view_hidden_for_reader(view_id, true, window);
-            let mut reader_state = ReaderTabState::from_source(
-                ReaderSource::LocalFixture(route),
-                &self.config_manager.config().reader,
-                true,
-            );
-            reader_state.view_mode = target_view_mode;
-            reader_state.is_private = is_private;
-            self.reader_tabs.insert(tab_id, reader_state);
-            self.request_reader_figures_for_tab(tab_id, Some(view_id));
-            cx.notify();
-            return;
-        }
-
-        if Self::is_live_http_url(&url) && self.host.is_some() {
-            if let Some(cached) = self.reader_snapshots.lookup_cached(view_id, &url) {
-                self.set_cef_view_hidden_for_reader(view_id, true, window);
-                let reader_cfg = self.config_manager.config().reader.clone();
-                if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-                    reader.apply_live_snapshot(cached, &reader_cfg, true);
-                    reader.view_mode = target_view_mode;
-                }
-                self.request_reader_figures_for_tab(tab_id, Some(view_id));
-                cx.notify();
-                return;
-            }
-            let request_id = self.reader_snapshots.begin_request(
-                view_id,
-                url.clone(),
+            let target_view_mode = reader.view_mode;
+            let url = url.clone();
+            let id = self.reader_snapshots.begin_request(
+                vid,
+                url,
                 PendingSnapshotIntent::EnterReader {
                     tab_id,
                     target_view_mode,
@@ -827,25 +866,18 @@ impl Shell {
             );
             if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
                 reader.loading = true;
-                reader.pending_request_id = Some(request_id);
-                reader.update_loading_target(url, title);
+                reader.pending_request_id = Some(id);
             }
             if let Some(host) = &self.host {
-                host.extract_dom_snapshot(view_id, request_id);
+                host.extract_dom_snapshot(vid, id);
             }
-            self.schedule_dom_snapshot_timeout(request_id, Some(window), cx);
+            self.schedule_dom_snapshot_timeout(id, Some(window), cx);
             cx.notify();
-            return;
+        } else {
+            self.show_toast("Open Reader on a live website first", window, cx);
         }
-
-        // Non-http(s) fallback (e.g., native Start/About page).
-        self.reader_tabs.remove(&tab_id);
-        self.set_cef_view_hidden_for_reader(view_id, false, window);
-        cx.notify();
     }
 
-    /// Navigate `tab_id` to `page` while keeping Reader Mode open and immersive so clicking a
-    /// link inside an article transitions directly into Reader Mode for the target page.
     pub(crate) fn navigate_in_reader(
         &mut self,
         tab_id: TabId,
@@ -866,8 +898,6 @@ impl Shell {
             .map(|r| r.view_mode)
             .unwrap_or(ReaderViewMode::Rendered);
         let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
-        let target_url = page.address().to_owned();
-        let target_title = tab_display_label(page.default_title(), &target_url);
 
         self.reader_snapshots.cancel_reader_for_tab(tab_id);
         if let Some(old_req) = self
@@ -884,7 +914,6 @@ impl Shell {
         {
             if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
                 self.invalidate_reader_snapshot_for_view(vid);
-                self.pending_reader_navigations.remove(&vid);
                 self.pending_reader_nav_timeouts.remove(&vid);
             }
             if let Ok(effects) = self.controller.navigate_tab(tab_id, page.clone()) {
@@ -912,181 +941,8 @@ impl Shell {
             return;
         }
 
-        // 2. Non-web built-in pages (Start / About / SurfaceTest): navigate normally out of Reader.
-        if !matches!(page, Page::Web(_)) {
-            self.navigate_to(page, window, cx);
-            return;
-        }
-
-        // 3. Live `http(s)` web page: immediately render the calm GPUI Reader loading screen
-        //    (zero flash of raw HTML), unhide CEF briefly underneath so JS/CSS hydration runs
-        //    at full foreground speed, and auto-extract as soon as CEF finishes loading!
-        let old_vid = self.controller.tab(tab_id).and_then(|t| t.view_id);
-        let prior_document = old_vid
-            .and_then(|v| self.views.get(&v))
-            .map_or(0, |v| v.document_id());
-        if let Some(v) = old_vid {
-            self.invalidate_reader_snapshot_for_view(v);
-            self.set_cef_view_hidden_for_reader(v, false, window);
-        }
-        let loading_state = ReaderTabState::loading_live(
-            target_url,
-            target_title,
-            target_view_mode,
-            &self.config_manager.config().reader,
-            is_private,
-            0,
-        );
-        self.reader_tabs.insert(tab_id, loading_state);
-
-        if let Ok(effects) = self.controller.navigate_tab(tab_id, page) {
-            self.apply_engine_effects(effects, window, cx);
-        }
-        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.insert(
-                vid,
-                PendingReaderNavigation {
-                    tab_id,
-                    target_view_mode,
-                    prior_document,
-                    committed: false,
-                    is_private,
-                },
-            );
-            self.pending_reader_nav_timeouts.remove(&vid);
-        }
-        self.sync_note_editor_for_active_tab(window, cx);
-        self.controller.save_session_snapshot();
-        self.restore_address(window, cx);
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn arm_sticky_reader_for_active_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            return;
-        };
-        let (target_view_mode, is_private, old_req) = {
-            let Some(reader) = self.reader_tabs.get(&tab_id) else {
-                return;
-            };
-            (
-                reader.view_mode,
-                reader.is_private,
-                reader.pending_request_id,
-            )
-        };
-        self.cancel_reader_scroll_inertia();
-        self.reader_snapshots.cancel_reader_for_tab(tab_id);
-        if let Some(old_req) = old_req {
-            self.reader_snapshot_timeouts.remove(&old_req);
-        }
-        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            let prior_document = self.views.get(&vid).map_or(0, |v| v.document_id());
-            self.set_cef_view_hidden_for_reader(vid, false, window);
-            if let Some(reader_mut) = self.reader_tabs.get_mut(&tab_id) {
-                reader_mut.loading = true;
-                reader_mut.cef_hidden = false;
-                reader_mut.pending_request_id = None;
-            }
-            self.pending_reader_navigations.insert(
-                vid,
-                PendingReaderNavigation {
-                    tab_id,
-                    target_view_mode,
-                    prior_document,
-                    committed: false,
-                    is_private,
-                },
-            );
-            self.pending_reader_nav_timeouts.remove(&vid);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn on_reader_nav_committed(
-        &mut self,
-        view_id: ViewId,
-        document: u64,
-        committed_url: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.pending_reader_navigations.get_mut(&view_id) else {
-            return;
-        };
-        let tab_id = pending.tab_id;
-        pending.committed = true;
-        pending.prior_document = document;
-        if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-            reader.update_loading_target(
-                committed_url.to_owned(),
-                tab_display_label("", committed_url),
-            );
-        }
-        // Post-commit safety net: if a slow tracker keeps `Loading { busy: true }` open for
-        // more than 2.5 s after commit, extract the already-hydrated DOM anyway.
-        let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2_500))
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if let Some(pending) = shell.pending_reader_navigations.remove(&view_id) {
-                    shell.pending_reader_nav_timeouts.remove(&view_id);
-                    shell.dispatch_live_reader_snapshot_for_tab(
-                        pending.tab_id,
-                        view_id,
-                        pending.target_view_mode,
-                        window,
-                        cx,
-                    );
-                }
-            });
-        });
-        self.pending_reader_nav_timeouts.insert(view_id, task);
-        cx.notify();
-    }
-
-    pub(crate) fn on_reader_nav_load_finished(
-        &mut self,
-        view_id: ViewId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.pending_reader_navigations.remove(&view_id) else {
-            return;
-        };
-        self.pending_reader_nav_timeouts.remove(&view_id);
-        self.dispatch_live_reader_snapshot_for_tab(
-            pending.tab_id,
-            view_id,
-            pending.target_view_mode,
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn on_reader_nav_failed(
-        &mut self,
-        view_id: ViewId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_reader_nav_timeouts.remove(&view_id);
-        if let Some(pending) = self.pending_reader_navigations.remove(&view_id) {
-            self.reader_snapshots.cancel_reader_for_tab(pending.tab_id);
-            if let Some(removed) = self.reader_tabs.remove(&pending.tab_id)
-                && let Some(req_id) = removed.pending_request_id
-            {
-                self.reader_snapshot_timeouts.remove(&req_id);
-            }
-            self.set_cef_view_hidden_for_reader(view_id, false, window);
-            cx.notify();
-        }
+        // The destination owns its presentation, including redirects and history entries.
+        self.navigate_to(page, window, cx);
     }
 
     pub(crate) fn set_reader_view_mode(&mut self, mode: ReaderViewMode, cx: &mut Context<Self>) {

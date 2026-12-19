@@ -66,17 +66,6 @@ const READER_FIGURE_MAX_HEIGHT_PX: f32 = 520.0;
 /// Discrete mouse-wheel line step in Reader Mode, matching CEF's `40.0 px/line` in `web.rs`.
 pub const READER_LINE_SCROLL_PX: f32 = 40.0;
 
-/// Tracks a navigation initiated from inside Reader Mode (link click, Back/Forward, Reload)
-/// so the destination opens directly in Reader Mode without flashing raw page HTML.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PendingReaderNavigation {
-    pub tab_id: TabId,
-    pub target_view_mode: ReaderViewMode,
-    pub prior_document: u64,
-    pub committed: bool,
-    pub is_private: bool,
-}
-
 /// Apply a vertical scroll delta (in logical pixels, GPUI sign convention where negative
 /// scrolls downward) to `scroll_handle`, clamped cleanly to `[-max_offset.y, 0.0]`.
 ///
@@ -183,6 +172,9 @@ pub struct CachedDomSnapshot {
 /// Action to complete once an in-flight `HostCommand::ExtractDomSnapshot` resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PendingSnapshotIntent {
+    Automatic {
+        tab_id: TabId,
+    },
     /// Populate or refresh Reader Mode for `tab_id`.
     EnterReader {
         tab_id: TabId,
@@ -322,7 +314,8 @@ impl ReaderSnapshotManager {
         self.pending.retain(|_, req| {
             !matches!(
                 req.intent,
-                PendingSnapshotIntent::EnterReader { tab_id: t, .. } if t == tab_id
+                PendingSnapshotIntent::Automatic { tab_id: t }
+                | PendingSnapshotIntent::EnterReader { tab_id: t, .. } if t == tab_id
             )
         });
     }
@@ -386,6 +379,12 @@ impl ReaderSnapshotManager {
                 request,
                 error: err,
             };
+        }
+        if matches!(request.intent, PendingSnapshotIntent::Automatic { .. })
+            && !snapshot_url.is_empty()
+            && strip_url_fragment(&snapshot_url) != strip_url_fragment(&request.expected_url)
+        {
+            return SnapshotResolution::Stale;
         }
         if html.trim().is_empty() {
             return SnapshotResolution::Fallback {
@@ -896,6 +895,7 @@ pub struct ReaderTabState {
     pub font_size: f32,
     pub measure_ch: u32,
     pub font_family: ReaderFontFamily,
+    pub font_overridden: bool,
     /// Currently selected/focused heading index synced with `About` Reader Outline TOC.
     pub selected_heading: Option<usize>,
     /// Currently selected/highlighted footnote ID jumped to from inline `[1]` / `#cite_note-*`.
@@ -932,6 +932,7 @@ impl ReaderTabState {
             font_size: (config.font_size as f32).clamp(READER_MIN_FONT_SIZE, READER_MAX_FONT_SIZE),
             measure_ch: parse_measure_ch(&config.measure),
             font_family: config.font_family,
+            font_overridden: false,
             selected_heading: None,
             selected_footnote: None,
             loading: false,
@@ -973,6 +974,7 @@ impl ReaderTabState {
             font_size: (config.font_size as f32).clamp(READER_MIN_FONT_SIZE, READER_MAX_FONT_SIZE),
             measure_ch: parse_measure_ch(&config.measure),
             font_family: config.font_family,
+            font_overridden: false,
             selected_heading: None,
             selected_footnote: None,
             loading: true,
@@ -984,28 +986,6 @@ impl ReaderTabState {
             last_scrolled_heading: Cell::new(None),
             last_scrolled_footnote: RefCell::new(None),
         }
-    }
-
-    /// Update the loading placeholder's displayed URL/title once CEF commits a navigation
-    /// (for example after an HTTP redirect during sticky Reader link navigation).
-    pub fn update_loading_target(&mut self, url: String, title: String) {
-        if !self.loading {
-            return;
-        }
-        let fallback_title = if title.trim().is_empty() {
-            host_from_url(&url)
-        } else {
-            title
-        };
-        self.source = ReaderSource::LiveHtml {
-            url: url.clone(),
-            title: fallback_title.clone(),
-            html: String::new(),
-            selection_html: None,
-        };
-        self.result.document.metadata.url = Some(url.clone());
-        self.result.document.metadata.canonical_url = Some(url);
-        self.result.document.metadata.title = Some(fallback_title);
     }
 
     /// Populate this tab from a completed live DOM snapshot (or fallback HTML).
@@ -1085,12 +1065,10 @@ impl ReaderTabState {
         self.font_size
     }
 
-    /// Toggle Sans / Serif reading typeface.
+    /// Cycle the typeface for this Reader session.
     pub fn toggle_font_family(&mut self) {
-        self.font_family = match self.font_family {
-            ReaderFontFamily::Sans => ReaderFontFamily::Serif,
-            ReaderFontFamily::Serif => ReaderFontFamily::Sans,
-        };
+        self.font_overridden = true;
+        self.font_family = self.font_family.next();
     }
 
     /// Select a heading from the Outline TOC and force scrolling to it on next render.
@@ -1231,11 +1209,7 @@ pub fn html_from_a11y_tree(title: &str, url: &str, a11y: &A11yDocumentState) -> 
     }
 
     if emitted_nodes == 0 {
-        body.push_str("<p>Live page snapshot for ");
-        body.push_str(&escape_html(url));
-        body.push_str(
-            ". Toggle Live page (Ctrl+Alt+R) to interact with the full Chromium surface, or save an article to your local Reading List for offline Markdown reading.</p>\n",
-        );
+        return String::new();
     }
 
     format!(
@@ -2330,6 +2304,14 @@ fn extract_header_presentation(doc: &DocumentAst) -> HeaderPresentation {
 /// Format clean editorial meta for the Reader eyebrow (`Site · N min read`).
 #[must_use]
 fn format_reader_eyebrow(meta: &DocumentMetadata, report: &ExtractionReport) -> String {
+    if report.adapter == AdapterKind::Wikipedia
+        && meta
+            .url
+            .as_deref()
+            .is_some_and(|url| host_from_url(url).ends_with(".wikipedia.org"))
+    {
+        return format!("Wikipedia  ·  {} min read", report.reading_time_min.max(1));
+    }
     let mut parts = Vec::new();
     if let Some(site) = meta
         .site
@@ -2358,7 +2340,16 @@ fn format_reader_eyebrow(meta: &DocumentMetadata, report: &ExtractionReport) -> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        parts.push(published.to_owned());
+        let date = published
+            .split_once('T')
+            .filter(|(ymd, _)| ymd.len() == 10 && ymd.as_bytes()[4] == b'-')
+            .map_or(published, |(ymd, _)| ymd);
+        // Some publishers emit JavaScript Date.toString() rather than ISO 8601.
+        let date = date
+            .split_once(" GMT")
+            .and_then(|(stamp, _)| stamp.rsplit_once(' '))
+            .map_or(date, |(day, _)| day);
+        parts.push(date.to_owned());
     }
     parts.push(format!("{} min read", report.reading_time_min.max(1)));
     parts.join(" · ")
@@ -2400,10 +2391,10 @@ fn build_highlight_style(flags: ActiveInlineFlags, theme: &Theme) -> Option<High
         });
     }
     if flags.link {
-        style.color = Some(rgb(theme.accent).into());
+        style.color = Some(rgb(Theme::mix_rgb(theme.foreground, theme.accent, 0.78)).into());
         style.underline = Some(UnderlineStyle {
             thickness: px(1.),
-            color: Some(rgb(theme.accent).into()),
+            color: Some(rgb(Theme::mix_rgb(theme.background, theme.accent, 0.38)).into()),
             wavy: false,
         });
     }
@@ -2712,6 +2703,107 @@ fn render_inlines(
         .into_any_element()
 }
 
+/// Render the ranked HN list using the normal sanitized story and discussion links.
+/// Preserve the source AST for Markdown copy and fall back for unfamiliar list shapes.
+fn render_story_list(
+    items: &[ListItem],
+    start: u64,
+    size: f32,
+    ctx: &mut BlockRenderContext<'_>,
+) -> Option<AnyElement> {
+    let theme = ctx.theme;
+    let handler = ctx.on_link_click.as_ref()?.clone();
+    let mut rows = Vec::with_capacity(items.len());
+    let meta_size = (size * 0.81).round().max(12.);
+    for (index, item) in items.iter().enumerate() {
+        let [Block::Paragraph(line)] = item.blocks.as_slice() else {
+            return None;
+        };
+        let [Inline::Link { href, content, .. }, rest @ ..] = line.as_slice() else {
+            return None;
+        };
+        let href = href.clone();
+        let open = handler.clone();
+        let title = inlines_to_plain_text(content);
+        let mut details = rest.to_vec();
+        if let Some(Inline::Text(domain)) = details.first_mut() {
+            *domain = domain
+                .trim_start_matches([' ', '·'])
+                .trim_start_matches('(')
+                .trim_end_matches(')')
+                .to_owned();
+        }
+        let accent = theme.accent;
+        let headline = div()
+            .id(("reader-story", index))
+            .role(Role::Link)
+            .aria_label(title.clone())
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(|style| style.underline())
+            .text_size(px(size))
+            .line_height(px((size * 1.4).round()))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(theme.foreground))
+            .cursor_pointer()
+            .hover(move |style| style.text_color(rgb(accent)).underline())
+            .on_click(move |_, window, cx| open(href.clone(), window, cx))
+            .child(title);
+        rows.push(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .gap(px(14.))
+                .py(px((size * 0.75).round()))
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(rgb(theme.hairline))
+                })
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(size * 2.))
+                        .flex()
+                        .justify_end()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(meta_size))
+                        .line_height(px((size * 1.4).round()))
+                        .text_color(rgb(theme.muted))
+                        .child(format!("{:02}", start.saturating_add(index as u64))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.))
+                        .child(headline)
+                        .child(
+                            div()
+                                .font_family(theme.font_sans.clone())
+                                .child(render_inlines(
+                                    &details,
+                                    meta_size,
+                                    meta_size * 1.45,
+                                    theme.secondary,
+                                    ctx,
+                                )),
+                        ),
+                )
+                .into_any_element(),
+        );
+    }
+    Some(
+        div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .children(rows)
+            .into_any_element(),
+    )
+}
+
 fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>) -> AnyElement {
     let theme = ctx.theme;
     let body_lh = (font_size * 1.6).round();
@@ -2725,19 +2817,19 @@ fn render_block(block: &Block, font_size: f32, ctx: &mut BlockRenderContext<'_>)
                 1 => (
                     (font_size * 1.75).round(),
                     (font_size * 1.75 * 1.2).round(),
-                    (font_size * 2.25).round(),
+                    (font_size * 1.55).round(),
                     (font_size * 0.5).round(),
                 ),
                 2 => (
                     (font_size * 1.5).round(),
                     (font_size * 1.5 * 1.25).round(),
-                    (font_size * 2.25).round(),
+                    (font_size * 1.55).round(),
                     (font_size * 0.5).round(),
                 ),
                 3 => (
                     (font_size * 1.2).round(),
                     (font_size * 1.2 * 1.3).round(),
-                    (font_size * 1.75).round(),
+                    (font_size * 1.05).round(),
                     (font_size * 0.4).round(),
                 ),
                 _ => (
@@ -3428,10 +3520,28 @@ pub fn render_reader_viewport(
     let meta = &state.result.document.metadata;
     let report = &state.result.report;
     let s = state.font_size;
-    let column_max_w = (state.measure_ch as f32 * s * 0.58).clamp(480.0, 960.0);
+    let story_count = match state.result.document.blocks.as_slice() {
+        [
+            Block::List {
+                ordered: true,
+                items,
+                ..
+            },
+        ] if report.adapter == AdapterKind::HackerNews => Some(items.len()),
+        _ => None,
+    };
+    let measure = if story_count.is_some() {
+        0.72
+    } else if state.font_family == ReaderFontFamily::Mono {
+        0.61
+    } else {
+        0.58
+    };
+    let column_max_w = (state.measure_ch as f32 * s * measure).clamp(480.0, 960.0);
     let prose_font = match state.font_family {
         ReaderFontFamily::Sans => theme.font_sans.clone(),
         ReaderFontFamily::Serif => theme.font_serif.clone(),
+        ReaderFontFamily::Mono => theme.font_mono.clone(),
     };
 
     let scroll_y = (-f32::from(state.scroll_handle.offset().y)).max(0.0);
@@ -3561,6 +3671,17 @@ pub fn render_reader_viewport(
                         )),
                 )
                 .child(div().w(px(1.)).h(px(14.)).bg(rgb(theme.hairline)))
+                .when(
+                    matches!(&state.source, ReaderSource::LiveHtml { url, .. } if Shell::is_live_http_url(url)),
+                    |row| row.child(text_tab(
+                        "reader-refresh",
+                        "Refresh",
+                        "Refresh Reader",
+                        None,
+                        false,
+                        |this, window, cx| this.refresh_reader(window, cx),
+                    )),
+                )
                 // Text-only extraction mode tabs: Article · Full [· Selection]
                 .child(
                     div()
@@ -3650,13 +3771,10 @@ pub fn render_reader_viewport(
                 ))
                 .child(text_tab(
                     "reader-font-family",
-                    match state.font_family {
-                        ReaderFontFamily::Sans => "Sans",
-                        ReaderFontFamily::Serif => "Serif",
-                    },
-                    "Toggle Sans / Serif font",
+                    state.font_family.label(),
+                    "Cycle typeface · Sans / Serif / Mono",
                     None,
-                    false,
+                    true,
                     |this, _, cx| this.toggle_reader_font_family(cx),
                 ))
                 .child(
@@ -3705,7 +3823,9 @@ pub fn render_reader_viewport(
                 }),
         );
 
-    let eyebrow_meta = format_reader_eyebrow(meta, report);
+    let eyebrow_meta = story_count
+        .map(|count| format!("news.ycombinator.com  ·  {count} stories"))
+        .unwrap_or_else(|| format_reader_eyebrow(meta, report));
 
     let mut scroll_children: Vec<AnyElement> = Vec::new();
     let mut target_scroll_child: Option<usize> = None;
@@ -3934,7 +4054,7 @@ pub fn render_reader_viewport(
                         .max_w(px(column_max_w))
                         .font_family(prose_font.clone())
                         .pb(px(18.))
-                        .mb(px(28.))
+                        .mb(px(if story_count.is_some() { 2. } else { 22. }))
                         .border_b_1()
                         .border_color(rgb(theme.hairline))
                         .flex()
@@ -4003,7 +4123,14 @@ pub fn render_reader_viewport(
                         continue;
                     }
                     let heading_before = render_ctx.heading_cursor;
-                    let rendered = render_block(block, s, &mut render_ctx);
+                    let rendered = if let Block::List { start, items, .. } = block
+                        && story_count.is_some()
+                    {
+                        render_story_list(items, *start, s, &mut render_ctx)
+                            .unwrap_or_else(|| render_block(block, s, &mut render_ctx))
+                    } else {
+                        render_block(block, s, &mut render_ctx)
+                    };
                     let child_idx = scroll_children.len();
                     if let Some(sel) = state.selected_heading
                         && sel >= heading_before
@@ -4126,7 +4253,7 @@ pub fn render_reader_viewport(
                         .overflow_y_scroll()
                         .track_scroll(&state.scroll_handle)
                         .on_scroll(cx.listener(|_, _, _, cx| cx.notify()))
-                        .pt(px(64.))
+                        .pt(px(if story_count.is_some() { 34. } else { 48. }))
                         .px(px(28.))
                         .flex()
                         .flex_col()
@@ -4185,6 +4312,16 @@ mod tests {
 
         assert_eq!(reader.view_mode, ReaderViewMode::Rendered);
         assert_eq!(reader.extract_mode, ExtractMode::Article);
+        assert!(!reader.font_overridden);
+        for family in [
+            ReaderFontFamily::Serif,
+            ReaderFontFamily::Mono,
+            ReaderFontFamily::Sans,
+        ] {
+            reader.toggle_font_family();
+            assert_eq!(reader.font_family, family);
+            assert!(reader.font_overridden);
+        }
         assert!(reader.result.report.word_count > 50);
         // Journal fixture has headings synced to About TOC ("Following the Scheldt", "A ferry on demand", "The long way back").
         assert!(
@@ -4316,6 +4453,39 @@ fn import_plane() -> bool { true }
             .expect("italic highlight");
         assert_eq!(italic_hl.1.font_style, Some(FontStyle::Italic));
         assert_eq!(italic_hl.1.color, None);
+    }
+
+    #[test]
+    fn auto_reader_ignores_dismissed_or_mismatched_results() {
+        let mut manager = ReaderSnapshotManager::new();
+        let vid = ViewId::new(1);
+        let tab_id = TabId::from_ulid(omasium_core::Ulid::from_u128(10));
+        let url = "https://news.ycombinator.com/";
+        for cancel in [true, false] {
+            let id =
+                manager.begin_request(vid, url.into(), PendingSnapshotIntent::Automatic { tab_id });
+            if cancel {
+                manager.cancel_reader_for_tab(tab_id);
+            }
+            let returned = if cancel {
+                url
+            } else {
+                "https://news.ycombinator.com/login"
+            };
+            let response = manager.accept_response(
+                vid,
+                id,
+                Some(url),
+                returned.into(),
+                String::new(),
+                "<p>old</p>".into(),
+                None,
+                false,
+                None,
+            );
+            assert_eq!(response, SnapshotResolution::Stale);
+            assert_eq!(manager.cached_count(), 0);
+        }
     }
 
     #[test]

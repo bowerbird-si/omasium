@@ -973,6 +973,7 @@ impl Shell {
             vault_backend_label,
             site_passthrough_summary,
             site_routing_rule,
+            site_presentation: self.site_choices(&host, tab.is_some_and(|t| t.is_private)),
             reader_outline,
             reading_items: if is_read {
                 self.list_reading_items_live()
@@ -2765,7 +2766,7 @@ impl Shell {
                 self.controller
                     .on_cef_committed(view_id, event.document, &route);
                 self.controller.save_session_snapshot();
-                self.on_reader_nav_committed(view_id, event.document, route.url(), window, cx);
+                self.reset_presentation(view_id, window, cx);
                 // Reapply persisted per-host zoom level (or reset to 100% on host change).
                 let target_zoom = self
                     .controller
@@ -2815,20 +2816,26 @@ impl Shell {
                     .tab_by_view(view_id)
                     .map(|t| t.current_url.clone())
                     .unwrap_or_default();
-                if super::shell::reader_view::strip_url_fragment(&prev_url)
-                    != super::shell::reader_view::strip_url_fragment(route.url())
-                {
+                let changed = super::shell::reader_view::strip_url_fragment(&prev_url)
+                    != super::shell::reader_view::strip_url_fragment(route.url());
+                if changed {
                     self.invalidate_reader_snapshot_for_view(view_id);
                 }
                 self.controller
                     .on_cef_address(view_id, event.document, &route);
+                if changed {
+                    self.reset_presentation(view_id, window, cx);
+                    if !self.views[&view_id].busy {
+                        self.page_ready(view_id, window, cx);
+                    }
+                }
                 if is_active && !self.editing(window, cx) {
                     self.restore_address(window, cx);
                 }
             }
             Update::Failed(reason) => {
                 self.invalidate_reader_snapshot_for_view(view_id);
-                self.on_reader_nav_failed(view_id, window, cx);
+                self.clear_presentation(view_id, window);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(tab_num, reason, host_ref, window);
@@ -2845,7 +2852,7 @@ impl Shell {
                 self.cdp_bridge
                     .fail_view(view_id.raw(), &format!("renderer exited ({code})"));
                 self.invalidate_reader_snapshot_for_view(view_id);
-                self.on_reader_nav_failed(view_id, window, cx);
+                self.clear_presentation(view_id, window);
                 let host_ref = self.host.as_ref();
                 if let Some(view) = self.views.get_mut(&view_id) {
                     view.fail(
@@ -2879,8 +2886,13 @@ impl Shell {
                 }
                 self.controller
                     .on_cef_loading_state(view_id, busy, back, forward);
-                if !busy {
-                    self.on_reader_nav_load_finished(view_id, window, cx);
+                if !busy
+                    && self
+                        .views
+                        .get(&view_id)
+                        .is_some_and(|v| v.document_id() == event.document)
+                {
+                    self.page_ready(view_id, window, cx);
                 }
             }
             Update::Title(title) => {

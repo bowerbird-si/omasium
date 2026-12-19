@@ -1006,3 +1006,101 @@ return {
         DiagnosticKind::SyntaxError
     );
 }
+
+#[test]
+fn presentation_preferences_merge_dotted_hosts_and_respect_lua() {
+    let dir = TempDir::new().unwrap();
+    let mut mgr = ConfigManager::new(dir.path().into());
+    mgr.load_initial();
+    assert!(!mgr.config().reader.auto_tuned && !mgr.config().styler.auto_tuned);
+    let reader = "sites.news.ycombinator.com.reader.auto";
+    let styler = "sites.news.ycombinator.com.styler.auto";
+    for key in [
+        "reader.auto_tuned",
+        "styler.auto_tuned",
+        reader,
+        styler,
+        "sites.example.org.reader.auto",
+    ] {
+        assert_eq!(
+            mgr.set_ui_override(key, true.into()).unwrap(),
+            UiOverrideStatus::Applied
+        );
+    }
+    mgr.save_ui_overrides().unwrap();
+    fs::write(
+        dir.path().join("config.lua"),
+        r#"return {
+        version=1, reader={auto_tuned=false}, styler={auto_tuned=true},
+        sites={["news.ycombinator.com"]={reader={strip={".extra"}},styler={auto=false}}}
+    }"#,
+    )
+    .unwrap();
+    let mut mgr = ConfigManager::new(dir.path().into());
+    assert!(mgr.load_initial().applied_lua);
+    assert!(!mgr.config().reader.auto_tuned && mgr.config().styler.auto_tuned);
+    assert!(mgr.get_value(reader).unwrap().source.is_ui_override());
+    assert_eq!(
+        mgr.config().sites["example.org"]
+            .reader
+            .as_ref()
+            .unwrap()
+            .auto,
+        Some(true)
+    );
+    let hn = &mgr.config().sites["news.ycombinator.com"];
+    assert_eq!(hn.reader.as_ref().unwrap().strip, [".extra"]);
+    assert_eq!(hn.styler.as_ref().unwrap().auto, Some(false));
+    assert!(matches!(
+        mgr.set_ui_override(styler, true.into()).unwrap(),
+        UiOverrideStatus::ShadowedByLua { .. }
+    ));
+    assert!(mgr.clear_ui_override(reader).unwrap());
+    assert_eq!(
+        mgr.config().sites["news.ycombinator.com"]
+            .reader
+            .as_ref()
+            .unwrap()
+            .auto,
+        None
+    );
+}
+
+#[test]
+fn presentation_typefaces_are_independent_and_persistent() {
+    let dir = TempDir::new().unwrap();
+    let mut mgr = ConfigManager::new(dir.path().into());
+    mgr.load_initial();
+    for (field, family) in [
+        ("reader.font_family", "mono"),
+        ("styler.font_family", "serif"),
+    ] {
+        assert_eq!(
+            mgr.set_ui_override(field, family.into()).unwrap(),
+            UiOverrideStatus::Applied
+        );
+    }
+    mgr.save_ui_overrides().unwrap();
+    let mut restored = ConfigManager::new(dir.path().into());
+    restored.load_initial();
+    assert_eq!(restored.config().reader.font_family, ReaderFontFamily::Mono);
+    assert_eq!(
+        restored.config().styler.font_family,
+        ReaderFontFamily::Serif
+    );
+    fs::write(
+        dir.path().join("config.lua"),
+        r#"return {version=1,reader={font_family="serif"},styler={font_family="mono"}}"#,
+    )
+    .unwrap();
+    let mut overridden = ConfigManager::new(dir.path().into());
+    assert!(overridden.load_initial().applied_lua);
+    assert_eq!(
+        overridden.config().reader.font_family,
+        ReaderFontFamily::Serif
+    );
+    assert_eq!(
+        overridden.config().styler.font_family,
+        ReaderFontFamily::Mono
+    );
+}

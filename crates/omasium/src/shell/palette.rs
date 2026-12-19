@@ -473,6 +473,24 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+Shift+C"),
     },
     ShellCommandDef {
+        id: "page.typeface",
+        title: "Cycle typeface",
+        subtitle: "Sans, Serif or Mono for Reader or the styled page",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "styler.toggle",
+        title: "Toggle Styler",
+        subtitle: "Apply the Omarchy palette to the live website",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "reader.refresh",
+        title: "Refresh Reader",
+        subtitle: "Capture the current live page again",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "reader.toggle",
         title: "Toggle Reader Mode",
         subtitle: "Read current page without clutter",

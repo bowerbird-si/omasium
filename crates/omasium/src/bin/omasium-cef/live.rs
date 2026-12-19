@@ -17,6 +17,8 @@ mod host_protocol;
 mod reader_bridge;
 #[path = "shield_handler.rs"]
 mod shield_handler;
+#[path = "styler.rs"]
+mod styler;
 #[path = "webauthn_bridge.rs"]
 mod webauthn_bridge;
 
@@ -4444,6 +4446,16 @@ wrap_task! {
                         {
                             apply_color_scheme_cdp(&host, &self.ctx.next_cdp_id, *dark, bg);
                         }
+                    }
+                }
+                HostCommand::SetPageStyle {view_id, document, style} => {
+                    let bid = self.ctx.registry.lock().unwrap().views.get(view_id)
+                        .filter(|e| e.bridge.document() == *document)
+                        .map(|e| e.browser_id);
+                    if let Some(frame) = bid.and_then(browser_host_get_browser_by_identifier)
+                        .and_then(|b| b.main_frame()) {
+                        let script = styler::script(style.as_ref());
+                        frame.execute_java_script(Some(&script.as_str().into()), Some(&"omasium://styler".into()), 0);
                     }
                 }
                 HostCommand::ExtractDomSnapshot {

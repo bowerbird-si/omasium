@@ -675,6 +675,7 @@ pub struct RightPanelInfo {
     pub vault_backend_label: String,
     pub site_passthrough_summary: String,
     pub site_routing_rule: Option<String>,
+    pub site_presentation: [Option<bool>; 2],
     pub reader_outline: Option<ReaderOutlineSummary>,
     pub reading_items: Vec<ReadingItemRecord>,
     pub bookmarks: Vec<BookmarkRecord>,
@@ -2152,6 +2153,36 @@ fn render_about_tab(
             .child(kit::kv_row_custom("Profile", profile_value, theme))
             .child(kit::kv_row_custom("Vault", vault_value, theme))
             .child(kit::kv_row_custom("Routing", routing_value, theme))
+            .when(
+                info.url.starts_with("https://") || info.url.starts_with("http://"),
+                |card| {
+                    card.children(
+                        ["Reader", "Styler"]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, name)| {
+                                let label = match info.site_presentation[i] {
+                                    None => "Use global",
+                                    Some(true) => "Always",
+                                    Some(false) => "Never",
+                                };
+                                let value = div()
+                                    .id(("site-presentation", i))
+                                    .role(Role::Button)
+                                    .aria_label(format!("{name} for this site · {label}"))
+                                    .cursor_pointer()
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.accent))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.cycle_site_choice(i, window, cx)
+                                    }))
+                                    .child(format!("{label} ▸"))
+                                    .into_any_element();
+                                kit::kv_row_custom(name, value, theme)
+                            }),
+                    )
+                },
+            )
             .child(kit::kv_row(
                 "Shortcuts",
                 info.site_passthrough_summary.clone(),

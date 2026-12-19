@@ -525,6 +525,29 @@ const raw = vm.runInNewContext(script, {
   TextEncoder,
 });
 
+// Only visible consent or subscription prompts should veto automatic entry.
+for (const visible of [true, false]) {
+  const page = JSON.parse(vm.runInNewContext(script, {
+    window: win, document: { ...doc, querySelectorAll: selector => selector.includes("paywall")
+      ? [{ getClientRects: () => [1], checkVisibility: () => visible }] : [] },
+    location: { href: doc.URL }, TextEncoder,
+  }));
+  if (page.html.includes("data-omasium-skip-auto-reader") !== visible) {
+    throw new Error("Incorrect automatic Reader decision for a subscription prompt");
+  }
+}
+
+// Form interaction must veto automatic entry without leaking the typed value.
+const draft = JSON.parse(vm.runInNewContext(script, {
+  window: win, document: { ...doc, querySelectorAll: () => [
+    { type: "text", value: "private draft", defaultValue: "", getClientRects: () => [1] }
+  ] }, location: { href: doc.URL }, TextEncoder,
+}));
+if (!draft.html.includes("data-omasium-skip-auto-reader") ||
+    draft.html.includes("private draft") || htmlEl.hasAttribute("data-omasium-skip-auto-reader")) {
+  throw new Error("Invalid auto-reader form marker");
+}
+
 // Verify live DOM was NEVER mutated.
 if (
   hiddenDisplay.hasAttribute("data-omasium-hidden") ||

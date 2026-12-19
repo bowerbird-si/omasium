@@ -1,0 +1,44 @@
+#hnmain:has(.athing) {
+  &, & :is(table, tr, td, .title, .commtext, .comment, .pagetop) {
+    color: var(--omasium-fg) !important;
+    background-color: var(--omasium-bg) !important;
+  }
+  & :is(td, .title, .commtext, .comment, .commtext p, .toptext, textarea) {
+    font-family: var(--omasium-prose) !important;
+  }
+  & td[bgcolor], & td[bgcolor] :is(table, td) { background-color: var(--omasium-surface) !important; }
+  & td[bgcolor]:has(.pagetop) { padding: .6rem .5rem; border-radius: 6px; }
+  & .pagetop { background-color: transparent !important; font: 14px/1.6 var(--omasium-sans) !important; color: var(--omasium-line) !important; }
+  & .pagetop a { color: var(--omasium-fg) !important; padding-inline: .18em; }
+  & .pagetop .hnname a, & .pagetop .topsel a { color: var(--omasium-link) !important; font-weight: 700; }
+  & a { text-decoration: none !important; }
+  & a:hover { color: var(--omasium-link) !important; text-decoration: underline !important; }
+  & .athing:not(.comtr) > .title { font-size: 15px !important; line-height: 1.45; }
+  & .titleline > a:link { color: var(--omasium-fg) !important; font-weight: 500; }
+  & .titleline > a:visited { color: var(--omasium-visited) !important; }
+  & .rank { font: 12px/1.65 var(--omasium-mono) !important; padding-inline: .45em; }
+  & :is(.subtext, .subline, .comhead, .sitestr, .rank, .age, .score, .sitebit, .subtext a, .comhead a) {
+    color: var(--omasium-muted) !important;
+  }
+  & :is(.subtext, .subline, .comhead, .sitestr, .sitebit) {
+    font: 12px/1.6 var(--omasium-sans) !important;
+  }
+  & .subtext { padding-block: 1px 5px; }
+  & :is(.subline, .subtext) > a:last-child, & .comhead .hnuser, & .togg { color: var(--omasium-inline) !important; }
+  & .votelinks { padding: 3px .35em 0 .1em; }
+  & .titleline > a:hover, & .pagetop a:hover { color: var(--omasium-link) !important; }
+  & .titleline { overflow-wrap: anywhere; }
+  & :is(.subline,.subtext) .age { margin-inline-start: .22em; }
+  & .comment pre { overflow-x: auto; font-size: .9em; }
+  & .comment pre code { line-height: 1.55; }
+  & :is(.commtext, .toptext) { overflow-wrap: anywhere; }
+  & .votearrow { opacity: .9; }
+  & .votearrow:hover { opacity: 1; }
+  & :is(.commtext, .commtext p, .toptext, .comment) { font-size: 15px !important; line-height: 1.6; }
+  & .commtext:is(.c5a,.c73,.c88,.c9c,.cae,.cbe,.cce,.cdd),
+  & .commtext:is(.c5a,.c73,.c88,.c9c,.cae,.cbe,.cce,.cdd) p { color: var(--omasium-muted) !important; }
+  & .commtext a:link { color: var(--omasium-inline) !important; text-decoration: underline !important; }
+  & :is(textarea, input[type=submit]) { border: 1px solid var(--omasium-line) !important; border-radius: 4px; padding: .45em .7em; }
+  & input[type=submit] { font: 13px var(--omasium-sans) !important; cursor: pointer; }
+  & input[type=submit]:hover { background-color: var(--omasium-hover) !important; }
+}

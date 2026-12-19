@@ -158,6 +158,28 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
 
     const liveRoot = doc.documentElement;
     const cloneRoot = liveRoot.cloneNode(true);
+    // Mark only the snapshot. Never copy current form values into this signal.
+    const editing = doc.activeElement?.matches("textarea,input,select,[contenteditable=true]") ||
+      Array.from(doc.querySelectorAll?.("textarea,input,select") ?? []).some(el => {
+        if (el.type === "hidden" || !el.getClientRects().length) return false;
+        if (el.type === "password") return true;
+        if (el.tagName === "SELECT") {
+          const options = Array.from(el.options);
+          if (!el.multiple && !options.some(o => o.defaultSelected)) return el.selectedIndex > 0;
+          return options.some(o => o.selected !== o.defaultSelected);
+        }
+        if (["radio", "checkbox"].includes(el.type)) return el.checked !== el.defaultChecked;
+        return el.value !== el.defaultValue;
+      });
+    const wiki = /\.wikipedia\.org$/.test(doc.location?.hostname || "");
+    const missingArticle = wiki && !doc.querySelector('#mw-content-text, .mw-parser-output');
+    const gated = Array.from(doc.querySelectorAll?.(
+      'dialog[open], [aria-modal="true"], [id="paywall" i], [class~="paywall" i], [data-testid*="paywall" i], [data-test-id*="paywall" i], iframe[src*="consent" i]'
+    ) ?? []).some(el => el.getClientRects().length && el.checkVisibility?.({visibilityProperty:true, opacityProperty:true}) !== false);
+    if (editing || gated || missingArticle || doc.querySelector('[role="application"], [contenteditable="true"][role="textbox"]') ||
+        (doc.querySelector("video,audio") && !doc.querySelector("article,main p"))) {
+      cloneRoot.setAttribute("data-omasium-skip-auto-reader", "1");
+    }
     const getCS =
       typeof window !== "undefined" && typeof window.getComputedStyle === "function"
         ? window.getComputedStyle.bind(window)

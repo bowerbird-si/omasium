@@ -158,6 +158,35 @@ pub struct ShieldBlockedEntry {
     pub cname_target: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PageAdapter {
+    Generic,
+    Wikipedia,
+    HackerNews,
+    NewsArticle,
+    NewsFront,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PageStyle {
+    pub family: omasium_config::ReaderFontFamily,
+    pub sans: String,
+    pub serif: String,
+    pub mono: String,
+    pub adapter: PageAdapter,
+    pub dark: bool,
+    pub background: u32,
+    pub surface: u32,
+    pub foreground: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub visited: u32,
+    pub border: u32,
+    pub selection: u32,
+    pub selection_text: u32,
+    pub danger: u32,
+}
+
 /// Commands sent from the GPUI shell host to the shared `omasium-cef` helper.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +294,12 @@ pub enum HostCommand {
     /// Synchronize the live Omarchy system color scheme (`prefers-color-scheme`) and
     /// default background color across all current and future CEF views without reload.
     SetColorScheme { dark: bool, background_rgb: u32 },
+    /// Replace the owned main-document stylesheet, or remove it with `None`.
+    SetPageStyle {
+        view_id: u64,
+        document: u64,
+        style: Option<PageStyle>,
+    },
 
     // --- Additive Live Reader Mode DOM Snapshot & Figure Image Bridge (`BWB-1578`) ---
     /// Capture a live, post-JS DOM + `getComputedStyle` snapshot from `view_id`'s main
@@ -1116,6 +1151,7 @@ mod tests {
                 dark: true,
                 background_rgb: 0x282828,
             },
+            HostCommand::SetPageStyle { view_id: 1, document: 2, style: None },
             HostCommand::ExtractDomSnapshot {
                 view_id: 7,
                 request_id: 19,
