@@ -1,0 +1,101 @@
+#!/usr/bin/env python3
+"""Check an in-place profile update without connecting to any existing session."""
+
+import argparse
+import hashlib
+import os
+import runpy
+import signal
+import sqlite3
+import subprocess as sp
+from pathlib import Path
+
+live = runpy.run_path(str(Path(__file__).resolve().parents[1] / "scripts/live-smoke"))
+until, require = live["until"], live["require"]
+
+
+def exercise(index, out, env):
+    db = Path(env["XDG_DATA_HOME"]) / "omasium/omasium.sqlite"
+
+    def query(table):
+        if not db.is_file():
+            return []
+        with sqlite3.connect(db) as conn:
+            return conn.execute(f"SELECT id,url FROM {table} WHERE deleted_at IS NULL ORDER BY id").fetchall()
+
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=8)
+
+    def title():
+        return b"Following the Scheldt" in run("swaymsg", "-r", "-t", "get_tree")
+
+    versions = []
+    tabs = []
+    bookmarks = []
+    for phase, binary in [("before", options.old), ("after", options.new), ("restart", options.new)]:
+        # v0.2.0 lacks --version. The executable's digest identifies the source.
+        with binary.open("rb") as stream:
+            versions.append(hashlib.file_digest(stream, "sha256").hexdigest())
+        with (out / f"{phase}.log").open("wb") as stream:
+            app = sp.Popen([binary], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+            try:
+                if phase == "before":
+                    until(lambda: b'"omasium"' in run("swaymsg", "-r", "-t", "get_tree"), "first window")
+                    run(
+                        "wtype",
+                        "-s",
+                        "550",
+                        "-M",
+                        "ctrl",
+                        "-k",
+                        "l",
+                        "-m",
+                        "ctrl",
+                        "-s",
+                        "250",
+                        "-d",
+                        "20",
+                        "omasium://journal/",
+                        "-k",
+                        "Return",
+                        "-s",
+                        "300",
+                    )
+                until(title, f"fixture missing {phase}", timeout=18)
+                run("grim", str(out / f"{phase}.png"))
+                if phase == "before":
+                    run("wtype", "-s", "250", "-M", "ctrl", "-k", "d", "-m", "ctrl", "-s", "250")
+                    until(lambda: len(query("bookmarks")) == 1, "bookmark not created")
+                else:
+                    require(query("bookmarks") == bookmarks, "bookmark changed during update")
+                    require(query("tabs") == tabs, "saved tabs changed during update")
+                run("swaymsg", '[app_id="^omasium$"] kill')
+                require(app.wait(timeout=12) == 0, "abnormal close")
+                until(lambda pid=app.pid: not live["session_exists"](pid), "orphaned processes")
+            finally:
+                if app.poll() is None:
+                    os.killpg(app.pid, signal.SIGTERM)
+                    app.wait(timeout=7)
+        if phase == "before":
+            tabs = query("tabs")
+            bookmarks = query("bookmarks")
+            require(len(tabs) == len(bookmarks) == 1, "old profile has no saved tab or bookmark")
+        with sqlite3.connect(db) as conn:
+            require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "bad database")
+            require(not conn.execute("PRAGMA foreign_key_check").fetchall(), "broken relationships")
+    return {
+        "binary_sha256": versions,
+        "bookmark_retained": True,
+        "tab_retained": True,
+        "integrity_check": "ok",
+    }
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--old", type=Path, required=True)
+    parser.add_argument("--new", type=Path, required=True)
+    options = parser.parse_args()
+    options.old = options.old.resolve(strict=True)
+    options.new = options.new.resolve(strict=True)
+    live["main"](exercise, (1,))

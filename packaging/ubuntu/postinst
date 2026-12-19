@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+if [ "$1" = configure ] && [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] &&
+   [ -r /etc/apparmor.d/abi/4.0 ] && command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -r /etc/apparmor.d/omasium-cef
+fi

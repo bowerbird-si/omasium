@@ -23,8 +23,15 @@ contents:
     type: tree
   - src: ./BUILD_MANIFEST.json
     dst: /usr/share/doc/omasium/BUILD_MANIFEST.json
+  - src: ./ubuntu/omasium-cef
+    dst: /etc/apparmor.d/omasium-cef
+    packager: deb
+    type: config|noreplace
 overrides:
   deb:
+    scripts:
+      postinstall: ./ubuntu/postinst
+      preremove: ./ubuntu/prerm
     depends:
       - libasound2t64 | libasound2
       - libatk-bridge2.0-0t64 | libatk-bridge2.0-0

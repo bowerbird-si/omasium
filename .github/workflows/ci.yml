@@ -225,7 +225,8 @@ jobs:
 
       - name: Exercise CEF integration on a private compositor
         run: |
-          sudo apt-get install -y --no-install-recommends sway grim wtype wl-clipboard mesa-vulkan-drivers dbus-x11 ffmpeg
+          sudo apt-get install -y --no-install-recommends apparmor sway grim wtype wl-clipboard mesa-vulkan-drivers dbus-x11 ffmpeg
+          scripts/ci-cef-profile target/debug/omasium-cef
           cargo test --locked --workspace --features cef
           cargo build --locked --features cef -p omasium -p omasium-cli -p omasium-mcp --bins
           scripts/test-desktop

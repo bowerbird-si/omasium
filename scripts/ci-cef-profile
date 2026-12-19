@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Confine the namespace exception to this exact helper in a disposable runner.
+# This is never part of a local build or the browser's startup path.
+set -euo pipefail
+if [[ ${GITHUB_ACTIONS:-} != true || ${RUNNER_ENVIRONMENT:-} != github-hosted ]]; then
+  echo 'Only for ephemeral GitHub-hosted Linux runners' >&2
+  exit 2
+fi
+setting=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+[[ -r $setting && $(cat "$setting") == 1 ]] || exit 0
+helper=$(realpath -e -- "${1:?missing omasium-cef path}")
+[[ -x $helper && $helper =~ ^/[a-zA-Z0-9._/-]+/omasium-cef$ ]] || exit 2
+profile=$(mktemp)
+trap 'rm -f "$profile"' EXIT
+sed "s|^/usr/lib/omasium/omasium-cef |$helper |" packaging/ubuntu/omasium-cef > "$profile"
+sudo -n apparmor_parser -r "$profile"
+echo "Loaded Ubuntu user namespace profile for $helper"

@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+if [ "$1" = remove ] && [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] &&
+   [ -r /etc/apparmor.d/abi/4.0 ] && [ -f /etc/apparmor.d/omasium-cef ] &&
+   command -v apparmor_parser >/dev/null 2>&1; then
+    apparmor_parser -R /etc/apparmor.d/omasium-cef || true
+fi

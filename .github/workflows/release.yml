@@ -70,7 +70,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             ffmpeg \
-            sway grim wtype mesa-vulkan-drivers desktop-file-utils \
+            apparmor sway grim wtype mesa-vulkan-drivers desktop-file-utils \
             binutils \
             bzip2 \
             clang \
@@ -98,6 +98,24 @@ jobs:
             pkg-config \
             zstd
 
+      - name: Check sandbox startup and prepare previous release for the upgrade test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -m)" in
+            x86_64) sha=6af0c7e96bc8d2ec9295d1b1a4fe320f0550de2abdfc2969dfc47e2a73b10da8 ;;
+            aarch64) sha=44b062cffab79b3067f737b577956bf634a0257ff20df07947f1372ab80462a2 ;;
+            *) exit 2 ;;
+          esac
+          archive="omasium-0.2.0-linux-$(uname -m).tar.zst"
+          mkdir -p "$RUNNER_TEMP/previous"
+          gh release download v0.2.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
+          unset GH_TOKEN
+          echo "$sha  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/previous" --strip-components=1
+          scripts/ci-cef-profile "$RUNNER_TEMP/previous/lib/omasium/omasium-cef"
+          OMASIUM_TEST_BIN_DIR="$RUNNER_TEMP/previous/bin" scripts/startup-smoke --cycles 1
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -124,6 +142,8 @@ jobs:
       - name: Stage stripped release archives and manifest
         env:
           OMASIUM_TEST_ARCHIVES: "1"
+          OMASIUM_CI_PROFILE: "1"
+          OMASIUM_UPGRADE_FROM: ${{ runner.temp }}/previous/bin/omasium
           OMASIUM_DRY_RUN: ${{ steps.meta.outputs.is_tag == 'true' && '0' || '1' }}
           OMASIUM_REQUIRE_AVC: ${{ vars.OMASIUM_REQUIRE_AVC || '0' }}
         run: |

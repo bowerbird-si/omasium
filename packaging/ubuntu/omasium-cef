@@ -1,0 +1,8 @@
+# Chromium creates a user namespace for its sandboxed child processes.
+abi <abi/4.0>,
+include <tunables/global>
+
+/usr/lib/omasium/omasium-cef flags=(unconfined) {
+  userns,
+  include if exists <local/omasium-cef>
+}

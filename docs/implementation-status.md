@@ -129,6 +129,12 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | P3 | Manifest and archive verification with a repeatable Nix update patch. | Nix builds, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
+## Package and upgrade checks
+
+Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
+
+Release builds test startup and a migration from v0.2.0 with disposable data. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
+
 ## Local verification
 
 Run the following on a configured Linux build machine. Live cases start a disposable compositor. They do not need an existing browser or signed-in account.

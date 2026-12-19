@@ -145,6 +145,12 @@ install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
 
 # Test exactly the stripped bytes that will be shipped. A stock build may
 # advertise only its measured capabilities. A codec-enabled build must pass.
+test_helper_profile() {
+  if [[ ${OMASIUM_CI_PROFILE:-0} == 1 ]]; then
+    scripts/ci-cef-profile "$1/lib/omasium/omasium-cef"
+  fi
+}
+test_helper_profile "$BUNDLE"
 media_flags=()
 if [[ "${OMASIUM_REQUIRE_AVC:-0}" == 1 ]]; then media_flags+=(--require-avc); fi
 scripts/media-playback --helper "$BUNDLE/lib/omasium/omasium-cef" --out "$STAGE_ROOT/media.json" "${media_flags[@]}" >/dev/null
@@ -237,11 +243,15 @@ for flavor in zst gz; do
       zst) scenario=--recovery ;;
       gz) scenario=--passkey ;;
     esac
+    test_helper_profile "$extracted"
     OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke "$scenario"
     if [[ "$flavor" == zst ]]; then
       OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --approval
       OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --automation
       OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --moves
+      if [[ -n ${OMASIUM_UPGRADE_FROM:-} ]]; then
+        scripts/upgrade-smoke --old "$OMASIUM_UPGRADE_FROM" --new "$extracted/bin/omasium"
+      fi
     fi
   fi
 done

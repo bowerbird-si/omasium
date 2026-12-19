@@ -16,6 +16,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 tar --zstd -xf "$dist/$name.tar.zst" -C "$tmp"
 config="$PWD/packaging/nfpm.yaml"
+cp -R packaging/ubuntu "$tmp/$name/ubuntu"
 dist=$(realpath "$dist")
 cd "$tmp/$name"
 for format in deb rpm; do
