@@ -269,15 +269,83 @@ struct RegistryState {
     cached_capabilities: Option<(u64, GpuSurfaceCapabilities)>,
 }
 
-/// Process-local active surface registry for the live GPUI window renderer.
+/// Stable, `Send + Sync` identifier derived from a native window handle so each
+/// GPUI window resolves its own `WgpuAtlas` / `ExternalSurfaceRegistry` instead
+/// of competing over a single process-global slot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WindowSurfaceKey {
+    Wayland(usize),
+    Xcb(u32),
+    Xlib(u64),
+    Win32(isize),
+    AppKit(usize),
+    Other(u64),
+}
+
+impl WindowSurfaceKey {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn from_raw(raw: raw_window_handle::RawWindowHandle) -> Option<Self> {
+        use raw_window_handle::RawWindowHandle;
+        match raw {
+            RawWindowHandle::Wayland(h) => Some(Self::Wayland(h.surface.as_ptr() as usize)),
+            RawWindowHandle::Xcb(h) => Some(Self::Xcb(h.window.get())),
+            RawWindowHandle::Xlib(h) => Some(Self::Xlib(h.window as u64)),
+            RawWindowHandle::Win32(h) => Some(Self::Win32(h.hwnd.get())),
+            RawWindowHandle::AppKit(h) => Some(Self::AppKit(h.ns_view.as_ptr() as usize)),
+            _ => {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                raw.hash(&mut hasher);
+                Some(Self::Other(hasher.finish()))
+            }
+        }
+    }
+}
+
+/// Process-local fallback active surface registry (kept for single-window tests
+/// and callers without a `HasWindowHandle`).
 static ACTIVE_REGISTRY: Mutex<Option<Arc<ExternalSurfaceRegistry>>> = Mutex::new(None);
+
+/// Per-window external surface registry table keyed by native window handle.
+/// Stores `Weak` references so closed windows never leak and GPU device recovery
+/// (which preserves `WgpuAtlas`) keeps the same entry alive without drop races.
+static WINDOW_REGISTRIES: Mutex<
+    Option<HashMap<WindowSurfaceKey, std::sync::Weak<ExternalSurfaceRegistry>>>,
+> = Mutex::new(None);
 
 pub(crate) fn register_active_surface_registry(registry: Arc<ExternalSurfaceRegistry>) {
     *ACTIVE_REGISTRY.lock() = Some(registry);
 }
 
-/// Returns the active GPUI window renderer's external surface registry, if a
-/// `WgpuRenderer` has been created.
+pub(crate) fn register_window_surface_registry(
+    key: WindowSurfaceKey,
+    registry: &Arc<ExternalSurfaceRegistry>,
+) {
+    let mut map_guard = WINDOW_REGISTRIES.lock();
+    let map = map_guard.get_or_insert_with(HashMap::new);
+    map.retain(|_, weak| weak.strong_count() > 0);
+    map.insert(key, Arc::downgrade(registry));
+}
+
+/// Returns the external surface registry attached to the specific GPUI window's
+/// `WgpuAtlas`, preventing multi-window applications (e.g., main browser + Peek
+/// + PiP) from binding textures to another window's atlas.
+#[cfg(not(target_family = "wasm"))]
+pub fn surface_registry_for_window<W: raw_window_handle::HasWindowHandle>(
+    window: &W,
+) -> Option<Arc<ExternalSurfaceRegistry>> {
+    let raw = window.window_handle().ok()?.as_raw();
+    let key = WindowSurfaceKey::from_raw(raw)?;
+    let map_guard = WINDOW_REGISTRIES.lock();
+    map_guard
+        .as_ref()
+        .and_then(|map| map.get(&key))
+        .and_then(std::sync::Weak::upgrade)
+}
+
+/// Returns the most recently created GPUI window renderer's external surface
+/// registry, if a `WgpuRenderer` has been created. Prefer
+/// [`surface_registry_for_window`] in multi-window applications.
 pub fn active_surface_registry() -> Option<Arc<ExternalSurfaceRegistry>> {
     ACTIVE_REGISTRY.lock().clone()
 }

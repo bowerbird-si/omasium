@@ -16,7 +16,8 @@ use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
     FontWeight, KeyBinding, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollDelta, ScrollEvent,
-    Task, Window, WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px, rgb,
+    StyleRefinement, Task, WeakEntity, Window, WindowBounds, WindowOptions, actions, canvas, div,
+    prelude::*, px, rgb,
 };
 use gpui_base::input::{InputAccessibility, InputEvent, InputState, TextareaState};
 use omasium::diagnostics::{
@@ -69,7 +70,9 @@ use shell::host_protocol::{
     validate_reader_image_url,
 };
 use shell::icons::{Icon, icon_svg, keybind_tooltip};
-use shell::layout::{PanelPresentation, UltraNarrowSide, WorkspaceSwitcherPlacement};
+use shell::layout::{
+    PanelPresentation, RAIL_WIDTH, TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement,
+};
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
 };
@@ -299,7 +302,146 @@ pub(crate) struct Shell {
     last_synced_color_scheme: Option<(bool, u32)>,
     last_disconnect_error: Option<String>,
     synthetic_surface: Option<SyntheticSurfaceState>,
+    surface_registry: Option<Arc<gpui_renderer_wgpu::ExternalSurfaceRegistry>>,
     chrome_flags_cache: std::cell::RefCell<Option<ChromeFlagsCacheEntry>>,
+    topbar_view: Entity<TopBarView>,
+    left_rail_view: Entity<LeftRailView>,
+    right_panel_view: Entity<RightPanelView>,
+}
+
+/// Cached GPUI entity for the Browser Top Bar (`Astra P1 #3`).
+/// Observes `Shell` and `Theme`, so steady-state 120 Hz web frames notifying
+/// `WebCanvasView` never re-run Top Bar rendering, layout, or painting.
+struct TopBarView {
+    shell: WeakEntity<Shell>,
+}
+
+impl Render for TopBarView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return div().w_full().h(px(TOP_BAR_HEIGHT)).into_any_element();
+        };
+        let theme = cx.global::<Theme>().clone();
+        shell_entity.update(cx, |shell, shell_cx| {
+            let editing = shell.editing(window, shell_cx);
+            let committed_url = shell.committed_address().to_owned();
+            let workspace_label = shell.controller.workspace_chip_label();
+            let workspace_icon_key = shell.controller.active_workspace_icon();
+            let is_private_ws = shell.controller.is_private_workspace_active();
+            let pinned_extensions = shell.extensions_manager.pinned_badges(is_private_ws);
+            let rail_open = !shell.controller.rail_folded();
+            let (has_note, show_lowered_shield) = shell.active_chrome_flags();
+            let download_linger =
+                Duration::from_secs(shell.config_manager.config().downloads.pill_linger_secs);
+            let download_pill =
+                compute_download_pill(&shell.controller, Instant::now(), download_linger);
+            let audio_pill = compute_folded_audio_pill(&shell.controller);
+            let downloads_panel_open = shell.right_panel.is_downloads_open();
+            let media_popover_open = shell.chrome.overlay == Some(OverlayKind::MediaPopover);
+            let reader_active = shell.is_active_tab_in_reader();
+            let active_zoom_percent = shell.active_zoom_percent();
+            let nav_state = shell.active_topbar_nav_state();
+            render_top_bar(
+                &committed_url,
+                &workspace_label,
+                workspace_icon_key.as_deref(),
+                is_private_ws,
+                shell.chrome.workspace_switcher_placement,
+                &shell.address,
+                rail_open,
+                shell.right_panel.open,
+                has_note,
+                show_lowered_shield,
+                download_pill,
+                audio_pill,
+                downloads_panel_open,
+                media_popover_open,
+                reader_active,
+                active_zoom_percent,
+                pinned_extensions,
+                editing,
+                shell.invalid,
+                nav_state,
+                shell.chrome.overlay,
+                shell.held_ctrl.is_visible(),
+                &theme,
+                shell_cx,
+            )
+            .into_any_element()
+        })
+    }
+}
+
+/// Cached GPUI entity for the Docked Left Rail (`Astra P1 #3`).
+struct LeftRailView {
+    shell: WeakEntity<Shell>,
+}
+
+impl Render for LeftRailView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return div().w(px(RAIL_WIDTH)).h_full().into_any_element();
+        };
+        let theme = cx.global::<Theme>().clone();
+        shell_entity.update(cx, |shell, shell_cx| {
+            render_left_rail(
+                shell,
+                &shell.controller,
+                PanelPresentation::Docked,
+                shell.chrome.workspace_switcher_placement,
+                &shell.rail_focus,
+                shell.held_ctrl.is_visible(),
+                shell.chrome.overlay,
+                shell.chrome.rail_folder_prompt.as_ref(),
+                shell.chrome.rail_folder_error.as_deref(),
+                &shell.rail_folder_input,
+                &theme,
+                shell_cx,
+            )
+            .into_any_element()
+        })
+    }
+}
+
+/// Cached GPUI entity for the Docked Right Siderail (`Astra P1 #3`).
+/// Defers `active_right_panel_info()` and panel DOM construction until `Shell`
+/// or panel child inputs actually change.
+struct RightPanelView {
+    shell: WeakEntity<Shell>,
+}
+
+impl Render for RightPanelView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return div().h_full().into_any_element();
+        };
+        let theme = cx.global::<Theme>().clone();
+        shell_entity.update(cx, |shell, shell_cx| {
+            let layout = shell.chrome_layout(window);
+            let info = shell.active_right_panel_info(shell_cx);
+            render_right_panel(
+                shell,
+                info,
+                &shell.right_panel,
+                PanelPresentation::Docked,
+                layout.effective_right_panel_width,
+                &shell.right_panel_focus,
+                &shell.note_textarea,
+                &shell.read_filter,
+                &shell.saved_filter,
+                &shell.bookmark_folder_input,
+                &shell.history_filter,
+                &shell.downloads_filter,
+                &shell.zap_selector_input,
+                &shell.extension_path_input,
+                &shell.agent_tab,
+                &shell.agent_focus,
+                &theme,
+                shell_cx,
+            )
+            .into_any_element()
+        })
+    }
 }
 
 struct ChromeFlagsCacheEntry {
@@ -317,10 +459,9 @@ impl Shell {
             RenderPreference::Auto => {
                 let has_wayland =
                     std::env::var_os("WAYLAND_DISPLAY").is_some_and(|display| !display.is_empty());
-                let supports_dmabuf =
-                    gpui_renderer_wgpu::active_surface_registry().is_some_and(|registry| {
-                        to_consumer_capabilities(&registry.capabilities()).supports_dmabuf_import()
-                    });
+                let supports_dmabuf = self.surface_registry.as_ref().is_some_and(|registry| {
+                    to_consumer_capabilities(&registry.capabilities()).supports_dmabuf_import()
+                });
                 if has_wayland && supports_dmabuf {
                     RenderMode::Accelerated
                 } else {
@@ -1007,6 +1148,37 @@ impl Shell {
             }
         });
 
+        let shell_entity = cx.entity();
+        let topbar_view = cx.new({
+            let shell_entity = shell_entity.clone();
+            move |cx| {
+                cx.observe(&shell_entity, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+                TopBarView {
+                    shell: shell_entity.downgrade(),
+                }
+            }
+        });
+        let left_rail_view = cx.new({
+            let shell_entity = shell_entity.clone();
+            move |cx| {
+                cx.observe(&shell_entity, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+                LeftRailView {
+                    shell: shell_entity.downgrade(),
+                }
+            }
+        });
+        let right_panel_view = cx.new({
+            let shell_entity = shell_entity.clone();
+            move |cx| {
+                cx.observe(&shell_entity, |_, _, cx| cx.notify()).detach();
+                cx.observe_global::<Theme>(|_, cx| cx.notify()).detach();
+                RightPanelView {
+                    shell: shell_entity.downgrade(),
+                }
+            }
+        });
         let mut shell = Self {
             controller,
             config_manager,
@@ -1088,7 +1260,11 @@ impl Shell {
             last_synced_color_scheme: None,
             last_disconnect_error: None,
             synthetic_surface: None,
+            surface_registry: gpui_renderer_wgpu::surface_registry_for_window(window),
             chrome_flags_cache: std::cell::RefCell::new(None),
+            topbar_view,
+            left_rail_view,
+            right_panel_view,
         };
         shell.apply_engine_effects(initial_effects, window, cx);
         shell.tick_ram_engine(window, cx);
@@ -8846,6 +9022,7 @@ impl Shell {
         drawer.focused = false;
         self.devtools_drawer = Some(drawer);
         if let Some(host) = &self.host {
+            host.bind_view(devtools_vid);
             host.send_command(&shell::host_protocol::HostCommand::OpenDevTools {
                 target_view_id: target_vid.raw(),
                 devtools_view_id: devtools_vid.raw(),
@@ -8872,6 +9049,7 @@ impl Shell {
             host.send_command(&shell::host_protocol::HostCommand::CloseDevTools {
                 target_view_id: dt.target_view_id.raw(),
             });
+            host.unbind_view(dt.devtools_view_id);
         }
         self.teardown_devtools_surface(dt.devtools_view_id, window, cx);
         self.focus_page(window, cx);
@@ -9597,7 +9775,7 @@ impl Shell {
                 format!("{backend} · {name}")
             },
         );
-        let gpu_surface = gpui_renderer_wgpu::active_surface_registry().map_or_else(
+        let gpu_surface = self.surface_registry.as_ref().map_or_else(
             || "Unavailable · no wgpu registry".to_string(),
             |registry| {
                 let caps = to_consumer_capabilities(&registry.capabilities());
@@ -9680,8 +9858,9 @@ impl Shell {
             (((layout.page_bounds.height - 34.0).max(64.0) * scale).round() as u32).max(64);
 
         let mut counters_text = String::from("No wgpu registry");
+        let surface_registry = self.surface_registry.clone();
         if let Some(state) = &mut self.synthetic_surface {
-            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+            if let Some(registry) = surface_registry {
                 let device_gen = registry.device_generation();
                 if state.token.is_none()
                     || state.device_generation != device_gen
@@ -10089,27 +10268,12 @@ impl Render for Shell {
             );
         }
 
-        let editing = self.editing(window, cx);
         let active_page = self.controller.active_page();
-        let committed_url = self.committed_address().to_owned();
-        let workspace_label = self.controller.workspace_chip_label();
         let rail_open = !self.controller.rail_folded();
-        let (has_note, show_lowered_shield) = self.active_chrome_flags();
-        let download_linger =
-            Duration::from_secs(self.config_manager.config().downloads.pill_linger_secs);
-        let download_pill =
-            compute_download_pill(&self.controller, Instant::now(), download_linger);
-        let audio_pill = compute_folded_audio_pill(&self.controller);
-        let downloads_panel_open = self.right_panel.is_downloads_open();
-        let media_popover_open = self.chrome.overlay == Some(OverlayKind::MediaPopover);
-        let reader_active = self.is_active_tab_in_reader();
-        let nav_state = self.active_topbar_nav_state();
-        let (doc_id, a11y_nodes) = self.active_a11y_snapshot();
         let viewport_size = window.viewport_size();
         let viewport_w = f32::from(viewport_size.width);
         let viewport_h = f32::from(viewport_size.height);
 
-        let active_zoom_percent = self.active_zoom_percent();
         let viewport_base = if self.chrome.overlay == Some(OverlayKind::Archive) {
             let archive_entries = self.archive_entries(cx);
             let archive_focused = self.archive_filter.focus_handle(cx).is_focused(window);
@@ -10221,7 +10385,10 @@ impl Render for Shell {
             })
             .into_any_element();
 
-        let right_panel_info = if layout.right_panel_presentation.is_open() {
+        let overlay_right_panel_info = if matches!(
+            layout.right_panel_presentation,
+            PanelPresentation::Overlay | PanelPresentation::Maximized
+        ) {
             Some(self.active_right_panel_info(cx))
         } else {
             None
@@ -10238,46 +10405,28 @@ impl Render for Shell {
             .when(
                 !minimal_chrome && layout.rail_presentation == PanelPresentation::Docked,
                 |row| {
-                    row.child(render_left_rail(
-                        self,
-                        &self.controller,
-                        PanelPresentation::Docked,
-                        self.chrome.workspace_switcher_placement,
-                        &self.rail_focus,
-                        self.held_ctrl.is_visible(),
-                        self.chrome.overlay,
-                        self.chrome.rail_folder_prompt.as_ref(),
-                        self.chrome.rail_folder_error.as_deref(),
-                        &self.rail_folder_input,
-                        &theme,
-                        cx,
-                    ))
+                    row.child(
+                        self.left_rail_view.clone().cached(
+                            StyleRefinement::default()
+                                .w(px(RAIL_WIDTH))
+                                .h_full()
+                                .flex_none(),
+                        ),
+                    )
                 },
             )
             .child(viewport_content)
             .when(
                 !minimal_chrome && layout.right_panel_presentation == PanelPresentation::Docked,
                 |row| {
-                    row.child(render_right_panel(
-                        self,
-                        right_panel_info.clone().expect("panel info built"),
-                        &self.right_panel,
-                        PanelPresentation::Docked,
-                        layout.effective_right_panel_width,
-                        &self.right_panel_focus,
-                        &self.note_textarea,
-                        &self.read_filter,
-                        &self.saved_filter,
-                        &self.bookmark_folder_input,
-                        &self.history_filter,
-                        &self.downloads_filter,
-                        &self.zap_selector_input,
-                        &self.extension_path_input,
-                        &self.agent_tab,
-                        &self.agent_focus,
-                        &theme,
-                        cx,
-                    ))
+                    row.child(
+                        self.right_panel_view.clone().cached(
+                            StyleRefinement::default()
+                                .w(px(layout.effective_right_panel_width))
+                                .h_full()
+                                .flex_none(),
+                        ),
+                    )
                 },
             )
             // Narrow-tile overlay panels & Maximized panel (0 px CEF page reflow).
@@ -10308,7 +10457,7 @@ impl Render for Shell {
                 |row| {
                     row.child(render_right_panel(
                         self,
-                        right_panel_info.expect("panel info built"),
+                        overlay_right_panel_info.expect("overlay panel info built"),
                         &self.right_panel,
                         layout.right_panel_presentation,
                         layout.effective_right_panel_width,
@@ -10657,6 +10806,8 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &TogglePip, _, cx| this.open_pip_window(None, cx)))
             .when(self.window_mode == WindowMode::Peek, |root| {
+                let committed_url = self.committed_address().to_owned();
+                let nav_state = self.active_topbar_nav_state();
                 let page_title = self
                     .active_view()
                     .map(|v| v.title.clone())
@@ -10684,35 +10835,14 @@ impl Render for Shell {
             .when(
                 self.window_mode == WindowMode::Browser && layout.top_bar_visible,
                 |root| {
-                    let workspace_icon_key = self.controller.active_workspace_icon();
-                    let is_private_ws = self.controller.is_private_workspace_active();
-                    let pinned_extensions = self.extensions_manager.pinned_badges(is_private_ws);
-                    root.child(render_top_bar(
-                        &committed_url,
-                        &workspace_label,
-                        workspace_icon_key.as_deref(),
-                        is_private_ws,
-                        self.chrome.workspace_switcher_placement,
-                        &self.address,
-                        rail_open,
-                        self.right_panel.open,
-                        has_note,
-                        show_lowered_shield,
-                        download_pill,
-                        audio_pill,
-                        downloads_panel_open,
-                        media_popover_open,
-                        reader_active,
-                        active_zoom_percent,
-                        pinned_extensions,
-                        editing,
-                        self.invalid,
-                        nav_state,
-                        self.chrome.overlay,
-                        self.held_ctrl.is_visible(),
-                        &theme,
-                        cx,
-                    ))
+                    root.child(
+                        self.topbar_view.clone().cached(
+                            StyleRefinement::default()
+                                .w_full()
+                                .h(px(TOP_BAR_HEIGHT))
+                                .flex_none(),
+                        ),
+                    )
                 },
             )
             .child(workspace)
@@ -10724,6 +10854,8 @@ impl Render for Shell {
                 |root, mru| root.child(mru),
             )
             .when_some(modal_overlay, |root, kind| {
+                let committed_url = self.committed_address().to_owned();
+                let (doc_id, a11y_nodes) = self.active_a11y_snapshot();
                 root.child(render_overlay(
                     self,
                     kind,

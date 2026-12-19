@@ -52,7 +52,7 @@ use omasium::geometry::LogicalRect;
 #[cfg(target_os = "linux")]
 use omasium::gpu::{
     BorrowedDmaBufFrame, BorrowedDmaBufPlane, CropRect, GpuDeviceIdentity, GpuError,
-    GpuFrameProducer, PixelFormat as GpuPixelFormat,
+    GpuFrameProducer, PixelFormat as GpuPixelFormat, VulkanContext,
 };
 use omasium::pointer::CursorKind;
 use omasium::{
@@ -1139,6 +1139,9 @@ struct MultiTabAccel {
     failed_closed: Option<(String, Vec<String>)>,
     channel_closed: bool,
     views: HashMap<u64, ViewAccelState>,
+    // Keep `shared_vulkan` LAST so every view's `GpuFrameProducer` drops its
+    // Vulkan images/command pools before the shared `VkDevice` is destroyed.
+    shared_vulkan: Option<Arc<VulkanContext>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -1174,6 +1177,7 @@ impl MultiTabAccel {
             failed_closed: None,
             channel_closed: false,
             views: HashMap::new(),
+            shared_vulkan: None,
         };
 
         match recv_initial_capabilities_multi(&host.channel, Duration::from_secs(2)) {
@@ -1221,8 +1225,26 @@ impl MultiTabAccel {
         }
         let slot_count = (caps.max_slots as usize).clamp(1, MAX_SLOT_COUNT);
         let expected_uuid = caps.device_identity.map(|d| d.device_uuid);
-        let probe = match GpuFrameProducer::new_for_device(slot_count, expected_uuid) {
-            Ok(p) => p,
+        let shared_ctx = match VulkanContext::new_hardware(expected_uuid) {
+            Ok(ctx) => {
+                if let Some(expected) = expected_uuid
+                    && ctx.identity().device_uuid != expected
+                {
+                    let err = GpuError::DeviceMismatch {
+                        expected_uuid: expected,
+                        actual_uuid: ctx.identity().device_uuid,
+                    };
+                    let mut missing = caps.missing_guarantees.clone();
+                    missing.push(err.to_string());
+                    self.shared_texture_enabled = false;
+                    self.failed_closed = Some((
+                        format!("Hardware Vulkan GPU producer unavailable: {err}"),
+                        missing,
+                    ));
+                    return;
+                }
+                Arc::new(ctx)
+            }
             Err(err) => {
                 let mut missing = caps.missing_guarantees.clone();
                 missing.push(err.to_string());
@@ -1240,13 +1262,12 @@ impl MultiTabAccel {
             .filter(|m| m.plane_count == 1 && m.sampled_importable)
             .map(|m| m.modifier)
             .collect();
-        let common_mods: Vec<u64> = probe
+        let common_mods: Vec<u64> = shared_ctx
             .query_single_plane_modifiers()
             .into_iter()
             .filter(|m| m.export_and_import_owned && consumer_mods.contains(&m.modifier))
             .map(|m| m.modifier)
             .collect();
-        drop(probe);
 
         if common_mods.is_empty() {
             let mut missing = caps.missing_guarantees.clone();
@@ -1263,6 +1284,7 @@ impl MultiTabAccel {
         self.slot_count = slot_count;
         self.expected_uuid = expected_uuid;
         self.common_mods = common_mods;
+        self.shared_vulkan = Some(shared_ctx);
         self.shared_texture_enabled = true;
         self.failed_closed = None;
     }
@@ -1291,10 +1313,13 @@ impl MultiTabAccel {
         }
     }
 
-    fn on_view_hidden(&mut self, view_id: u64, hidden: bool) {
+    fn on_view_hidden(&mut self, view_id: u64, hidden: bool) -> bool {
         let Some(v) = self.views.get_mut(&view_id) else {
-            return;
+            return false;
         };
+        if v.hidden == hidden {
+            return false;
+        }
         if hidden {
             v.hidden = true;
             // E4 mandatory immediate GPU slot pool retirement on hide.
@@ -1304,6 +1329,7 @@ impl MultiTabAccel {
             v.force_pool_rebuild = true;
             v.oom.on_recovery_trigger();
         }
+        true
     }
 
     fn on_document_committed(&mut self, view_id: u64, document: u64, is_local: bool) {
@@ -1485,6 +1511,31 @@ impl MultiTabAccel {
         let default_slots = self.slot_count;
         let expected_uuid = self.expected_uuid;
         let common_mods = self.common_mods.clone();
+        let needs_producer = self
+            .views
+            .get(&view_id)
+            .ok_or_else(|| GpuError::InvalidLayout("unknown view".into()))?
+            .producer
+            .is_none();
+        let shared_ctx = if needs_producer {
+            if let Some(ctx) = &self.shared_vulkan {
+                Some(Arc::clone(ctx))
+            } else {
+                let ctx = Arc::new(VulkanContext::new_hardware(expected_uuid)?);
+                if let Some(expected) = expected_uuid
+                    && ctx.identity().device_uuid != expected
+                {
+                    return Err(GpuError::DeviceMismatch {
+                        expected_uuid: expected,
+                        actual_uuid: ctx.identity().device_uuid,
+                    });
+                }
+                self.shared_vulkan = Some(Arc::clone(&ctx));
+                Some(ctx)
+            }
+        } else {
+            None
+        };
         let Some(v) = self.views.get_mut(&view_id) else {
             return Err(GpuError::InvalidLayout("unknown view".into()));
         };
@@ -1499,8 +1550,8 @@ impl MultiTabAccel {
                 base
             }
         };
-        if v.producer.is_none() {
-            let mut prod = GpuFrameProducer::new_for_device(target_slots, expected_uuid)?;
+        if let Some(ctx) = shared_ctx {
+            let mut prod = GpuFrameProducer::new_with_shared_context(target_slots, ctx)?;
             prod.set_allowed_modifiers(common_mods);
             v.producer = Some(prod);
             v.force_pool_rebuild = true;
@@ -1950,21 +2001,30 @@ impl MultiTabAccel {
                 if geometry > v.active_geometry {
                     v.active_geometry = geometry;
                 }
-                if matches!(
-                    reason,
-                    PoolRebuildReason::DeviceLost | PoolRebuildReason::ImportFailed
-                ) {
+                if reason == PoolRebuildReason::DeviceLost {
+                    // Drop all view producers before releasing the shared VkDevice so
+                    // recovery allocates cleanly on a fresh hardware device.
+                    for other in self.views.values_mut() {
+                        other.retire_pool_immediately(&self.channel, channel_closed);
+                    }
+                    self.shared_vulkan = None;
+                } else if reason == PoolRebuildReason::ImportFailed {
                     v.retire_pool_immediately(&self.channel, channel_closed);
                 }
-                v.force_pool_rebuild = true;
-                if self.shared_texture_enabled
-                    && !v.hidden
-                    && let Some(host) = browser.as_ref().and_then(|b| b.host())
-                {
-                    host.invalidate(PaintElementType::VIEW);
+                if let Some(v) = self.views.get_mut(&session.0) {
+                    v.force_pool_rebuild = true;
+                    if self.shared_texture_enabled
+                        && !v.hidden
+                        && let Some(host) = browser.as_ref().and_then(|b| b.host())
+                    {
+                        host.invalidate(PaintElementType::VIEW);
+                    }
                 }
             }
             ConsumerMessage::SetThrottled { session, throttled } => {
+                if !self.on_view_hidden(session.0, throttled) {
+                    return;
+                }
                 let browser_id = registry
                     .lock()
                     .unwrap()
@@ -1972,7 +2032,6 @@ impl MultiTabAccel {
                     .get(&session.0)
                     .map(|e| e.browser_id);
                 let browser = browser_id.and_then(browser_host_get_browser_by_identifier);
-                self.on_view_hidden(session.0, throttled);
                 if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
                     host.was_hidden(i32::from(throttled));
                     if !throttled && self.shared_texture_enabled {
