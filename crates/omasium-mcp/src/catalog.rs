@@ -446,6 +446,7 @@ fn build_tool_annotations(spec: &ActionSpec) -> ToolAnnotations {
         || id.ends_with(".list")
         || id.ends_with(".status")
         || id.ends_with(".snapshot")
+        || id.ends_with(".extract_markdown")
         || id.ends_with(".path")
         || id.ends_with(".read")
         || id.ends_with(".search")
@@ -685,10 +686,20 @@ pub fn build_action_request_from_tool_call(
         }
     };
 
-    let timeout_ms = match arg_map.remove("timeout_ms") {
-        None | Some(Value::Null) => None,
+    let spec = catalog.get(&action_id);
+    let declares_timeout_ms = spec.is_some_and(|s| s.params.iter().any(|p| p.name == "timeout_ms"));
+    let timeout_ms = match arg_map.get("timeout_ms") {
+        None | Some(Value::Null) => {
+            arg_map.remove("timeout_ms");
+            None
+        }
         Some(Value::Number(n)) => match n.as_u64() {
-            Some(ms) if ms > 0 => Some(ms),
+            Some(ms) if ms > 0 => {
+                if !declares_timeout_ms {
+                    arg_map.remove("timeout_ms");
+                }
+                Some(ms)
+            }
             _ => {
                 return Err(ToolCallParamError::InvalidControlField {
                     field: "timeout_ms",
@@ -715,7 +726,6 @@ pub fn build_action_request_from_tool_call(
         }
     };
 
-    let spec = catalog.get(&action_id);
     let declares_dry_run = spec.is_some_and(|s| s.params.iter().any(|p| p.name == "dry_run"));
     let dry_run = match arg_map.get("dry_run") {
         None | Some(Value::Null) => {

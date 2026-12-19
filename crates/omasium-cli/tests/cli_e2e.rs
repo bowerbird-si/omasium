@@ -612,3 +612,274 @@ fn setup_vault_and_auth_passkey_check_json_end_to_end() {
         1
     );
 }
+
+#[test]
+fn page_and_workflow_automation_actions_contract_parity_via_cli() {
+    use omasium_protocol::{ActionCatalog, AuthorityRequirement};
+
+    let catalog = ActionCatalog::standard();
+    let automation_specs: Vec<_> = catalog
+        .list()
+        .into_iter()
+        .filter(|spec| spec.id.as_str().starts_with("page.") || spec.id.as_str() == "workflow.run")
+        .collect();
+
+    let expected_shipped = [
+        "page.snapshot",
+        "page.click",
+        "page.fill",
+        "page.press",
+        "page.wait",
+        "page.eval",
+        "page.extract_markdown",
+        "workflow.run",
+    ];
+    for id in expected_shipped {
+        assert!(
+            automation_specs.iter().any(|s| s.id.as_str() == id),
+            "expected '{id}' in ActionCatalog"
+        );
+    }
+
+    // 1. Offline `commands --json` exposes every `page.*` and `workflow.run` action.
+    let cmds_out = cli_bin().args(["commands", "--json"]).output().unwrap();
+    assert_eq!(cmds_out.status.code(), Some(EXIT_OK));
+    let cmds_json = parse_stdout_json(&cmds_out);
+    let listed_ids: std::collections::BTreeSet<&str> = cmds_json["actions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["id"].as_str())
+        .collect();
+    for spec in &automation_specs {
+        assert!(
+            listed_ids.contains(spec.id.as_str()),
+            "CLI `commands --json` missing action '{}'",
+            spec.id
+        );
+    }
+
+    // 2. Offline `describe <action> --json` matches every catalog param & authority.
+    for spec in &automation_specs {
+        let desc_out = cli_bin()
+            .args(["describe", spec.id.as_str(), "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(
+            desc_out.status.code(),
+            Some(EXIT_OK),
+            "describe failed for '{}'",
+            spec.id
+        );
+        let desc_json = parse_stdout_json(&desc_out);
+        assert_eq!(desc_json["spec"]["id"], spec.id.as_str());
+        let described_params: Vec<&str> = desc_json["spec"]["params"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p["name"].as_str())
+            .collect();
+        let expected_params: Vec<&str> = spec.params.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            described_params, expected_params,
+            "CLI describe param mismatch for '{}'",
+            spec.id
+        );
+    }
+
+    // 3. Live Unix-socket invocation & authority contract parity across all automation actions.
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("broker.sock");
+    let clock = Arc::new(FakeClock::default());
+    let state = BrowserState::with_clock(clock);
+    let engine = FakeEngine::new();
+    let mut host = BrokerHost::new(state, engine);
+    let (_pairing_id, owner_token) = host
+        .issue_owner_pairing("cli-parity-owner", OwnerScope::default())
+        .unwrap();
+    let shared = Arc::new(Mutex::new(host));
+    let server = BrokerServer::bind(&sock, Arc::clone(&shared)).unwrap();
+
+    let w_open = cli_bin()
+        .args([
+            "call",
+            "window.open",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(w_open.status.code(), Some(EXIT_OK));
+    let win_id = parse_stdout_json(&w_open)["result"]["window_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let t_open = cli_bin()
+        .args([
+            "call",
+            "tab.open",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--window",
+            &win_id,
+            "--args",
+            r#"{"url":"https://omasium.dev/automation"}"#,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(t_open.status.code(), Some(EXIT_OK));
+    let tab_id = parse_stdout_json(&t_open)["result"]["tab_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for spec in &automation_specs {
+        let sample_args = match spec.id.as_str() {
+            "page.click" => r#"{"role":"button","name":"Submit","timeout_ms":3000}"#,
+            "page.fill" => {
+                r#"{"role":"textbox","name":"Search","value":"omasium","timeout_ms":3000}"#
+            }
+            "page.press" => r#"{"key":"Enter"}"#,
+            "page.wait" => r##"{"selector":"#ready","timeout_ms":2000}"##,
+            "page.eval" => r#"{"expression":"1 + 1"}"#,
+            "page.extract_markdown" => r#"{"mode":"article"}"#,
+            "workflow.run" => r#"{"script":"return 42","timeout_ms":4000}"#,
+            _ => "{}",
+        };
+
+        // Owner call parses cleanly, authenticates, passes catalog validation, and reaches dispatch.
+        let owner_call = cli_bin()
+            .args([
+                "call",
+                spec.id.as_str(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--token",
+                owner_token.as_str(),
+                "--tab",
+                &tab_id,
+                "--args",
+                sample_args,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let owner_code = owner_call.status.code();
+        assert!(
+            owner_code == Some(EXIT_OK) || owner_code == Some(EXIT_UNSUPPORTED),
+            "owner call for '{}' unexpectedly failed with {:?}: {}",
+            spec.id,
+            owner_code,
+            String::from_utf8_lossy(&owner_call.stdout)
+        );
+        let owner_json = parse_stdout_json(&owner_call);
+        assert_eq!(owner_json["action"], spec.id.as_str());
+
+        // Unprivileged external caller without approval is strictly denied.
+        let ext_denied = cli_bin()
+            .args([
+                "call",
+                spec.id.as_str(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--tab",
+                &tab_id,
+                "--args",
+                sample_args,
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            ext_denied.status.code(),
+            Some(EXIT_DENIED),
+            "external call without approval for '{}' must be denied",
+            spec.id
+        );
+
+        // External caller WITH `--request-approval`: OwnerOnly stays denied; OwnerOrApprovedGrant queues PendingDecision.
+        let ext_req_approval = cli_bin()
+            .args([
+                "call",
+                spec.id.as_str(),
+                "--socket",
+                sock.to_str().unwrap(),
+                "--tab",
+                &tab_id,
+                "--args",
+                sample_args,
+                "--request-approval",
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        let expected_ext_code = if spec.authority == AuthorityRequirement::OwnerOnly {
+            EXIT_DENIED
+        } else {
+            EXIT_PENDING_DECISION
+        };
+        assert_eq!(
+            ext_req_approval.status.code(),
+            Some(expected_ext_code),
+            "external --request-approval mismatch for '{}'",
+            spec.id
+        );
+    }
+
+    // 4. `omasium-ctl run --list` and `omasium-ctl run <file.lua>` wire cleanly to `workflow.run`.
+    let cfg_dir = tmp.path().join("cfg");
+    let wf_dir = cfg_dir.join("workflows");
+    fs::create_dir_all(&wf_dir).unwrap();
+    let wf_file = wf_dir.join("smoke.lua");
+    fs::write(&wf_file, "-- Smoke workflow\nreturn { ok = true }\n").unwrap();
+
+    let list_out = cli_bin()
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "run",
+            "--list",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(list_out.status.code(), Some(EXIT_OK));
+    let list_json = parse_stdout_json(&list_out);
+    assert!(
+        list_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["name"] == "smoke")
+    );
+
+    let run_out = cli_bin()
+        .args([
+            "--config-dir",
+            cfg_dir.to_str().unwrap(),
+            "run",
+            wf_file.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--tab",
+            &tab_id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let run_code = run_out.status.code();
+    assert!(run_code == Some(EXIT_OK) || run_code == Some(EXIT_UNSUPPORTED));
+    let run_json = parse_stdout_json(&run_out);
+    assert_eq!(run_json["action"], "workflow.run");
+
+    server.shutdown();
+}
