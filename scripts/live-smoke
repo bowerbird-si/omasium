@@ -866,8 +866,19 @@ def passkey(out, env):
 
         return list(walk(tree))
 
+    # Chromium goes directly to the hardware-key prompt when the machine
+    # has no Bluetooth adapter (including headless Ubuntu runners).
+    dialogs = set()
+    observed = set()
+
     def native():
-        return any("Passkeys & Security Keys" in name for name in titles())
+        names = titles()
+        observed.update(names)
+        for name in names:
+            if "Passkeys & Security Keys" in name or name == "Use your security key with localhost":
+                dialogs.add(name)
+                return True
+        return False
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http, (out / "passkey.log").open("wb") as stream:
         Thread(target=http.serve_forever, daemon=True).start()
@@ -893,14 +904,14 @@ def passkey(out, env):
                 )
                 require(len(broker(env, "tab.list")["tabs"]) == 1, "broker did not resume")
         except RuntimeError:
-            print("Fixture window titles", titles())
+            print("Fixture window titles", sorted(observed | set(titles())))
             raise
         finally:
             http.shutdown()
             if app.poll() is None:
                 os.killpg(app.pid, signal.SIGTERM)
                 app.wait(timeout=5)
-    return {"native_dialog": True, "abort": True, "retry": True}
+    return {"native_dialog": True, "dialogs": sorted(dialogs), "abort": True, "retry": True}
 
 
 def moves(out, env):

@@ -86,6 +86,8 @@ Working Linux passkeys are a **hard daily-driver release gate** ([implementation
 
 After the shell checks the active view, origin, relying party and frame policy, Chromium handles the original request in its **Passkeys & Security Keys** window. Choose a phone or tablet there and scan the code in that window. Keep Bluetooth enabled on both devices. Chromium owns discovery, the connection and the credential response. The shell pauses external clients until the browser operation finishes or the view goes away.
 
+If Chromium goes straight to **Use your security key** and offers no phone option, check that Linux can see a powered Bluetooth adapter and that the Bluetooth service is running. Cancel and start a fresh request after restoring Bluetooth.
+
 Older builds may show an in-window QR that leaves the phone on **Connecting**. Choose **Use Chromium dialog…** and scan the new code. The custom QR generator has no working phone transport. It is now restricted to `--preview-passkey`. Both values of the legacy hardware host preference use Chromium for live requests.
 
 Test with `scripts/live-smoke --passkey`. A separate physical check must confirm a successful phone sign-in, cancellation, retry and security-key sign-in without recording QR codes or credentials.
