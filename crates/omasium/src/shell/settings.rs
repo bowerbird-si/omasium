@@ -16,8 +16,8 @@ use gpui::{
 };
 use omasium_config::{
     AutomationDefaultAccess, AutoplayPolicy, OmasiumConfig, PanelDockMode, RailNumbersMode,
-    ReaderCopyFormat, ReaderDefaultMode, ReaderFontFamily, ShieldMode, SyncMode, TopbarMode,
-    ValueSource, VaultBackend,
+    ReaderCopyFormat, ReaderDefaultMode, ShieldMode, SyncMode, TopbarMode, ValueSource,
+    VaultBackend,
 };
 
 use crate::{Shell, Theme};
@@ -68,7 +68,9 @@ impl SettingsSection {
             Self::Appearance => {
                 "Tab rail, top bar, workspace switcher placement, and right panel layout"
             }
-            Self::Reader => "Native GPUI Reader Mode scope, typography, measure, and Markdown copy",
+            Self::Reader => {
+                "Automatic Reader and Styler, typography, article scope, and Markdown copy"
+            }
             Self::Privacy => {
                 "Shield blocking level, zero-storage password vault passthrough, and media"
             }
@@ -611,10 +613,7 @@ fn render_reader_section(
         ReaderDefaultMode::Article => "article",
         ReaderDefaultMode::Full => "full",
     };
-    let family_str = match r.font_family {
-        ReaderFontFamily::Serif => "serif",
-        ReaderFontFamily::Sans => "sans",
-    };
+    let fonts = &[("sans", "Sans"), ("serif", "Serif"), ("mono", "Mono")];
     let copy_str = match r.copy_format {
         ReaderCopyFormat::SourceHeader => "source_header",
         ReaderCopyFormat::Frontmatter => "frontmatter",
@@ -622,10 +621,30 @@ fn render_reader_section(
     };
 
     vec![setting_card(
-        "Native GPUI Reader Mode (Ctrl+Alt+R)",
-        "Defaults applied when extracting articles into native GPUI prose.",
+        "Reader and Styler",
+        "Reader shows native prose. Styler changes live website colors. Set site defaults in the About panel.",
         theme,
         vec![
+            setting_row(
+                "Automatic Reader",
+                "Open readable Wikipedia and Hacker News pages in Reader. Off keeps Reader manual.",
+                snap.source_of("reader.auto_tuned"),
+                toggle_pill("auto-reader", r.auto_tuned, "reader.auto_tuned", theme, cx),
+                theme,
+            ),
+            setting_row(
+                "Automatic Styler",
+                "Theme live Wikipedia and Hacker News pages. Off keeps Styler manual.",
+                snap.source_of("styler.auto_tuned"),
+                toggle_pill(
+                    "auto-styler",
+                    snap.config.styler.auto_tuned,
+                    "styler.auto_tuned",
+                    theme,
+                    cx,
+                ),
+                theme,
+            ),
             setting_row(
                 "Default extraction scope",
                 "Article strips nav/infobox clutter; Full keeps tables and reference sections.",
@@ -641,14 +660,28 @@ fn render_reader_section(
                 theme,
             ),
             setting_row(
-                "Typeface",
-                "Serif editorial prose or clean UI sans-serif.",
+                "Styler typeface",
+                "Default for themed websites. Code stays monospace.",
+                snap.source_of("styler.font_family"),
+                segmented_str_control(
+                    "set-styler-font",
+                    "styler.font_family",
+                    snap.config.styler.font_family.key(),
+                    fonts,
+                    theme,
+                    cx,
+                ),
+                theme,
+            ),
+            setting_row(
+                "Reader typeface",
+                "Default for articles and saved reading.",
                 snap.source_of("reader.font_family"),
                 segmented_str_control(
                     "set-reader-font",
                     "reader.font_family",
-                    family_str,
-                    &[("serif", "Serif"), ("sans", "Sans")],
+                    r.font_family.key(),
+                    fonts,
                     theme,
                     cx,
                 ),

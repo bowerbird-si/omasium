@@ -113,6 +113,13 @@ pub(crate) fn extract_hackernews_page(
     let mut hints = MetadataHints::default();
     let mut submitter: Option<String> = None;
 
+    // Story lists pair each ranked row with a following metadata row.
+    if base_url.and_then(Url::host_str) == Some("news.ycombinator.com")
+        && let Some(list) = story_list(dom, &local_pruned, base_url, options)
+    {
+        blocks.push(list);
+    }
+
     // 1. Submission header (`table.fatitem`).
     if let Some(fatitem) = (0..dom.len())
         .map(NodeId)
@@ -241,6 +248,93 @@ pub(crate) fn extract_hackernews_page(
         sanitized_urls: ctx.sanitized_urls,
         extra_stripped_nodes: extra_stripped + ctx.stripped_nodes,
         hints,
+    })
+}
+
+fn story_list(
+    dom: &Dom,
+    pruned: &[bool],
+    base: Option<&Url>,
+    options: &ExtractOptions,
+) -> Option<Block> {
+    let mut items = Vec::new();
+    let mut start = 1;
+    let text = |id| collapse_ws(&dom.text_content(id, Some(pruned)));
+    for row in (0..dom.len())
+        .map(NodeId)
+        .filter(|r| !pruned[r.0] && dom.tag(*r) == Some("tr") && dom.has_class(*r, "athing"))
+    {
+        let find = |scope, class| find_descendant_class(dom, scope, pruned, class);
+        let Some(rank) =
+            find(row, "rank").and_then(|n| text(n).trim_end_matches('.').parse::<u64>().ok())
+        else {
+            continue;
+        };
+        let Some(line) = find(row, "titleline") else {
+            continue;
+        };
+        let Some(link) = dom.find_first_tag(line, "a").filter(|n| !pruned[n.0]) else {
+            continue;
+        };
+        let Some(raw) = dom.attr(link, "href") else {
+            continue;
+        };
+        let UrlOutcome::Safe(href) =
+            sanitize_and_resolve_url(raw, base, options.strip_tracking_params)
+        else {
+            continue;
+        };
+        let mut content = vec![Inline::Link {
+            href,
+            title: None,
+            content: vec![Inline::Text(text(link))],
+        }];
+        if let Some(domain) = find(line, "sitestr") {
+            content.push(Inline::Text(format!(" ({})", text(domain))));
+        }
+        let siblings = dom.children(dom.parent(row)?);
+        if let Some(next) = siblings
+            .iter()
+            .skip_while(|&&n| n != row)
+            .skip(1)
+            .copied()
+            .find(|&n| dom.tag(n) == Some("tr"))
+            && let Some(sub) = find(next, "subtext")
+        {
+            let meta = [
+                find(sub, "score").map(text),
+                find_hn_user(dom, sub, pruned),
+                find(sub, "age").map(text),
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            if !meta.is_empty() {
+                content.push(Inline::Text(format!(" · {}", meta.join(" · "))));
+            }
+            if let Some(id) = dom.id_attr(row).and_then(|s| s.parse::<u64>().ok()) {
+                content.push(Inline::Text(" · ".into()));
+                content.push(Inline::Link {
+                    href: format!("https://news.ycombinator.com/item?id={id}"),
+                    title: None,
+                    content: vec![Inline::Text(
+                        find_comment_count(dom, sub, pruned).unwrap_or_else(|| "discuss".into()),
+                    )],
+                });
+            }
+        }
+        if items.is_empty() {
+            start = rank;
+        }
+        items.push(ListItem {
+            checked: None,
+            blocks: vec![Block::Paragraph(content)],
+        });
+    }
+    (!items.is_empty()).then_some(Block::List {
+        ordered: true,
+        start,
+        items,
     })
 }
 
@@ -391,9 +485,10 @@ fn find_hn_user(dom: &Dom, scope: NodeId, pruned: &[bool]) -> Option<String> {
         }
         if dom.tag(nid) == Some("a")
             && (dom.has_class(nid, "hnuser")
-                || dom
-                    .attr(nid, "href")
-                    .is_some_and(|h| h.trim_start_matches('/').starts_with("user?id=")))
+                || dom.attr(nid, "href").is_some_and(|h| {
+                    h.trim_start_matches('/').starts_with("user?id=")
+                        || h.starts_with("https://news.ycombinator.com/user?id=")
+                }))
         {
             let name = collapse_ws(&dom.text_content(nid, Some(pruned)));
             if !name.is_empty() {

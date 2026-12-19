@@ -228,6 +228,7 @@ pub fn render_top_bar(
     downloads_panel_open: bool,
     media_popover_open: bool,
     reader_active: bool,
+    styler_font: Option<omasium_config::ReaderFontFamily>,
     active_zoom_percent: u32,
     pinned_extensions: Vec<PinnedExtensionBadge>,
     editing: bool,
@@ -238,6 +239,7 @@ pub fn render_top_bar(
     theme: &Theme,
     cx: &Context<Shell>,
 ) -> impl IntoElement + use<> {
+    let styler_active = styler_font.is_some();
     let origin = classify_origin(committed_url);
     let insecure = origin.is_insecure_warning();
     let workspace_chip_text = workspace_label.to_owned();
@@ -757,7 +759,11 @@ pub fn render_top_bar(
                     div()
                         .id("origin-reader-toggle")
                         .role(Role::Button)
-                        .aria_label("Toggle Reader Mode")
+                        .aria_label(if reader_active {
+                            "Back to live page"
+                        } else {
+                            "Open Reader Mode"
+                        })
                         .flex_none()
                         .w(px(20.))
                         .h(px(18.))
@@ -767,7 +773,15 @@ pub fn render_top_bar(
                         .justify_center()
                         .cursor_pointer()
                         .hover(move |s| s.bg(rgb(hover_bg)))
-                        .tooltip(keybind_tooltip("Reader mode", Some("Ctrl Alt R"), theme))
+                        .tooltip(keybind_tooltip(
+                            if reader_active {
+                                "Back to live page"
+                            } else {
+                                "Reader mode"
+                            },
+                            Some("Ctrl Alt R"),
+                            theme,
+                        ))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             cx.stop_propagation();
                         })
@@ -775,6 +789,78 @@ pub fn render_top_bar(
                             this.toggle_reader_mode(window, cx);
                         }))
                         .child(icon_svg(Icon::Reader, 14., reader_color)),
+                )
+                .when_some(styler_font.filter(|_| !reader_active), |pill, family| {
+                    pill.child(
+                        div()
+                            .id("origin-styler-font")
+                            .role(Role::Button)
+                            .aria_label(format!(
+                                "Styler typeface · {} · switch to {}",
+                                family.label(),
+                                family.next().label()
+                            ))
+                            .cursor_pointer()
+                            .flex_none()
+                            .h(px(18.))
+                            .px(px(5.))
+                            .rounded(px(3.))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.))
+                            .text_color(rgb(theme.secondary))
+                            .bg(rgb(theme.wash))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .tooltip(keybind_tooltip(
+                                "Cycle typeface · Sans / Serif / Mono",
+                                None,
+                                theme,
+                            ))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cycle_typeface(window, cx)),
+                            )
+                            .child(family.label()),
+                    )
+                })
+                .child(
+                    div()
+                        .id("origin-styler-toggle")
+                        .role(Role::Button)
+                        .aria_label(if styler_active {
+                            "Disable Styler"
+                        } else {
+                            "Enable Styler"
+                        })
+                        .flex_none()
+                        .w(px(20.))
+                        .h(px(18.))
+                        .rounded(px(3.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .tooltip(keybind_tooltip(
+                            if styler_active {
+                                "Disable Styler"
+                            } else {
+                                "Enable Styler"
+                            },
+                            None,
+                            theme,
+                        ))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| this.toggle_styler(window, cx)))
+                        .child(icon_svg(
+                            Icon::Palette,
+                            14.,
+                            if styler_active {
+                                theme.accent
+                            } else {
+                                theme.muted
+                            },
+                        )),
                 )
             }
         });

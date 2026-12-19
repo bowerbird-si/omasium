@@ -1,0 +1,128 @@
+/* Vector uses Codex tokens for both pinned panels and floating menus. */
+html:has(#mw-content-text .mw-parser-output) {
+  --background-color-base: var(--omasium-bg) !important;
+  --background-color-neutral: var(--omasium-surface) !important;
+  --background-color-interactive: var(--omasium-surface) !important;
+  --background-color-interactive-subtle: var(--omasium-surface) !important;
+  --background-color-progressive-subtle: var(--omasium-hover) !important;
+  --background-color-base-fixed: var(--omasium-bg) !important;
+  --color-base: var(--omasium-fg) !important;
+  --color-emphasized: var(--omasium-fg) !important;
+  --color-subtle: var(--omasium-muted) !important;
+  --color-progressive: var(--omasium-link) !important;
+  --color-visited: var(--omasium-visited) !important;
+  --border-color-base: var(--omasium-border) !important;
+  --border-color-subtle: var(--omasium-line) !important;
+  --border-color-interactive: var(--omasium-border) !important;
+
+  & :is(.mw-page-container, .vector-header-container, .vector-header, .vector-body, .vector-menu,
+        .vector-column-start, .vector-column-end, .vector-toc, .mw-body, .mw-parser-output, .mw-references-wrap,
+        .vector-sticky-pinned-container, .vector-pinnable-element, .vector-pinned-container,
+        .vector-pinnable-header, .vector-page-tools, .vector-appearance, .vector-main-menu,
+        .vector-dropdown-content, .vector-sticky-header, .mwe-popups, .cdx-menu, .cdx-menu-item) {
+    background-color: var(--omasium-bg) !important;
+    color: var(--omasium-fg) !important;
+    border-color: var(--omasium-line) !important;
+  }
+  & :is(.vector-column-start,.vector-column-end) :is(div,nav,aside,ul,li,form,fieldset,legend) {
+    background-color: transparent !important;
+    color: var(--omasium-fg) !important;
+    border-color: var(--omasium-line) !important;
+  }
+  & :is(.vector-sticky-pinned-container,.vector-pinnable-element,.vector-column-start,.vector-column-end,.vector-toc)::before,
+  & :is(.vector-sticky-pinned-container,.vector-pinnable-element,.vector-column-start,.vector-column-end,.vector-toc)::after {
+    background: none !important;
+    box-shadow: none !important;
+  }
+  & :is(.mw-header,.vector-menu,.vector-column-start,.vector-column-end,.vector-page-toolbar,
+    .vector-page-titlebar .cdx-button,.mw-indicators,.vector-menu li,.mw-jump-link,.mw-footer,.mw-editsection,.mw-body-subheader,#siteSub) {
+    font-family: var(--omasium-sans) !important;
+  }
+  & :is(.vector-menu a,.vector-toc a,.vector-pinnable-header,.cdx-label,.mw-footer a,#siteSub,.vector-menu-heading,
+        .vector-appearance legend,.vector-appearance .cdx-label__label__text) {
+    color: var(--omasium-muted) !important;
+  }
+  & :is(.vector-menu .selected a,.vector-toc-list-item-active > a,.vector-toc-list-item-active > .vector-toc-link,.mw-list-item.selected a) {
+    color: var(--omasium-link) !important;
+    border-color: var(--omasium-link) !important;
+  }
+  & :is(.vector-page-toolbar,.vector-page-titlebar,.mw-heading,.mw-heading h2,h2,hr,.vector-menu-tabs,.vector-menu-tabs li) {
+    border-color: var(--omasium-line) !important;
+  }
+  & :is(.vector-menu-tabs .selected a,.vector-menu-tabs a:hover) { box-shadow: inset 0 -2px var(--omasium-link) !important; }
+  & :is(.cdx-button,.vector-pinnable-header-toggle-button,.cdx-text-input__input,.cdx-search-input button,.vector-menu button) {
+    color: var(--omasium-fg) !important;
+    background-color: var(--omasium-surface) !important;
+    border-color: var(--omasium-line) !important;
+  }
+  & :is(.cdx-button,.vector-pinnable-header-toggle-button,.cdx-search-input button):hover { background-color: var(--omasium-hover) !important; }
+  & .mw-logo-wordmark, & .mw-logo-tagline, & .mwe-math-fallback-image-inline, & .mwe-math-fallback-image-display {
+    filter: invert(var(--omasium-invert)) !important;
+  }
+  & :is(.vector-toc-toggle, .vector-menu-checkbox + label, .vector-dropdown-label, .vector-header .cdx-button--icon-only) {
+    background-color: transparent !important;
+    border-color: transparent !important;
+  }
+  & :is(.vector-dropdown-label, .vector-header .cdx-button--icon-only):hover {
+    background-color: var(--omasium-hover) !important;
+  }
+  & :is(.vector-icon, .mw-ui-icon, .cdx-text-input__icon, .vector-toc-toggle .vector-icon, .cdx-icon) {
+    color: var(--omasium-muted) !important;
+    filter: none !important;
+  }
+  & :is(.vector-icon, .mw-ui-icon, .cdx-text-input__icon)::before {
+    filter: invert(var(--omasium-invert)) !important;
+  }
+  & :is(.vector-menu, .cdx-search-input, .vector-page-toolbar, .vector-toc) .vector-icon,
+  & .cdx-text-input__icon { filter: invert(var(--omasium-invert)) !important; }
+  & :is(.vector-menu, .cdx-search-input, .vector-page-toolbar, .vector-toc) .vector-icon::before,
+  & .cdx-text-input__icon::before { filter: none !important; }
+  & .cdx-radio__icon { border-color: var(--omasium-muted) !important; background-color: var(--omasium-bg) !important; }
+  & .cdx-radio__input:checked + .cdx-radio__icon { border-color: var(--omasium-link) !important; }
+  /* Vector versions draw the chevron on either the button or its child. */
+  & .vector-toc-toggle {
+    filter: brightness(0) invert(var(--omasium-invert)) opacity(.72) !important;
+  }
+  & .vector-toc-toggle:hover, & .vector-toc-toggle:focus-visible {
+    background-color: transparent !important;
+    outline: 1px solid currentColor !important;
+  }
+  & .vector-toc-link { padding-inline-start: .25em; }
+  & .firstHeading { font-size: var(--omasium-wiki-heading) !important; line-height: 1.28; text-wrap: balance; }
+  & #siteSub { font-size: .82rem; }
+  & :is(.mw-parser-output, .firstHeading, .mw-heading h2, .mw-heading h3) { font-family: var(--omasium-prose) !important; }
+  & .mw-parser-output > p { line-height: 1.68; text-wrap: pretty; }
+  & .mw-parser-output :is(.infobox, .wikitable, .navbox) :is(li, p, dd, dt) { font-family: var(--omasium-sans) !important; }
+  & .mw-parser-output .infobox { font-size: .83rem !important; max-width: 100%; }
+  & .mw-parser-output .infobox :is(th,td) { overflow-wrap: anywhere; }
+  & .mw-parser-output .infobox a:link { color: var(--omasium-inline) !important; }
+  & .mw-parser-output :is(.mw-highlight, .mw-highlight pre) { border-radius: 4px; }
+  & .mw-highlight pre span { color: var(--omasium-fg) !important; background-color: transparent !important; }
+  & .mw-highlight pre :is(.k,.kt,.kd,.kn,.kc,.nb,.nf) { color: var(--omasium-link) !important; }
+  & .mw-highlight pre :is(.s,.s1,.s2,.mi,.mh) { color: var(--omasium-visited) !important; }
+  & .mw-highlight pre :is(.c,.c1,.cm,.cp) { color: var(--omasium-muted) !important; }
+  & .mw-parser-output a:link { color: var(--omasium-inline) !important; }
+  & a:not(:hover) { text-decoration: none !important; }
+  & a:hover { color: var(--omasium-link) !important; }
+  & :is(.infobox, .wikitable, .navbox, .thumbinner, .mw-highlight, figure[typeof~="mw:File/Thumb"], figcaption, .ambox, .toc),
+  & :is(.infobox, .wikitable, .navbox) :is(th,td,caption), & .mw-highlight pre {
+    background-color: var(--omasium-surface) !important;
+    color: var(--omasium-fg) !important;
+    border-color: var(--omasium-line) !important;
+  }
+  & :is(.infobox,.wikitable,.navbox) { font: 14px/1.5 var(--omasium-sans) !important; }
+  & .infobox :is(th,td) { padding: .35em .55em; }
+  & .infobox td.infobox-image { padding-block: 1em; }
+  & .infobox :is(.infobox-title,.infobox-above,.infobox-header), & .wikitable th {
+    background-color: var(--omasium-hover) !important;
+    font-weight: 600;
+  }
+  /* Preserve the original pixels of transparent logos and diagrams. */
+  & .infobox-image img[src*=".svg"], & .infobox img[src*="logo" i], & img.mw-file-element[src*="diagram" i] {
+    background-color: #f5f6f7 !important;
+    box-shadow: 0 0 0 5px #f5f6f7;
+    border-radius: 2px;
+  }
+  & .mw-parser-output a.new { color: var(--omasium-danger) !important; }
+  & .reference a { color: var(--omasium-link) !important; }
+}

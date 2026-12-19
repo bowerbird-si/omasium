@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Exercise automatic Reader and Styler against a loopback article in private Sway."""
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import signal
+import subprocess as sp
+import threading
+import time
+
+live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
+until, require = live["until"], live["require"]
+
+
+class Article(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/article":
+            self.send_error(404)
+            return
+        self.server.visits += 1
+        paragraphs = "".join(
+            f"<p>Section {i}. Switching between reading and browsing should preserve the "
+            f"original document. The sample number {i*i} has a result of {i*3}.</p>"
+            for i in range(45)
+        )
+        html = """<!doctype html><title>Presentation</title><link rel="icon" href="data:,">
+        <body style="background-color:#faeee1"><article><h1>Testing presentation</h1>
+        <input><a href="#target">Jump</a>""" + paragraphs + """</article><script>
+        const input = document.querySelector('input');
+        const width = input.offsetWidth;
+        const link = document.body.appendChild(document.createElement('a'));
+        link.href = '#later';
+        link.textContent = 'late link';
+        const media = document.body.appendChild(document.createElement('video'));
+        media.muted = true;
+        const original = new CSSStyleSheet();
+        document.adoptedStyleSheets = [original, ...document.adoptedStyleSheets];
+        document.addEventListener('keydown', event => {
+          if (['F7', 'F8'].includes(event.key)) event.preventDefault();
+          if (event.key === 'F7') history.pushState({}, '', '#anchor');
+          if (event.key === 'F8') history.pushState({}, '', '/other');
+        });
+        const code = document.body.appendChild(document.createElement('code'));
+        code.textContent = 'let n = 1;';
+        const font = el => getComputedStyle(el).fontFamily.split(',').pop().trim();
+        let returns = 0;
+        document.addEventListener('visibilitychange', () => {
+          if (!document.hidden && ++returns === 1) input.focus({preventScroll:true});
+        });
+        setInterval(() => {
+          document.title = [getComputedStyle(document.body).backgroundColor,
+            getComputedStyle(link).color, document.adoptedStyleSheets.length - 1,
+            input.value, input.offsetWidth === width && media.isConnected && media.muted &&
+            document.adoptedStyleSheets.includes(original), scrollY, document.visibilityState,
+            location.pathname + location.hash, font(document.querySelector('p')), font(code)].join('|');
+        }, 150);
+        </script>"""
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(html.encode())
+
+
+def exercise(index, out, env):
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=6)
+
+    def keys(*args):
+        run("wtype", "-s", "180", *args, "-s", "280")
+
+    def reader():
+        keys("-M", "ctrl", "-M", "alt", "-k", "r", "-m", "alt", "-m", "ctrl")
+
+    def command(name):
+        keys("-M", "ctrl", "-M", "shift", "-k", "p", "-m", "shift", "-m", "ctrl",
+             "-s", "300", name, "-s", "300", "-k", "Return")
+
+    def wait_title(pattern):
+        title = ""
+        match = None
+        def found():
+            nonlocal title, match
+            nodes = [json.loads(run("swaymsg", "-r", "-t", "get_tree"))]
+            while nodes:
+                node = nodes.pop()
+                if node.get("app_id") == "omasium":
+                    title = node.get("name", "")
+                    match = re.search(pattern, title)
+                    return match
+                nodes.extend(node.get("nodes", []))
+                nodes.extend(node.get("floating_nodes", []))
+        try:
+            until(found, f"missing page state {pattern} in {out}")
+        except RuntimeError:
+            print("Last page state", title)
+            raise
+        return match
+
+    config = Path(env["XDG_CONFIG_HOME"]) / "omasium/config.lua"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text('return {version=1,sites={["127.0.0.1"]={reader={auto=true},styler={auto=true}}}}')
+    colors = Path(env["XDG_STATE_HOME"]) / "omarchy/current/theme/colors.toml"
+    colors.parent.mkdir(parents=True, exist_ok=True)
+
+    def theme(accent):
+        colors.write_text(f'background="#112233"\nforeground="#ffffff"\naccent="{accent}"\n')
+
+    theme("#00ff00")
+    url = f"http://127.0.0.1:{server.server_port}/article"
+    with (out / "presentation.log").open("wb") as stream:
+        app = sp.Popen([live["APP"], "--software", url], env=env, stdout=stream,
+                       stderr=sp.STDOUT, start_new_session=True)
+        try:
+            wait_title(r"\|hidden")
+            reader()
+            wait_title(re.escape("rgb(17, 34, 51)|rgb(0, 255, 0)|1||true|0|visible"))
+            for family in ("serif", "monospace", "sans-serif"):
+                command("Cycle typeface")
+                wait_title(re.escape(f"|/article|{family}|monospace"))
+            keys("-d", "80", "Draft", "-k", "Tab", "-k", "Page_Down")
+            time.sleep(.6)
+            scroll = wait_title(r"Draft\|true\|([1-9]\d*)\|visible").group(1)
+            reader()
+            wait_title(r"\|hidden")
+            theme("#ffcc00")
+            reader()
+            styled = re.escape(f"rgb(17, 34, 51)|rgb(255, 204, 0)|1|Draft|true|{scroll}|visible")
+            wait_title(styled)
+            command("Toggle Styler")
+            wait_title(re.escape("rgb(250, 238, 225)|") + r"[^|]+" +
+                       re.escape(f"|0|Draft|true|{scroll}|visible"))
+            wait_title(r"\|/article\|[^|]*\|monospace")
+            keys("-k", "F7")
+            wait_title(r"\|0\|Draft\|true\|\d+\|visible\|/article#anchor")
+            keys("-k", "F8")
+            wait_title(styled + re.escape("|/other"))
+            time.sleep(.6)
+            wait_title(styled + re.escape("|/other"))
+            require(server.visits == 1, "presentation change reloaded the page")
+            return {"article_requests": server.visits, "scroll": scroll}
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=6)
+
+
+if __name__ == "__main__":
+    with ThreadingHTTPServer(("127.0.0.1", 0), Article) as server:
+        server.visits = 0
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        live["main"](exercise, (1,))

@@ -39,6 +39,7 @@ pub enum Icon {
     Pin,
     Folder,
     Reader,
+    Palette,
     Copy,
     VolumeOn,
     VolumeMuted,
@@ -114,6 +115,7 @@ impl Icon {
         Self::Pin,
         Self::Folder,
         Self::Reader,
+        Self::Palette,
         Self::Copy,
         Self::VolumeOn,
         Self::VolumeMuted,
@@ -191,6 +193,7 @@ impl Icon {
             Self::Pin => "icons/pin.svg",
             Self::Folder => "icons/folder.svg",
             Self::Reader => "icons/reader.svg",
+            Self::Palette => "icons/palette.svg",
             Self::Copy => "icons/copy.svg",
             Self::VolumeOn => "icons/volume-on.svg",
             Self::VolumeMuted => "icons/volume-muted.svg",
@@ -315,6 +318,9 @@ impl Icon {
             }
             Self::Folder => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3.5 6.5a2 2 0 0 1 2-2h4.2l2 2.2H18.5a2 2 0 0 1 2 2V17.5a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2z"/></svg>"##
+            }
+            Self::Palette => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8"><path d="M12 3a9 9 0 1 0 0 18c4 0-2-6 3-6h2a4 4 0 0 0 4-4c0-4-4-8-9-8Z"/><circle cx="7" cy="12" r="1"/><circle cx="10" cy="8" r="1"/><circle cx="15" cy="8" r="1"/></svg>"##
             }
             Self::Reader => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 5.5A2.5 2.5 0 0 1 6.5 3H12v17H6.5A2.5 2.5 0 0 0 4 21z"/><path d="M20 5.5A2.5 2.5 0 0 0 17.5 3H12v17h5.5A2.5 2.5 0 0 1 20 21z"/></svg>"##

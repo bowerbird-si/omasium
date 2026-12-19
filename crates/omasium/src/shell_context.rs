@@ -1017,7 +1017,6 @@ impl Shell {
                         self.mpris.remove_tab(*tid);
                     }
                     for vid in closed_vids {
-                        self.pending_reader_navigations.remove(&vid);
                         self.pending_reader_nav_timeouts.remove(&vid);
                         self.remove_reader_state_for_view(vid);
                     }

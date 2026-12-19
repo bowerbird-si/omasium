@@ -36,6 +36,8 @@ pub struct OmasiumConfig {
     pub cleanup: CleanupConfig,
     pub memory: MemoryConfig,
     pub reader: ReaderConfig,
+    #[serde(default)]
+    pub styler: StylerConfig,
     pub reading_list: ReadingListConfig,
     pub sync: SyncConfig,
     pub shield: ShieldConfig,
@@ -75,6 +77,7 @@ impl Default for OmasiumConfig {
             cleanup: CleanupConfig::default(),
             memory: MemoryConfig::default(),
             reader: ReaderConfig::default(),
+            styler: StylerConfig::default(),
             reading_list: ReadingListConfig::default(),
             sync: SyncConfig::default(),
             shield: ShieldConfig::default(),
@@ -391,7 +394,14 @@ pub struct SiteReaderConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteStylerConfig {
+    pub auto: Option<bool>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SiteRuleConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub styler: Option<SiteStylerConfig>,
     #[serde(default)]
     pub passthrough: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -585,6 +595,39 @@ pub enum ReaderFontFamily {
     #[default]
     Sans,
     Serif,
+    Mono,
+}
+
+impl ReaderFontFamily {
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Sans => Self::Serif,
+            Self::Serif => Self::Mono,
+            Self::Mono => Self::Sans,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sans => "Sans",
+            Self::Serif => "Serif",
+            Self::Mono => "Mono",
+        }
+    }
+
+    pub const fn key(self) -> &'static str {
+        match self {
+            Self::Sans => "sans",
+            Self::Serif => "serif",
+            Self::Mono => "mono",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        [Self::Sans, Self::Serif, Self::Mono]
+            .into_iter()
+            .find(|f| f.key() == value)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -604,8 +647,17 @@ pub enum ReaderCopyFormat {
     Body,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StylerConfig {
+    #[serde(default)]
+    pub font_family: ReaderFontFamily,
+    pub auto_tuned: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReaderConfig {
+    #[serde(default)]
+    pub auto_tuned: bool,
     /// Reading measure (`"56ch"` .. `"84ch"`, default `"68ch"`).
     pub measure: String,
     pub font_size: u32,
@@ -620,6 +672,7 @@ pub struct ReaderConfig {
 impl Default for ReaderConfig {
     fn default() -> Self {
         Self {
+            auto_tuned: false,
             measure: "68ch".to_owned(),
             font_size: 16,
             font_family: ReaderFontFamily::Sans,

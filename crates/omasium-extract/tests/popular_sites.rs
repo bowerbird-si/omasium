@@ -655,3 +655,30 @@ fn popular_site_fixtures_stay_under_15ms_budget() {
         );
     }
 }
+
+#[test]
+fn hacker_news_lists_preserve_rank_and_discussion_links() {
+    for mode in [ExtractMode::Article, ExtractMode::Full] {
+        let result = extract(
+            include_str!("fixtures/hackernews_list.html"),
+            "https://news.ycombinator.com/news?p=2",
+            mode,
+        );
+        assert_eq!(result.report.adapter, AdapterKind::HackerNews);
+        assert_present(
+            &result.markdown,
+            &[
+                "31.",
+                "New compiler",
+                "example.com/story",
+                "42 points",
+                "alice",
+                "2 hours ago",
+                "[8 comments](https://news.ycombinator.com/item?id=123)",
+                "Ask HN",
+                "discuss",
+            ],
+        );
+        assert_absent(&result.markdown, &["vote", "login"]);
+    }
+}

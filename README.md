@@ -62,9 +62,15 @@ Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig,
 <tr>
 <td width="50%" valign="top">
 
-**A reader that is not a web page**
+**Reader and Styler**
 
-Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with a dedicated Wikipedia adapter and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
+Use `Ctrl+Alt+R` for native Reader and the palette icon beside it for Styler. Styler applies Omarchy colors to the live website. Leaving Reader reveals that same Chromium page, including its form values and scroll position. Use **Refresh** to capture changes in Reader.
+
+Click the typeface name in the Reader toolbar or beside the active Styler icon to cycle **Sans → Serif → Mono**. The command palette offers **Cycle typeface** too. Choose separate defaults under **Settings → Reader**. Code and raw Markdown stay monospace.
+
+Both start in manual mode. In **Settings → Reader**, enable either feature automatically for Wikipedia articles and Hacker News lists and discussions. In the **About** panel, cycle each site preference through **Use global**, **Always** and **Never**. Reader checks suitability on navigation. A manual toggle lasts for the current document. Private site choices expire with the session.
+
+Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with dedicated Wikipedia and Hacker News adapters and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
 
 </td>
 <td width="50%" valign="top">

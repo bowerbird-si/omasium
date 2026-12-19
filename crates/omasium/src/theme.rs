@@ -301,7 +301,7 @@ impl Theme {
     }
 }
 
-fn rgb_luminance(hex: u32) -> f32 {
+pub(crate) fn rgb_luminance(hex: u32) -> f32 {
     let channel = |shift: u32| -> f32 {
         let s = (((hex >> shift) & 0xff) as f32) / 255.0;
         if s <= 0.03928 {
