@@ -1,0 +1,146 @@
+# Omasium v0.3.0
+
+19 December 2026 · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+
+These features require v0.3.0. Installed v0.2.0 packages still have the older behavior. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your browser data before testing a development build with a daily profile.
+
+## Let a local agent keep working
+
+An external client requests access once. The request returns `pending_decision`. Choose **Approve session** for access until browser exit or **Always allow** (`Alt+A`) to remember the client. Retry the original command after approval. Repeated requests while the sheet is open reuse that decision. The broker never replays a pending click or form submission.
+
+```sh
+omasium-ctl --json call supervision.request_grant --auth-kind external --client-id example-agent --args '{"requested_action":"tab.open"}'
+omasium-ctl --json call supervision.status --auth-kind external --client-id example-agent
+omasium-ctl --json call tab.list --auth-kind external --client-id example-agent
+```
+
+- The client name, executable path, SHA-256 of the executable and browser profile must match. Updating the client or moving it requires approval again. CLI and MCP are separate clients. Generic socket clients get connection-only approval.
+- This is shared local access. Other processes under your user account that run the same client binary with the same client name can reuse the grant in that profile. Use **Always allow** only on a trusted account. Approval covers ordinary tabs across sites, including signed-in pages in that profile.
+- The allowed actions are `tab.list`, `tab.open`, `tab.activate`, `tab.close`, `tab.navigate`, `tab.reload`, `tab.back`, `tab.forward`, `page.snapshot`, `page.click`, `page.fill`, `page.press`, `page.wait` and `page.extract_markdown`. External navigation and page control require regular HTTP(S) pages. Access excludes Private tabs, vault, notes, passkeys, scripts, screenshots and owner controls.
+- **Take Over** pauses the client. **Hand Back** resumes it. **Disconnect** revokes its approval. Use **Ctrl+K** and type `>Review agent approvals` or `>Disconnect all external sessions` to clear all saved and temporary permissions across profiles.
+- **Esc** dismisses an unanswered request and returns focus to the page. A successful foreground owner tab switch cancels a pending request. A background open or failed navigation leaves it alone. Replacing the approval sheet with the address bar also cancels the request.
+
+The first pending response includes `decision_id` and `error.details` with `client_id`, `window_id`, `can_remember` and `status_action`. Pass `--window` with that ID if you switch windows. External `supervision.status` shows only the calling client's approval in that window and profile. Look for `approved`, `paused`, `pending_decision`, `requested_action`, `scope`, `granted_actions` and `next_step`. The scope is `none`, `connection`, `session` or `always`. A paused grant retains its scope while its allowed action list is empty.
+
+## Find a form on a long page
+
+Use the tab ID from `tab.list` as `$tab`. Start with a CSS root such as `main` to skip the sidebar. Omit `selector` to inspect the full document. The root and its descendants are included when they have snapshot entries.
+
+```sh
+omasium-ctl --json call page.snapshot --auth-kind external --client-id example-agent --tab "$tab" --args '{"selector":"main","limit":100,"offset":0}'
+```
+
+The response includes `node_count`, `total_nodes`, `has_more`, `truncated`, `truncation_reason` and `next_offset`. A page with additional rows has `truncated=true` and `truncation_reason="node_limit"`. A final page has `truncated=false` and a null continuation. The default page size is 240 visible nodes. The accepted range is 1–500. When `has_more` is true, use `next_offset` as the next `offset` with the same selector. The first line of compact text includes the continuation hint when there are more nodes, even if a terminal clips later rows. Each call reads the current document, so start again if the list changes while paging.
+
+For the next call set `$revision` to the snapshot's `document_revision`. This example assumes the snapshot identified the intended button as `@e4`.
+
+```sh
+omasium-ctl --json call page.click --auth-kind external --client-id example-agent --tab "$tab" --document "$revision" --args '{"ref":"@e4"}'
+```
+
+References follow the same element across CLI calls, insertions, scrolls and scoped snapshots. If a framework replaces the node, `stale_snapshot_ref` tells you to take a new snapshot. After navigation always refresh the snapshot and revision. A role/name or CSS locator can find a fresh control. Two visible matches remain ambiguous. Clicks and fills scroll clipped controls into view, wait for layout and check what would receive the input. Reading a snapshot leaves keyboard focus alone.
+
+The local automation test uses a hidden duplicate, 340 sidebar links, a nested scrolling form and an address bar focus change. The approval test exercises separate CLI and MCP clients, revocation and human pointer and keyboard input. Both run in private Wayland sessions with disposable profiles.
+
+## Edit a multi-select draft
+
+Take a scoped snapshot of the editor and record its current selections. A combobox can expose `expanded`, `controls`, `active_descendant`, `multiselectable`, `selected_items` and `selected_count`. Option rows expose `selected`. The current suggestion is separate from the selected items. If the popup renders outside the form, inspect the listbox directly using its ID from `controls`.
+
+The following example assumes a local widget named Hostnames. Use the tab and revision from its snapshot. The final fill clears the draft inside the input. Take a new snapshot before proceeding.
+
+```sh
+widget_call() {
+  omasium-ctl --json call "$1" --auth-kind external --client-id example-agent \
+    --tab "$tab" --document "$revision" --args "$2"
+}
+widget_call page.snapshot '{"selector":"#hosts"}'
+widget_call page.fill '{"role":"combobox","name":"Hostnames","value":"draft.example.test"}'
+widget_call page.press '{"role":"combobox","name":"Hostnames","expanded":false,"key":"ArrowDown"}'
+widget_call page.snapshot '{"selector":"#hosts"}'
+widget_call page.fill '{"role":"combobox","name":"Hostnames","value":""}'
+widget_call page.snapshot '{"selector":"#hosts"}'
+```
+
+- Chromium delivers text through its editing system. To protect a detected multi-select, `page.press` returns `selection_at_risk` for Escape, and for Backspace or Delete when the draft is empty. Pressing Tab moves focus and may trigger site-specific blur behavior.
+- `input_not_confirmed` means the browser sent text once and could not confirm the requested value. `selection_changed` means the widget changed the observed selection during editing. Stop and inspect the form before retrying or saving. The broker never replays input or attempts a rollback.
+- Detection depends on visible chip labels, removal controls and accessibility attributes. A summary contains up to 16 distinct labels of 120 characters each. Check `selected_items_truncated` and inspect the scoped option rows when the summary is incomplete. Custom widgets can omit selection information or change it asynchronously. Verify the original values before saving.
+- Lua workflows can use `page:snapshot({selector="#hosts", limit=100, offset=0})` with the same node state and continuation fields.
+
+## Phone sign-in and playback
+
+Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The old in-window QR had no working phone connection. On an older build choose **Use Chromium dialog…** and scan the fresh code. The new flow passed launch, cancellation, retry and broker suspension checks. Physical completion on a phone and hardware key remains open.
+
+The stock ARM64 helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. This is a plausible cause of the X reports. A live X track selection and successful playback have yet to be verified. **Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
+
+Run `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` to require H.264 and AAC. A stock build is expected to fail that check. The [runtime tool](../scripts/cef-runtime) identifies, builds and stages a complete pinned distribution. A codec-enabled engine still needs an x86-64 build host, runtime checks, distribution review and live playback evidence. Keep the strict gate enabled for any candidate claiming support.
+
+## Other workflows
+
+- **Ctrl+Alt+P** floats the playing video with controls. **Ctrl+O** returns to the original page layout. The browser uses the largest visible, eligible playing video in the top-level document. It preserves the player and falls back to floating the entire tab when the player is unavailable or opts out.
+- Start with `omasium --recover-session` while the browser is closed to load the previous recovery checkpoint. Recovery applies to the whole saved session. Disabling tab restore keeps profiles, workspaces and pins.
+- Import a selected Netscape HTML export, Chromium-family `Bookmarks` file or Firefox `places.sqlite` from Start. Review the counts and destination before merging. Undo the latest import in the same window and profile. A later edit to an affected bookmark cancels the entire undo.
+- Use `omasium-ctl desktop status`, `set-default` and `restore-default` for HTTP(S) handling. Run `omasium --app=https://example.org/ --profile=Main` for a profile-bound window. `omasium-ctl desktop install-app example Example https://example.org/ --profile Main` adds a per-user entry and `omasium-ctl desktop remove-app example` removes it.
+- Start with `OMASIUM_LAUNCHER=1` for opt-in `omasium-ctl desktop tabs` and `omasium-ctl desktop focus WINDOW TAB`. Use `omasium-ctl desktop pick` to search these tabs with `omarchy-menu-select`. The client queries the live application without maintaining a disk index.
+- **Ctrl+L** accepts configured searches and `!gh`, `!mdn` and `!arch`. **Ctrl+Alt+D** saves to the Reading List. **Ctrl+Shift+D** opens Page details. Review the exact origin and profile before clearing visits or saved permissions. Clearing either leaves cookies and site storage intact.
+- Use **Inspect to Agent** in the context menu or DevTools. The preview includes visible element geometry and selected styles. Copy it or insert it in the already running Agent tab. The browser checks the document and summary again before delivery and never presses Enter for you.
+- Add an exact origin to `$XDG_CONFIG_HOME/omasium/styles.json`, for example `{"https://example.org":"p { line-height: 1.6 }"}`. Reload configuration to apply it. Remove the entry and reload to undo. Rules are local and shared across ordinary profiles. Private pages are excluded.
+
+## Remaining work by roadmap item
+
+The middle column describes current behavior and test coverage. Each right-hand entry remains part of the corresponding acceptance criteria.
+
+| Item | v0.3.0 | Still open |
+| --- | --- | --- |
+| R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Confirm hosted runs and accelerated graphics gates. Local 100%, 150% and 200% frame tests passed. |
+| R2 | Wayland keyboard initialization handles late maps. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
+| R3 | One application session registry checkpoints all ordinary windows in a SQLite transaction. Four tabs in two windows retained IDs and order after forced termination. | Shared workspace changes across independently held window models, monitor placement and the full split and restore matrix. |
+| R4 | Background snapshots, writer lock, retry, clean-exit marker and previous checkpoint recovery. | Selective recovery UI, extension-safe startup, full disk and power-loss tests. |
+| R5 | Lua shortcuts, unbinds, site passthrough and supported user commands use the live dispatchers. Corrected shortcut conflicts. | Complete action parity, generated labels and conflict checks for every binding. |
+| R6 | History retention and Save As are connected. CEF tests cover acceptance, cancellation and stale responses. | Desktop portal walkthrough, retention preview and complete settings audit. |
+| R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Inactive-workspace enumeration and full MCP target parity across moves. |
+| M1 | Nine deterministic cases, sample hashes, direct playback, decoding, MSE and malformed data checks. Stripped builds record results. | Verify hosted x86-64 and ARM64 artifacts against the same fixtures. |
+| M2 | Media failure categories, codec support and user-initiated page handoff. | Trace selected tracks on X, compare controls and check network and Shield behavior. |
+| M3 | Pinned CEF build and isolated candidate staging tools, checksums and strict media gate. | Build, validate and qualify a distributable codec-enabled runtime. |
+| M4 | Reproducible stock failure and positive open-codec controls. | Native X playback, seeking, audio, fullscreen, power use and upgrade sign-off. |
+| D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
+| D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
+| D3 | Shared device writer, pending operation journal, Reading List and bookmark changes, restart tests. | Atomic local edit and sync journal, complete live convergence, Markdown note conflicts and folder watcher. |
+| D4 | Peek and floating-tab promotion preserve the live view. Transfer rollback and stable IDs are exercised. | Cross-window drag, split and move undo across every layout. |
+| D5 | A playing VP9 video fills the floating window with native controls. The same player keeps advancing both ways and restores its size and controls. | Cross-origin players, complex sites, audio continuity, camera, microphone, conferencing and screen-share qualification. |
+| D6 | Bounded navigation and download event streams with cancellation, stale document handling and explicit unsupported errors. | Remaining event categories, supported request routing and developer-tool coverage. |
+| D7 | URL and configurable search resolution, bangs and profile-filtered local recall. | Engine preview, full ranking and keyboard behavior matrix. |
+| D8 | Extracted session, dispatch, access, import, style and inspection modules. Isolated live tests use disposable profiles. | Multi-day use, performance budgets and hardware benchmarks. |
+| E1 | Profile-bound app windows, single-instance activation, return to browser and user desktop entries. | Full popup, permission and external-link matrix on installed systems. |
+| E2 | Configured workspace mappings and initial pin templates survive reload. | Project picker, preview, undo, moved repositories and real desktop mapping tests. |
+| E3 | Owner-only inspection preview and guarded clipboard or Agent insertion. Real context menu copy excludes form values. | End-to-end Agent terminal delivery and additional sanitized console summaries. |
+| E4 | Owner viewport, element and bounded page PNG captures. Live tests verify three files and refusal to overwrite. | Very tall page tiling, fractional reference pixels, attachment UI and clipboard export. |
+| E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
+| E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
+| E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers duplicate titles and stale selections. | Live desktop menu walkthrough, screen-lock behavior and inactive workspace support. |
+| P1 | Relocated stripped archive checks, version checks, desktop validation and runtime and media metadata. | Actual installed package matrix and both CPU architectures in release mode. |
+| P2 | Arch epoch and channel upgrade assertions. AUR publication can be explicitly paused. | Test real upgrades and coordinate downstream releases. |
+| P3 | Manifest and archive verification with a repeatable Nix update patch. | Nix builds, downstream publication, channel expansion and release documentation automation. |
+| P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
+
+## Local verification
+
+Run the following on a configured Linux build machine. Live cases start a disposable compositor. They do not need an existing browser or signed-in account.
+
+```sh
+cargo test --locked --workspace
+cargo test --locked --workspace --features cef
+cargo clippy --locked --workspace --all-targets --features cef -- -D warnings
+cargo build --locked --features cef -p omasium -p omasium-cli -p omasium-mcp --bins
+scripts/live-smoke
+scripts/live-smoke --recovery
+scripts/live-smoke --moves
+scripts/live-smoke --passkey
+scripts/live-smoke --approval
+scripts/live-smoke --automation
+scripts/live-smoke --inspect
+scripts/input-smoke
+scripts/a11y-smoke
+scripts/test-desktop
+scripts/test-arch-release.sh
+scripts/compat-probe media-playback
+```

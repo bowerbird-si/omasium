@@ -27,6 +27,16 @@ if [[ -z "$VERSION" ]]; then
   exit 2
 fi
 
+if [[ ! $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$ || $ARCH != "$(uname -m)" ]]; then
+  echo "Expected a release version and a native target architecture" >&2
+  exit 2
+fi
+WORKSPACE_VERSION="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+if [[ $WORKSPACE_VERSION != "$VERSION" && ${OMASIUM_DRY_RUN:-0} != 1 ]]; then
+  echo "Release $VERSION differs from workspace $WORKSPACE_VERSION" >&2
+  exit 1
+fi
+
 BUNDLE_NAME="omasium-${VERSION}-linux-${ARCH}"
 STAGE_ROOT="$(mktemp -d)"
 trap 'rm -rf "$STAGE_ROOT"' EXIT
@@ -124,12 +134,23 @@ install -Dm644 packaging/org.omasium.Browser.metainfo.xml "${BUNDLE}/share/metai
 install -m644 packaging/omasium.desktop "${BUNDLE}/share/applications/omasium.desktop"
 install -m644 packaging/omasium.svg "${BUNDLE}/share/icons/hicolor/scalable/apps/omasium.svg"
 install -m644 README.md "${BUNDLE}/README.md"
+install -Dm644 docs/implementation-status.md "${BUNDLE}/docs/implementation-status.md"
+install -m644 docs/{implementation-roadmap,media-playback-plan,auth-extensions}.md "${BUNDLE}/docs/"
 install -m644 SECURITY.md "${BUNDLE}/SECURITY.md"
 if [[ ! -f LICENSE ]]; then
   echo "Missing repository root LICENSE file" >&2
   exit 1
 fi
 install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
+
+# Test exactly the stripped bytes that will be shipped. A stock build may
+# advertise only its measured capabilities. A codec-enabled build must pass.
+media_flags=()
+if [[ "${OMASIUM_REQUIRE_AVC:-0}" == 1 ]]; then media_flags+=(--require-avc); fi
+scripts/media-playback --helper "$BUNDLE/lib/omasium/omasium-cef" --out "$STAGE_ROOT/media.json" "${media_flags[@]}" >/dev/null
+if [[ -f "$TARGET_DIR/engine.json" ]]; then
+  cp "$TARGET_DIR/engine.json" "$BUNDLE/ENGINE_SOURCE.json"
+fi
 
 # 4. Reproducible BUILD_MANIFEST.json recording exact revisions & checksums
 python3 - "$VERSION" "$ARCH" "${BUNDLE}/BUILD_MANIFEST.json" <<'PY'
@@ -148,7 +169,16 @@ rustc = subprocess.check_output(["rustc", "-V"], text=True).strip()
 
 manifest = {
     "name": "omasium",
+    "media": json.loads((out_path.parent.parent / "media.json").read_text()),
+    "engine_source": (json.loads((out_path.parent / "ENGINE_SOURCE.json").read_text())
+                      if (out_path.parent / "ENGINE_SOURCE.json").exists() else None),
     "version": version,
+    "binary_version": tomllib.loads(pathlib.Path("Cargo.toml").read_text())["workspace"]["package"]["version"],
+    "dirty_checkout": bool(subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=normal"])),
+    "executables": {
+        name: hashlib.sha256((out_path.parent / name).read_bytes()).hexdigest()
+        for name in ("bin/omasium", "bin/omasium-ctl", "bin/omasium-mcp", "lib/omasium/omasium-cef")
+    },
     "arch": arch,
     "git_sha": git_sha,
     "built_utc": datetime.datetime.now(datetime.UTC).isoformat(),
@@ -188,6 +218,32 @@ for flavor in zst gz; do
       exit 1
     fi
   done
+  extracted="$VERIFY_ROOT/$flavor/$BUNDLE_NAME"
+  cmp "$BUNDLE/BUILD_MANIFEST.json" "$extracted/BUILD_MANIFEST.json"
+  for bin in omasium omasium-ctl omasium-mcp; do
+    cmp "$BUNDLE/bin/$bin" "$extracted/bin/$bin"
+    if [[ "$("$extracted/bin/$bin" --version)" != "$bin $WORKSPACE_VERSION" ]]; then
+      echo "Unexpected $bin version in $flavor archive" >&2
+      exit 1
+    fi
+  done
+  cmp "$BUNDLE/lib/omasium/omasium-cef" "$extracted/lib/omasium/omasium-cef"
+  cmp "$BUNDLE/lib/omasium/libcef.so" "$extracted/lib/omasium/libcef.so"
+  if command -v desktop-file-validate >/dev/null; then
+    desktop-file-validate "$extracted/share/applications/omasium.desktop"
+  fi
+  if [[ ${OMASIUM_TEST_ARCHIVES:-0} == 1 ]]; then
+    case "$flavor" in
+      zst) scenario=--recovery ;;
+      gz) scenario=--passkey ;;
+    esac
+    OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke "$scenario"
+    if [[ "$flavor" == zst ]]; then
+      OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --approval
+      OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --automation
+      OMASIUM_TEST_BIN_DIR="$extracted/bin" scripts/live-smoke --moves
+    fi
+  fi
 done
 
 echo "Staged and verified release bundles:"

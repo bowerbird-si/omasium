@@ -1,5 +1,9 @@
 # The omasium CLI
 
+[Current implementation, verification and remaining work](implementation-status.md)
+
+For the development build, see [CLI approval and grant status](implementation-status.md#let-a-local-agent-keep-working), [scoped snapshots, pagination and document references](implementation-status.md#find-a-form-on-a-long-page) and [multi-select editing](implementation-status.md#edit-a-multi-select-draft). These examples use the shipped `omasium-ctl call` syntax.
+
 [Feature tree](features.md) · [Lua configuration](configuration.md) · [Product plan](plan.md) · [Implementation plan](implementation.md) · [Decisions](decisions.md)
 
 **Design target** — anything you can do in omasium should have a command. An unusual page interaction should be scriptable without waiting for a new browser release. This is a specification. The commands below illustrate the proposed syntax.

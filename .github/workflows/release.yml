@@ -69,6 +69,8 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            ffmpeg \
+            sway grim wtype mesa-vulkan-drivers desktop-file-utils \
             binutils \
             bzip2 \
             clang \
@@ -120,6 +122,10 @@ jobs:
           cargo build --release --locked -p omasium-mcp --bin omasium-mcp
 
       - name: Stage stripped release archives and manifest
+        env:
+          OMASIUM_TEST_ARCHIVES: "1"
+          OMASIUM_DRY_RUN: ${{ steps.meta.outputs.is_tag == 'true' && '0' || '1' }}
+          OMASIUM_REQUIRE_AVC: ${{ vars.OMASIUM_REQUIRE_AVC || '0' }}
         run: |
           ./scripts/stage-release.sh \
             --version "${{ steps.meta.outputs.version }}" \
@@ -292,9 +298,23 @@ jobs:
             "${EXTRA_ARGS[@]}" \
             release-assets/*
 
+      - name: Prepare verified Nix refresh for review
+        if: steps.finalize.outputs.prerelease == 'false'
+        run: |
+          scripts/refresh-release release-assets
+          git diff -- flake.nix > nix-refresh.patch
+          cat nix-refresh.patch
+
+      - name: Retain Nix refresh
+        if: steps.finalize.outputs.prerelease == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: nix-refresh
+          path: nix-refresh.patch
+
   publish-aur:
     needs: publish-release
-    if: github.event_name == 'push' && needs.publish-release.outputs.prerelease == 'false' && vars.AUR_PUBLISH_PAUSED != 'true'
+    if: github.event_name == 'push' && needs.publish-release.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -303,8 +323,15 @@ jobs:
         id: key
         env:
           AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          PAUSED: ${{ vars.AUR_PUBLISH_PAUSED }}
         run: |
-          if [[ -n "$AUR_KEY" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; fi
+          if [[ "$PAUSED" == true ]]; then
+            echo "AUR publication paused by maintainer" >> "$GITHUB_STEP_SUMMARY"
+          elif [[ -n "$AUR_KEY" ]]; then
+            echo "enabled=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "AUR publication skipped because no key is configured" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         if: steps.key.outputs.enabled == 'true'

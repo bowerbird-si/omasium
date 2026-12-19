@@ -8,6 +8,8 @@ use thiserror::Error;
 /// Errors returned by [`crate::BrowserState`] operations.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
 pub enum CoreError {
+    #[error("duplicate browser identity {0}")]
+    DuplicateId(String),
     #[error("unknown window {0}")]
     UnknownWindow(WindowId),
     #[error("unknown tab {0}")]

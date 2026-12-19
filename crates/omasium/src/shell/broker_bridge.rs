@@ -77,6 +77,7 @@ pub fn is_broker_disabled_by_env() -> bool {
 
 /// Request delivered from a broker socket worker thread to the foreground GPUI `Shell`.
 pub struct BrokerRequestEnvelope {
+    pub peer: Option<crate::agent_access::Peer>,
     pub caller: CallerIdentity,
     pub request: ActionRequest,
     pub reply_tx: mpsc::SyncSender<ActionResponse>,
@@ -101,7 +102,12 @@ pub struct BrokerUiEffects {
 /// Returns `true` when every URL was accepted by the live instance so the
 /// launching process can exit immediately without competing for the socket.
 #[must_use]
-pub fn try_forward_urls_to_running_instance(socket_path: &Path, urls: &[String]) -> bool {
+pub fn try_forward_urls_to_running_instance(
+    socket_path: &Path,
+    urls: &[String],
+    action: &str,
+    profile: Option<&str>,
+) -> bool {
     if is_broker_disabled_by_env() || urls.is_empty() || !socket_path.exists() {
         return false;
     }
@@ -124,12 +130,13 @@ pub fn try_forward_urls_to_running_instance(socket_path: &Path, urls: &[String])
         let use_route = url.starts_with("http://") || url.starts_with("https://");
         let req = ActionRequest::new(
             format!("cli-forward-{idx}"),
-            omasium_protocol::ActionId::new("tab.open"),
+            omasium_protocol::ActionId::new(action),
         )
         .with_args(json!({
             "url": url,
             "activate": idx + 1 == urls.len(),
             "route": use_route,
+            "app_profile": profile,
         }));
         match client.send(&req) {
             Ok(resp) if resp.status == ActionStatus::Ok => forwarded += 1,
@@ -388,9 +395,9 @@ fn handle_connection(
     request_tx: async_channel::Sender<BrokerRequestEnvelope>,
     shutdown: Arc<AtomicBool>,
 ) {
-    if verify_peer_same_uid(&stream).is_err() {
+    let Ok(pid) = verify_peer_same_uid(&stream) else {
         return;
-    }
+    };
     let Ok(mut writer) = stream.try_clone() else {
         return;
     };
@@ -464,6 +471,11 @@ fn handle_connection(
         }
     };
 
+    let peer = if matches!(caller, CallerIdentity::ExternalClient { .. }) {
+        crate::agent_access::Peer::from_pid(pid)
+    } else {
+        None
+    };
     // 2. Dispatch framed ActionRequests to the foreground GPUI shell cleanly.
     loop {
         if shutdown.load(Ordering::SeqCst) {
@@ -481,6 +493,7 @@ fn handle_connection(
                     .unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
                 let (reply_tx, reply_rx) = mpsc::sync_channel(1);
                 let envelope = BrokerRequestEnvelope {
+                    peer: peer.clone(),
                     caller: caller.clone(),
                     request: *req.clone(),
                     reply_tx,
@@ -550,11 +563,18 @@ fn authenticate_handshake(
         }
         ClientHandshake::External { client_id } => {
             let clean = client_id.trim();
-            if clean.is_empty() {
-                return Err("external client handshake requires a non-empty client_id".into());
+            if clean.is_empty()
+                || clean.len() > 96
+                || !clean
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_. :/".contains(&c))
+            {
+                return Err("Use a short, printable client identifier".into());
             }
+            static NEXT_CONNECTION: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
             Ok(CallerIdentity::ExternalClient {
-                session_id: format!("ext_{clean}"),
+                session_id: format!("ext_{}", NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed)),
                 client_id: clean.to_owned(),
             })
         }
@@ -583,7 +603,7 @@ pub fn dispatch_broker_action(
     config_dir: &Path,
 ) -> (ActionResponse, BrokerUiEffects) {
     dispatch_broker_action_with_private_step(
-        caller, req, controller, panel, mpris, config, config_dir, false,
+        caller, req, controller, panel, mpris, config, config_dir, false, false,
     )
 }
 
@@ -605,6 +625,7 @@ pub fn dispatch_broker_action_with_private_step(
     config: &OmasiumConfig,
     config_dir: &Path,
     private_step_suspended: bool,
+    approved_browser_access: bool,
 ) -> (ActionResponse, BrokerUiEffects) {
     let mut effects = BrokerUiEffects::default();
 
@@ -657,10 +678,14 @@ pub fn dispatch_broker_action_with_private_step(
                 caller_kind: caller.summary().kind,
                 can_access_private_windows: false,
                 can_mutate_organization: false,
-                can_mutate_tabs: false,
+                can_mutate_tabs: approved_browser_access && !private_step_suspended,
                 can_access_owner_only: false,
                 private_step_suspended,
-                granted_actions: Vec::new(),
+                granted_actions: if approved_browser_access && !private_step_suspended {
+                    crate::agent_access::actions()
+                } else {
+                    vec![]
+                },
             }
         };
         let report = CapabilitiesReport {
@@ -755,7 +780,7 @@ pub fn dispatch_broker_action_with_private_step(
 
     // 2. Enforce strict authority boundary: non-owner external clients cannot mutate
     //    or inspect owner tabs, notes, extensions, vault, shield, or Private windows.
-    if !caller.is_owner() {
+    if !caller.is_owner() && !(approved_browser_access && crate::agent_access::eligible(action)) {
         return (
             ActionResponse::err(
                 req,
@@ -774,21 +799,7 @@ pub fn dispatch_broker_action_with_private_step(
     // 3. Execute live owner actions against `ShellController` & `RightPanelState`.
     let resp = match action {
         "window.list" => {
-            let wid = controller.window_id();
-            ActionResponse::ok(
-                req,
-                json!({
-                    "windows": [{
-                        "window_id": wid.to_string(),
-                        "tab_count": controller.tab_count(),
-                        "active_tab_id": controller.active_tab_id().map(|t| t.to_string()),
-                        "rail_folded": controller.rail_folded(),
-                        "workspace": controller.workspace_chip_label(),
-                        "right_panel_open": panel.open,
-                        "right_panel_tab": panel_tab_key(panel.active_tab),
-                    }]
-                }),
-            )
+            ActionResponse::ok(req, json!({"windows":[window_summary(controller,panel)]}))
         }
         "rail.toggle" => {
             let folded = match req.args.get("folded").and_then(Value::as_bool) {
@@ -803,42 +814,18 @@ pub fn dispatch_broker_action_with_private_step(
         }
         "tab.list" | "tabs.list" => {
             let active_id = controller.active_tab_id();
-            let tabs: Vec<Value> = controller
-                .state()
-                .window(controller.window_id())
-                .map(|w| {
-                    w.tabs
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, &tid)| {
-                            let tab = controller.tab(tid)?;
-                            let audio = tab
-                                .view_id
-                                .map(|vid| controller.view_audio_state(vid))
-                                .unwrap_or_default();
-                            let shield = tab
-                                .view_id
-                                .and_then(|vid| controller.view_shield_status(vid));
-                            Some(json!({
-                                "index": idx,
-                                "tab_id": tid.to_string(),
-                                "window_id": tab.window_id.to_string(),
-                                "url": tab.current_url,
-                                "title": tab.title,
-                                "is_active": active_id == Some(tid),
-                                "is_private": tab.is_private,
-                                "is_pinned": tab.is_pinned(),
-                                "is_loading": tab.is_loading,
-                                "audible": audio.audible,
-                                "muted": audio.muted,
-                                "view_id": tab.view_id.map(ViewId::raw),
-                                "shield_mode": shield.map(|s| s.mode.as_str()),
-                                "shield_blocked_count": shield.map_or(0, |s| s.blocked_count),
-                            }))
+            let mut tabs = tab_summaries(controller);
+            if !caller.is_owner() {
+                tabs.retain(|row| {
+                    row["tab_id"]
+                        .as_str()
+                        .and_then(|id| id.parse::<TabId>().ok())
+                        .and_then(|id| controller.tab(id))
+                        .is_some_and(|t| {
+                            !t.is_private && t.profile_id == controller.active_profile_id()
                         })
-                        .collect()
-                })
-                .unwrap_or_default();
+                });
+            }
             ActionResponse::ok(
                 req,
                 json!({
@@ -920,7 +907,8 @@ pub fn dispatch_broker_action_with_private_step(
                     );
                 };
                 let opener = controller.active_tab_id();
-                match controller.open_new_tab(page.clone(), opener, activate) {
+                let profile = (!caller.is_owner()).then(|| controller.active_profile_id());
+                match controller.open_new_tab_in_profile(page.clone(), opener, profile, activate) {
                     Ok((tab_id, fx)) => {
                         effects.engine_effects.extend(fx);
                         effects.save_session = true;
@@ -1680,6 +1668,59 @@ fn is_forbidden_passkey_ipc_action(action: &str) -> bool {
         || lower.starts_with("auth.passkey")
 }
 
+pub(crate) fn window_summary(controller: &ShellController, panel: &RightPanelState) -> Value {
+    let wid = controller.window_id();
+    json!({
+                        "window_id": wid.to_string(),
+                        "tab_count": controller.tab_count(),
+                        "active_tab_id": controller.active_tab_id().map(|t| t.to_string()),
+                        "rail_folded": controller.rail_folded(),
+                        "workspace": controller.workspace_chip_label(),
+                        "right_panel_open": panel.open,
+                        "right_panel_tab": panel_tab_key(panel.active_tab),
+    })
+}
+
+pub(crate) fn tab_summaries(controller: &ShellController) -> Vec<Value> {
+    let active_id = controller.active_tab_id();
+    controller
+        .state()
+        .window(controller.window_id())
+        .map(|w| {
+            w.tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, &tid)| {
+                    let tab = controller.tab(tid)?;
+                    let audio = tab
+                        .view_id
+                        .map(|vid| controller.view_audio_state(vid))
+                        .unwrap_or_default();
+                    let shield = tab
+                        .view_id
+                        .and_then(|vid| controller.view_shield_status(vid));
+                    Some(json!({
+                        "index": idx,
+                        "tab_id": tid.to_string(),
+                        "window_id": tab.window_id.to_string(),
+                        "url": tab.current_url,
+                        "title": tab.title,
+                        "is_active": active_id == Some(tid),
+                        "is_private": tab.is_private,
+                        "is_pinned": tab.is_pinned(),
+                        "is_loading": tab.is_loading,
+                        "audible": audio.audible,
+                        "muted": audio.muted,
+                        "view_id": tab.view_id.map(ViewId::raw),
+                        "shield_mode": shield.map(|s| s.mode.as_str()),
+                        "shield_blocked_count": shield.map_or(0, |s| s.blocked_count),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn panel_tab_key(tab: PanelTab) -> &'static str {
     match tab {
         PanelTab::About => "about",
@@ -1839,7 +1880,7 @@ fn read_json_line<R: BufRead, T: DeserializeOwned>(
 }
 
 #[cfg(target_os = "linux")]
-fn verify_peer_same_uid(stream: &UnixStream) -> Result<(), BrokerError> {
+fn verify_peer_same_uid(stream: &UnixStream) -> Result<i32, BrokerError> {
     let mut cred = libc::ucred {
         pid: 0,
         uid: u32::MAX,
@@ -1869,12 +1910,12 @@ fn verify_peer_same_uid(stream: &UnixStream) -> Result<(), BrokerError> {
             cred.uid
         )));
     }
-    Ok(())
+    Ok(cred.pid)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn verify_peer_same_uid(_stream: &UnixStream) -> Result<(), BrokerError> {
-    Ok(())
+fn verify_peer_same_uid(_stream: &UnixStream) -> Result<i32, BrokerError> {
+    Ok(0)
 }
 
 #[cfg(test)]
@@ -2153,6 +2194,7 @@ mod tests {
                     &cfg,
                     &cfg_dir,
                     suspended,
+                    false,
                 );
                 let _ = env.reply_tx.send(resp);
             }

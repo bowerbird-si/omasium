@@ -369,11 +369,14 @@ mod cef_live {
             let mut committed = self.document == expected_doc;
             let mut painted = false;
             let mut loaded = false;
+            // Draft autofocus can arrive after both the load and paint events.
+            // Wait for this document's empty editor caret before sending IME input.
+            let mut editor_ready = expected_route != Route::Draft;
             let deadline = Instant::now() + Duration::from_secs(12);
-            while !(committed && painted && loaded) {
+            while !(committed && painted && loaded && editor_ready) {
                 assert!(
                     Instant::now() < deadline,
-                    "timed out waiting for ready doc={expected_doc} (committed={committed}, painted={painted}, loaded={loaded})"
+                    "timed out waiting for ready doc={expected_doc} (committed={committed}, painted={painted}, loaded={loaded}, editor_ready={editor_ready})"
                 );
                 let Some(event) = self.next_event() else {
                     continue;
@@ -389,6 +392,12 @@ mod cef_live {
                     }
                     Update::Loading { busy: false, .. } if event.document == expected_doc => {
                         loaded = true;
+                    }
+                    Update::Selection(s)
+                        if event.document == expected_doc
+                            && s.range == Some(Utf16Range::collapsed(0)) =>
+                    {
+                        editor_ready = true;
                     }
                     Update::Failed(reason) => panic!("unexpected load failure: {reason}"),
                     Update::RendererExited(code) => panic!("renderer exited unexpectedly: {code}"),

@@ -723,7 +723,19 @@ impl LiveMultiTabHarness {
     }
 
     fn create_view(&mut self, view_id: u64, route: Route) {
+        self.create_profile_view(view_id, route, false, None);
+    }
+
+    fn create_profile_view(
+        &mut self,
+        view_id: u64,
+        route: Route,
+        is_private: bool,
+        profile_storage_key: Option<String>,
+    ) {
         self.send(&HostCommand::CreateView {
+            is_private,
+            profile_storage_key,
             view_id,
             route,
             layout: PageLayout::from_view(1, 960, 640, 1.0),
@@ -739,6 +751,7 @@ impl LiveMultiTabHarness {
         });
     }
 
+    #[track_caller]
     fn wait_packet<F>(&mut self, timeout: Duration, mut pred: F) -> HelperPacket
     where
         F: FnMut(&HelperPacket) -> bool,
@@ -1200,11 +1213,7 @@ fn cef_downloads_complete_with_xattr_private_exclusion_and_cancel_cleans_partial
 
     // View 1: ordinary view; View 2: Private view.
     harness.create_view(1, Route::Journal);
-    harness.create_view(2, Route::Draft);
-    harness.send(&HostCommand::SetViewPrivacy {
-        view_id: 2,
-        is_private: true,
-    });
+    harness.create_profile_view(2, Route::Draft, true, None);
 
     // 1. Ordinary binary download completes cleanly with `user.xdg.origin.url` xattr.
     let sample_url = server.url("/download/sample.bin");
@@ -1498,5 +1507,74 @@ fn cef_audio_playback_and_mute_toggle_emit_audio_state_events() {
         HelperPacket::Extended(HelperExtensionEvent::AudioStateChanged { muted: false, .. })
     ));
 
+    harness.shutdown();
+}
+
+#[test]
+fn save_as_defers_until_owner_response_and_ignores_stale_replies() {
+    let _guard = CEF_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let server = TestHttpServer::start();
+    let mut harness = LiveMultiTabHarness::start(None);
+    harness.create_profile_view(
+        1,
+        Route::Web(server.url("/hygiene")),
+        false,
+        Some("review-profile".into()),
+    );
+    // A named profile initializes its request context asynchronously. Wait for
+    // the browser's first commit before issuing a user-initiated download.
+    harness.wait_packet(Duration::from_secs(15), |pkt| {
+        matches!(
+            pkt,
+            HelperPacket::Core(HelperMessage::ViewEvent {
+                view_id: 1,
+                event: Event {
+                    kind: Update::Committed(Route::Web(_)),
+                    ..
+                }
+            })
+        )
+    });
+    harness.send(&HostCommand::ConfigureDownloads {
+        download_dir: harness.downloads_dir.to_string_lossy().into_owned(),
+        write_origin_xattr: true,
+        ask_where: true,
+    });
+    let target = harness.downloads_dir.join("chosen.bin");
+    for cancel in [true, false] {
+        harness.send(&HostCommand::StartDownload {
+            view_id: 1,
+            url: server.url("/download/sample.bin"),
+        });
+        let prompt = harness.wait_packet(Duration::from_secs(10), |pkt| {
+            matches!(
+                pkt,
+                HelperPacket::Extended(HelperExtensionEvent::ChooseDownloadPath { view_id: 1, .. })
+            )
+        });
+        let HelperPacket::Extended(HelperExtensionEvent::ChooseDownloadPath {
+            download_id, ..
+        }) = prompt
+        else {
+            unreachable!()
+        };
+        assert!(!target.exists());
+        let reply = |view_id, path| HostCommand::ResolveDownloadPath {
+            download_id,
+            view_id,
+            path,
+        };
+        let selected = Some(target.to_string_lossy().into_owned());
+        harness.send(&reply(99, selected.clone()));
+        harness.send(&reply(1, if cancel { None } else { selected.clone() }));
+        harness.send(&reply(1, selected));
+        if cancel {
+            harness.wait_packet(Duration::from_secs(10),|pkt|matches!(pkt,HelperPacket::Extended(HelperExtensionEvent::DownloadCancelled{download_id:id,..}) if *id==download_id));
+            assert!(!target.exists());
+        } else {
+            harness.wait_packet(Duration::from_secs(10),|pkt|matches!(pkt,HelperPacket::Extended(HelperExtensionEvent::DownloadCompleted{download_id:id,..}) if *id==download_id));
+            assert!(target.metadata().unwrap().len() > 0);
+        }
+    }
     harness.shutdown();
 }

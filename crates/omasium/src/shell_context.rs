@@ -477,6 +477,7 @@ impl Shell {
             anchor_x,
             anchor_y,
             ContextMenuTarget::WebPage {
+                inspect_document: self.inspection_document(ViewId::new(request.view_id)),
                 request,
                 can_go_back: nav.can_go_back,
                 can_go_forward: nav.can_go_forward,
@@ -808,6 +809,14 @@ impl Shell {
             ContextMenuAction::OpenPageDetails => {
                 self.open_right_panel_tab(PanelTab::About, window, cx);
             }
+            ContextMenuAction::InspectForAgent {
+                view_id,
+                document,
+                x,
+                y,
+            } => {
+                self.inspect_for_agent(ViewId::new(view_id), document, x, y, window, cx);
+            }
             ContextMenuAction::InspectElement { view_id, x, y } => {
                 self.inspect_element_at(ViewId::new(view_id), x, y, window, cx);
             }
@@ -1129,6 +1138,19 @@ impl Shell {
             );
         }
         if removed {
+            if let Some(id) = entry.id {
+                match entry.scope {
+                    ArchiveScope::Saved => self
+                        .sync_manager
+                        .borrow_mut()
+                        .record_bookmark_delete(&id.to_string(), now_ms),
+                    ArchiveScope::ReadingList => self
+                        .sync_manager
+                        .borrow_mut()
+                        .record_reading_item_delete(&id.to_string(), now_ms),
+                    _ => {}
+                }
+            }
             self.show_toast_bg(format!("Removed \"{}\"", entry.title), cx);
         }
         cx.notify();

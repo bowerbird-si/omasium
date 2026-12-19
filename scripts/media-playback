@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""Measure a staged or installed CEF binary. Never use a user's profile."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess as sp
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SAMPLES = {
+    "avc-aac.mp4": ('video/mp4; codecs="avc1.42C01E,mp4a.40.2"', ["h264", "aac"]),
+    "avc.mp4": ('video/mp4; codecs="avc1.42C01E"', ["h264"]),
+    "high.mp4": ('video/mp4; codecs="avc1.64001F,mp4a.40.2"', ["h264", "aac"]),
+    "aac.m4a": ('audio/mp4; codecs="mp4a.40.2"', ["aac"]),
+    "vp9-opus.webm": ('video/webm; codecs="vp9,opus"', ["vp9", "opus"]),
+    "av1.mp4": ('video/mp4; codecs="av01.0.04M.08"', ["av1"]),
+}
+
+
+def digest(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def generate(directory):
+    def ff(*args):
+        sp.run(["ffmpeg", "-nostdin", "-v", "error", *args], cwd=directory, check=True)
+
+    src = [
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=s=128x72:r=12:d=1",
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=1",
+        "-threads",
+        "1",
+        "-pix_fmt",
+        "yuv420p",
+    ]
+    ff(*src, "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.0", "-c:a", "aac", "avc-aac.mp4")
+    ff(*src, "-c:v", "libx264", "-profile:v", "high", "-level", "3.1", "-c:a", "aac", "high.mp4")
+    ff(
+        *src,
+        "-c:v",
+        "libvpx-vp9",
+        "-c:a",
+        "libopus",
+        "-cluster_time_limit",
+        "250",
+        "-live",
+        "1",
+        "vp9-opus.webm",
+    )
+    ff("-i", "vp9-opus.webm", "-an", "-c", "copy", "-dash", "1", "video.webm")
+    ff(*src, "-c:v", "libaom-av1", "-cpu-used", "8", "-an", "av1.mp4")
+    for flag, name, frag in [("-an", "avc.mp4", "video-frag.mp4"), ("-vn", "aac.m4a", "audio-frag.mp4")]:
+        ff("-i", "avc-aac.mp4", flag, "-c", "copy", name)
+        ff("-i", name, "-c", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", frag)
+    (directory / "broken.mp4").write_bytes((directory / "avc.mp4").read_bytes()[:32])
+    for name, (_, expected) in SAMPLES.items():
+        data = json.loads(
+            sp.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", name], cwd=directory)
+        )
+        if [s["codec_name"] for s in data["streams"]] != expected:
+            raise RuntimeError(f"Bad fixture {name}")
+    samples = [[k, fmt] for k, (fmt, _) in SAMPLES.items()] + [["broken.mp4", "video/mp4"]]
+    page = directory / "media-webgl-pdf.html"
+    start = "window.__compatMediaReport = report;"
+    html = page.read_text()
+    if html.count(start) != 1:
+        raise RuntimeError("Compatibility page changed")
+    page.write_text(
+        html.replace(
+            start,
+            (directory / "playback.js").read_text()
+            + f"\n report.playback = await measurePlayback({json.dumps(samples)});\n"
+            + start,
+        )
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--helper", type=Path, default=ROOT / "target/debug/omasium-cef")
+    parser.add_argument(
+        "--require-avc", action="store_true", help="fail if H.264/AAC playback is unavailable"
+    )
+    parser.add_argument("--wayland", action="store_true")
+    parser.add_argument("--out", type=Path)
+    args = parser.parse_args()
+    helper = args.helper.resolve(strict=True)
+    with tempfile.TemporaryDirectory(prefix="omasium-media-") as home:
+        fixtures = Path(home) / "fixtures"
+        shutil.copytree(ROOT / "fixtures/compat-probe", fixtures)
+        generate(fixtures)
+        env = dict(
+            os.environ,
+            HOME=home,
+            XDG_DATA_HOME=home + "/data",
+            XDG_CACHE_HOME=home + "/cache",
+            XDG_CONFIG_HOME=home + "/config",
+            XDG_STATE_HOME=home + "/state",
+            LD_LIBRARY_PATH=str(helper.parent),
+        )
+        flags = (
+            ["--ozone-platform=wayland"] if args.wayland else ["--ozone-platform=headless", "--disable-gpu"]
+        )
+        run = sp.run(
+            [helper, "--probe-compat", "sites-media-child", "--fixtures-dir", fixtures, "--json", *flags],
+            check=False,
+            env=env,
+            text=True,
+            capture_output=True,
+            timeout=60,
+        )
+        try:
+            raw = json.loads(run.stdout)
+            playback = {case["name"]: case for case in raw["page_report"]["playback"]}
+        except (ValueError, KeyError) as err:
+            raise RuntimeError(f"Missing media report, exit {run.returncode}\n{run.stderr[-1200:]}") from err
+
+        def plays(name):
+            r = playback[name]
+            return r["state"] == "ended" and r["seconds"] >= 0.85 and r["frames"] >= 3 and r["width"] == 128
+
+        controls = (
+            all(plays(n) for n in ("vp9-opus.webm", "av1.mp4", "webm-mse"))
+            and playback["broken.mp4"]["state"] == "error"
+        )
+        avc = (
+            all(plays(n) for n in ("avc-aac.mp4", "avc.mp4", "high.mp4", "avc-aac-mse"))
+            and playback["aac.m4a"]["state"] == "decoded"
+        )
+        # The older sites-media-child combines WebGL and media. In software
+        # mode that helper reports failure for WebGL even with healthy media.
+        legacy_ok = run.returncode == 0 or (
+            not args.wayland
+            and run.returncode == 1
+            and raw["checks"].get("webgl2_ok") is False
+            and all(value is True for key, value in raw["checks"].items() if key != "webgl2_ok")
+        )
+        report = {
+            "ok": legacy_ok and controls and (avc or not args.require_avc) and raw["all_renderers_sandboxed"],
+            "runtime": raw["runtime_version"],
+            "arch": platform.machine(),
+            "mode": flags[0],
+            "libcef_sha256": digest(helper.parent / "libcef.so"),
+            "helper_sha256": digest(helper),
+            "ffmpeg": sp.check_output(["ffmpeg", "-version"], text=True).splitlines()[0],
+            "fixture_hashes": {
+                p.name: digest(p) for p in fixtures.iterdir() if p.suffix in (".mp4", ".m4a", ".webm")
+            },
+            "controls_passed": controls,
+            "h264_aac_playback": avc,
+            "legacy_checks": raw["checks"],
+            "legacy_exit": run.returncode,
+            "cases": playback,
+        }
+        encoded = json.dumps(report, indent=2)
+        print(encoded)
+        if args.out:
+            args.out.write_text(encoded + "\n")
+        return 0 if report["ok"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

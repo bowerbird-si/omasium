@@ -504,6 +504,13 @@ fn domain_records_fts5_search_and_soft_delete_tombstones() {
         .unwrap();
     assert_eq!(v_hits.len(), 1);
     assert_eq!(v_hits[0].id, visit_id);
+    let cutoff = 1_797_465_602_000 + 86_400_000;
+    assert_eq!(store.expire_history(cutoff, 0, 100).unwrap(), 0);
+    assert_eq!(store.expire_history(cutoff, 1, 100).unwrap(), 0);
+    assert_eq!(store.expire_history(cutoff + 1, 1, 0).unwrap(), 0);
+    assert_eq!(store.expire_history(cutoff + 1, 1, 1).unwrap(), 1);
+    assert!(store.search_visited("Vulkan", None, 10).unwrap().is_empty());
+    assert_eq!(store.expire_history(cutoff + 2, 1, 1).unwrap(), 0);
     store
         .soft_delete_visited(visit_id, 1_797_465_603_000)
         .unwrap();
@@ -797,4 +804,54 @@ fn site_permissions_and_zoom_levels_persist_per_profile() {
         .set_site_zoom("main", "example.com", 0.0, 2001)
         .unwrap();
     assert_eq!(store.get_site_zoom("main", "example.com").unwrap(), None);
+}
+
+#[test]
+fn undo_import_restores_updates_and_rolls_back_the_whole_batch_on_conflict() {
+    let mut store = Store::open_in_memory("mbp").unwrap();
+    let mut ids = UlidGenerator::with_seed(42);
+    let state = BrowserState::with_clock(Arc::new(FakeClock::default()));
+    store.save_session_snapshot(&state).unwrap();
+    let old = BookmarkRecord {
+        id: ids.generate(1000),
+        profile_id: state.default_profile_id(),
+        url: "https://one.test/".into(),
+        canonical_url: "https://one.test/".into(),
+        title: "Existing".into(),
+        path_tags: "work".into(),
+        sort_key: "1".into(),
+        created_at_ms: 1000,
+        hlc_ts: store.next_hlc(1000),
+        deleted_at: None,
+    };
+    store.upsert_bookmark(&old).unwrap();
+    let updated = BookmarkRecord {
+        title: "Imported".into(),
+        hlc_ts: store.next_hlc(1010),
+        ..old.clone()
+    };
+    let added = BookmarkRecord {
+        id: ids.generate(1011),
+        url: "https://two.test/".into(),
+        canonical_url: "https://two.test/".into(),
+        sort_key: "2".into(),
+        hlc_ts: store.next_hlc(1011),
+        ..updated.clone()
+    };
+    store
+        .upsert_bookmark_batch(&[added.clone(), updated.clone()])
+        .unwrap();
+    let mut changes = vec![(added, None), (updated.clone(), Some(old.clone()))];
+    changes[1].0.hlc_ts = old.hlc_ts.clone();
+    assert!(store.undo_bookmark_batch(&changes, 1020).is_err());
+    assert_eq!(store.list_bookmarks().unwrap().len(), 2);
+    assert_eq!(store.count_tombstones("bookmarks").unwrap(), 0);
+    changes[1].0 = updated;
+    store.undo_bookmark_batch(&changes, 1030).unwrap();
+    let current = store.list_bookmarks().unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].id, old.id);
+    assert_eq!(current[0].title, old.title);
+    assert_ne!(current[0].hlc_ts, old.hlc_ts);
+    assert_eq!(store.count_tombstones("bookmarks").unwrap(), 1);
 }

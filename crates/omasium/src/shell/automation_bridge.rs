@@ -58,7 +58,15 @@ pub struct CdpCallReply {
 }
 
 /// Thread-safe correlation table routing `HostCommand::ExecuteCdp` → `HelperExtensionEvent::CdpResponse`.
+struct Subscription {
+    view_id: u64,
+    tab_id: String,
+    events: Vec<PageEvent>,
+    closed: Option<&'static str>,
+}
+
 pub struct LiveCdpBridge {
+    events: Mutex<HashMap<u64, Subscription>>,
     next_request_id: AtomicU64,
     pending: Mutex<HashMap<u64, (u64, mpsc::SyncSender<CdpCallReply>)>>,
 }
@@ -73,9 +81,50 @@ impl LiveCdpBridge {
     #[must_use]
     pub fn new() -> Self {
         Self {
+            events: Mutex::default(),
             next_request_id: AtomicU64::new(1),
             pending: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Delivery is synchronous with the shell's view event stream. Draining a
+    /// queue acknowledges that ordered batch. Each workflow owns its handles.
+    fn deliver(&self, view: u64, make: impl Fn(&str) -> PageEvent) {
+        for sub in self
+            .events
+            .lock()
+            .unwrap()
+            .values_mut()
+            .filter(|s| s.view_id == view && s.closed.is_none())
+        {
+            if sub.events.len() >= 64 {
+                sub.events.clear();
+                sub.closed = Some("Page event queue overflow");
+                continue;
+            }
+            let event = make(&sub.tab_id).redacted();
+            if matches!(event, PageEvent::Navigation(_)) {
+                sub.closed = Some("The subscribed document was replaced");
+            }
+            sub.events.push(event);
+        }
+    }
+
+    pub fn navigation(&self, view: u64, document: u64, url: &str, now_ms: u64) {
+        self.deliver(view, |tab| {
+            PageEvent::Navigation(omasium_automation::network::NavigationEvent {
+                tab_id: tab.to_owned(),
+                url: url.into(),
+                title: String::new(),
+                document_revision: document,
+                http_status: None,
+                timestamp_ms: now_ms,
+            })
+        });
+    }
+
+    pub fn download(&self, view: u64, event: omasium_automation::DownloadEvent) {
+        self.deliver(view, |_| PageEvent::Download(event.clone()));
     }
 
     /// Execute a single internal CEF CDP method against `view_id` and wait up to `timeout`.
@@ -136,6 +185,10 @@ impl LiveCdpBridge {
 
     /// Fail all pending CDP requests bound to `view_id` (e.g. tab closed or helper exited).
     pub fn fail_view(&self, view_id: u64, reason: &str) {
+        self.events
+            .lock()
+            .unwrap()
+            .retain(|_, s| s.view_id != view_id);
         let waiters: Vec<mpsc::SyncSender<CdpCallReply>> = {
             let mut guard = self.pending.lock().unwrap();
             let ids: Vec<u64> = guard
@@ -159,6 +212,7 @@ impl LiveCdpBridge {
 
     /// Immediately fail every in-flight CDP request across all views (e.g. helper host disconnect).
     pub fn fail_all_pending(&self, reason: &str) {
+        self.events.lock().unwrap().clear();
         let drained: Vec<(u64, mpsc::SyncSender<CdpCallReply>)> = {
             let mut guard = self.pending.lock().unwrap();
             guard.drain().map(|(_, entry)| entry).collect()
@@ -186,142 +240,15 @@ pub struct LiveTabTarget {
     pub profile_name: String,
 }
 
-/// JavaScript probe executed over internal CEF CDP `Runtime.evaluate` to collect
-/// visible interactive & landmark elements (piercing open Shadow DOM) and tag each
-/// element with a temporary `data-omasium-node` ID so follow-up CDP actions address
-/// the exact verified DOM element without coordinate guessing.
-const LIVE_DOM_PROBE_JS: &str = r#"(function() {
-  const MAX_NODES = 240;
-  const out = [];
-  let seq = 0;
-
-  function inferRole(el) {
-    const explicit = (el.getAttribute('role') || '').trim().toLowerCase();
-    if (explicit) return explicit;
-    const tag = el.tagName.toLowerCase();
-    if (tag === 'a' && el.hasAttribute('href')) return 'link';
-    if (tag === 'button') return 'button';
-    if (tag === 'textarea') return 'textbox';
-    if (tag === 'select') return 'combobox';
-    if (tag === 'img') return 'img';
-    if (/^h[1-6]$/.test(tag)) return 'heading';
-    if (tag === 'nav') return 'navigation';
-    if (tag === 'main') return 'main';
-    if (tag === 'article') return 'article';
-    if (tag === 'form') return 'form';
-    if (tag === 'input') {
-      const t = (el.getAttribute('type') || 'text').toLowerCase();
-      if (t === 'checkbox') return 'checkbox';
-      if (t === 'radio') return 'radio';
-      if (t === 'submit' || t === 'button' || t === 'reset') return 'button';
-      if (t === 'search') return 'searchbox';
-      return 'textbox';
-    }
-    return tag;
-  }
-
-  function inferName(el) {
-    const aria = el.getAttribute('aria-label');
-    if (aria && aria.trim()) return aria.trim();
-    const labelledBy = el.getAttribute('aria-labelledby');
-    if (labelledBy) {
-      const parts = labelledBy.split(/\s+/).map(id => {
-        const target = document.getElementById(id);
-        return target ? (target.textContent || '').trim() : '';
-      }).filter(Boolean);
-      if (parts.length) return parts.join(' ');
-    }
-    if (el.id) {
-      try {
-        const lbl = document.querySelector('label[for="' + CSS.escape(el.id) + '"]');
-        if (lbl && (lbl.textContent || '').trim()) return lbl.textContent.trim();
-      } catch (_) {}
-    }
-    const parentLabel = el.closest && el.closest('label');
-    if (parentLabel && (parentLabel.textContent || '').trim()) {
-      return parentLabel.textContent.trim();
-    }
-    const ph = el.getAttribute('placeholder');
-    if (ph && ph.trim()) return ph.trim();
-    const alt = el.getAttribute('alt');
-    if (alt && alt.trim()) return alt.trim();
-    const title = el.getAttribute('title');
-    if (title && title.trim()) return title.trim();
-    const txt = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
-    if (txt) return txt.slice(0, 140);
-    return '';
-  }
-
-  function isInteresting(el) {
-    const tag = el.tagName.toLowerCase();
-    if (['a','button','input','textarea','select','summary','h1','h2','h3','h4','h5','h6','nav','main','article','form','label'].includes(tag)) return true;
-    if (el.hasAttribute('role') || el.hasAttribute('data-testid') || el.hasAttribute('tabindex') || el.hasAttribute('onclick')) return true;
-    return false;
-  }
-
-  function walk(root, inShadow, depth) {
-    if (!root || out.length >= MAX_NODES) return;
-    const kids = root.children || [];
-    for (let i = 0; i < kids.length && out.length < MAX_NODES; i++) {
-      const el = kids[i];
-      if (!el || el.nodeType !== 1) continue;
-      const tag = el.tagName.toLowerCase();
-      if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') continue;
-
-      if (isInteresting(el)) {
-        seq += 1;
-        const nodeId = 'n' + seq;
-        el.setAttribute('data-omasium-node', nodeId);
-        const cs = window.getComputedStyle(el);
-        const r = el.getBoundingClientRect();
-        const role = inferRole(el);
-        const name = inferName(el);
-        const text = (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240);
-        const val = ('value' in el && typeof el.value === 'string') ? el.value : null;
-        const checked = (el.type === 'checkbox' || el.type === 'radio') ? Boolean(el.checked)
-          : (el.getAttribute('aria-checked') === 'true' ? true : (el.getAttribute('aria-checked') === 'false' ? false : null));
-        out.push({
-          node_id: nodeId,
-          role,
-          name,
-          tag,
-          text,
-          value: val,
-          placeholder: el.getAttribute('placeholder') || null,
-          test_id: el.getAttribute('data-testid') || null,
-          in_shadow_dom: inShadow,
-          depth: Math.min(depth, 8),
-          attached: el.isConnected,
-          disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
-          checked,
-          bbox: (r.width > 0 || r.height > 0) ? { x: r.x, y: r.y, width: r.width, height: r.height } : null,
-          visibility: {
-            display_none: cs.display === 'none',
-            visibility_hidden: cs.visibility === 'hidden' || cs.visibility === 'collapse',
-            opacity: Number.isFinite(parseFloat(cs.opacity)) ? parseFloat(cs.opacity) : 1.0,
-            aria_hidden: el.getAttribute('aria-hidden') === 'true'
-          }
-        });
-      }
-
-      if (el.shadowRoot) {
-        walk(el.shadowRoot, true, depth + 1);
-      }
-      walk(el, inShadow, depth + 1);
-    }
-  }
-
-  walk(document.body || document.documentElement, false, 0);
-  return JSON.stringify({
-    url: location.href,
-    title: document.title || '',
-    nodes: out
-  });
-})()"#;
+/// DOM snapshots and action probes share one document-scoped identity table.
+const LIVE_DOM_PROBE_JS: &str = include_str!("live_dom_probe.js");
+const CONTROL_STATE_JS: &str = include_str!("control_state.js");
 
 /// Parsed raw DOM node entry emitted by [`LIVE_DOM_PROBE_JS`].
 #[derive(Clone, Debug, serde::Deserialize)]
 struct RawDomNode {
+    #[serde(default)]
+    ref_id: Option<String>,
     node_id: String,
     role: String,
     name: String,
@@ -343,6 +270,8 @@ struct RawDomNode {
     disabled: bool,
     #[serde(default)]
     checked: Option<bool>,
+    #[serde(flatten)]
+    state: omasium_automation::ControlState,
     #[serde(default)]
     bbox: Option<BoundingBox>,
     #[serde(default)]
@@ -355,6 +284,10 @@ const fn default_true() -> bool {
 
 #[derive(Clone, Debug, serde::Deserialize)]
 struct RawDomProbePayload {
+    #[serde(default)]
+    total: usize,
+    #[serde(default)]
+    error: Option<String>,
     #[serde(default)]
     url: String,
     #[serde(default)]
@@ -415,7 +348,18 @@ pub struct LiveCdpPageBackend<S: HostCommandSender = HostSender> {
     bridge: Arc<LiveCdpBridge>,
     sender: S,
     target: LiveTabTarget,
+    subscriptions: std::collections::BTreeSet<u64>,
     last_snapshot: Option<AriaSnapshot>,
+}
+
+impl<S: HostCommandSender> Drop for LiveCdpPageBackend<S> {
+    fn drop(&mut self) {
+        if let Ok(mut events) = self.bridge.events.lock() {
+            for id in &self.subscriptions {
+                events.remove(id);
+            }
+        }
+    }
 }
 
 impl LiveCdpPageBackend<HostSender> {
@@ -430,6 +374,7 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             bridge,
             sender,
             target,
+            subscriptions: Default::default(),
             last_snapshot: None,
         }
     }
@@ -479,87 +424,27 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             .unwrap_or(Value::Null))
     }
 
-    fn probe_dom(&self) -> Result<RawDomProbePayload, AutomationError> {
-        let val = self.cdp_eval_value(LIVE_DOM_PROBE_JS)?;
+    fn probe_dom(&self, options: Value) -> Result<RawDomProbePayload, AutomationError> {
+        let val = self.cdp_eval_value(&format!(
+            "{LIVE_DOM_PROBE_JS}({options}, {CONTROL_STATE_JS})"
+        ))?;
         let raw = val
             .as_str()
-            .ok_or_else(|| AutomationError::Io("DOM probe did not return JSON string".into()))?;
-        serde_json::from_str::<RawDomProbePayload>(raw)
-            .map_err(|e| AutomationError::Io(format!("DOM probe JSON parse failed: {e}")))
+            .ok_or_else(|| AutomationError::Io("DOM probe did not return JSON".into()))?;
+        let payload: RawDomProbePayload = serde_json::from_str(raw)
+            .map_err(|e| AutomationError::Io(format!("DOM probe JSON parse failed: {e}")))?;
+        if let Some(reason) = payload.error {
+            return Err(AutomationError::InvalidLocator(reason));
+        }
+        Ok(payload)
     }
 
-    fn probe_css_selector(
-        &self,
-        selector: &str,
-        id_prefix: &str,
-    ) -> Result<Vec<ElementProbe>, AutomationError> {
-        let sel_json = serde_json::to_string(selector)
-            .map_err(|e| AutomationError::InvalidLocator(e.to_string()))?;
-        let prefix_json = serde_json::to_string(id_prefix)
-            .map_err(|e| AutomationError::InvalidLocator(e.to_string()))?;
-        let js = format!(
-            r#"(function(sel, prefix) {{
-              function queryAllDeep(root, sel, inShadow, out) {{
-                try {{
-                  const matched = root.querySelectorAll(sel);
-                  for (const el of matched) out.push([el, inShadow]);
-                }} catch (e) {{
-                  throw new Error('invalid CSS selector: ' + e.message);
-                }}
-                const all = root.querySelectorAll('*');
-                for (const el of all) {{
-                  if (el.shadowRoot) queryAllDeep(el.shadowRoot, sel, true, out);
-                }}
-              }}
-              const found = [];
-              queryAllDeep(document, sel, false, found);
-              const out = [];
-              let seq = 0;
-              for (const [el, inShadow] of found.slice(0, 64)) {{
-                seq += 1;
-                let nodeId = el.getAttribute('data-omasium-node');
-                if (!nodeId) {{
-                  nodeId = prefix + seq;
-                  el.setAttribute('data-omasium-node', nodeId);
-                }}
-                const cs = window.getComputedStyle(el);
-                const r = el.getBoundingClientRect();
-                out.push({{
-                  node_id: nodeId,
-                  role: (el.getAttribute('role') || el.tagName).toLowerCase(),
-                  name: (el.getAttribute('aria-label') || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 140),
-                  tag: el.tagName.toLowerCase(),
-                  text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240),
-                  value: ('value' in el && typeof el.value === 'string') ? el.value : null,
-                  placeholder: el.getAttribute('placeholder') || null,
-                  test_id: el.getAttribute('data-testid') || null,
-                  in_shadow_dom: inShadow,
-                  depth: 0,
-                  attached: el.isConnected,
-                  disabled: Boolean(el.disabled) || el.getAttribute('aria-disabled') === 'true',
-                  checked: (el.type === 'checkbox' || el.type === 'radio') ? Boolean(el.checked) : null,
-                  bbox: (r.width > 0 || r.height > 0) ? {{ x: r.x, y: r.y, width: r.width, height: r.height }} : null,
-                  visibility: {{
-                    display_none: cs.display === 'none',
-                    visibility_hidden: cs.visibility === 'hidden' || cs.visibility === 'collapse',
-                    opacity: Number.isFinite(parseFloat(cs.opacity)) ? parseFloat(cs.opacity) : 1.0,
-                    aria_hidden: el.getAttribute('aria-hidden') === 'true'
-                  }}
-                }});
-              }}
-              return JSON.stringify({{ url: location.href, title: document.title || '', nodes: out }});
-            }})({sel_json}, {prefix_json})"#
-        );
-        let val = self.cdp_eval_value(&js)?;
-        let raw = val
-            .as_str()
-            .ok_or_else(|| AutomationError::Io("CSS probe did not return JSON".into()))?;
-        let payload: RawDomProbePayload = serde_json::from_str(raw)
-            .map_err(|e| AutomationError::Io(format!("CSS probe JSON parse failed: {e}")))?;
-        Ok(payload
+    fn probe_css_selector(&self, selector: &str) -> Result<Vec<ElementProbe>, AutomationError> {
+        let data = self.probe_dom(json!({"mode":"css","selector":selector}))?;
+        Ok(data
             .nodes
-            .into_iter()
-            .map(|n| raw_node_to_probe(&n, &payload.url, self.target.document_revision, None))
+            .iter()
+            .map(|n| raw_node_to_probe(n, &data.url, self.target.document_revision, None))
             .collect())
     }
 
@@ -677,7 +562,7 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
         let mut current_parents: Option<Vec<String>> = initial_parents.map(|p| p.to_vec());
         let mut current_probes: Vec<ElementProbe> = Vec::new();
 
-        for (seg_idx, seg) in segments.iter().enumerate() {
+        for seg in segments {
             if let Some(parents) = &current_parents
                 && parents.is_empty()
             {
@@ -685,12 +570,10 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             }
 
             let mut candidates = match &seg.atom {
-                SelectorAtom::Css { selector } => {
-                    self.probe_css_selector(selector, &format!("css{seg_idx}_"))?
-                }
+                SelectorAtom::Css { selector } => self.probe_css_selector(selector)?,
                 _ => {
                     if dom_cache.is_none() {
-                        *dom_cache = Some(self.probe_dom()?);
+                        *dom_cache = Some(self.probe_dom(json!({}))?);
                     }
                     let payload = dom_cache.as_ref().expect("dom_cache populated");
                     match_segment_atom_against_nodes(
@@ -773,21 +656,28 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
         Ok(current_probes)
     }
 
+    /// Focus the actual editor, including comboboxes where the role is on
+    /// the wrapper. Keep selections and scroll position intact for key presses.
+    fn editor_script(node_id: &str) -> String {
+        let find = Self::find_element_script(node_id);
+        format!(
+            r#"{find}
+            if (!el?.isConnected) return false;
+            const editors = el.matches('[role="combobox"]:not(input,textarea)')
+                ? [...el.querySelectorAll('input:not([type="hidden"]),textarea')].filter(n => n.checkVisibility())
+                : [];
+            if (editors.length > 1) return false;
+            const field = editors[0] || el;
+            if (field.matches(':disabled,[inert],[aria-disabled="true"]')) return false;
+            if (field.getRootNode().activeElement !== field) field.focus({{preventScroll:true}});
+            if (!field.isConnected || field.getRootNode().activeElement !== field) return false;"#
+        )
+    }
+
     fn find_element_script(node_id: &str) -> String {
         let id_json = serde_json::to_string(node_id).unwrap_or_else(|_| "\"\"".to_owned());
         format!(
-            r#"function findDeep(root, id) {{
-              const direct = root.querySelector('[data-omasium-node="' + id + '"]');
-              if (direct) return direct;
-              for (const el of root.querySelectorAll('*')) {{
-                if (el.shadowRoot) {{
-                  const sub = findDeep(el.shadowRoot, id);
-                  if (sub) return sub;
-                }}
-              }}
-              return null;
-            }}
-            const el = findDeep(document, {id_json});"#
+            "const el = document[Symbol.for('omasium.liveDom.v1')]?.byId.get({id_json})?.deref();"
         )
     }
 }
@@ -875,28 +765,18 @@ fn match_segment_atom_against_nodes(
                 });
             }
             let canonical = normalize_snapshot_ref(ref_id)?;
-            let target_node_id = if let Some(snap) = snapshot {
-                snap.resolve_ref(&canonical, document_revision)?
-                    .node_id
-                    .clone()
-            } else {
-                // Allow direct `@eN` 1-based lookup against freshly probed nodes when called in one shot.
-                let idx = canonical
-                    .strip_prefix("@e")
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .and_then(|n| n.checked_sub(1))
-                    .ok_or_else(|| AutomationError::NotFound {
-                        locator: canonical.clone(),
-                    })?;
-                nodes.get(idx).map(|n| n.node_id.clone()).ok_or_else(|| {
-                    AutomationError::NotFound {
-                        locator: canonical.clone(),
-                    }
-                })?
-            };
+            // New CLI processes have no worker-local snapshot. Resolve only the
+            // renderer-issued reference, never a raw DOM ordinal.
+            let bound =
+                snapshot.and_then(|snap| snap.resolve_ref(&canonical, document_revision).ok());
             nodes
                 .iter()
-                .filter(|n| n.node_id == target_node_id)
+                .filter(|n| {
+                    bound.map_or_else(
+                        || n.ref_id.as_deref() == Some(canonical.as_str()),
+                        |saved| n.node_id == saved.node_id,
+                    )
+                })
                 .map(|n| {
                     raw_node_to_probe(n, frame_url, document_revision, Some(canonical.clone()))
                 })
@@ -908,6 +788,7 @@ fn match_segment_atom_against_nodes(
             exact,
             checked,
             disabled,
+            expanded,
             ..
         } => nodes
             .iter()
@@ -924,6 +805,9 @@ fn match_segment_atom_against_nodes(
                 if let Some(c) = checked
                     && n.checked != Some(*c)
                 {
+                    return false;
+                }
+                if expanded.is_some() && n.state.expanded != *expanded {
                     return false;
                 }
                 if let Some(d) = disabled
@@ -1069,8 +953,22 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
     }
 
     fn snapshot(&mut self, tab_id: &str) -> Result<AriaSnapshot, AutomationError> {
+        self.snapshot_page(tab_id, 0, 240, None)
+            .map(|(page, _)| page)
+    }
+
+    fn snapshot_page(
+        &mut self,
+        tab_id: &str,
+        offset: usize,
+        limit: usize,
+        selector: Option<&str>,
+    ) -> Result<(AriaSnapshot, usize), AutomationError> {
         self.check_tab(tab_id)?;
-        let payload = self.probe_dom()?;
+        let payload = self.probe_dom(
+            json!({"mode":"snapshot","offset":offset,"limit":limit,"selector":selector}),
+        )?;
+        let total = payload.total.max(payload.nodes.len());
         let url = if payload.url.is_empty() {
             self.target.url.clone()
         } else {
@@ -1086,7 +984,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             .into_iter()
             .filter(|n| n.visibility.check_visible(n.bbox).is_ok())
             .map(|n| SnapshotNode {
-                ref_id: String::new(),
+                ref_id: n.ref_id.unwrap_or_default(),
                 node_id: n.node_id,
                 frame_id: "main".to_owned(),
                 role: n.role,
@@ -1094,6 +992,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
                 value: n.value,
                 disabled: n.disabled,
                 checked: n.checked,
+                state: n.state,
                 in_shadow_dom: n.in_shadow_dom,
                 depth: n.depth,
             })
@@ -1106,7 +1005,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             nodes,
         );
         self.last_snapshot = Some(snap.clone());
-        Ok(snap)
+        Ok((snap, total))
     }
 
     fn resolve_locator(
@@ -1119,11 +1018,45 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             return Err(AutomationError::InvalidLocator("empty locator".into()));
         }
         let mut dom_cache = if locator_needs_dom_probe(&locator.segments) {
-            Some(self.probe_dom()?)
+            let query = match locator.segments.as_slice() {
+                [seg] if seg.filters.is_empty() => match &seg.atom {
+                    SelectorAtom::Role { role, .. } => json!({"role":role.to_ascii_lowercase()}),
+                    SelectorAtom::SnapshotRef { ref_id, .. } => {
+                        json!({"ref":normalize_snapshot_ref(ref_id)?})
+                    }
+                    _ => json!({}),
+                },
+                _ => json!({}),
+            };
+            Some(self.probe_dom(query)?)
         } else {
             None
         };
         self.resolve_segments_scoped(tab_id, &locator.segments, None, &mut dom_cache)
+    }
+
+    fn reveal_for_input(&mut self, tab_id: &str, node_id: &str) -> Result<bool, AutomationError> {
+        self.check_tab(tab_id)?;
+        let find = Self::find_element_script(node_id);
+        let js = format!(
+            r#"(() => {{
+            {find}
+            if (!el?.isConnected) return false;
+            const r = el.getBoundingClientRect();
+            const x = r.x + r.width / 2, y = r.y + r.height / 2;
+            let clipped = x < 0 || y < 0 || x >= innerWidth || y >= innerHeight;
+            for (let p = el; !clipped && (p = p.parentElement || p.getRootNode()?.host);) {{
+                const style = getComputedStyle(p), rect = p.getBoundingClientRect();
+                clipped = (style.overflowY !== 'visible' && (y < rect.top || y >= rect.bottom))
+                       || (style.overflowX !== 'visible' && (x < rect.left || x >= rect.right));
+            }}
+            if (!clipped) return false;
+            el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
+            const after = el.getBoundingClientRect();
+            return Math.abs(r.x-after.x) > .01 || Math.abs(r.y-after.y) > .01;
+        }})()"#
+        );
+        Ok(self.cdp_eval_value(&js)?.as_bool().unwrap_or(false))
     }
 
     fn advance_frame(&mut self, _tab_id: &str) {
@@ -1142,7 +1075,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
               }}
               let cur = el;
               while (cur) {{
-                const id = cur.getAttribute && cur.getAttribute('data-omasium-node');
+                const id = document[Symbol.for('omasium.liveDom.v1')]?.ids.get(cur);
                 if (id) return id;
                 cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
               }}
@@ -1171,19 +1104,9 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         let c = serde_json::to_string(candidate_id).unwrap_or_else(|_| "\"\"".into());
         let js = format!(
             r#"(function(a, c) {{
-              function findDeep(root, id) {{
-                const direct = root.querySelector('[data-omasium-node="' + id + '"]');
-                if (direct) return direct;
-                for (const el of root.querySelectorAll('*')) {{
-                  if (el.shadowRoot) {{
-                    const sub = findDeep(el.shadowRoot, id);
-                    if (sub) return sub;
-                  }}
-                }}
-                return null;
-              }}
-              const anc = findDeep(document, a);
-              const cand = findDeep(document, c);
+              const nodes = document[Symbol.for('omasium.liveDom.v1')]?.byId;
+              const anc = nodes?.get(a)?.deref();
+              const cand = nodes?.get(c)?.deref();
               if (!anc || !cand) return false;
               if (anc === cand || anc.contains(cand)) return true;
               let cur = cand;
@@ -1228,30 +1151,69 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn dispatch_fill(&mut self, target: &ActionTarget, value: &str) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let find = Self::find_element_script(&target.node_id);
-        let val_json =
-            serde_json::to_string(value).map_err(|e| AutomationError::Io(e.to_string()))?;
+        let editor = Self::editor_script(&target.node_id);
+        // Select only the text inside the target. Global Ctrl+A, Backspace
+        // or Escape can delete every chip from a multi-select.
         let js = format!(
-            r#"(function(val) {{
-              {find}
-              if (!el) return false;
-              el.focus();
-              const proto = el.tagName === 'TEXTAREA'
-                ? window.HTMLTextAreaElement.prototype
-                : window.HTMLInputElement.prototype;
-              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-              if (desc && desc.set) desc.set.call(el, val);
-              else el.value = val;
-              el.dispatchEvent(new Event('input', {{ bubbles: true }}));
-              el.dispatchEvent(new Event('change', {{ bubbles: true }}));
-              return true;
-            }})({val_json})"#
+            r#"(() => {{
+            {editor}
+            if (!field.matches('input,textarea') || field.matches('[readonly],[aria-readonly="true"]') ||
+                (field.localName === 'input' && !['text','search','tel','url','email','password','number'].includes(field.type))) return false;
+            const state = {CONTROL_STATE_JS}(field,true);
+            const before = {{ empty: !field.value, selected: state.multiselectable ? state.selected_items : null,
+                count:state.selected_count }};
+            if (before.empty) return before;
+            field.select();
+            if (!field.isConnected || field.getRootNode().activeElement !== field) return false;
+            if (field.selectionStart !== null && (field.selectionStart !== 0 || field.selectionEnd !== field.value.length)) return false;
+            return before;
+        }})()"#
         );
-        let ok = self.cdp_eval_value(&js)?.as_bool().unwrap_or(false);
-        if !ok {
-            return Err(AutomationError::NotFound {
-                locator: target.node_id.clone(),
-            });
+        let before = self.cdp_eval_value(&js)?;
+        match before.get("empty").and_then(Value::as_bool) {
+            Some(true) if value.is_empty() => return Ok(()),
+            Some(_) => {}
+            None => {
+                return Err(AutomationError::Unsupported(
+                    "The target must be one focused, writable text field".into(),
+                ));
+            }
+        }
+        self.bridge
+            .call(
+                &self.sender,
+                self.target.view_id,
+                "Input.insertText",
+                json!({"text":value}),
+                None,
+                Duration::from_secs(3),
+            )
+            .map_err(AutomationError::Io)?;
+        // A cancelled beforeinput also returns a successful CDP reply.
+        // Confirm the result without retrying, re-focusing or returning
+        // the contents of the field to the client.
+        let find = Self::find_element_script(&target.node_id);
+        let expected = json!(value);
+        let verify = format!(
+            r#"(() => {{
+            {find}
+            if (!el?.isConnected) return false;
+            const field = el.matches('input,textarea') ? el :
+                [...el.querySelectorAll('input:not([type="hidden"]),textarea')].find(n => n.checkVisibility());
+            if (!field) return false;
+            const state = {CONTROL_STATE_JS}(field,true);
+            return {{ matches:field.value === {expected}, selected:state.selected_items, count:state.selected_count }};
+        }})()"#
+        );
+        let after = self.cdp_eval_value(&verify)?;
+        if after.is_object()
+            && !before["selected"].is_null()
+            && (before["selected"] != after["selected"] || before["count"] != after["count"])
+        {
+            return Err(AutomationError::SelectionChanged);
+        }
+        if after.get("matches").and_then(Value::as_bool) != Some(true) {
+            return Err(AutomationError::InputNotConfirmed);
         }
         Ok(())
     }
@@ -1276,8 +1238,35 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
     }
 
     fn dispatch_press(&mut self, target: &ActionTarget, key: &str) -> Result<(), AutomationError> {
-        self.dispatch_focus(target)?;
+        self.check_tab(&target.tab_id)?;
+        let key = match key {
+            "Esc" => "Escape",
+            "Space" => " ",
+            other => other,
+        };
         let (code, vk) = map_dom_key_to_cdp(key);
+        if matches!(key, "Escape" | "Backspace" | "Delete") {
+            let editor = Self::editor_script(&target.node_id);
+            let escape = key == "Escape";
+            let js = format!(
+                r#"(() => {{
+                {editor}
+                const state = {CONTROL_STATE_JS}(field,true);
+                return state.multiselectable && ({escape} || !field.value) ? 'risk' : 'ready';
+            }})()"#
+            );
+            match self.cdp_eval_value(&js)?.as_str() {
+                Some("risk") => return Err(AutomationError::SelectionAtRisk(key.into())),
+                Some("ready") => {}
+                _ => {
+                    return Err(AutomationError::NotFound {
+                        locator: target.node_id.clone(),
+                    });
+                }
+            }
+        } else {
+            self.dispatch_focus(target)?;
+        }
         for ev_type in ["rawKeyDown", "keyUp"] {
             let _ = self
                 .bridge
@@ -1343,17 +1332,13 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn dispatch_focus(&mut self, target: &ActionTarget) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let find = Self::find_element_script(&target.node_id);
-        let js = format!(
-            r#"(function() {{
-              {find}
-              if (!el) return false;
-              el.scrollIntoView({{ block: 'center', inline: 'center', behavior: 'instant' }});
-              el.focus();
-              return true;
-            }})()"#
-        );
-        let _ = self.cdp_eval_value(&js)?;
+        let editor = Self::editor_script(&target.node_id);
+        let js = format!("(() => {{ {editor} return true; }})()");
+        if self.cdp_eval_value(&js)?.as_bool() != Some(true) {
+            return Err(AutomationError::NotFound {
+                locator: target.node_id.clone(),
+            });
+        }
         Ok(())
     }
 
@@ -1381,13 +1366,51 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         } else {
             "png"
         };
+        let mut params = json!({"format":fmt,"fromSurface":true});
+        let mut time_origin = None;
+        if opts.full_page || opts.selector.is_some() {
+            if opts.full_page && opts.selector.is_some() {
+                return Err(AutomationError::InvalidLocator(
+                    "Choose one element or the full page".into(),
+                ));
+            }
+            let selector = json!(opts.selector);
+            let metrics=self.cdp_eval_value(&format!(r#"(() => {{
+              const selector = {selector};
+              const elem = selector === null ? document.documentElement : document.querySelector(selector);
+              if (!elem) return null;
+              const r=elem.getBoundingClientRect();
+              const width=selector===null ? elem.scrollWidth : r.width;
+              const height=selector===null ? elem.scrollHeight : r.height;
+              return {{time:performance.timeOrigin, scale:devicePixelRatio,
+                x:selector===null ? 0 : r.left+scrollX, y:selector===null ? 0 : r.top+scrollY,
+                width, height}};
+            }})()"#))?;
+            let dim = |key: &str| metrics.get(key).and_then(Value::as_f64).unwrap_or_default();
+            let (w, h, dpr) = (dim("width"), dim("height"), dim("scale"));
+            if w <= 0.0
+                || h <= 0.0
+                || dpr <= 0.0
+                || w.max(h) * dpr > 16384.0
+                || w * h * dpr * dpr > 32_000_000.0
+                || dim("x") < 0.
+                || dim("y") < 0.
+            {
+                return Err(AutomationError::Unsupported(
+                    "Missing, clipped or oversized capture target".into(),
+                ));
+            }
+            time_origin = metrics.get("time").cloned();
+            params["captureBeyondViewport"] = json!(true);
+            params["clip"] = json!({"x":dim("x"),"y":dim("y"),"width":w,"height":h,"scale":1});
+        }
         let reply = self
             .bridge
             .call(
                 &self.sender,
                 self.target.view_id,
                 "Page.captureScreenshot",
-                json!({ "format": fmt }),
+                params,
                 None,
                 Duration::from_secs(5),
             )
@@ -1396,13 +1419,38 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             .get("data")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if data_b64.len() > 48 * 1024 * 1024 || data_b64.is_empty() {
+            return Err(AutomationError::Io(
+                "Empty or oversized screenshot reply".into(),
+            ));
+        }
+        if let Some(time) = time_origin
+            && self.cdp_eval_value("performance.timeOrigin")? != time
+        {
+            return Err(AutomationError::Io(
+                "Document changed during capture".into(),
+            ));
+        }
         let bytes = base64_decode_simple(data_b64);
         let bytes_len = bytes.len();
         let (width, height) = parse_image_dimensions(&bytes);
+        if width == 0 || height == 0 || u64::from(width) * u64::from(height) > 32_000_000 {
+            return Err(AutomationError::Io("Invalid screenshot dimensions".into()));
+        }
         let sha = sha256_hex(&bytes);
         if let Some(path) = &opts.path {
-            std::fs::write(path, &bytes)
-                .map_err(|e| AutomationError::Io(format!("failed writing screenshot: {e}")))?;
+            use std::io::Write;
+            let file = std::path::Path::new(path);
+            let folder = file
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| std::path::Path::new("."));
+            let mut temp = tempfile::NamedTempFile::new_in(folder)
+                .map_err(|e| AutomationError::Io(e.to_string()))?;
+            temp.write_all(&bytes)
+                .map_err(|e| AutomationError::Io(e.to_string()))?;
+            temp.persist_noclobber(file)
+                .map_err(|e| AutomationError::Io(e.to_string()))?;
         }
         Ok(ScreenshotArtifact {
             mime_type: format!("image/{fmt}"),
@@ -1422,15 +1470,56 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn subscribe_events(&mut self, tab_id: &str) -> Result<EventSubscriptionId, AutomationError> {
         self.check_tab(tab_id)?;
-        Err(AutomationError::Unsupported(
-            "page event subscription requires DevTools event streaming in omasium-cef".into(),
-        ))
+        if self.target.is_private {
+            return Err(AutomationError::PrivateWindowForbidden);
+        }
+        let mut map = self.bridge.events.lock().unwrap();
+        if map.len() >= 128 {
+            return Err(AutomationError::Io(
+                "Page subscription limit reached".into(),
+            ));
+        }
+        let id = self.bridge.next_request_id.fetch_add(1, Ordering::Relaxed);
+        map.insert(
+            id,
+            Subscription {
+                view_id: self.target.view_id,
+                tab_id: self.target.tab_id.clone(),
+                events: vec![],
+                closed: None,
+            },
+        );
+        self.subscriptions.insert(id);
+        Ok(EventSubscriptionId(id))
     }
 
-    fn unsubscribe_events(&mut self, _tab_id: &str, _sub_id: EventSubscriptionId) {}
+    fn unsubscribe_events(&mut self, tab_id: &str, id: EventSubscriptionId) {
+        if self.check_tab(tab_id).is_ok() && self.subscriptions.remove(&id.0) {
+            self.bridge.events.lock().unwrap().remove(&id.0);
+        }
+    }
 
-    fn poll_events(&mut self, _tab_id: &str, _sub_id: EventSubscriptionId) -> Vec<PageEvent> {
-        Vec::new()
+    fn poll_events(&mut self, tab_id: &str, id: EventSubscriptionId) -> Vec<PageEvent> {
+        self.poll_events_checked(tab_id, id).unwrap_or_default()
+    }
+
+    fn poll_events_checked(
+        &mut self,
+        tab_id: &str,
+        id: EventSubscriptionId,
+    ) -> Result<Vec<PageEvent>, AutomationError> {
+        self.check_tab(tab_id)?;
+        let mut map = self.bridge.events.lock().unwrap();
+        let sub = map
+            .get_mut(&id.0)
+            .filter(|_| self.subscriptions.contains(&id.0))
+            .ok_or_else(|| AutomationError::Io("Page subscription is no longer active".into()))?;
+        if sub.events.is_empty()
+            && let Some(reason) = sub.closed
+        {
+            return Err(AutomationError::Io(reason.into()));
+        }
+        Ok(std::mem::take(&mut sub.events))
     }
 
     fn add_route(
@@ -1515,6 +1604,7 @@ pub fn parse_locator_from_args(args: &Value) -> Result<Locator, AutomationError>
                 .and_then(Value::as_str)
                 .map(ToOwned::to_owned),
             exact: args.get("exact").and_then(Value::as_bool).unwrap_or(false),
+            expanded: args.get("expanded").and_then(Value::as_bool),
             ..RoleOptions::default()
         };
         return Ok(Locator::from_role(role, opts));
@@ -1561,6 +1651,7 @@ pub fn is_live_automation_action(action: &str) -> bool {
     matches!(
         action,
         "page.snapshot"
+            | "page.screenshot"
             | "page.click"
             | "page.fill"
             | "page.press"
@@ -1615,6 +1706,18 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
         );
     }
 
+    if req
+        .target
+        .document_id
+        .is_some_and(|id| id != target.document_revision)
+    {
+        return ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "document_changed",
+            "Reload the target before continuing",
+        );
+    }
     let timeout_ms = req
         .args
         .get("timeout_ms")
@@ -1636,21 +1739,84 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
     let cancel = CancelToken::new();
 
     match req.action.as_str() {
-        "page.snapshot" => match backend.snapshot(&target.tab_id) {
-            Ok(snap) => ActionResponse::ok(
-                req,
-                json!({
-                    "tab_id": snap.tab_id,
-                    "url": snap.url,
-                    "title": snap.title,
-                    "document_revision": snap.document_revision,
-                    "node_count": snap.nodes.len(),
-                    "compact": snap.to_compact_text(),
-                    "nodes": snap.nodes,
-                }),
-            ),
-            Err(err) => automation_err_response(req, err),
-        },
+        "page.screenshot" => {
+            if !caller.is_owner() || target.is_private {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "owner_only",
+                    "Requires an ordinary owner tab",
+                );
+            }
+            let Ok(options) = serde_json::from_value::<ScreenshotOptions>(req.args.clone()) else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_capture",
+                    "Invalid capture options",
+                );
+            };
+            if !options
+                .path
+                .as_deref()
+                .is_some_and(|s| std::path::Path::new(s).is_absolute())
+                || !matches!(options.format.as_str(), "png" | "jpeg")
+            {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_capture",
+                    "Choose a new absolute file path and png or jpeg",
+                );
+            }
+            match backend.capture_screenshot(&target.tab_id, &options) {
+                Ok(artifact) => ActionResponse::ok(req, json!(artifact)),
+                Err(err) => automation_err_response(req, err),
+            }
+        }
+        "page.snapshot" => {
+            let number = |key: &str, default: usize| {
+                req.args.get(key).map_or(Some(default), |v| {
+                    v.as_u64().and_then(|n| usize::try_from(n).ok())
+                })
+            };
+            let (Some(offset), Some(limit @ 1..=500)) = (number("offset", 0), number("limit", 240))
+            else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_pagination",
+                    "Use a nonnegative offset and a limit of 1 to 500",
+                );
+            };
+            let selector = req.args.get("selector").and_then(Value::as_str);
+            if req.args.get("selector").is_some()
+                && selector.is_none_or(|s| s.trim().is_empty() || s.len() > 4096)
+            {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_selector",
+                    "Use a CSS selector for the snapshot root",
+                );
+            }
+            match backend.snapshot_page(&target.tab_id, offset, limit, selector) {
+                Ok((snap, total)) => {
+                    let (compact, next) = snap.paged_text(offset, total);
+                    ActionResponse::ok(
+                        req,
+                        json!({
+                            "tab_id":snap.tab_id,"url":snap.url,"title":snap.title,
+                            "document_revision":snap.document_revision,"node_count":snap.nodes.len(),
+                            "offset":offset,"limit":limit,"total_nodes":total,"has_more":next.is_some(),
+                            "truncated":next.is_some(),"truncation_reason":next.map(|_| "node_limit"),
+                            "next_offset":next,"compact":compact,"nodes":snap.nodes
+                        }),
+                    )
+                }
+                Err(err) => automation_err_response(req, err),
+            }
+        }
         "page.click" => {
             let locator = match parse_locator_from_args(&req.args) {
                 Ok(l) => l,
@@ -1713,8 +1879,27 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                     "page.press requires string parameter 'key'",
                 );
             };
-            let locator =
-                parse_locator_from_args(&req.args).unwrap_or_else(|_| Locator::from_css("body"));
+            // Never turn a malformed explicit locator into an untargeted key.
+            let locator = if [
+                "ref",
+                "locator",
+                "selector",
+                "role",
+                "label",
+                "placeholder",
+                "text",
+                "name",
+            ]
+            .iter()
+            .any(|field| req.args.get(field).is_some())
+            {
+                match parse_locator_from_args(&req.args) {
+                    Ok(locator) => locator,
+                    Err(err) => return automation_err_response(req, err),
+                }
+            } else {
+                Locator::from_css(":focus")
+            };
             match ActionabilityEngine::press(
                 &mut backend,
                 &target.tab_id,
@@ -1942,7 +2127,16 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
 
 fn automation_err_response(req: &ActionRequest, err: AutomationError) -> ActionResponse {
     let status = err.to_action_status();
-    ActionResponse::err(req, status, "automation_error", err.to_string())
+    let code = match err {
+        AutomationError::SelectionAtRisk(_) => "selection_at_risk",
+        AutomationError::InputNotConfirmed => "input_not_confirmed",
+        AutomationError::SelectionChanged => "selection_changed",
+        AutomationError::DetachedSnapshotRef(_) | AutomationError::StaleSnapshotRef { .. } => {
+            "stale_snapshot_ref"
+        }
+        _ => "automation_error",
+    };
+    ActionResponse::err(req, status, code, err.to_string())
 }
 
 fn map_dom_key_to_cdp(key: &str) -> (&'static str, i32) {
@@ -1951,6 +2145,7 @@ fn map_dom_key_to_cdp(key: &str) -> (&'static str, i32) {
         "Escape" => ("Escape", 27),
         "Tab" => ("Tab", 9),
         "Backspace" => ("Backspace", 8),
+        "Delete" => ("Delete", 46),
         "Space" | " " => ("Space", 32),
         "ArrowUp" => ("ArrowUp", 38),
         "ArrowDown" => ("ArrowDown", 40),
@@ -2199,6 +2394,59 @@ mod tests {
         }
     }
 
+    #[test]
+    fn live_events_are_bounded_isolated_and_end_when_the_document_changes() {
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let make = || {
+            LiveCdpPageBackend::with_sender(
+                bridge.clone(),
+                MockCdpHost::new(bridge.clone(), |_, _, _, _| None),
+                sample_target(),
+            )
+        };
+        let mut first = make();
+        let mut other = make();
+        let id = first.subscribe_events("current").unwrap();
+        assert!(other.poll_events_checked("current", id).is_err());
+        bridge.navigation(2, 2, "https://other.example/", 1);
+        assert!(first.poll_events_checked("current", id).unwrap().is_empty());
+        bridge.navigation(1, 2, "https://example.test/next", 2);
+        bridge.navigation(1, 3, "https://example.test/later", 3);
+        assert!(
+            matches!(first.poll_events_checked("current",id).unwrap().as_slice(),[PageEvent::Navigation(n)] if n.document_revision==2)
+        );
+        assert!(first.poll_events_checked("current", id).is_err());
+        first.unsubscribe_events("current", id);
+        let id = first.subscribe_events("current").unwrap();
+        for n in 0..65 {
+            bridge.download(
+                1,
+                omasium_automation::DownloadEvent {
+                    download_id: n.to_string(),
+                    url: "https://example.test/".into(),
+                    suggested_filename: "test.txt".into(),
+                    path: None,
+                    bytes_total: 10,
+                    mime_type: None,
+                    state: "started".into(),
+                    timestamp_ms: n,
+                },
+            );
+        }
+        assert!(
+            first
+                .poll_events_checked("current", id)
+                .unwrap_err()
+                .to_string()
+                .contains("overflow")
+        );
+        drop(first);
+        assert!(bridge.events.lock().unwrap().is_empty());
+        let id = other.subscribe_events("current").unwrap();
+        bridge.fail_view(1, "closed");
+        assert!(other.poll_events_checked("current", id).is_err());
+    }
+
     fn fake_backend() -> FakePageBackend {
         let mut page = FakePage::new("tab_1", "https://example.test/app", "Example App").with_html(
             "<html><body><main><h1>Hello</h1><p>Omasium live automation.</p></main></body></html>",
@@ -2256,6 +2504,50 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_pages_preserve_refs_boundaries_and_validate_args() {
+        let owner = CallerIdentity::Owner {
+            pairing_id: "pair-test".into(),
+            label: "owner".into(),
+        };
+        let page = |args: Value| {
+            let req = ActionRequest::new("p", ActionId::new("page.snapshot")).with_args(args);
+            execute_automation_request(&owner, &req, &sample_target(), fake_backend(), None)
+        };
+        let first = page(json!({"limit":1})).result.unwrap();
+        assert_eq!(first["total_nodes"], 2);
+        assert_eq!(first["node_count"], 1);
+        assert_eq!(first["next_offset"], 1);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["truncation_reason"], "node_limit");
+        assert!(
+            first["compact"]
+                .as_str()
+                .unwrap()
+                .starts_with("# truncated=true offset=0 next_offset=1")
+        );
+        let last = page(json!({"limit":1,"offset":first["next_offset"]}))
+            .result
+            .unwrap();
+        assert_eq!(last["nodes"][0]["ref_id"], "@e2");
+        assert_eq!(last["has_more"], false);
+        assert_eq!(last["truncated"], false);
+        assert!(last["truncation_reason"].is_null());
+        assert!(last["next_offset"].is_null());
+        let past = page(json!({"offset":10})).result.unwrap();
+        assert_eq!(past["node_count"], 0);
+        assert_eq!(past["has_more"], false);
+        for bad in [
+            json!({"limit":0}),
+            json!({"limit":501}),
+            json!({"offset":-1}),
+            json!({"offset":"0"}),
+            json!({"selector":"  "}),
+        ] {
+            assert_eq!(page(bad).status, ActionStatus::Unsupported);
+        }
+    }
+
+    #[test]
     fn snapshot_click_fill_extract_and_lua_workflow_work_through_dispatcher() {
         let target = sample_target();
         let owner = CallerIdentity::Owner {
@@ -2297,6 +2589,10 @@ mod tests {
             "script": r#"
                 local page = omasium.tab("current")
                 local snap = page:snapshot()
+                local first = page:snapshot({limit=1})
+                assert(first.truncated and first.next_offset == 1 and first.total_nodes == 2)
+                local last = page:snapshot({limit=1,offset=first.next_offset})
+                assert(not last.truncated and last.nodes[1].ref == snap.nodes[2].ref)
                 page:get_by_role("textbox", { name = "Search" }):fill("hello-lua")
                 page:get_by_role("button", { name = "Submit" }):click()
                 return { title = page:title(), nodes = #snap.nodes }
@@ -2315,6 +2611,7 @@ mod tests {
     fn get_by_label_prefers_labeled_control_over_label_element_itself() {
         let nodes = vec![
             RawDomNode {
+                ref_id: None,
                 node_id: "n1".into(),
                 role: "label".into(),
                 name: "Pilot Callsign".into(),
@@ -2328,10 +2625,12 @@ mod tests {
                 attached: true,
                 disabled: false,
                 checked: None,
+                state: Default::default(),
                 bbox: Some(BoundingBox::new(10.0, 10.0, 120.0, 20.0)),
                 visibility: ComputedVisibility::default(),
             },
             RawDomNode {
+                ref_id: None,
                 node_id: "n2".into(),
                 role: "textbox".into(),
                 name: "Pilot Callsign".into(),
@@ -2345,6 +2644,7 @@ mod tests {
                 attached: true,
                 disabled: false,
                 checked: None,
+                state: Default::default(),
                 bbox: Some(BoundingBox::new(10.0, 34.0, 220.0, 32.0)),
                 visibility: ComputedVisibility::default(),
             },
@@ -2438,15 +2738,20 @@ mod tests {
     }
 
     #[test]
-    fn live_cdp_unsupported_event_and_route_methods_return_explicit_unsupported_error() {
+    fn live_cdp_accepts_events_and_returns_explicit_errors_for_unsupported_routes() {
         let bridge = Arc::new(LiveCdpBridge::new());
         let host = MockCdpHost::new(Arc::clone(&bridge), |_, _, _, _| None);
         let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
 
-        assert!(matches!(
-            backend.subscribe_events("tab_1"),
-            Err(AutomationError::Unsupported(ref msg)) if msg.contains("omasium-cef")
-        ));
+        let subscription = backend.subscribe_events("tab_1").unwrap();
+        assert!(
+            backend
+                .poll_events_checked("tab_1", subscription)
+                .unwrap()
+                .is_empty()
+        );
+        backend.unsubscribe_events("tab_1", subscription);
+        assert!(backend.poll_events_checked("tab_1", subscription).is_err());
         assert!(matches!(
             backend.add_route(
                 "tab_1",
@@ -2701,6 +3006,7 @@ mod tests {
             .capture_screenshot(
                 "tab_1",
                 &ScreenshotOptions {
+                    selector: None,
                     format: "png".into(),
                     full_page: false,
                     path: None,
@@ -2719,6 +3025,7 @@ mod tests {
             .capture_screenshot(
                 "tab_1",
                 &ScreenshotOptions {
+                    selector: None,
                     format: "jpeg".into(),
                     full_page: false,
                     path: None,
@@ -2943,11 +3250,12 @@ mod tests {
                 .get("expression")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            let value = if expr == LIVE_DOM_PROBE_JS {
+            let value = if expr.starts_with(LIVE_DOM_PROBE_JS) && !expr.contains("\"mode\":\"css\"")
+            {
                 Value::String(dom_nodes.to_string())
             } else if expr.contains("queryAllDeep") && expr.contains("\".card\"") {
                 Value::String(card_css_nodes.to_string())
-            } else if expr.contains("const anc = findDeep(document, a);") {
+            } else if expr.contains("const anc = nodes?.get(a)?.deref();") {
                 // Ancestor/descendant edges: n1 -> {n2, n3}; css0_1 -> {n5, n6}.
                 // n4 and n7 are top-level non-descendants.
                 let is_desc = expr.ends_with(r#"("n1", "n2")"#)

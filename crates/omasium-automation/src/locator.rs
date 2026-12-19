@@ -714,6 +714,28 @@ where
     }
 }
 
+/// State declared by a widget and the selection labels it exposes.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ControlState {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expanded: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multiselectable: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub controls: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_descendant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_items: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selected_items_truncated: Option<bool>,
+}
+
 /// Single ARIA snapshot node assigned a compact `@eN` reference valid ONLY for
 /// its snapshot's `document_revision`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -729,6 +751,8 @@ pub struct SnapshotNode {
     pub disabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked: Option<bool>,
+    #[serde(flatten)]
+    pub state: ControlState,
     #[serde(default)]
     pub in_shadow_dom: bool,
     #[serde(default)]
@@ -794,6 +818,23 @@ impl AriaSnapshot {
             .ok_or(AutomationError::NotFound { locator: canonical })
     }
 
+    /// Keep the continuation ahead of the rows in clients that clip long text.
+    #[must_use]
+    pub fn paged_text(&self, offset: usize, total: usize) -> (String, Option<usize>) {
+        let end = offset.saturating_add(self.nodes.len());
+        let next = (end < total).then_some(end);
+        let mut compact = self.to_compact_text();
+        if let Some(next) = next {
+            compact.insert_str(
+                0,
+                &format!(
+                    "# truncated=true offset={offset} next_offset={next} total_nodes={total}\n"
+                ),
+            );
+        }
+        (compact, next)
+    }
+
     /// Render a compact YAML-like Playwright ARIA snapshot text block.
     #[must_use]
     pub fn to_compact_text(&self) -> String {
@@ -809,6 +850,31 @@ impl AriaSnapshot {
             }
             if let Some(c) = node.checked {
                 attrs.push(format!("checked={c}"));
+            }
+            let state = &node.state;
+            for (key, value) in [
+                ("expanded", state.expanded),
+                ("selected", state.selected),
+                ("multiselectable", state.multiselectable),
+            ] {
+                if let Some(value) = value {
+                    attrs.push(format!("{key}={value}"));
+                }
+            }
+            if let Some(id) = &state.controls {
+                attrs.push(format!("controls={id:?}"));
+            }
+            if let Some(id) = &state.active_descendant {
+                attrs.push(format!("active_descendant={id:?}"));
+            }
+            if let Some(count) = state.selected_count {
+                attrs.push(format!(
+                    "selected_count={count} selected_items={:?}",
+                    state.selected_items.as_deref().unwrap_or_default()
+                ));
+            }
+            if state.selected_items_truncated == Some(true) {
+                attrs.push("selected_items_truncated=true".into());
             }
             if node.in_shadow_dom {
                 attrs.push("shadow".to_owned());

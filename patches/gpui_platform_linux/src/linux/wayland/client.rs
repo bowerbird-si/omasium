@@ -389,6 +389,7 @@ pub(crate) struct WaylandClientState {
     output_globals: FxHashMap<u32, ObjectId>,
     keyboard_layout: LinuxKeyboardLayout,
     keymap_state: Option<xkb::State>,
+    keyboard_mask: [u32; 4],
     compose_state: Option<xkb::compose::State>,
     drag: DragState,
     external_drag: Option<ExternalDrag>,
@@ -1093,6 +1094,7 @@ impl WaylandConnection {
             common,
             keyboard_layout: LinuxKeyboardLayout::new(UNKNOWN_KEYBOARD_LAYOUT_NAME),
             keymap_state: None,
+            keyboard_mask: [0; 4],
             compose_state: None,
             drag: DragState {
                 data_offer: None,
@@ -1986,7 +1988,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
-            if capabilities.contains(wl_seat::Capability::Keyboard) {
+            if capabilities.contains(wl_seat::Capability::Keyboard) && state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
 
                 if let Some(text_input) = state.text_input.take() {
@@ -2001,11 +2003,23 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     .as_ref()
                     .map(|text_input_manager| text_input_manager.get_text_input(seat, qh, ()));
 
-                if let Some(wl_keyboard) = &state.wl_keyboard {
-                    wl_keyboard.release();
-                }
-
                 state.wl_keyboard = Some(keyboard);
+            } else if !capabilities.contains(wl_seat::Capability::Keyboard)
+                && let Some(keyboard) = state.wl_keyboard.take()
+            {
+                keyboard.release();
+                state.keymap_state = None;
+                state.keyboard_mask = [0; 4];
+                state.compose_state = None;
+                state.repeat.current_id += 1;
+                state.repeat.current_keycode = None;
+                state.modifiers = Modifiers::default();
+                state.capslock = Default::default();
+                if let Some(input) = state.text_input.take() {
+                    input.destroy();
+                }
+                state.ime_pre_edit = None;
+                state.composing = false;
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());
@@ -2052,7 +2066,7 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     fn event(
         this: &mut Self,
-        _: &wl_keyboard::WlKeyboard,
+        keyboard: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
         _: &Connection,
@@ -2060,6 +2074,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        // Events for a keyboard removed during seat reconfiguration can still be queued.
+        if state.wl_keyboard.as_ref() != Some(keyboard) {
+            return;
+        }
         match event {
             wl_keyboard::Event::RepeatInfo { rate, delay } => {
                 state.repeat.characters_per_second = rate as u32;
@@ -2071,6 +2089,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 size,
                 ..
             } => {
+                state.keymap_state = None;
+                state.compose_state = None;
+                state.repeat.current_id += 1;
                 if format != wl_keyboard::KeymapFormat::XkbV1 {
                     log::error!("Received keymap format {:?}, expected XkbV1", format);
                     return;
@@ -2092,9 +2113,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     )
                     .log_err()
                     .flatten()
-                    .expect("Failed to create keymap")
                 };
-                state.keymap_state = Some(xkb::State::new(&keymap));
+                let Some(keymap) = keymap else {
+                    log::error!("Failed to create Wayland keyboard map");
+                    return;
+                };
+                let mut xkb_state = xkb::State::new(&keymap);
+                let [depressed, latched, locked, group] = state.keyboard_mask;
+                xkb_state.update_mask(depressed, latched, locked, 0, 0, group);
+                state.modifiers = modifiers_from_xkb(&xkb_state);
+                state.capslock = capslock_from_xkb(&xkb_state);
+                state.keymap_state = Some(xkb_state);
                 state.compose_state = get_xkb_compose_state(&xkb_context);
                 drop(state);
 
@@ -2136,13 +2165,16 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             } => {
                 let focused_window = state.keyboard_focused_window.clone();
 
-                let keymap_state = state.keymap_state.as_mut().unwrap();
+                state.keyboard_mask = [mods_depressed, mods_latched, mods_locked, group];
+                let Some(keymap_state) = state.keymap_state.as_mut() else {
+                    return;
+                };
                 let old_layout =
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                state.modifiers = modifiers_from_xkb(keymap_state);
-                let keymap_state = state.keymap_state.as_mut().unwrap();
+                let modifiers = modifiers_from_xkb(keymap_state);
                 state.capslock = capslock_from_xkb(keymap_state);
+                state.modifiers = modifiers;
 
                 let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
                     modifiers: state.modifiers,
@@ -2181,7 +2213,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     return;
                 };
 
-                let keymap_state = state.keymap_state.as_ref().unwrap();
+                let Some(keymap_state) = state.keymap_state.as_ref() else {
+                    return;
+                };
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
 

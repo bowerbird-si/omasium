@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Complete set of built-in Omasium action IDs referenced across `docs/*.md`.
 pub const BUILTIN_ACTIONS: &[&str] = &[
     // Navigation & tabs
+    "devtools.toggle",
     "tab.open",
     "tab.open_beside",
     "tab.close",
@@ -267,7 +268,10 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("Ctrl+Shift+J", "workspace.switcher"),
         ("Ctrl+Shift+A", "overview.toggle"),
         ("Ctrl+Shift+O", "tab.detach"),
-        ("Ctrl+Shift+I", "tab.attach"),
+        ("Ctrl+Shift+I", "devtools.toggle"),
+        ("Ctrl+Alt+I", "tab.attach"),
+        ("Ctrl+N", "window.new"),
+        ("Ctrl+Shift+T", "tab.reopen"),
         ("Ctrl+Shift+V", "tab.split"),
         ("Ctrl+Alt+Left", "tab.focus_pane_prev"),
         ("Ctrl+Alt+Right", "tab.focus_pane_next"),
@@ -277,7 +281,8 @@ pub fn default_keybindings() -> BTreeMap<String, String> {
         ("Ctrl+Alt+R", "reader.toggle"),
         ("Ctrl+Alt+M", "reader.view"),
         ("Ctrl+Shift+M", "page.copy_markdown"),
-        ("Ctrl+Shift+D", "reading_list.save"),
+        ("Ctrl+Alt+D", "reading_list.save"),
+        ("Ctrl+Shift+D", "details.toggle"),
         ("Ctrl+Shift+L", "reading_list.open"),
         ("Ctrl+D", "bookmark.toggle"),
         ("Ctrl+H", "archive.open"),

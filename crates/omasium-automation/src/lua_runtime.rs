@@ -771,40 +771,56 @@ impl UserData for LuaPage {
             |lua, this, (url, opts): (String, Option<Table>)| page_goto_impl(lua, this, url, opts),
         );
 
-        methods.add_method("snapshot", |lua, this, ()| {
+        methods.add_method("snapshot", |lua, this, opts: Option<Table>| {
             let meta = this.core.resolve_tab_access(&this.tab_id)?;
             this.core
                 .authority
                 .check_look(meta.is_private)
                 .map_err(|e| this.core.stash_error(e))?;
-            let snap = {
+            let (offset, limit, selector) = match opts {
+                Some(t) => (
+                    t.get::<Option<usize>>("offset")?.unwrap_or(0),
+                    t.get::<Option<usize>>("limit")?.unwrap_or(240),
+                    t.get::<Option<String>>("selector")?,
+                ),
+                None => (0, 240, None),
+            };
+            if !(1..=500).contains(&limit)
+                || selector
+                    .as_ref()
+                    .is_some_and(|s| s.trim().is_empty() || s.len() > 4096)
+            {
+                return Err(mlua::Error::RuntimeError(
+                    "Use a limit of 1 to 500 and a nonempty CSS root if specified".into(),
+                ));
+            }
+            let (snap, total) = {
                 let mut backend = this.core.lock_backend()?;
                 backend
-                    .snapshot(&this.tab_id)
+                    .snapshot_page(&this.tab_id, offset, limit, selector.as_deref())
                     .map_err(|e| this.core.stash_error(e))?
             };
+            let (text, next) = snap.paged_text(offset, total);
             let tbl = lua.create_table()?;
-            tbl.set("tab_id", snap.tab_id.clone())?;
-            tbl.set("url", snap.url.clone())?;
-            tbl.set("title", snap.title.clone())?;
+            tbl.set("tab_id", snap.tab_id)?;
+            tbl.set("url", snap.url)?;
+            tbl.set("title", snap.title)?;
             tbl.set("document_revision", snap.document_revision)?;
-            tbl.set("text", snap.to_compact_text())?;
+            tbl.set("text", text)?;
+            tbl.set("node_count", snap.nodes.len())?;
+            tbl.set("total_nodes", total)?;
+            tbl.set("offset", offset)?;
+            tbl.set("limit", limit)?;
+            tbl.set("next_offset", next)?;
+            tbl.set("has_more", next.is_some())?;
+            tbl.set("truncated", next.is_some())?;
+            tbl.set("truncation_reason", next.map(|_| "node_limit"))?;
             let nodes_tbl = lua.create_table()?;
             for (idx, n) in snap.nodes.iter().enumerate() {
-                let nt = lua.create_table()?;
+                let Value::Table(nt) = lua.to_value(n)? else {
+                    return Err(mlua::Error::RuntimeError("Invalid snapshot node".into()));
+                };
                 nt.set("ref", n.ref_id.clone())?;
-                nt.set("node_id", n.node_id.clone())?;
-                nt.set("frame_id", n.frame_id.clone())?;
-                nt.set("role", n.role.clone())?;
-                nt.set("name", n.name.clone())?;
-                nt.set("disabled", n.disabled)?;
-                nt.set("in_shadow_dom", n.in_shadow_dom)?;
-                if let Some(v) = &n.value {
-                    nt.set("value", v.clone())?;
-                }
-                if let Some(c) = n.checked {
-                    nt.set("checked", c)?;
-                }
                 nodes_tbl.set(idx + 1, nt)?;
             }
             tbl.set("nodes", nodes_tbl)?;
@@ -873,6 +889,9 @@ impl UserData for LuaPage {
                 .check_capture(meta.is_private)
                 .map_err(|e| this.core.stash_error(e))?;
             let sc_opts = ScreenshotOptions {
+                selector: opts
+                    .as_ref()
+                    .and_then(|t| t.get::<Option<String>>("selector").ok().flatten()),
                 full_page: opts
                     .as_ref()
                     .and_then(|t| t.get::<Option<bool>>("full_page").ok().flatten())
@@ -1341,11 +1360,16 @@ where
             let mut backend = core.lock_backend()?;
             armed.try_poll_match(&mut *backend, &mut extract)
         };
-        if let Some(event) = matched {
-            if let Ok(mut backend) = core.lock_backend() {
-                armed.disarm(&mut *backend);
+        match matched {
+            Ok(None) => {}
+            result => {
+                if let Ok(mut backend) = core.lock_backend() {
+                    armed.disarm(&mut *backend);
+                }
+                return result
+                    .map(|value| value.expect("matched event"))
+                    .map_err(|e| core.stash_error(e));
             }
-            return Ok(event);
         }
 
         if Instant::now() >= deadline {

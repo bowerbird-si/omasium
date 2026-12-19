@@ -142,6 +142,18 @@ class WaylandVirtualPointer:
         self._send(self.vp_id, 1, struct.pack("<IIIII", self._ms(), x, y, width, height))
         self._send(self.vp_id, 4, b"")
 
+    def left_click(self) -> None:
+        self.click(0x110)
+
+    def right_click(self) -> None:
+        self.click(0x111)
+
+    def click(self, button: int) -> None:
+        for state in (1, 0):
+            self._send(self.vp_id, 2, struct.pack("<III", self._ms(), button, state))
+            self._send(self.vp_id, 4, b"")
+            time.sleep(.08)
+
     def finger_scroll(self, dy_wayland: float, dx_wayland: float = 0.0) -> None:
         # WL_POINTER_AXIS_SOURCE_FINGER = 1; positive vertical value scrolls down in GPUI Wayland.
         self._send(self.vp_id, 5, struct.pack("<I", 1))
@@ -231,7 +243,8 @@ def print_probe(out_mp4: Path) -> None:
         ).strip()
         print(probe)
     size_mb = out_mp4.stat().st_size / (1024 * 1024)
-    print(f"Saved X-ready video: {out_mp4} ({size_mb:.2f} MiB)")
+    sp.run(["ffmpeg", "-nostdin", "-v", "error", "-xerror", "-i", str(out_mp4), "-f", "null", "-"], check=True)
+    print(f"Saved locally decoded video: {out_mp4} ({size_mb:.2f} MiB)")
 
 
 def extract_keyframes(out_mp4: Path, frames_dir: Path, timestamps: list[str]) -> None:
@@ -359,7 +372,8 @@ def record_headless(args: argparse.Namespace, binary: Path, out_mp4: Path) -> No
 
             try:
                 wait_for(
-                    lambda: "first frame" in app_log_path.read_text(errors="replace"),
+                    lambda: app.poll() is None and "first frame" in app_log_path.read_text(errors="replace")
+                    and " · committed " in app_log_path.read_text(errors="replace"),
                     20.0,
                     f"first frame on {url}",
                 )

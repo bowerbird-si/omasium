@@ -86,6 +86,19 @@ const events = ["play", "playing", "pause", "ended", "emptied", "volumechange", 
 for (const ev of events) {
   document.addEventListener(ev, report, true);
 }
+// Only report normalized error classes and two feature bits, never the media URL.
+let lastError = -Infinity;
+document.addEventListener("error", event => {
+  const el = event.target;
+  if (!(el instanceof HTMLMediaElement) || !el.error || performance.now() - lastError < 5000) return;
+  lastError = performance.now();
+  try {
+    const supports = type => Number(!!window.MediaSource?.isTypeSupported(type));
+    const avc = supports('video/mp4; codecs="avc1.42E01E"');
+    const aac = supports('audio/mp4; codecs="mp4a.40.2"');
+    window.__omasiumAudioState("media:" + el.error.code + avc + aac);
+  } catch (_) {}
+}, true);
 const OrigAudioContext = window.AudioContext || window.webkitAudioContext;
 if (typeof OrigAudioContext === "function") {
   const wrapCtx = (ctx) => {
@@ -116,6 +129,7 @@ pub type MediaDownloadEmitter = Arc<dyn Fn(HelperExtensionEvent) + Send + Sync>;
 struct DownloadConfig {
     download_dir: PathBuf,
     write_origin_xattr: bool,
+    ask_where: bool,
 }
 
 impl DownloadConfig {
@@ -137,6 +151,7 @@ impl DownloadConfig {
         Self {
             download_dir,
             write_origin_xattr,
+            ask_where: false,
         }
     }
 }
@@ -149,6 +164,7 @@ struct ActiveDownload {
     full_path: PathBuf,
     mime_type: String,
     is_private: bool,
+    pending_path: Option<(BeforeDownloadCallback, i64)>,
     callback: Option<DownloadItemCallback>,
     last_progress_emit: Option<Instant>,
     last_percent: i32,
@@ -162,6 +178,7 @@ struct ActiveDownload {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct AudioTrackerState {
+    document: u64,
     audible: bool,
     muted: bool,
     has_video_access: bool,
@@ -221,6 +238,15 @@ impl DownloadMediaRuntime {
 
     /// Clean up view state when a browser closes.
     pub fn unregister_view(&self, view_id: u64) {
+        let pending: Vec<_> = self
+            .downloads
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .filter(|(_, d)| d.view_id == view_id)
+            .filter_map(|(_, d)| d.pending_path.take())
+            .collect();
+        drop(pending);
         self.view_privacy.lock().unwrap().remove(&view_id);
         let was_audible = self
             .audio
@@ -240,10 +266,11 @@ impl DownloadMediaRuntime {
     }
 
     /// Reset audible playback state when a main-frame document navigates away.
-    pub fn on_document_committed(&self, view_id: u64) {
+    pub fn on_document_committed(&self, view_id: u64, document: u64) {
         let changed = {
             let mut map = self.audio.lock().unwrap();
             let entry = map.entry(view_id).or_default();
+            entry.document = document;
             if entry.audible {
                 entry.audible = false;
                 Some(*entry)
@@ -257,12 +284,18 @@ impl DownloadMediaRuntime {
     }
 
     /// Reconfigure download directory and xattr provenance policy live.
-    pub fn configure_downloads(&self, download_dir: &str, write_origin_xattr: bool) {
+    pub fn configure_downloads(
+        &self,
+        download_dir: &str,
+        write_origin_xattr: bool,
+        ask_where: bool,
+    ) {
         let mut cfg = self.config.lock().unwrap();
         if !download_dir.trim().is_empty() {
             cfg.download_dir = PathBuf::from(download_dir.trim());
         }
         cfg.write_origin_xattr = write_origin_xattr;
+        cfg.ask_where = ask_where;
     }
 
     /// Mark whether `view_id` belongs to a Private window.
@@ -440,6 +473,7 @@ impl DownloadMediaRuntime {
             .and_then(|n| n.to_str())
             .unwrap_or("download")
             .to_owned();
+        let ask = self.config.lock().unwrap().ask_where;
         let full_path_str = target_path.to_string_lossy().into_owned();
 
         self.downloads.lock().unwrap().insert(
@@ -452,6 +486,7 @@ impl DownloadMediaRuntime {
                 full_path: target_path,
                 mime_type: mime_type.clone(),
                 is_private,
+                pending_path: Some((callback.clone(), total_bytes)),
                 callback: None,
                 last_progress_emit: None,
                 last_percent: -1,
@@ -464,21 +499,86 @@ impl DownloadMediaRuntime {
             },
         );
 
-        (self.emit)(HelperExtensionEvent::DownloadStarted {
-            download_id,
-            view_id,
-            url,
-            original_url,
-            suggested_name: sanitized_name,
-            full_path: full_path_str.clone(),
-            mime_type,
-            total_bytes,
-            is_private,
-        });
-
-        // Never pop a native Save As dialog (`show_dialog = 0`) and never auto-execute.
-        callback.cont(Some(&full_path_str.as_str().into()), 0);
+        if ask {
+            (self.emit)(HelperExtensionEvent::ChooseDownloadPath {
+                view_id,
+                download_id,
+                suggested_name: sanitized_name,
+            });
+        } else {
+            self.resolve_path(view_id, download_id, Some(&full_path_str));
+        }
         1
+    }
+
+    /// Called only on CEF's UI thread. Dropping an uncontinued callback
+    /// cancels the download. Never invoke CEF under the downloads mutex.
+    pub fn resolve_path(&self, view_id: u64, download_id: u32, path: Option<&str>) {
+        let mut map = self.downloads.lock().unwrap();
+        let Some(entry) = map.get_mut(&download_id).filter(|e| e.view_id == view_id) else {
+            return;
+        };
+        let Some((callback, total_bytes)) = entry.pending_path.take() else {
+            return;
+        };
+        if entry.cancelled_emitted || entry.completed_emitted || entry.cancel_requested {
+            drop(map);
+            return;
+        }
+        let Some(path) = path
+            .map(Path::new)
+            .filter(|p| p.is_absolute() && p.file_name().is_some())
+        else {
+            // Some CEF builds drop a never-continued download without a
+            // terminal callback. No file has been authorized or opened yet.
+            entry.cancel_requested = true;
+            entry.cancelled_emitted = true;
+            let is_private = entry.is_private;
+            drop(map);
+            drop(callback);
+            (self.emit)(HelperExtensionEvent::DownloadCancelled {
+                view_id,
+                download_id,
+                full_path: String::new(),
+                interrupted: false,
+                partial_removed: false,
+                is_private,
+            });
+            return;
+        };
+        let active = map
+            .iter()
+            .filter(|(id, d)| **id != download_id && !d.completed_emitted && !d.cancelled_emitted)
+            .map(|(_, d)| d.requested_path.clone())
+            .collect();
+        let target = resolve_unique_download_path(
+            path.parent().unwrap(),
+            path.file_name().unwrap().to_str().unwrap(),
+            &active,
+        );
+        let full_path = target.to_string_lossy().into_owned();
+        let entry = map.get_mut(&download_id).unwrap();
+        entry.requested_path = target.clone();
+        entry.full_path = target;
+        let event = HelperExtensionEvent::DownloadStarted {
+            view_id,
+            download_id,
+            url: entry.url.clone(),
+            original_url: entry.original_url.clone(),
+            total_bytes,
+            suggested_name: entry
+                .full_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            full_path: full_path.clone(),
+            mime_type: entry.mime_type.clone(),
+            is_private: entry.is_private,
+        };
+        drop(map);
+        (self.emit)(event);
+        callback.cont(Some(&full_path.as_str().into()), 0);
     }
 
     fn handle_download_updated(
@@ -538,6 +638,7 @@ impl DownloadMediaRuntime {
                     full_path: fallback,
                     mime_type: item_mime.clone(),
                     is_private: self.is_view_private(view_id),
+                    pending_path: None,
                     callback: None,
                     last_progress_emit: None,
                     last_percent: -1,
@@ -550,6 +651,9 @@ impl DownloadMediaRuntime {
                 }
             });
 
+            if entry.cancelled_emitted || entry.completed_emitted {
+                return;
+            }
             if !item_full_path.is_empty() {
                 entry.full_path = PathBuf::from(&item_full_path);
             }
@@ -785,6 +889,17 @@ wrap_dev_tools_message_observer! {
                 return;
             };
             if parsed.get("name").and_then(|v| v.as_str()) != Some("__omasiumAudioState") {
+                return;
+            }
+            if let Some(payload)=parsed.get("payload").and_then(|v|v.as_str())
+                && let Some(flags)=payload.strip_prefix("media:")
+            {
+                if let [code @ b'2'..=b'4',h264 @ b'0'..=b'1',aac @ b'0'..=b'1']=flags.as_bytes(){
+                    let Some(document) = self.runtime.audio.lock().unwrap().get(&self.view_id).map(|s|s.document) else {return;};
+                    (self.runtime.emit)(HelperExtensionEvent::MediaError {
+                        view_id: self.view_id, document, code: code - b'0', h264: *h264 == b'1', aac: *aac == b'1',
+                    });
+                }
                 return;
             }
             let audible = parsed

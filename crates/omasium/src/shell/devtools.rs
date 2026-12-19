@@ -56,6 +56,7 @@ pub struct DevToolsDrawerState {
     pub size_px: f32,
     pub focused: bool,
     pub inspect_picker_active: bool,
+    pub agent_picker_document: Option<u64>,
 }
 
 impl DevToolsDrawerState {
@@ -68,6 +69,7 @@ impl DevToolsDrawerState {
             size_px: dock.default_size_px(),
             focused: false,
             inspect_picker_active: false,
+            agent_picker_document: None,
         }
     }
 }
@@ -161,6 +163,23 @@ pub fn render_devtools_header(
                         ),
                 )
                 .child(div().w(px(1.)).h(px(12.)).bg(rgb(theme.hairline)))
+                .child(
+                    div()
+                        .id("devtools-agent-picker")
+                        .role(Role::Button)
+                        .aria_label("Inspect to Agent")
+                        .cursor_pointer()
+                        .px(px(6.))
+                        .rounded(px(4.))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.foreground))
+                        .hover(move |s| s.bg(rgb(hover_bg)))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(
+                            cx.listener(|this, _, window, cx| this.toggle_agent_picker(window, cx)),
+                        )
+                        .child("Inspect to Agent"),
+                )
                 .child(icon_svg(Icon::Code, 13., theme.accent))
                 .child(
                     div()

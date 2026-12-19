@@ -1142,6 +1142,28 @@ impl Shell {
         self.persist_reading_list_extract_result(result, explicit_private_consent, window, cx);
     }
 
+    fn record_article_change(&self, id: Ulid, now_ms: u64) {
+        if self.controller.is_private_workspace_active()
+            || self.config_manager.config().sync.mode != omasium_config::SyncMode::Folder
+        {
+            return;
+        }
+        let Some(store) = self.controller.store() else {
+            return;
+        };
+        let Some(rec) = store
+            .list_reading_items()
+            .ok()
+            .and_then(|items| items.into_iter().find(|r| r.id == id))
+        else {
+            return;
+        };
+        let body = store.get_reading_item_body(id).ok().flatten();
+        self.sync_manager
+            .borrow_mut()
+            .record_reading_item_upsert(&rec, body, now_ms);
+    }
+
     pub(crate) fn persist_reading_list_extract_result(
         &mut self,
         result: omasium_extract::ExtractResult,
@@ -1177,6 +1199,7 @@ impl Shell {
             }
             match self.controller.save_to_reading_list(&result, req) {
                 Ok(entry) => {
+                    self.record_article_change(entry.id, now_ms);
                     self.show_toast(
                         format!(
                             "Saved to Reading List · {} ({} words)",
@@ -1231,7 +1254,9 @@ impl Shell {
                         hlc_ts: store.next_hlc(now_ms),
                         deleted_at: None,
                     };
-                    let _ = store.upsert_reading_item(&rec, &markdown);
+                    if store.upsert_reading_item(&rec, &markdown).is_ok() {
+                        self.record_article_change(rec.id, now_ms);
+                    }
                 }
                 self.show_toast(
                     format!("Saved to Reading List · {} words", result.report.word_count),
@@ -1276,6 +1301,23 @@ impl Shell {
                 .flatten()
         };
 
+        // A synchronized article can be indexed before its local file arrives.
+        let loaded = loaded.or_else(|| {
+            let raw = self
+                .controller
+                .store()?
+                .get_reading_item_body(id)
+                .ok()
+                .flatten()
+                .filter(|s| !s.trim().is_empty())?;
+            Some((
+                self.controller
+                    .reading_list_manager()
+                    .dir()
+                    .join(format!("{id}.md")),
+                raw,
+            ))
+        });
         if let Some((path, raw_markdown)) = loaded {
             // Open saved local `.md` offline directly in Native GPUI Reader Mode (0 Chromium renderers!).
             let Some(tab_id) = self.controller.active_tab_id() else {
@@ -1332,7 +1374,9 @@ impl Shell {
         status: ReadingStatus,
         cx: &mut Context<Self>,
     ) {
-        let _ = self.controller.set_reading_item_status(id, status);
+        if self.controller.set_reading_item_status(id, status).is_ok() {
+            self.record_article_change(id, self.now_wall_ms());
+        }
         cx.notify();
     }
 
@@ -1344,6 +1388,7 @@ impl Shell {
             let _ = store.soft_delete_reading_item(id, now_ms);
         }
         self.sync_manager
+            .borrow_mut()
             .record_reading_item_delete(&id.to_string(), now_ms);
         cx.notify();
     }
@@ -1363,6 +1408,31 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let path = self.default_bookmarks_html_path();
+        if std::env::var_os("OMASIUM_BOOKMARKS_HTML").is_some_and(|p| !p.is_empty()) {
+            self.import_html_path(path, window, cx);
+            return;
+        }
+        let prompt = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose HTML, Bookmarks or places.sqlite".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(paths)) => {
+                    if let Some(path) = paths.and_then(|mut v| v.pop()) {
+                        shell.prepare_bookmarks(path, window, cx);
+                    }
+                }
+                _ => shell.show_toast("File chooser unavailable", window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn import_html_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match self.controller.import_bookmarks_html_from_path(&path) {
             Ok(outcome) => {
                 self.show_toast(
@@ -1392,6 +1462,29 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         let path = self.default_bookmarks_html_path();
+        if std::env::var_os("OMASIUM_BOOKMARKS_HTML").is_some_and(|p| !p.is_empty()) {
+            self.export_html_path(path, window, cx);
+            return;
+        }
+        let prompt = cx.prompt_for_new_path(
+            path.parent().unwrap_or_else(|| std::path::Path::new(".")),
+            Some("omasium-bookmarks.html"),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let result = prompt.await;
+            let _ = this.update_in(cx, |shell, window, cx| match result {
+                Ok(Ok(paths)) => {
+                    if let Some(path) = paths {
+                        shell.export_html_path(path, window, cx);
+                    }
+                }
+                _ => shell.show_toast("File chooser unavailable", window, cx),
+            });
+        })
+        .detach();
+    }
+
+    fn export_html_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         match self.controller.export_bookmarks_html_to_path(&path) {
             Ok(bytes) => {
                 self.show_toast(

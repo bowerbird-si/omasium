@@ -23,3 +23,15 @@ for version in 0.2.0-alpha.1 0.2.0; do
 done
 [[ $(vercmp "$alpha" "$stable") == -1 ]]
 [[ $(vercmp 0.2.0.alpha.1-1 "$stable") == -1 ]]
+# This recipe and a downstream copy need the same epoch for users to
+# receive the next release in either direction.
+[[ $(vercmp "$stable" "1:0.2.0-1") == 0 ]]
+[[ $(vercmp "$stable" "1:0.2.0-2") == -1 ]]
+[[ $(vercmp "1:0.2.0-2" "1:0.2.1-1") == -1 ]]
+[[ $(vercmp "1:0.2.0-1" "0.2.1-1") == 1 ]]
+if [[ -n ${OMASIUM_DOWNSTREAM_VERSION:-} ]]; then
+  if [[ $(vercmp "$stable" "$OMASIUM_DOWNSTREAM_VERSION") == 1 ]]; then
+    echo "Switching from $stable to $OMASIUM_DOWNSTREAM_VERSION would require a downgrade" >&2
+    exit 1
+  fi
+fi

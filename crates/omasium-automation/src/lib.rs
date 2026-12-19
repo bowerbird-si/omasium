@@ -43,10 +43,10 @@ pub use error::{
     ActionabilityCheck, AutomationError, CancelReason, CancelToken, CandidateSummary, DevCdpError,
 };
 pub use locator::{
-    AriaSnapshot, CdpCommand, FrameHopPlan, FrameLocator, Locator, LocatorFilter, LocatorSegment,
-    NthSelector, ResolutionPlan, RoleOptions, SelectorAtom, SnapshotNode, TextMatcher,
-    compile_resolution_plan, normalize_snapshot_ref, normalize_ws, parse_frame_selector,
-    resolve_strict, text_matches,
+    AriaSnapshot, CdpCommand, ControlState, FrameHopPlan, FrameLocator, Locator, LocatorFilter,
+    LocatorSegment, NthSelector, ResolutionPlan, RoleOptions, SelectorAtom, SnapshotNode,
+    TextMatcher, compile_resolution_plan, normalize_snapshot_ref, normalize_ws,
+    parse_frame_selector, resolve_strict, text_matches,
 };
 pub use lua_runtime::{
     LuaWorkflowConfig, LuaWorkflowLimits, LuaWorkflowResult, WorkflowEntry, discover_workflows,

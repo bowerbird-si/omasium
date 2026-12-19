@@ -1,0 +1,78 @@
+# X video and browser media implementation plan
+
+[Current implementation, verification and remaining work](implementation-status.md)
+
+19 December 2026 · [Release roadmap](implementation-roadmap.md) · [Compatibility results](phase-3-compat-matrix.md) · [Media design](downloads-media.md)
+
+**User impact.** Every X video tried by the reporter fails with “The media could not be played”. Treat this as a release priority. The installed browser has a confirmed codec gap. The actual track selection and error on X still need a live trace. An uploaded file's format alone cannot establish what X serves to a viewer.
+
+## Evidence from the distributed browser
+
+Tested Arch `omasium-bin 1:0.2.0-1` on Asahi aarch64, Chromium 158.0.8127.108, CEF 158.0.7. The installed `libcef.so` had SHA-256 `cfd5e046b434d11b280f470962ca5934fa80fef95746b6c060b3be5ad39d45c9`. The Rust binding is version 158.1.1.
+
+A temporary copy of the [compatibility fixture](../fixtures/compat-probe/media-webgl-pdf.html) loaded synthetic, one-second samples through the installed helper's `sites-media-child` case. FFmpeg decoded all input files independently. The same browser playback results appeared under Wayland and headless with GPU disabled.
+
+| Input | Actual element result | Media Source Extensions support query |
+| --- | --- | --- |
+| H.264 Constrained Baseline level 3.0 plus AAC-LC in MP4 | Error 4, zero frames | Individual tracks rejected |
+| Same H.264 track alone in MP4 | Error 4, zero frames | False for `avc1.42E01E` |
+| Same AAC track alone in M4A | Error 4 during preload, offline audio decode returned `EncodingError` | False for `mp4a.40.2` |
+| VP9 plus Opus in WebM | Ended after 12 frames | Both tracks supported |
+| AV1 alone in MP4 | Ended after 12 frames | True for `av01.0.04M.08` |
+
+CEF reported `DEMUXER_ERROR_NO_SUPPORTED_STREAMS` for each rejected sample. The WAV control decoded. The full Wayland probe passed its existing checks. The headless run failed its WebGL2 check with GPU disabled. These runs verified element behavior in the helper. They did not measure audible output, use hardware video decode as a pass criterion, or verify a live post.
+
+The AV1 result rules out a blanket MP4 failure. The [Chromium media build settings](https://www.chromium.org/audio-video/) affect both advertised support and included decoders. Treat [media errors](https://developer.mozilla.org/en-US/docs/Web/API/MediaError/code) and [MSE type support](https://developer.mozilla.org/en-US/docs/Web/API/MediaSource/isTypeSupported_static) as diagnostic inputs. A successful capability query still needs a playback test.
+
+## M1. Build a repeatable playback test
+
+**Start immediately.** Extend [compat_probe.rs](../crates/omasium/src/bin/omasium-cef/compat_probe.rs), the HTML fixture and [scripts/compat-probe](../scripts/compat-probe). Introduce a dedicated `media-playback` case with an explicit helper path, so a release job can exercise the extracted or installed engine without rebuilding it. Keep graphics, PDF and media verdicts separate.
+
+1. Generate deterministic synthetic color bars and a quiet sine wave locally. Use 128×72, 12 fps, one second, YUV420p and 48 kHz audio for the quick suite. Pin the fixture generator version and record hashes. Use stream copies for the single-track controls. Check the actual codec, profile and duration with `ffprobe`. Keep the fixture source and provenance reviewable.
+2. Keep the quick cases above. Add H.264 High with AAC, a longer seekable clip, silent video, an AV1 plus AAC combination and intentionally truncated media. Include progressive HTTP byte ranges and fragmented MP4 appended through MSE with separate audio and video buffers. Add a WebM MSE control. Simulate a delayed segment, one recoverable interruption, unsupported type and invalid content.
+3. Start video muted. Require advancing media time, decoded dimensions, multiple presented frames and an end event. Use preload and offline decode for audio, then exercise unmute with a real user gesture in the window suite. Record autoplay rejection separately. Seek into a range, pause, replay, hide and reveal, and check that time and audio stay coherent.
+4. Save JSON per case with engine version, artifact hash, architecture, render mode, codec strings, supported APIs, play rejection, error code, normalized pipeline reason, presented frames, media time and result. Fail the claimed feature when positive playback fails. A stock build may pass a test that *expects* an unsupported result while still reporting that feature as unsupported.
+5. Exercise the same clips in a real browser tab. Verify pixels change after playback and after resize. Run a software job for every media change and use actual GPU hardware on each release target. Keep the existing VP9, Opus, AV1, audio and PDF tests green.
+
+**Done when** CI reproduces the v0.2.0 failures with stock CEF and can identify the exact artifact that first plays each sample. A passing WebGL or WAV check cannot mask an H.264 failure.
+
+## M2. Identify the failure on X
+
+**Start alongside M1.** Add a bounded, local media diagnostics view using the existing [media observer](../crates/omasium/src/bin/omasium-cef/downloads_media.rs), [live helper](../crates/omasium/src/bin/omasium-cef/live.rs) and [host protocol](../crates/omasium/src/shell/host_protocol.rs).
+
+- Correlate events by view, document generation and player. Collect media error class, available codec and container information, MSE type or append failure, decoder initialization and playback progress. Include response status class, range support, Shield decision and tab lifecycle transitions. Use existing browser callbacks and the internal DevTools media observer where available. Mark unavailable fields unknown. A `blob:` URL by itself tells us nothing about the encoding.
+- Keep a small in-memory event history for the selected ordinary tab. Drop stale results after navigation. Omit URLs, headers, query strings, page content, account and device identifiers. No automatic uploads. Offer a reviewed copy action and disable persistence in Private.
+- On the same machine and network, compare at least three public X posts from different accounts in the released build, a reference browser known to play the fixture, and the candidate. Start from fresh profiles. Include feed, post detail, fullscreen, replay, scrolling between videos, mute and seek. Use a user-controlled signed-in check if public playback is unavailable. Record blocked access separately from failed playback.
+- Repeat a failing case with a one-site Shield exception in the test profile, restore the setting, then compare software and accelerated rendering and foreground versus restored tabs. Change one variable at a time. Use an ordinary YouTube video and a direct known-good MP4 as controls. Keep changing sites out of deterministic pull-request checks.
+
+| Observation | Implementation response | Regression test |
+| --- | --- | --- |
+| Unsupported track or rejected source buffer matches M1 | Deliver M3 and retest that post | Same tracks through progressive and MSE paths |
+| A necessary request is blocked only with Shield | Minimize the fixture and correct the specific rule or resource classification | Media succeeds and unrelated blocking remains active |
+| Transport failure, unexpected response or incomplete ranges | Distinguish network, site access and routing failures. Correct any application URL mutation or cancellation | Range request, redirect, expiry and retry fixtures |
+| Play blocked until user gesture | Preserve user activation and show a real play action | Muted autoplay, click to unmute and denied autoplay |
+| Playback stops after scroll, backgrounding or restore | Reconcile player state with RAM eligibility, visibility and resume acknowledgements | Recycled player, two tabs and suspend/resume |
+| Frames decode but stop presenting | Trace compositor, frame ownership and GPU loss separately. Use the existing software recovery path | Frame progression across resize, display change and recovery |
+
+The error UI should distinguish unsupported format, network failure, autoplay and decode failure. Offer retry for recoverable cases and an explicit action to open the **post** in another chosen browser. Never launch a second browser automatically or hand off a temporary media URL. This is a fallback until native playback passes.
+
+## M3. Deliver a compatible engine
+
+**Begin the feasibility build while M2 runs.** Use a pinned CEF source build as the primary experiment. The installed package already demonstrates that the system FFmpeg executable can decode the inputs while CEF rejects them.
+
+1. Record the exact CEF and Chromium revisions, CEF API, Rust binding, distribution layout, compiler and per-target build arguments. Produce a control build and a candidate using `proprietary_codecs=true` and `ffmpeg_branding="Chrome"` where supported by that revision. Verify the resulting decoder set with M1. Keep the existing sandbox, process boundaries, WebRTC, WebGL and GPU features.
+2. Review codec distribution permissions, required notices, build cost and update turnaround before publishing. If a maintained compatible distribution is available, compare its provenance, API, decoder results, supported architectures and patch cadence with the source build. A local experiment alone does not establish redistribution permission.
+3. Provide a pinned engine selection in the build pipeline. Verify how `cef-dll-sys` resolves its distribution, ensure linking and staging use the same validated runtime, and key caches by engine revision, architecture, build arguments and distribution hash. Reject mismatched resources or silent replacement by the stock download. Keep a reproducible stock build.
+4. Update [staging](../scripts/stage-release.sh), [release jobs](../.github/workflows/release.yml), SBOM, notices, CLI diagnostics and build manifest. Report the exact runtime and measured codec capabilities for each artifact. Exercise packaged tar, Arch, DEB, RPM and Nix outputs. Test software decoding on both architectures and hardware acceleration separately with sustained 720p and 1080p playback.
+5. Rehearse updating the engine within the project's [maintenance target](../SECURITY.md). If redistribution, a platform build or timely updates remain blocked, continue shipping a maintained stock option with accurate limitations. Keep X compatibility open. Track Widevine, HEVC and protected streaming separately.
+
+**Rollback.** Keep the previous compatible package and a tested stock-runtime build from the same supported revision. Roll back the complete engine, resources and helper together. Re-run launch, restore, M1 and input tests. Preserve profiles and disclose any lost media capability.
+
+## M4. Sign off on playback
+
+Release engineering records a result per package and target. The following are proposed acceptance criteria.
+
+- The candidate plays H.264 Baseline and High with AAC through direct and MSE paths, seeks and replays, and retains VP9/Opus and AV1 support. Video-only and audio-only checks also pass.
+- All selected public X videos that work in the reference browser play in the candidate with default Shield and a normal user gesture. Repeat three times on each target, including after a cold start and after switching tabs. Confirm audio, motion and fullscreen in the actual shell.
+- Run a 30-minute playback session while changing tabs and windows. Record dropped frames, CPU, memory, selected decoder when observable, and stalls. Compare with the same workload on the last candidate. Explain regressions before promotion.
+- A failed or inaccessible live-site run stays visible in the release matrix. Mark X fixed only after a working installed candidate has passed the live comparison. Publish the exact scope of any remaining limitation.

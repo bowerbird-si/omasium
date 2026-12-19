@@ -206,7 +206,7 @@ pub enum HostCommand {
         is_private: bool,
         /// Optional non-default persistent profile storage key (e.g. `"studio"`).
         /// When `Some(key)` and `is_private == false`, CEF opens the view in a
-        /// dedicated persistent `CefRequestContext` under `<root_cache>/profiles/<key>`
+        /// dedicated persistent `CefRequestContext` under `<root_cache>/profile-<key>`
         /// so cookies, localStorage, IndexedDB, and sign-ins stay isolated from `Main`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         profile_storage_key: Option<String>,
@@ -230,6 +230,10 @@ pub enum HostCommand {
     /// Mark a view as Private so downloads suppress `user.xdg.origin.url` xattrs
     /// and carry `is_private = true` (never persisted to SQLite `Archive -> Downloads`).
     SetViewPrivacy { view_id: u64, is_private: bool },
+    /// Keep a playing video on its original document while the live tab floats.
+    SetFloatingVideo { view_id: u64, active: bool },
+    /// Local top-level styles, independent of Shield posture.
+    SetSiteStyles { rules: omasium::site_styles::Styles },
     /// Update the shared `omasium-shield` global default posture (`Off | Standard | Strict`)
     /// from Settings Control Centre or `config.lua` without discarding per-host overrides.
     SetDefaultShieldMode { mode: ShieldMode },
@@ -253,6 +257,13 @@ pub enum HostCommand {
     ConfigureDownloads {
         download_dir: String,
         write_origin_xattr: bool,
+        #[serde(default)]
+        ask_where: bool,
+    },
+    ResolveDownloadPath {
+        view_id: u64,
+        download_id: u32,
+        path: Option<String>,
     },
     /// Programmatically initiate a download through `CefBrowserHost::StartDownload`.
     StartDownload { view_id: u64, url: String },
@@ -445,6 +456,18 @@ pub enum HelperExtensionEvent {
         selector: String,
         filter_rule: String,
     },
+    ChooseDownloadPath {
+        view_id: u64,
+        download_id: u32,
+        suggested_name: String,
+    },
+    MediaError {
+        view_id: u64,
+        document: u64,
+        code: u8,
+        h264: bool,
+        aac: bool,
+    },
     /// Emitted from `CefDownloadHandler::OnBeforeDownload`.
     DownloadStarted {
         download_id: u32,
@@ -626,6 +649,8 @@ impl HelperPacket {
                 | HelperExtensionEvent::ShieldStatsUpdated { view_id, .. }
                 | HelperExtensionEvent::ShieldLogSnapshot { view_id, .. }
                 | HelperExtensionEvent::ShieldCustomRuleApplied { view_id, .. }
+                | HelperExtensionEvent::ChooseDownloadPath { view_id, .. }
+                | HelperExtensionEvent::MediaError { view_id, .. }
                 | HelperExtensionEvent::DownloadStarted { view_id, .. }
                 | HelperExtensionEvent::DownloadProgress { view_id, .. }
                 | HelperExtensionEvent::DownloadCompleted { view_id, .. }

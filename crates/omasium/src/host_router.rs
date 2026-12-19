@@ -381,10 +381,12 @@ impl LiveHost {
         &self,
         download_dir: impl Into<String>,
         write_origin_xattr: bool,
+        ask_where: bool,
     ) {
         self.session.send(&HostCommand::ConfigureDownloads {
             download_dir: download_dir.into(),
             write_origin_xattr,
+            ask_where,
         });
     }
 

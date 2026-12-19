@@ -1,0 +1,146 @@
+#!/usr/bin/env python3
+"""Build a codec-enabled CEF distribution or assemble an isolated runtime candidate."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess as sp
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REV = "89004482e7003e635a6178275ac8c294c1512103"
+CEF = "158.0.7"
+CHROMIUM = "158.0.8127.108"
+FLAGS = (
+    "is_official_build=true proprietary_codecs=true ffmpeg_branding=Chrome use_sysroot=true symbol_level=0"
+)
+REQUIRED = [
+    "chrome-sandbox",
+    "libcef.so",
+    "icudtl.dat",
+    "v8_context_snapshot.bin",
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "resources.pak",
+    "locales/en-US.pak",
+]
+OPTIONAL = [
+    "libEGL.so",
+    "libGLESv2.so",
+    "libvk_swiftshader.so",
+    "libvulkan.so.1",
+    "vk_swiftshader_icd.json",
+    "snapshot_blob.bin",
+    "CREDITS.html",
+    "LICENSE.txt",
+]
+
+
+def sha(path):
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def build(args):
+    # Use a checked-out CEF source tree so the build driver itself is pinned.
+    source = args.source.resolve()
+    commit = sp.check_output(["git", "rev-parse", "HEAD"], cwd=source, text=True).strip()
+    if commit != REV or platform.machine() != "x86_64":
+        raise SystemExit(f"Build requires an x86_64 Linux host and CEF source revision {REV}")
+    target = "--arm64-build" if args.arch == "aarch64" else "--x64-build"
+    sp.run(
+        [
+            "python3",
+            source / "tools/automate/automate-git.py",
+            f"--download-dir={args.work.resolve()}",
+            "--branch=8127",
+            f"--checkout={REV}",
+            target,
+            "--no-debug-build",
+            "--minimal-distrib-only",
+            "--build-target=cefsimple",
+        ],
+        env=dict(os.environ, GN_DEFINES=FLAGS),
+        check=True,
+    )
+
+
+def dist_files(path):
+    header = (path / "include/cef_version.h").read_text()
+    if (
+        f'#define CEF_COMMIT_HASH "{REV}"' not in header
+        or f"{CEF}+g{REV[:7]}+chromium-{CHROMIUM}" not in header
+    ):
+        raise SystemExit("Distribution does not match the pinned CEF revision")
+    files = {}
+    for name in REQUIRED + OPTIONAL:
+        src = next(
+            (base / name for base in (path, path / "Release", path / "Resources") if (base / name).is_file()),
+            None,
+        )
+        if src:
+            files[name] = src
+        elif name in REQUIRED:
+            raise SystemExit(f"Missing {name}")
+    for pak in files["locales/en-US.pak"].parent.glob("*.pak"):
+        files["locales/" + pak.name] = pak
+    return files
+
+
+def candidate(args):
+    files = dist_files(args.dist)
+    identity = {key: sha(file) for key, file in sorted(files.items())}
+    digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    if args.command == "identify":
+        print(digest)
+        return
+    if args.digest != digest:
+        raise SystemExit("Pinned runtime digest differs from the selected distribution")
+    dest = args.output.resolve()
+    if dest.exists():
+        raise SystemExit("Choose a fresh candidate directory")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
+        stage = Path(tmp) / "runtime"
+        (stage / "locales").mkdir(parents=True)
+        for key, path in files.items():
+            shutil.copy2(path, stage / key)
+            if sha(stage / key) != identity[key]:
+                raise SystemExit(f"Runtime changed while staging {key}")
+        for exe in ("omasium", "omasium-cef", "omasium-ctl", "omasium-mcp"):
+            shutil.copy2(args.bins / exe, stage / exe)
+        # Bindings and libcef share the same C API. The helper independently
+        # validates the API hash, revision and complete Chromium version.
+        report = stage / "media.json"
+        cmd = [ROOT / "scripts/media-playback", "--helper", stage / "omasium-cef", "--out", report]
+        if not args.stock_control:
+            cmd.append("--require-avc")
+        sp.run(cmd, check=True)
+        if json.loads(report.read_text())["libcef_sha256"] != identity["libcef.so"]:
+            raise SystemExit("Unexpected staged CEF")
+        (stage / "engine.json").write_text(
+            json.dumps({"revision": REV, "distribution_sha256": digest, "files": identity}, indent=2) + "\n"
+        )
+        stage.rename(dest)
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+sub = parser.add_subparsers(dest="command", required=True)
+b = sub.add_parser("build")
+b.add_argument("--source", type=Path, required=True)
+b.add_argument("--work", type=Path, required=True)
+b.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
+for command in ("identify", "stage"):
+    p = sub.add_parser(command)
+    p.add_argument("--dist", type=Path, required=True)
+    if command == "stage":
+        p.add_argument("--digest", required=True)
+        p.add_argument("--bins", type=Path, default=ROOT / "target/release")
+        p.add_argument("--output", type=Path, required=True)
+        p.add_argument("--stock-control", action="store_true")
+args = parser.parse_args()
+(build if args.command == "build" else candidate)(args)

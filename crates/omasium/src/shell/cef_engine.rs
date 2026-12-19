@@ -102,6 +102,10 @@ impl Page {
     /// Resolve user input from the address bar or CLI into a navigable [`Page`].
     #[must_use]
     pub fn resolve(text: &str) -> Option<Self> {
+        Self::resolve_with_search(text, "https://duckduckgo.com/?q={query}")
+    }
+
+    pub fn resolve_with_search(text: &str, template: &str) -> Option<Self> {
         let trimmed = text.trim();
         for builtin in [Self::Start, Self::About, Self::SurfaceTest] {
             let address = builtin.address();
@@ -109,7 +113,7 @@ impl Page {
                 return Some(builtin);
             }
         }
-        Route::from_address_input(trimmed).map(Self::Web)
+        Route::from_input_with_search(trimmed, template).map(Self::Web)
     }
 
     /// Parse an already-validated URL (from `BrowserState` or persisted session) into a [`Page`].
@@ -185,6 +189,8 @@ pub enum EngineEffect {
 /// backing `omasium-cef` browser view (`Wave C`).
 #[derive(Clone, Debug)]
 pub struct DetachedTabTransfer {
+    pub tab_id: TabId,
+    pub profile_id: ProfileId,
     pub url: String,
     pub title: String,
     pub view_id: Option<ViewId>,
@@ -905,6 +911,7 @@ pub struct ShellController {
     closed_tabs: ClosedTabStack,
     store: Option<Store>,
     persist_session: bool,
+    session: Option<(crate::session::Session, u64)>,
     ulids: UlidGenerator,
     bookmark_library: BookmarkLibrary,
     reading_list: ReadingListManager,
@@ -925,7 +932,39 @@ impl ShellController {
     /// Create a controller with a single initial page (used when a CLI URL/page
     /// is explicitly supplied or when no prior session exists).
     pub fn new_with_initial_page(page: Page, store: Option<Store>) -> (Self, Vec<EngineEffect>) {
-        let mut state = BrowserState::new();
+        Self::new_in_profile(page, store, None)
+    }
+
+    fn state_for_window(store: Option<&Store>) -> BrowserState {
+        let saved = store
+            .and_then(|s| s.load_profiles().ok())
+            .unwrap_or_default();
+        let main = saved.iter().find(|p| p.is_default).map(|p| p.id);
+        let mut state = BrowserState::with_main_profile(
+            Arc::new(SystemClock::new()),
+            BrowserConfig::default(),
+            main,
+        );
+        for p in saved.into_iter().filter(|p| !p.is_default) {
+            let _ = state.restore_profile(&p.name, p.id, p.storage_key.as_deref());
+        }
+        state
+    }
+
+    pub fn new_in_profile(
+        page: Page,
+        store: Option<Store>,
+        profile: Option<&omasium_store::SavedProfile>,
+    ) -> (Self, Vec<EngineEffect>) {
+        let mut state = Self::state_for_window(store.as_ref());
+        let profile_override = profile.map(|p| {
+            if state.profile(p.id).is_none() {
+                state
+                    .restore_profile(&p.name, p.id, p.storage_key.as_deref())
+                    .expect("validated non-default app profile");
+            }
+            p.id
+        });
         let mut engine = ShellEngine::new();
         let window_id = state
             .create_window(None)
@@ -935,6 +974,7 @@ impl ShellController {
             page.address(),
             OpenTabOptions {
                 activate: true,
+                profile_override,
                 title: Some(page.default_title().to_owned()),
                 ..Default::default()
             },
@@ -956,7 +996,8 @@ impl ShellController {
             closed_tabs: ClosedTabStack::default(),
             store,
             persist_session: true,
-            ulids: UlidGenerator::default(),
+            session: None,
+            ulids: UlidGenerator::independent(),
             bookmark_library: BookmarkLibrary::new(),
             reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
             shield_views: BTreeMap::new(),
@@ -983,7 +1024,7 @@ impl ShellController {
         transfer: &DetachedTabTransfer,
         store: Option<Store>,
     ) -> (Self, Vec<EngineEffect>) {
-        let mut state = BrowserState::new();
+        let mut state = Self::state_for_window(store.as_ref());
         let engine = ShellEngine::new();
         let (window_id, store, persist_session) = if transfer.is_private {
             let wid = state
@@ -1010,7 +1051,8 @@ impl ShellController {
             closed_tabs: ClosedTabStack::default(),
             store,
             persist_session,
-            ulids: UlidGenerator::default(),
+            session: None,
+            ulids: UlidGenerator::independent(),
             bookmark_library: BookmarkLibrary::new(),
             reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
             shield_views: BTreeMap::new(),
@@ -1138,6 +1180,14 @@ impl ShellController {
         if self.tab_count() <= 1 {
             return Err(CoreError::UnknownTab(tab_id));
         }
+        self.take_for_promotion(tab_id)
+    }
+
+    /// The caller closes the source window only after successful adoption.
+    pub fn take_for_promotion(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<(DetachedTabTransfer, Vec<EngineEffect>), CoreError> {
         let tab = self
             .state
             .tab(tab_id)
@@ -1157,6 +1207,8 @@ impl ShellController {
         let audio = tab.view_id.and_then(|vid| self.view_audio.remove(&vid));
         let nav = tab.view_id.and_then(|vid| self.view_nav.remove(&vid));
         let transfer = DetachedTabTransfer {
+            tab_id,
+            profile_id: tab.profile_id,
             url: tab.current_url.clone(),
             title: tab.title.clone(),
             view_id: tab.view_id,
@@ -1208,7 +1260,11 @@ impl ShellController {
             if let Some(pid) = existing {
                 Some(pid)
             } else {
-                self.create_profile(&transfer.profile_name).ok()
+                Some(self.state.restore_profile(
+                    &transfer.profile_name,
+                    transfer.profile_id,
+                    transfer.profile_storage_key.as_deref(),
+                )?)
             }
         };
 
@@ -1218,7 +1274,7 @@ impl ShellController {
         {
             self.engine.adopted_view_pending = Some((vid, transfer.document_id));
         }
-        let open_res = self.state.open_tab(
+        let open_res = self.state.open_tab_with_id(
             self.window_id,
             transfer.url.clone(),
             OpenTabOptions {
@@ -1229,6 +1285,7 @@ impl ShellController {
                 cold: false,
             },
             &mut self.engine,
+            Some(transfer.tab_id),
         );
         self.engine.adopted_view_pending = None;
         let tab_id = open_res?;
@@ -1279,7 +1336,8 @@ impl ShellController {
             closed_tabs: ClosedTabStack::default(),
             store: None,
             persist_session: false,
-            ulids: UlidGenerator::default(),
+            session: None,
+            ulids: UlidGenerator::independent(),
             bookmark_library: BookmarkLibrary::new(),
             reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
             shield_views: BTreeMap::new(),
@@ -1300,19 +1358,33 @@ impl ShellController {
     /// Create a controller that restores an ordinary saved session from `store`
     /// when `allow_restore` is true and a saved window with tabs exists, keeping
     /// background tabs zero-RAM `T5: Cold` until clicked!
+    #[cfg(test)]
     pub fn new_restoring_or_default(
         default_page: Page,
         store: Option<Store>,
         allow_restore: bool,
     ) -> (Self, Vec<EngineEffect>) {
-        if allow_restore
-            && let Some(ref store_ref) = store
-            && let Ok(snap) = store_ref.load_session_snapshot()
+        let snapshot = if allow_restore {
+            store
+                .as_ref()
+                .and_then(|store| store.load_session_snapshot().ok())
+        } else {
+            None
+        };
+        Self::new_from_snapshot(default_page, store, snapshot.as_ref())
+    }
+
+    pub fn new_from_snapshot(
+        default_page: Page,
+        store: Option<Store>,
+        snapshot: Option<&omasium_store::SessionSnapshot>,
+    ) -> (Self, Vec<EngineEffect>) {
+        if let Some(snap) = snapshot
             && !snap.windows.is_empty()
-            && !snap.tabs.is_empty()
         {
             let mut engine = ShellEngine::new();
-            if let Ok(restored) = store_ref.restore_browser_state(
+            if let Ok(restored) = Store::restore_snapshot(
+                snap,
                 Arc::new(SystemClock::new()),
                 BrowserConfig::default(),
                 Some(&mut engine),
@@ -1331,7 +1403,7 @@ impl ShellController {
                     let _ = state.activate_tab(first_tab, &mut engine);
                     let _ = state.process_engine_events(&mut engine);
                 }
-                let effects = engine.drain_effects();
+                let mut effects = engine.drain_effects();
                 let main_workspace_icon = store
                     .as_ref()
                     .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
@@ -1346,7 +1418,8 @@ impl ShellController {
                     closed_tabs: ClosedTabStack::default(),
                     store,
                     persist_session: true,
-                    ulids: UlidGenerator::default(),
+                    session: None,
+                    ulids: UlidGenerator::independent(),
                     bookmark_library: BookmarkLibrary::new(),
                     reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
                     shield_views: BTreeMap::new(),
@@ -1363,12 +1436,15 @@ impl ShellController {
                 };
                 let default_pid = ctrl.state.default_profile_id();
                 ctrl.ensure_profile_persisted(default_pid);
+                if ctrl.active_tab_id().is_none()
+                    && let Ok((_, fx)) = ctrl.open_new_tab(default_page.clone(), None, true)
+                {
+                    effects.extend(fx);
+                }
                 return (ctrl, effects);
             }
         }
-        let (mut ctrl, effects) = Self::new_with_initial_page(default_page, store);
-        ctrl.persist_session = allow_restore;
-        (ctrl, effects)
+        Self::new_with_initial_page(default_page, store)
     }
 
     #[must_use]
@@ -1504,9 +1580,6 @@ impl ShellController {
     /// without duplicating any workspace already restored from the session snapshot.
     pub fn sync_configured_workspaces(&mut self, configured: &[WorkspaceConfig]) {
         for ws in configured {
-            if self.state.workspace_by_name(&ws.name).is_some() {
-                continue;
-            }
             let assigned_profile_id = ws.profile.as_deref().and_then(|prof_name| {
                 if let Some(existing) = self.state.profile_by_name(prof_name) {
                     Some(existing.id)
@@ -1523,6 +1596,16 @@ impl ShellController {
                 display: d.display.clone(),
                 slot: d.slot,
             });
+            if let Some(id) = self.state.workspace_by_name(&ws.name).map(|w| w.id) {
+                // Keep open tabs bound to their original profile. Template pins
+                // only seed a newly created workspace so deletions stay deleted.
+                let _ = self.state.assign_workspace_profile(id, assigned_profile_id);
+                let _ = self.state.set_workspace_project_link(id, project_link);
+                let _ = self
+                    .state
+                    .set_workspace_desktop_mapping(id, desktop_mapping);
+                continue;
+            }
             if let Ok(ws_id) = self.state.create_workspace(
                 ws.name.clone(),
                 assigned_profile_id,
@@ -3452,6 +3535,7 @@ impl ShellController {
                 http_status: None,
             }));
         let _ = self.state.process_engine_events(&mut self.engine);
+        self.last_recorded_visit.remove(&view_id);
         self.record_visit_for_view(view_id, &url, &title);
     }
 
@@ -3582,12 +3666,23 @@ impl ShellController {
     // `omasium-store` Persistence, Archive & Right Panel Metadata
     // -------------------------------------------------------------------------
 
+    pub fn set_session_owner(&mut self, session: Option<crate::session::Session>, key: u64) {
+        self.persist_session &= session.is_some() && self.store.is_some();
+        if self.persist_session {
+            self.session = session.map(|s| (s, key));
+        }
+    }
+
     pub fn save_session_snapshot(&mut self) {
         if !self.persist_session {
             return;
         }
-        if let Some(store) = &mut self.store {
-            let _ = store.save_session_snapshot(&self.state);
+        if let Some((owner, key)) = &self.session {
+            owner.publish(*key, &self.state);
+        } else if let Some(store) = &mut self.store
+            && let Err(e) = store.save_session_snapshot(&self.state)
+        {
+            eprintln!("omasium: cannot save session: {e}");
         }
     }
 
@@ -3718,7 +3813,9 @@ impl ShellController {
         }
 
         if let Ok(existing) = store.list_bookmarks()
-            && let Some(found) = existing.into_iter().find(|b| b.canonical_url == canon)
+            && let Some(found) = existing
+                .into_iter()
+                .find(|b| b.profile_id == tab.profile_id && b.canonical_url == canon)
         {
             let _ = store.soft_delete_bookmark(found.id, now_ms);
             return false;
@@ -3754,7 +3851,7 @@ impl ShellController {
             .list_bookmarks()
             .ok()?
             .into_iter()
-            .find(|b| b.canonical_url == canon)
+            .find(|b| b.profile_id == tab.profile_id && b.canonical_url == canon)
     }
 
     /// Sorted list of all bookmark folders (union of persisted empty folders and bookmark `path_tags`).
@@ -3940,16 +4037,20 @@ impl ShellController {
         let Some(store) = &self.store else {
             return Vec::new();
         };
+        if self.is_private_workspace_active() {
+            return Vec::new();
+        }
+        let profile = self.active_profile_id().as_ulid().to_string();
         let mut stmt = match store.connection().prepare(
             "SELECT url, title, host FROM visited_history
-             WHERE deleted_at IS NULL
+             WHERE deleted_at IS NULL AND profile_id = ?2
              ORDER BY visited_at_ms DESC, id DESC
              LIMIT ?1",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
-        let rows = match stmt.query_map([limit as i64], |r| {
+        let rows = match stmt.query_map((limit as i64, profile), |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -3975,6 +4076,9 @@ impl ShellController {
             .as_ref()
             .and_then(|s| s.list_bookmarks().ok())
             .unwrap_or_default()
+            .into_iter()
+            .filter(|b| b.profile_id == self.active_profile_id())
+            .collect()
     }
 
     #[must_use]
@@ -4093,6 +4197,20 @@ impl ShellController {
             .import_netscape_html(store, html, &opts)
     }
 
+    pub fn import_prepared_bookmarks(
+        &mut self,
+        parsed: omasium_library::ParsedNetscapeBookmarks,
+    ) -> Result<NetscapeImportOutcome, LibraryError> {
+        let profile = self.active_profile_id();
+        self.ensure_profile_persisted(profile);
+        let opts = NetscapeParseOptions::new(profile, self.state.now_wall_ms());
+        let store = self.store.as_mut().ok_or_else(|| LibraryError::Io {
+            path: PathBuf::from("omasium.sqlite"),
+            source: std::io::Error::other("persistent store unavailable"),
+        })?;
+        BookmarkLibrary::merge_prepared(store, parsed, &opts)
+    }
+
     pub fn import_bookmarks_html_from_path(
         &mut self,
         path: &Path,
@@ -4124,7 +4242,10 @@ impl ShellController {
         };
         self.bookmark_library.export_netscape_html(
             store,
-            &BookmarkFilter::default(),
+            &BookmarkFilter {
+                profile_id: Some(self.active_profile_id()),
+                ..Default::default()
+            },
             &pinned_folders,
             &top_level_pins,
             &opts,
@@ -4684,7 +4805,9 @@ impl ShellController {
                 });
                 let _ = self.state.process_engine_events(&mut self.engine);
             }
-            HelperExtensionEvent::FaviconUpdated { .. }
+            HelperExtensionEvent::ChooseDownloadPath { .. }
+            | HelperExtensionEvent::MediaError { .. }
+            | HelperExtensionEvent::FaviconUpdated { .. }
             | HelperExtensionEvent::WebAuthnRequest { .. }
             | HelperExtensionEvent::WebAuthnAborted { .. }
             | HelperExtensionEvent::ContextMenuRequested(_)
@@ -5333,6 +5456,66 @@ mod tests {
     }
 
     #[test]
+    fn site_review_excludes_siblings_changed_permissions_and_later_visits() {
+        use omasium_store::store::SiteCategory;
+        let store = Store::open_in_memory("site-controls").unwrap();
+        let (mut ctrl, _) =
+            ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
+        let view = ctrl.active_view_id().unwrap();
+        let pid = ctrl.active_profile_id();
+        let key = pid.as_ulid().to_string();
+        let origin = "https://example.com";
+        let commit = |c: &mut ShellController, doc, url: &str| {
+            c.on_cef_committed(view, doc, &Route::Web(url.into()))
+        };
+        commit(&mut ctrl, 1, "https://example.com/forgetterm");
+        commit(&mut ctrl, 2, "https://example.com.invalid/page");
+        commit(&mut ctrl, 3, "https://example.com:8443/other");
+        ctrl.store_mut()
+            .unwrap()
+            .set_site_permission(&key, origin, "camera", SitePermissionDecision::Allow, 1)
+            .unwrap();
+        let preview = ctrl
+            .store()
+            .unwrap()
+            .preview_site_records(pid, origin)
+            .unwrap();
+        assert_eq!(preview.visit_count(), 1);
+        commit(&mut ctrl, 4, "https://example.com/later");
+        let store = ctrl.store_mut().unwrap();
+        store
+            .set_site_permission(&key, origin, "camera", SitePermissionDecision::Deny, 2)
+            .unwrap();
+        assert_eq!(
+            store
+                .clear_reviewed_site_records(&preview, SiteCategory::Permissions, 3)
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            store
+                .clear_reviewed_site_records(&preview, SiteCategory::History, 3)
+                .unwrap(),
+            1
+        );
+        assert!(
+            store
+                .search_visited("forgetterm", Some(pid), 2)
+                .unwrap()
+                .is_empty()
+        );
+        let next = store.preview_site_records(pid, origin).unwrap();
+        assert_eq!(next.visit_count(), 1);
+        assert_eq!(
+            store
+                .clear_reviewed_site_records(&next, SiteCategory::Permissions, 4)
+                .unwrap(),
+            1
+        );
+        assert_eq!(ctrl.recent_visits(6).len(), 3);
+    }
+
+    #[test]
     fn commit_address_and_title_updates_single_visit_row_in_place() {
         let store = Store::open_in_memory("dedup-visit").unwrap();
         let (mut ctrl, _) =
@@ -5367,6 +5550,22 @@ mod tests {
             )
             .unwrap();
         assert_eq!(stored_title, "Example Article Title");
+        let visit = ctrl.last_recorded_visit[&vid].id;
+        ctrl.store_mut()
+            .unwrap()
+            .soft_delete_visited(visit, 42)
+            .unwrap();
+        ctrl.on_cef_title(vid, 1, "Late title");
+        assert!(ctrl.recent_visits(6).is_empty());
+        assert!(
+            ctrl.store()
+                .unwrap()
+                .search_visited("Late", None, 6)
+                .unwrap()
+                .is_empty()
+        );
+        ctrl.on_cef_committed(vid, 2, &route);
+        assert_eq!(ctrl.recent_visits(6).len(), 1);
     }
 
     #[test]
@@ -5758,6 +5957,13 @@ mod tests {
         let (mut ctrl, _) =
             ShellController::new_with_initial_page(Page::Web(Route::Journal), Some(store));
 
+        let main_vid = ctrl.active_view_id().unwrap();
+        ctrl.on_cef_committed(
+            main_vid,
+            1,
+            &Route::Web("https://main-only.example.org/".into()),
+        );
+        assert_eq!(ctrl.recent_visits(6).len(), 1);
         // Create isolated "Work" profile and assign to a new named workspace.
         let work_pid = ctrl.create_profile("Work").unwrap();
         let (_, _, _) = ctrl
@@ -5780,6 +5986,7 @@ mod tests {
             "non-default Work profile must emit a distinct CEF storage_key"
         );
 
+        assert!(ctrl.recent_visits(6).is_empty());
         // Site permission & per-host zoom persist scoped to the Work profile.
         let (pid_str, pname, is_priv) = ctrl.profile_info_for_view(work_vid);
         assert_eq!(pname, "Work");

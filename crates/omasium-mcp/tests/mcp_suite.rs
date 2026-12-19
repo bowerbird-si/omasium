@@ -778,12 +778,16 @@ fn external_client_authority_boundary_and_human_approval_flow() {
         );
     }
 
-    // No non-discovery tool may be silently exposed as granted to a fresh external client,
-    // and `use_focused` must never be advertised in external schemas.
+    // A fresh client has discovery and its own status. Every control still
+    // needs approval. External schemas must never advertise use_focused.
+    assert!(ext_tool_names.contains("supervision.status"));
     for tool in ext_tools {
         let name = tool["name"].as_str().unwrap();
         let access = tool["_meta"]["omasium"]["access"].as_str().unwrap();
-        if matches!(name, "commands" | "describe" | "capabilities") {
+        if matches!(
+            name,
+            "commands" | "describe" | "capabilities" | "supervision.status"
+        ) {
             assert_eq!(access, "granted");
         } else {
             assert_eq!(
@@ -1006,12 +1010,30 @@ fn external_client_authority_boundary_and_human_approval_flow() {
         .expect("decision_id present")
         .to_owned();
 
+    let read_status = || {
+        let (responses, _, _) = run_batch(
+            &ext_mcp,
+            &[json!({
+                "jsonrpc":"2.0", "id":305,"method":"tools/call",
+                "params":{"name":"supervision.status","arguments":{}}
+            })],
+        );
+        responses[0]["result"]["structuredContent"]["result"].clone()
+    };
+    let waiting = read_status();
+    assert_eq!(waiting["decision_id"], decision_id);
+    assert_eq!(waiting["requested_action"], "tab.open");
+    assert_eq!(waiting["approved"], false);
+
     // Trusted browser chrome approves decision -> external client now sees `tab.open` as granted!
     shared
         .lock()
         .unwrap()
         .resolve_decision(&decision_id, DecisionOutcome::Approve)
         .expect("approve decision");
+    let approved = read_status();
+    assert_eq!(approved["pending_decision"], false);
+    assert_eq!(approved["granted_actions"], json!(["tab.open"]));
 
     let (post_approve, _, _) = run_batch(
         &ext_mcp,

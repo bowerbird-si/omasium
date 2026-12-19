@@ -1,8 +1,7 @@
 //! Native Omarchy-Themed GPUI Passkey Modal (`BWB-1691`, `docs/auth-extensions.md` §4.2–§4.3).
 //!
-//! Primary architecture: 100% integrated inside the active Omasium window over a
-//! warm backdrop scrim (`440 px` card, `hairline` border, `card_shadow`) — NEVER
-//! spawning a separate Chromium Views popup window by default.
+//! This modal is a developer preview. Live requests use the Chromium WebAuthn
+//! dialog so discovery, phone transport and authentication share one session.
 //!
 //! Security & privacy invariants:
 //! - Strictly human-owner only (`omasium_webauthn::require_human_owner`).
@@ -228,24 +227,19 @@ pub struct PasskeyModalSession {
 }
 
 impl PasskeyModalSession {
-    /// Start a live WebAuthn ceremony backed by real Linux USB HID + Hybrid caBLE v2 transports.
-    pub fn start_live(
+    /// Authorize the original request before handing it to the browser. Do not
+    /// mint a second QR here. Only Chromium runs a working discovery transport.
+    pub fn chromium_request(
         request_id: String,
         view_id: ViewId,
         ctx: CeremonyContext,
         request: WebAuthnRequest,
-    ) -> Result<Self, WebAuthnError> {
-        let retry_context = Some((ctx.clone(), request.clone()));
-        let ceremony = WebAuthnCeremony::start_with_default_transports(ctx, request)?;
-        Ok(Self {
-            request_id: Some(request_id),
-            view_id: Some(view_id),
-            is_preview: false,
-            ceremony,
-            retry_context,
-            pin_buffer: MaskedPinBuffer::new(),
-            selected_account: 0,
-            reply_dispatched: false,
+    ) -> Result<HostCommand, WebAuthnError> {
+        omasium_webauthn::require_human_owner(&ctx.caller)?;
+        omasium_webauthn::validate_frame_and_request(&ctx.frame, &request)?;
+        Ok(HostCommand::WebAuthnFallbackToChromium {
+            request_id,
+            view_id: view_id.raw(),
         })
     }
 
@@ -407,12 +401,6 @@ impl PasskeyModalSession {
             selected_account: 0,
             reply_dispatched: false,
         })
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub fn request_id(&self) -> Option<&str> {
-        self.request_id.as_deref()
     }
 
     #[must_use]
@@ -696,11 +684,16 @@ pub fn render_passkey_modal(
 ) -> AnyElement {
     let vm = session.ceremony.modal_view_model();
     let hover_bg = theme.hover_fill();
-    let header_title = vm.header_title;
+    let header_title = if session.is_preview() {
+        "Preview only · Do not scan"
+    } else {
+        vm.header_title
+    };
     let rp_id = vm.rp_id.to_owned();
     let profile_name = vm.profile_name.to_owned();
     let is_private_window = vm.is_private_window;
-    let show_fallback = vm.can_fallback_to_chromium || matches!(vm.phase, CeremonyPhase::Failed(_));
+    let show_fallback = !session.is_preview()
+        && (vm.can_fallback_to_chromium || matches!(vm.phase, CeremonyPhase::Failed(_)));
 
     let body: AnyElement = match vm.phase {
         CeremonyPhase::ChoosingTransport {
@@ -2405,7 +2398,7 @@ mod tests {
         // 1. Insecure non-loopback HTTP frame URL -> SecurityError.
         let insecure_ctx = CeremonyContext::owner_top_level("Main", "http://github.com/login")
             .with_diagnostics(ready_diagnostics());
-        let err = PasskeyModalSession::start_live(
+        let err = PasskeyModalSession::chromium_request(
             "omw-insecure".into(),
             ViewId::new(1),
             insecure_ctx,
@@ -2417,7 +2410,7 @@ mod tests {
         // 2. Spoofed rpId against trusted browser frame URL -> SecurityError.
         let spoof_ctx = CeremonyContext::owner_top_level("Main", "https://evil.example/phish")
             .with_diagnostics(ready_diagnostics());
-        let err = PasskeyModalSession::start_live(
+        let err = PasskeyModalSession::chromium_request(
             "omw-spoof".into(),
             ViewId::new(1),
             spoof_ctx,
@@ -2435,7 +2428,7 @@ mod tests {
                 false,
             ))
             .with_diagnostics(ready_diagnostics());
-        let err = PasskeyModalSession::start_live(
+        let err = PasskeyModalSession::chromium_request(
             "omw-iframe-deny".into(),
             ViewId::new(1),
             blocked_iframe_ctx,
@@ -2453,23 +2446,17 @@ mod tests {
                 true,
             ))
             .with_diagnostics(ready_diagnostics());
-        let ok_session = PasskeyModalSession::start_live(
+        let ok_session = PasskeyModalSession::chromium_request(
             "omw-iframe-ok".into(),
             ViewId::new(1),
             allowed_iframe_ctx,
             req.clone(),
         )
         .unwrap();
-        assert_eq!(ok_session.request_id(), Some("omw-iframe-ok"));
-        assert!(ok_session.ceremony().verified_origin().origin.cross_origin);
-        assert_eq!(
-            ok_session
-                .ceremony()
-                .verified_origin()
-                .origin
-                .top_level_origin
-                .as_deref(),
-            Some("https://app.example.com")
+        assert!(
+            matches!(ok_session, HostCommand::WebAuthnFallbackToChromium {
+            request_id, view_id: 1
+        } if request_id == "omw-iframe-ok")
         );
 
         // 5. External agent caller is unconditionally rejected (human-owner only).
@@ -2479,9 +2466,13 @@ mod tests {
                 client_id: "mcp-agent".into(),
             })
             .with_diagnostics(ready_diagnostics());
-        let err =
-            PasskeyModalSession::start_live("omw-agent".into(), ViewId::new(1), agent_ctx, req)
-                .unwrap_err();
+        let err = PasskeyModalSession::chromium_request(
+            "omw-agent".into(),
+            ViewId::new(1),
+            agent_ctx,
+            req,
+        )
+        .unwrap_err();
         assert!(matches!(err, WebAuthnError::HumanOnlyRequired { .. }));
         assert_eq!(err.dom_exception_name(), "NotAllowedError");
     }

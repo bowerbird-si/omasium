@@ -488,6 +488,24 @@ impl BookmarkLibrary {
         options: &NetscapeParseOptions,
     ) -> Result<NetscapeImportOutcome, LibraryError> {
         let parsed = parse_netscape_html(html, options, &mut self.ulids)?;
+        Self::merge_prepared(store, parsed, options)
+    }
+
+    pub fn merge_prepared(
+        store: &mut Store,
+        parsed: ParsedNetscapeBookmarks,
+        options: &NetscapeParseOptions,
+    ) -> Result<NetscapeImportOutcome, LibraryError> {
+        if parsed
+            .saved_bookmarks
+            .iter()
+            .any(|b| b.profile_id != options.profile_id)
+        {
+            return Err(LibraryError::InvalidBookmarkHtml {
+                reason: "Destination profile changed".into(),
+            });
+        }
+        let mut batch = Vec::with_capacity(parsed.saved_bookmarks.len());
         let existing_records = store.list_bookmarks()?;
 
         let mut by_canon: BTreeMap<String, BookmarkRecord> = existing_records
@@ -522,11 +540,12 @@ impl BookmarkLibrary {
 
             let hlc = store.next_hlc(options.now_wall_ms);
             let rec = to_save.to_record(hlc);
-            store.upsert_bookmark(&rec)?;
+            batch.push(rec.clone());
             by_canon.insert(to_save.canonical_url.clone(), rec);
             persisted_bookmarks.push(to_save);
         }
 
+        store.upsert_bookmark_batch(&batch)?;
         let skipped = parsed.skipped.clone();
         Ok(NetscapeImportOutcome {
             parsed,

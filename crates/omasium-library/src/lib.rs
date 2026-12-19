@@ -4,6 +4,7 @@
 
 pub mod bookmarks;
 pub mod error;
+pub mod migration;
 pub mod netscape;
 pub mod reading_list;
 pub mod url;

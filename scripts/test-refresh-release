@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Check that Nix updates consume exactly one complete, consistent release."""
+
+import hashlib
+import json
+import subprocess
+import tempfile
+import tomllib
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+version = tomllib.loads((root / "Cargo.toml").read_text())["workspace"]["package"]["version"]
+with tempfile.TemporaryDirectory() as work:
+    folder = Path(work)
+    output = folder / "flake.nix"
+    cmd = [root / "scripts/refresh-release", folder, "--output", output]
+
+    def run(reason=None):
+        result = subprocess.run(cmd, check=False, cwd=root, capture_output=True, text=True, timeout=10)
+        if reason is None:
+            result.check_returncode()
+        else:
+            assert result.returncode and reason in result.stderr, result.stderr
+            assert output.read_bytes() == verified
+
+    def checksums():
+        rows = [
+            f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
+            for p in sorted(folder.glob("omasium-*"))
+        ]
+        (folder / "SHA256SUMS.txt").write_text("".join(rows))
+
+    for arch in ["x86_64", "aarch64"]:
+        prefix = f"omasium-{version}-linux-{arch}"
+        (folder / f"{prefix}.tar.gz").write_bytes(f"gzip {arch}".encode())
+        (folder / f"{prefix}.tar.zst").write_bytes(f"zstd {arch}".encode())
+        manifest = folder / f"{prefix}.manifest.json"
+        manifest.write_text(json.dumps({"arch": arch, "version": version, "git_sha": "expected"}))
+    checksums()
+    run()
+    verified = output.read_bytes()
+    for path in folder.glob("*.tar.gz"):
+        assert hashlib.sha256(path.read_bytes()).hexdigest().encode() in verified
+    modified = output.stat().st_mtime_ns
+    run()
+    assert output.stat().st_mtime_ns == modified
+    archive = folder / f"{prefix}.tar.gz"
+    original = archive.read_bytes()
+    archive.write_bytes(b"wrong file")
+    run("Missing or mismatched digest")
+    archive.write_bytes(original)
+    manifest.write_text(json.dumps({"arch": arch, "version": version, "git_sha": "other"}))
+    checksums()
+    run("different commits")
+    manifest.write_text(json.dumps({"arch": arch, "version": "other", "git_sha": "expected"}))
+    checksums()
+    run("Manifest identity mismatch")
+    print("Release hashes, repeatability, mixed versions and mixed commits passed")

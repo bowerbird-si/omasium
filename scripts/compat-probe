@@ -208,7 +208,19 @@ def main() -> int:
     parser.add_argument("-j", "--jobs", type=int, default=1, help="cargo build -j N (default 1)")
     parser.add_argument("--out", type=Path, default=None, help="output directory for JSON logs")
     parser.add_argument("--json", action="store_true", help="print full summary JSON to stdout")
+    parser.add_argument("--helper", type=Path, help="installed helper for media-playback")
+    parser.add_argument("--require-avc", action="store_true")
     args = parser.parse_args()
+    if args.cases == ["media-playback"]:
+        cmd = [ROOT / "scripts/media-playback", "--helper", args.helper or BIN_PATH]
+        if args.require_avc:
+            cmd.append("--require-avc")
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--out", args.out / "media-playback.json"])
+        return subprocess.call(cmd)
+    if args.helper or args.require_avc or "media-playback" in args.cases:
+        parser.error("Use --helper or --require-avc with only the media-playback case")
 
     env = os.environ.copy()
     cef_path = resolve_cef_path(env)

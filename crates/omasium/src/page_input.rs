@@ -403,6 +403,20 @@ impl PageInput {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
+    pub fn pass_shortcut(&mut self, key: &gpui::Keystroke, window: &Window) {
+        if !self.focus.is_focused(window) || !self.page_input_enabled() {
+            return;
+        }
+        let mods = gpui_modifiers(key.modifiers, false);
+        let mut down = plan_key_up(&key.key, mods);
+        down.down = true;
+        self.emit_page_input(Input::Key(down));
+        // Normal key-up handling suppresses browser-reserved keys.
+        if is_reserved_browser_shortcut(&key.key, mods) {
+            self.emit_page_input(Input::Key(plan_key_up(&key.key, mods)));
+        }
+    }
+
     pub fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,

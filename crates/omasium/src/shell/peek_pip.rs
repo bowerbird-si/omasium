@@ -19,6 +19,7 @@ pub enum WindowMode {
     /// Full multi-tab browser window (`app_id = "omasium"`).
     #[default]
     Browser,
+    App,
     /// Ephemeral floating Little Omasium Peek window (`app_id = "omasium-peek"`).
     /// Zero left rail, zero right panel, ephemeral history, `Ctrl+O` promotes to Main window.
     Peek,
@@ -32,6 +33,7 @@ impl WindowMode {
     pub const fn app_id(self) -> &'static str {
         match self {
             Self::Browser => OMASIUM_APP_ID,
+            Self::App => "omasium-app",
             Self::Peek => OMASIUM_PEEK_APP_ID,
             Self::Pip => OMASIUM_PIP_APP_ID,
         }
@@ -42,8 +44,9 @@ impl WindowMode {
     pub const fn window_title(self) -> &'static str {
         match self {
             Self::Browser => "omasium",
+            Self::App => "Omasium App",
             Self::Peek => "Omasium Peek",
-            Self::Pip => "Omasium Picture-in-Picture",
+            Self::Pip => "Omasium Floating Tab",
         }
     }
 
@@ -51,7 +54,7 @@ impl WindowMode {
     #[must_use]
     pub fn default_size(self) -> gpui::Size<gpui::Pixels> {
         match self {
-            Self::Browser => size(px(1160.), px(720.)),
+            Self::Browser | Self::App => size(px(1160.), px(720.)),
             Self::Peek => size(px(920.), px(640.)),
             Self::Pip => size(px(480.), px(270.)),
         }
@@ -61,7 +64,7 @@ impl WindowMode {
     #[must_use]
     pub fn min_size(self) -> gpui::Size<gpui::Pixels> {
         match self {
-            Self::Browser => size(px(320.), px(280.)),
+            Self::Browser | Self::App => size(px(320.), px(280.)),
             Self::Peek => size(px(420.), px(320.)),
             Self::Pip => size(px(320.), px(180.)),
         }
@@ -77,7 +80,7 @@ impl WindowMode {
     /// `omasium-broker` Unix socket when another Omasium instance is already bound.
     #[must_use]
     pub const fn is_minimal_chrome(self) -> bool {
-        matches!(self, Self::Peek | Self::Pip)
+        matches!(self, Self::Peek | Self::Pip | Self::App)
     }
 }
 
@@ -296,7 +299,7 @@ pub fn render_pip_bar(title: &str, theme: &Theme, cx: &Context<Shell>) -> impl I
                 .text_size(px(10.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(rgb(theme.accent))
-                .child("PiP"),
+                .child("Floating tab"),
         )
         .child(
             div()
@@ -306,7 +309,7 @@ pub fn render_pip_bar(title: &str, theme: &Theme, cx: &Context<Shell>) -> impl I
                 .text_size(px(theme.text_meta()))
                 .text_color(rgb(theme.foreground))
                 .child(if title.is_empty() {
-                    "Picture-in-Picture".to_owned()
+                    "Floating tab".to_owned()
                 } else {
                     title.to_owned()
                 }),

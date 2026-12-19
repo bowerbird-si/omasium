@@ -303,6 +303,9 @@ pub struct TabMeta {
 /// Options for `page:screenshot(opts)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScreenshotOptions {
+    /// Select a single visible element in the main document.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
     #[serde(default)]
     pub full_page: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -353,6 +356,41 @@ pub trait PageBackend {
 
     /// Capture an ARIA snapshot with compact `@eN` refs pinned to the current document revision.
     fn snapshot(&mut self, tab_id: &str) -> Result<AriaSnapshot, AutomationError>;
+
+    /// Return a bounded slice and the total number of visible nodes. Backends
+    /// that can query the document directly may also support a CSS root.
+    fn snapshot_page(
+        &mut self,
+        tab_id: &str,
+        offset: usize,
+        limit: usize,
+        selector: Option<&str>,
+    ) -> Result<(AriaSnapshot, usize), AutomationError> {
+        if selector.is_some() {
+            return Err(AutomationError::Unsupported(
+                "Scoped snapshots require a live document".into(),
+            ));
+        }
+        let snap = self.snapshot(tab_id)?;
+        let total = snap.nodes.len();
+        let nodes = snap.nodes.into_iter().skip(offset).take(limit).collect();
+        Ok((
+            AriaSnapshot::new(
+                snap.tab_id,
+                snap.url,
+                snap.title,
+                snap.document_revision,
+                nodes,
+            ),
+            total,
+        ))
+    }
+
+    /// Scroll only when the target's center is clipped. A layout change
+    /// invalidates all previous samples and requires a fresh hit test.
+    fn reveal_for_input(&mut self, _tab_id: &str, _node_id: &str) -> Result<bool, AutomationError> {
+        Ok(false)
+    }
 
     /// Resolve a composable [`Locator`] against the live DOM/AX tree of `tab_id`.
     fn resolve_locator(
@@ -423,6 +461,15 @@ pub trait PageBackend {
 
     /// Drain buffered events delivered since the previous poll for `sub_id`.
     fn poll_events(&mut self, tab_id: &str, sub_id: EventSubscriptionId) -> Vec<PageEvent>;
+
+    /// Live queues can close on navigation, disconnection or overflow.
+    fn poll_events_checked(
+        &mut self,
+        tab_id: &str,
+        sub_id: EventSubscriptionId,
+    ) -> Result<Vec<PageEvent>, AutomationError> {
+        Ok(self.poll_events(tab_id, sub_id))
+    }
 
     /// Register a network interception route on `tab_id`.
     fn add_route(
@@ -504,7 +551,7 @@ impl ActionabilityEngine {
             cancel.check()?;
             frames_observed += 1;
 
-            let probes = match backend.resolve_locator(tab_id, locator) {
+            let mut probes = match backend.resolve_locator(tab_id, locator) {
                 Ok(p) => p,
                 Err(err @ AutomationError::StaleSnapshotRef { .. })
                 | Err(err @ AutomationError::StaleDocument { .. })
@@ -528,11 +575,30 @@ impl ActionabilityEngine {
                 }
             };
 
+            // Responsive pages often keep a hidden copy of each control. Keep
+            // strict ambiguity for two visible matches and preserve diagnostics
+            // when the only match is hidden.
+            if probes.len() > 1 && checks.contains(&ActionabilityCheck::Visible) {
+                let visible = |p: &ElementProbe| {
+                    p.attached && p.visibility.check_visible(p.bounding_box).is_ok()
+                };
+                if probes.iter().any(visible) {
+                    probes.retain(visible);
+                }
+            }
             let probe = match resolve_strict(locator, probes, ElementProbe::to_candidate_summary) {
                 Ok(single) => single,
                 // Strict-mode ambiguity fails immediately with candidate summaries (Playwright behavior).
                 Err(err @ AutomationError::AmbiguousMatch { .. }) => return Err(err),
                 Err(AutomationError::NotFound { .. }) => {
+                    // A replacement element cannot acquire a detached ref,
+                    // even when it occupies the same slot in the document.
+                    if let Some((id, _)) = locator.as_snapshot_ref()
+                        && locator.segments[0].filters.is_empty()
+                        && locator.segments[0].nth.is_none()
+                    {
+                        return Err(AutomationError::DetachedSnapshotRef(id.to_owned()));
+                    }
                     prev_stable_sample = None;
                     let reason = format!("element '{locator}' not found / not attached");
                     Self::check_deadline_and_step(
@@ -570,6 +636,18 @@ impl ActionabilityEngine {
                         if let Err(reason) = probe.visibility.check_visible(probe.bounding_box) {
                             prev_stable_sample = None;
                             failed = Some((ActionabilityCheck::Visible, reason));
+                            break;
+                        }
+                        if prev_stable_sample.is_none()
+                            && checks.contains(&ActionabilityCheck::ReceivesEvents)
+                            && !probe.disabled
+                            && !opts.trial
+                            && backend.reveal_for_input(tab_id, &probe.node_id)?
+                        {
+                            failed = Some((
+                                ActionabilityCheck::Stable,
+                                "Scrolled target into view. Waiting for layout.".into(),
+                            ));
                             break;
                         }
                         if let Some(bbox) = probe.bounding_box {
@@ -1485,6 +1563,7 @@ impl FakePage {
                 value: elem.value.clone(),
                 disabled: elem.effective_disabled(tick),
                 checked: elem.checked,
+                state: Default::default(),
                 in_shadow_dom: elem.in_shadow_dom,
                 depth,
             });

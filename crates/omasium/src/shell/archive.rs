@@ -247,7 +247,7 @@ fn file_mtime_ms(path: &Path) -> Option<i64> {
 /// Deduplicates consecutive identical canonical URLs in [`ArchiveScope::Visited`],
 /// and in [`ArchiveScope::Downloads`] merges live in-progress [`LiveDownloadItem`]s
 /// ahead of persisted SQLite [`DownloadRecord`] rows (deduplicated by `store_id`).
-#[must_use]
+#[cfg(test)]
 pub fn query_archive_entries(
     scope: ArchiveScope,
     raw_query: &str,
@@ -257,6 +257,30 @@ pub fn query_archive_entries(
     fallback_downloads: &[DownloadRecord],
     live_downloads: &[LiveDownloadItem],
 ) -> Vec<ArchiveEntry> {
+    query_profile_archive(
+        scope,
+        raw_query,
+        store,
+        notes_store,
+        fallback_visits,
+        fallback_downloads,
+        live_downloads,
+        None,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn query_profile_archive(
+    scope: ArchiveScope,
+    raw_query: &str,
+    store: Option<&Store>,
+    notes_store: &NotesStore,
+    fallback_visits: &[(String, String, String)],
+    fallback_downloads: &[DownloadRecord],
+    live_downloads: &[LiveDownloadItem],
+    profile: Option<omasium_core::ProfileId>,
+) -> Vec<ArchiveEntry> {
     let query = raw_query.trim();
     let lower_q = query.to_ascii_lowercase();
     let fts_q = sanitize_fts5_query(query);
@@ -265,7 +289,7 @@ pub fn query_archive_entries(
         ArchiveScope::Visited => {
             if let Some(store) = store {
                 if let Some(ref fts) = fts_q
-                    && let Ok(hits) = store.search_visited(fts, None, 80)
+                    && let Ok(hits) = store.search_visited(fts, profile, 80)
                     && !hits.is_empty()
                 {
                     let mut out = Vec::new();
@@ -307,18 +331,20 @@ pub fn query_archive_entries(
                 let mut last_canon: Option<String> = None;
                 if let Ok(mut stmt) = store.connection().prepare(
                     "SELECT id, url, title, host, visited_at_ms FROM visited_history
-                     WHERE deleted_at IS NULL
+                     WHERE deleted_at IS NULL AND (?1 IS NULL OR profile_id=?1)
                      ORDER BY visited_at_ms DESC, id DESC
                      LIMIT 120",
-                ) && let Ok(rows) = stmt.query_map([], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, i64>(4)?,
-                    ))
-                }) {
+                ) && let Ok(rows) =
+                    stmt.query_map([profile.map(|p| p.as_ulid().to_string())], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, i64>(4)?,
+                        ))
+                    })
+                {
                     for (id_str, url, title, host, visited_at_ms) in rows.flatten() {
                         let label = tab_display_label(&title, &url);
                         if !lower_q.is_empty()
@@ -460,6 +486,7 @@ pub fn query_archive_entries(
                 .list_bookmarks()
                 .unwrap_or_default()
                 .into_iter()
+                .filter(|bm| profile.is_none_or(|pid| bm.profile_id == pid))
                 .filter(|bm| {
                     lower_q.is_empty()
                         || bm.title.to_ascii_lowercase().contains(&lower_q)

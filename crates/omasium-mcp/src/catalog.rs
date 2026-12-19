@@ -154,6 +154,9 @@ pub fn tool_access_for_session(
             if is_hard_forbidden_for_external(spec) {
                 return ToolAccess::DeniedOwnerOnly;
             }
+            if spec.id.as_str() == "supervision.status" {
+                return ToolAccess::Granted;
+            }
             if matches!(
                 spec.id.as_str(),
                 "supervision.request_grant" | "supervision.request_loan"

@@ -10,6 +10,7 @@ pub mod gpu;
 pub mod gpu_surface;
 pub mod pointer;
 pub mod ram_telemetry;
+pub mod site_styles;
 pub mod slot_pool;
 pub mod surface_check;
 pub mod text_input;
@@ -127,11 +128,15 @@ impl Route {
     /// - compiled `omasium://` local pages (with or without trailing `/`)
     /// - explicit `http://` / `https://` URLs
     /// - bare hostnames / domains (`google.com`, `localhost:3000`)
-    /// - search queries (`google`, `rust browser`) via Google search
+    /// - search queries via the default search template
     ///
     /// Rejects empty strings, control characters, unknown `omasium://` paths,
     /// and non-HTTP schemes (`file://`, `javascript:`, `data:`, etc.).
     pub fn from_address_input(input: &str) -> Option<Self> {
+        Self::from_input_with_search(input, "https://duckduckgo.com/?q={query}")
+    }
+
+    pub fn from_input_with_search(input: &str, template: &str) -> Option<Self> {
         let trimmed = input.trim();
         if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
             return None;
@@ -177,10 +182,36 @@ impl Route {
                 }
             }
         }
-        Some(Self::Web(format!(
-            "https://www.google.com/search?q={}",
-            percent_encode_query(trimmed)
-        )))
+        Some(Self::search(trimmed, template))
+    }
+
+    pub fn search(input: &str, template: &str) -> Self {
+        let text = input.trim();
+        let (engine, query) = if let Some(literal) = text.strip_prefix('?') {
+            (template, literal.trim_start())
+        } else if let Some((bang, rest)) = text.split_once(char::is_whitespace) {
+            match bang {
+                "!gh" => ("https://github.com/search?q={query}", rest.trim_start()),
+                "!mdn" => (
+                    "https://developer.mozilla.org/en-US/search?q={query}",
+                    rest.trim_start(),
+                ),
+                "!arch" => (
+                    "https://wiki.archlinux.org/index.php?search={query}",
+                    rest.trim_start(),
+                ),
+                _ => (template, text),
+            }
+        } else {
+            (template, text)
+        };
+        let encoded = percent_encode_query(query);
+        let url = engine.trim().replace("{query}", &encoded);
+        if engine.contains("{query}") && is_valid_http_url(&url) {
+            Self::Web(url)
+        } else {
+            Self::Web(format!("https://duckduckgo.com/?q={encoded}"))
+        }
     }
 }
 
@@ -1082,12 +1113,12 @@ mod tests {
         );
         assert_eq!(
             Route::from_address_input("google"),
-            Some(Route::Web("https://www.google.com/search?q=google".into()))
+            Some(Route::Web("https://duckduckgo.com/?q=google".into()))
         );
         assert_eq!(
             Route::from_address_input("rust smooth scroll"),
             Some(Route::Web(
-                "https://www.google.com/search?q=rust+smooth+scroll".into()
+                "https://duckduckgo.com/?q=rust+smooth+scroll".into()
             ))
         );
         for blocked in [
@@ -1126,6 +1157,46 @@ mod tests {
         assert_eq!(
             frame_rate_from_interval(Some(Duration::from_millis(100))),
             30
+        );
+    }
+}
+
+#[cfg(test)]
+mod address_preferences {
+    use super::*;
+    #[test]
+    fn search_respects_bangs_custom_templates_literal_input_and_hosts() {
+        let resolve = |text| {
+            Route::from_input_with_search(text, "https://example.org/find?q={query}")
+                .unwrap()
+                .url()
+                .to_owned()
+        };
+        assert_eq!(
+            resolve("!gh hello & world"),
+            "https://github.com/search?q=hello+%26+world"
+        );
+        assert_eq!(
+            resolve("!mdn Blob"),
+            "https://developer.mozilla.org/en-US/search?q=Blob"
+        );
+        assert_eq!(
+            resolve("!arch sway"),
+            "https://wiki.archlinux.org/index.php?search=sway"
+        );
+        assert_eq!(
+            resolve("!wow cats"),
+            "https://example.org/find?q=%21wow+cats"
+        );
+        assert_eq!(
+            resolve("? !gh rust"),
+            "https://example.org/find?q=%21gh+rust"
+        );
+        assert_eq!(resolve("localhost:9000/x"), "http://localhost:9000/x");
+        assert_eq!(resolve("example.org"), "https://example.org");
+        assert!(
+            Route::from_input_with_search("data:text/html,x", "https://example.org/{query}")
+                .is_none()
         );
     }
 }

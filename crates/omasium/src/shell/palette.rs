@@ -200,6 +200,9 @@ pub struct ConnectedAgentSession {
 /// Pure data snapshot used to rank palette results without GPUI handles.
 #[derive(Clone, Debug, Default)]
 pub struct PaletteSources {
+    pub reading_matches: std::collections::BTreeSet<Ulid>,
+    pub note_matches: std::collections::BTreeSet<Ulid>,
+    pub visited_matches: std::collections::BTreeSet<String>,
     pub open_tabs: Vec<PaletteTabInput>,
     pub pins: Vec<PalettePinInput>,
     pub bookmarks: Vec<BookmarkRecord>,
@@ -217,6 +220,36 @@ pub struct PaletteSources {
 }
 
 impl PaletteSources {
+    /// Search only the human palette, using the same literal query parser as Archive.
+    pub fn match_local_bodies(&mut self, raw: &str, controller: &ShellController) {
+        let (mode, query) = parse_palette_query(raw);
+        if self.is_private_workspace || mode != PaletteMode::Mixed || query.len() > 512 {
+            return;
+        }
+        let Some(store) = controller.store() else {
+            return;
+        };
+        let Some(fts) = super::archive::sanitize_fts5_query(query) else {
+            return;
+        };
+        if let Ok(hits) = store.search_reading_list(&fts, 24) {
+            self.reading_matches.extend(hits.into_iter().map(|h| h.id));
+        }
+        if let Ok(hits) = store.search_notes(&fts, 24) {
+            self.note_matches.extend(hits.into_iter().map(|h| h.id));
+        }
+        if let Ok(hits) = store.search_visited(&fts, Some(controller.active_profile_id()), 40) {
+            for hit in hits {
+                let url = hit.url_or_scope;
+                if self.visited_matches.insert(url.clone())
+                    && !self.recent_visits.iter().any(|(u, _, _)| u == &url)
+                {
+                    self.recent_visits.push((url, hit.title, String::new()));
+                }
+            }
+        }
+    }
+
     /// Gather live palette sources from controller, SQLite store, notes store, and config.
     #[must_use]
     pub fn collect(
@@ -264,9 +297,10 @@ impl PaletteSources {
             })
             .collect();
 
-        let bookmarks = aux_store
+        let mut bookmarks = aux_store
             .and_then(|s| s.list_bookmarks().ok())
             .unwrap_or_else(|| controller.saved_bookmarks());
+        bookmarks.retain(|b| b.profile_id == controller.active_profile_id());
         let reading_items = aux_store
             .and_then(|s| s.list_reading_items().ok())
             .unwrap_or_else(|| controller.reading_items());
@@ -303,6 +337,9 @@ impl PaletteSources {
         let is_split_active = controller.active_split().is_some();
 
         Self {
+            reading_matches: Default::default(),
+            note_matches: Default::default(),
+            visited_matches: Default::default(),
             open_tabs,
             pins,
             bookmarks,
@@ -393,16 +430,7 @@ pub fn classify_literal_url(query: &str) -> Option<Page> {
 /// Build an explicit web search URL from the configured `browsing.search_url` template.
 #[must_use]
 pub fn build_web_search_page(query: &str, search_url_template: &str) -> Page {
-    let encoded = percent_encode_query(query.trim());
-    let template = search_url_template.trim();
-    let url = if template.contains("{query}")
-        && (template.starts_with("https://") || template.starts_with("http://"))
-    {
-        template.replace("{query}", &encoded)
-    } else {
-        format!("https://duckduckgo.com/?q={encoded}")
-    };
-    Page::Web(Route::Web(url))
+    Page::Web(Route::search(query, search_url_template))
 }
 
 /// Deterministic fuzzy/prefix/substring match score (higher is better, `None` = no match).
@@ -647,9 +675,9 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
-        id: "supervision.request_grant",
-        title: "Agent: Approve external agent session",
-        subtitle: "Open browser-owned scoped grant approval sheet for an external CLI/MCP client",
+        id: "supervision.review_access",
+        title: "Agent: Review agent approvals",
+        subtitle: "Review and clear saved and temporary permissions for local agents",
         shortcut: None,
     },
     ShellCommandDef {
@@ -661,7 +689,7 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
     ShellCommandDef {
         id: "supervision.disconnect_all",
         title: "Agent: Disconnect all external sessions",
-        subtitle: "Immediately revoke every attached external agent and hide the desktop bar chip",
+        subtitle: "Stop connected agents and forget all saved approvals across profiles",
         shortcut: None,
     },
     ShellCommandDef {
@@ -702,8 +730,14 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
     },
     ShellCommandDef {
         id: "bookmarks.import_html",
-        title: "Import Bookmarks HTML (Netscape)",
-        subtitle: "Import Netscape Bookmark HTML file into Saved bookmarks",
+        title: "Import bookmarks",
+        subtitle: "Choose HTML, Chromium Bookmarks or Firefox places.sqlite",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "bookmarks.undo_import",
+        title: "Undo last bookmark import",
+        subtitle: "Restore the preceding bookmarks in this profile and window",
         shortcut: None,
     },
     ShellCommandDef {
@@ -1208,7 +1242,9 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
     for item in &sources.reading_items {
         let tags = item.tags.join(" ");
         let secondary = format!("{} · {} words · {}", item.site, item.word_count, tags);
-        if let Some(m) = score_match(query, &item.title, &secondary) {
+        if let Some(m) = score_match(query, &item.title, &secondary)
+            .or_else(|| sources.reading_matches.contains(&item.id).then_some(1))
+        {
             ranked.push(PaletteItem {
                 kind: PaletteItemKind::ReadingItem,
                 title: item.title.clone(),
@@ -1234,7 +1270,9 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
             .canonical_url
             .clone()
             .unwrap_or_else(|| note.file_path.clone());
-        if let Some(m) = score_match(query, &note.title, &sub) {
+        if let Some(m) = score_match(query, &note.title, &sub)
+            .or_else(|| sources.note_matches.contains(&note.id).then_some(1))
+        {
             ranked.push(PaletteItem {
                 kind: PaletteItemKind::Note,
                 title: note.title.clone(),
@@ -1274,7 +1312,9 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
     // 8. Visited history.
     for (url, title, host) in &sources.recent_visits {
         let label = tab_display_label(title, url);
-        if let Some(m) = score_match(query, &label, url) {
+        if let Some(m) = score_match(query, &label, url)
+            .or_else(|| sources.visited_matches.contains(url).then_some(1))
+        {
             ranked.push(PaletteItem {
                 kind: PaletteItemKind::Visited,
                 title: label,
@@ -1340,25 +1380,6 @@ pub fn build_palette_results(raw_query: &str, sources: &PaletteSources) -> Vec<P
     let mut out = Vec::with_capacity(MAX_PALETTE_RESULTS);
     out.push(primary_row);
     out.extend(ranked.into_iter().take(MAX_PALETTE_RESULTS - 1));
-    out
-}
-
-fn percent_encode_query(input: &str) -> String {
-    let mut out = String::with_capacity(input.len() + 16);
-    for &byte in input.as_bytes() {
-        match byte {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(byte as char);
-            }
-            b' ' => out.push('+'),
-            _ => {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push('%');
-                out.push(HEX[(byte >> 4) as usize] as char);
-                out.push(HEX[(byte & 0x0f) as usize] as char);
-            }
-        }
-    }
     out
 }
 
@@ -1990,6 +2011,9 @@ mod tests {
         let pid = ProfileId::from_ulid(ulids.generate(1_700_000_000_000));
         let hlc = HlcTimestamp::new(1_700_000_000_000, 0, "local").unwrap();
         PaletteSources {
+            reading_matches: Default::default(),
+            note_matches: Default::default(),
+            visited_matches: Default::default(),
             open_tabs: vec![
                 PaletteTabInput {
                     id: TabId::from_ulid(ulids.generate(1_700_000_000_001)),
@@ -2067,6 +2091,22 @@ mod tests {
             is_private_workspace: false,
             is_split_active: false,
         }
+    }
+
+    #[test]
+    fn local_body_hits_keep_the_article_and_note_open_actions() {
+        let mut sources = sample_sources();
+        sources.reading_matches.insert(sources.reading_items[0].id);
+        sources.note_matches.insert(sources.notes_meta[0].id);
+        let hits = build_palette_results("unusualbodyterm", &sources);
+        assert!(
+            hits.iter()
+                .any(|i| matches!(i.action, PaletteAction::OpenReadingItem { .. }))
+        );
+        assert!(
+            hits.iter()
+                .any(|i| matches!(i.action, PaletteAction::OpenNote { .. }))
+        );
     }
 
     #[test]

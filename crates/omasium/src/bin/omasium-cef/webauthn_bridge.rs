@@ -84,6 +84,11 @@ const WEBAUTHN_CDP_ADAPTER_JS: &str = r#"(function omasiumWebAuthnCdpAdapter() {
       });
     },
     cancel(message) {
+      const entry = pending.get(message.ceremonyId);
+      if (entry) {
+        pending.delete(message.ceremonyId);
+        entry.reject(new DOMException("The operation was aborted.", "AbortError"));
+      }
       if (typeof globalThis.__omasiumWebAuthnCancel === "function") {
         try {
           globalThis.__omasiumWebAuthnCancel(JSON.stringify(message));
@@ -128,6 +133,7 @@ struct TrackedContext {
 #[derive(Clone, Debug)]
 struct PendingWebAuthnRequest {
     execution_context_id: i64,
+    handed_off: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -285,8 +291,21 @@ impl WebAuthnRuntime {
     /// Deliver `HostCommand::WebAuthnFallbackToChromium` into the originating Promise so
     /// the page's untouched original options replay cleanly into Chromium's native dialog.
     pub fn deliver_fallback_to_chromium(&self, view_id: u64, request_id: &str, host: &BrowserHost) {
-        let Some(ctx_id) = self.take_pending_context(view_id, request_id) else {
-            return;
+        // Retain the context until the native promise settles. Context destruction
+        // and navigation must also release the shell's Private Step guard.
+        let ctx_id = {
+            let mut views = self.views.lock().unwrap();
+            let Some(pending) = views
+                .get_mut(&view_id)
+                .and_then(|v| v.pending_requests.get_mut(request_id))
+            else {
+                return;
+            };
+            if pending.handed_off {
+                return;
+            }
+            pending.handed_off = true;
+            pending.execution_context_id
         };
         if let Ok(val) = serde_json::to_value(&BridgeReplyMessage::FallbackChromium) {
             self.evaluate_deliver(host, ctx_id, request_id, &val);
@@ -527,10 +546,24 @@ impl WebAuthnRuntime {
             let Ok(cancel) = serde_json::from_str::<BridgeCancelMessage>(payload) else {
                 return;
             };
-            if self
-                .take_pending_context(view_id, &cancel.ceremony_id)
-                .is_some()
-            {
+            let removed = {
+                let mut views = self.views.lock().unwrap();
+                let Some(entry) = views.get_mut(&view_id) else {
+                    return;
+                };
+                if !entry
+                    .pending_requests
+                    .get(&cancel.ceremony_id)
+                    .is_some_and(|p| p.execution_context_id == execution_context_id)
+                {
+                    return;
+                }
+                entry
+                    .pending_policy_checks
+                    .retain(|_, c| c.request_id != cancel.ceremony_id);
+                entry.pending_requests.remove(&cancel.ceremony_id)
+            };
+            if removed.is_some() {
                 (self.emit)(HelperExtensionEvent::WebAuthnAborted {
                     request_id: cancel.ceremony_id,
                     view_id,
@@ -589,6 +622,7 @@ impl WebAuthnRuntime {
                     invoke.ceremony_id.clone(),
                     PendingWebAuthnRequest {
                         execution_context_id,
+                        handed_off: false,
                     },
                 );
                 (resolved_url, frame_id_opt, is_cross, false)

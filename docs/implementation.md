@@ -2,7 +2,7 @@
 
 [Product plan](plan.md) · [Feature tree](features.md) · [Memory](memory.md) · [CLI contract](cli.md) · [Lua configuration](configuration.md) · [Decisions](decisions.md) · [Screen guide](../mockups/index.html)
 
-**Status · Phase 1 passed on aarch64 and x86_64.** The [native GPUI window](../README.md#run-the-window) displays two interactive local pages through Chromium. [The test record](#phase-1-verification) covers the renderer sandbox, navigation, input, recovery and shutdown. [Phase 2](#phase-2-wayland-composition-and-input) tackles hardware page composition and full desktop input.
+**After v0.2.0** · Start with the [implementation roadmap](implementation-roadmap.md) and [X video and media plan](media-playback-plan.md) for proposed milestones, open regressions and release checks. The original phases below preserve the design and historical verification records, including [Phase 1](#phase-1-verification) and [Phase 2](#phase-2-wayland-composition-and-input).
 
 ## What we are building
 

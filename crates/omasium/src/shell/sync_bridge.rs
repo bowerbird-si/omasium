@@ -26,8 +26,8 @@ use omasium_store::{
 };
 use omasium_sync::{
     DeviceId, EntityKey, FolderSyncReport, FolderTransport, SYNC_SCHEMA_VERSION, SyncBookmark,
-    SyncCategory, SyncEngine, SyncError, SyncFolder, SyncPin, SyncReadingItem, SyncWorkspace,
-    export_bundle, import_bundle,
+    SyncCategory, SyncEngine, SyncError, SyncFolder, SyncOp, SyncPin, SyncReadingItem,
+    SyncWorkspace, export_bundle, import_bundle,
 };
 use serde::{Deserialize, Serialize};
 
@@ -37,11 +37,17 @@ static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Machine-local sync writer identity and monotonic sequence floor persisted outside
 /// the shared sync folder (`<local_state_dir>/sync-device.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct LocalSyncDeviceState {
     schema_version: u32,
     device_id: DeviceId,
     last_local_seq: u64,
+    // Preserve unexported operations across a crash, including deletions that
+    // cannot be reconstructed by enumerating the remaining SQLite records.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pending: Vec<SyncOp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    destination: Option<PathBuf>,
 }
 
 /// Live UI & IPC snapshot of Omasium's local-first multi-device sync engine.
@@ -68,6 +74,8 @@ pub struct LiveSyncManager {
     folder_dir: PathBuf,
     local_state_dir: Option<PathBuf>,
     persisted_seq: u64,
+    exported_seq: u64,
+    pending_on_disk: bool,
     last_synced_ms: Option<u64>,
     last_summary: Option<String>,
     last_error: Option<String>,
@@ -90,12 +98,24 @@ impl LiveSyncManager {
         let folder_dir = resolve_sync_folder(&config, &local_state_dir);
         let (mut state, existed) = load_or_create_local_device_state(&local_state_dir)?;
         let (local_ops, folder_max_seq) =
-            FolderTransport::read_device_shard_ops_readonly(&folder_dir, &state.device_id)?;
+            if config.mode == SyncMode::Folder && !config.folder.encrypt {
+                FolderTransport::read_device_shard_ops_readonly(&folder_dir, &state.device_id)?
+            } else {
+                (Vec::new(), 0)
+            };
+        if !state.pending.is_empty() && state.destination.as_ref() != Some(&folder_dir) {
+            return Err(SyncError::InvalidOp(
+                "Finish pending sync in the previous folder before changing destinations".into(),
+            ));
+        }
         let initial_seq = state.last_local_seq.max(folder_max_seq);
         let mut engine =
             SyncEngine::with_initial_sequence(state.device_id.clone(), config, initial_seq)?;
         if !local_ops.is_empty() {
             let _ = engine.restore_local_ops(&local_ops)?;
+        }
+        if !state.pending.is_empty() {
+            engine.restore_local_ops(&state.pending)?;
         }
         let effective_seq = engine.local_seq().max(initial_seq);
         engine.advance_local_sequence_to(effective_seq);
@@ -108,6 +128,8 @@ impl LiveSyncManager {
             folder_dir,
             local_state_dir: Some(local_state_dir),
             persisted_seq: state.last_local_seq,
+            exported_seq: folder_max_seq,
+            pending_on_disk: !state.pending.is_empty(),
             last_synced_ms: None,
             last_summary: None,
             last_error: None,
@@ -124,6 +146,8 @@ impl LiveSyncManager {
             folder_dir,
             local_state_dir: None,
             persisted_seq: 0,
+            exported_seq: 0,
+            pending_on_disk: false,
             last_synced_ms: None,
             last_summary: None,
             last_error: None,
@@ -142,8 +166,26 @@ impl LiveSyncManager {
     /// Refresh configuration on hot-reload of `config.lua` without losing local
     /// op-log sequence or replaying local operations as remote operations.
     pub fn reload_config(&mut self, config: SyncConfig, data_dir: &Path) {
-        self.folder_dir = resolve_sync_folder(&config, data_dir);
+        let folder = resolve_sync_folder(&config, data_dir);
+        if folder != self.folder_dir
+            && let Some(local) = self.local_state_dir.clone()
+        {
+            match Self::open_with_local_state_dir(config, local) {
+                Ok(replacement) => *self = replacement,
+                Err(err) => {
+                    let mut paused = self.engine.config().clone();
+                    paused.mode = SyncMode::Off;
+                    self.engine.update_config(paused);
+                    self.last_error = Some(err.to_string());
+                }
+            }
+            return;
+        }
+        self.folder_dir = folder;
         self.engine.update_config(config);
+        if self.engine.config().mode != SyncMode::Folder || self.engine.config().folder.encrypt {
+            return;
+        }
         if let Ok((local_ops, folder_max_seq)) = FolderTransport::read_device_shard_ops_readonly(
             &self.folder_dir,
             self.engine.device_id(),
@@ -152,8 +194,15 @@ impl LiveSyncManager {
                 let _ = self.engine.restore_local_ops(&local_ops);
             }
             self.engine.advance_local_sequence_to(folder_max_seq);
+            self.exported_seq = folder_max_seq;
         }
-        let _ = self.persist_local_device_state();
+        self.save_pending();
+    }
+
+    fn save_pending(&mut self) {
+        if let Err(e) = self.persist_local_device_state() {
+            self.last_error = Some(format!("Could not save pending changes. {e}"));
+        }
     }
 
     fn persist_local_device_state(&mut self) -> Result<(), SyncError> {
@@ -161,18 +210,28 @@ impl LiveSyncManager {
             return Ok(());
         };
         let current_seq = self.engine.local_seq();
+        let pending_cleared = self.pending_on_disk && self.exported_seq >= current_seq;
         if current_seq <= self.persisted_seq
+            && !pending_cleared
             && state_dir.join(LOCAL_DEVICE_STATE_FILENAME).is_file()
         {
             return Ok(());
         }
+        let pending = if self.engine.config().mode == SyncMode::Folder || self.pending_on_disk {
+            self.engine.local_ops_since(self.exported_seq)
+        } else {
+            Vec::new()
+        };
         let state = LocalSyncDeviceState {
+            destination: (!pending.is_empty()).then(|| self.folder_dir.clone()),
+            pending,
             schema_version: SYNC_SCHEMA_VERSION,
             device_id: self.engine.device_id().clone(),
             last_local_seq: current_seq.max(self.persisted_seq),
         };
         save_local_device_state_atomic(state_dir, &state)?;
         self.persisted_seq = state.last_local_seq;
+        self.pending_on_disk = !state.pending.is_empty();
         Ok(())
     }
 
@@ -223,7 +282,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -238,7 +297,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -252,7 +311,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -268,7 +327,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -282,7 +341,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -296,7 +355,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -312,7 +371,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -326,7 +385,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -342,7 +401,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -361,7 +420,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -376,7 +435,7 @@ impl LiveSyncManager {
             )
             .is_ok()
         {
-            let _ = self.persist_local_device_state();
+            self.save_pending();
         }
     }
 
@@ -476,6 +535,20 @@ impl LiveSyncManager {
             return Ok(FolderSyncReport::default());
         }
 
+        if self.engine.config().folder.encrypt
+            || !matches!(self.engine.config().mode, SyncMode::Off | SyncMode::Folder)
+        {
+            return Err(SyncError::InvalidOp(
+                "This transport is unavailable. No folder data was written".into(),
+            ));
+        }
+        if self.engine.local_ops().iter().any(|op| {
+            op.seq > self.exported_seq && !self.engine.filter().allows_category(op.category)
+        }) {
+            return Err(SyncError::InvalidOp(
+                "Pending changes include a disabled sync category".into(),
+            ));
+        }
         let transport = FolderTransport::open(&self.folder_dir, self.engine.device_id().clone())?;
         let disk_max = transport.local_shard_max_seq()?;
         self.engine.advance_local_sequence_to(disk_max);
@@ -517,7 +590,7 @@ impl LiveSyncManager {
             self.engine.sync_folder(&transport, now_wall_ms)?
         };
         report.ops_read += pre_applied;
-
+        self.exported_seq = transport.local_shard_max_seq()?;
         self.persist_local_device_state()?;
 
         if let Some(store) = store
@@ -599,10 +672,10 @@ fn load_or_create_local_device_state(
     local_state_dir: &Path,
 ) -> Result<(LocalSyncDeviceState, bool), SyncError> {
     let state_path = local_state_dir.join(LOCAL_DEVICE_STATE_FILENAME);
-    if let Ok(bytes) = fs::read(&state_path)
-        && let Ok(parsed) = serde_json::from_slice::<LocalSyncDeviceState>(&bytes)
-    {
-        return Ok((parsed, true));
+    match fs::read(&state_path) {
+        Ok(bytes) => return Ok((serde_json::from_slice(&bytes)?, true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(e.into()),
     }
 
     fs::create_dir_all(local_state_dir)?;
@@ -611,6 +684,8 @@ fn load_or_create_local_device_state(
         schema_version: SYNC_SCHEMA_VERSION,
         device_id,
         last_local_seq: 0,
+        pending: Vec::new(),
+        destination: None,
     };
     save_local_device_state_atomic(local_state_dir, &state)?;
     Ok((state, false))
@@ -626,11 +701,17 @@ fn save_local_device_state_atomic(
     let pid = std::process::id();
     let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_path = local_state_dir.join(format!(".{LOCAL_DEVICE_STATE_FILENAME}.tmp.{pid}.{seq}"));
-    let mut file = fs::File::create(&tmp_path)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut file = fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp_path)?;
     file.write_all(&bytes)?;
     file.sync_all()?;
     drop(file);
     fs::rename(&tmp_path, &target)?;
+    fs::File::open(local_state_dir)?.sync_all()?;
     Ok(())
 }
 
@@ -717,8 +798,24 @@ mod tests {
             deleted_at: None,
         };
         dev_a.record_bookmark_upsert(&bm, 1_700_000_000_100);
+        drop(dev_a);
+        let mut dev_a =
+            LiveSyncManager::open_with_local_state_dir(cfg.clone(), tmp.path().join("state-a"))
+                .unwrap();
+        assert_eq!(
+            dev_a.engine.local_ops().len(),
+            1,
+            "unexported edit must survive restart"
+        );
         let rep_a = dev_a.sync_now(None, 1_700_000_000_200, false).unwrap();
         assert_eq!(rep_a.ops_appended, 1);
+        assert!(
+            load_or_create_local_device_state(&tmp.path().join("state-a"))
+                .unwrap()
+                .0
+                .pending
+                .is_empty()
+        );
 
         let mut store_b = Store::open_in_memory("dev-b").unwrap();
         let rep_b = dev_b

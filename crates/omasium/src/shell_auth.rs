@@ -42,16 +42,21 @@ impl Shell {
 
     #[must_use]
     pub(crate) fn is_private_step_active(&self) -> bool {
-        self.passkey_session
-            .as_ref()
-            .is_some_and(PasskeyModalSession::is_private_step_active)
+        !self.native_passkeys.is_empty()
+            || self
+                .passkey_session
+                .as_ref()
+                .is_some_and(PasskeyModalSession::is_private_step_active)
             || self.chrome.overlay == Some(OverlayKind::PasskeyModal)
             || self.supervision.is_private_step_active()
     }
 
     pub(crate) fn sync_broker_private_step(&self) {
-        self.private_step_guard
-            .set_active(self.is_private_step_active());
+        let active = self.is_private_step_active();
+        if active {
+            self.cdp_bridge.fail_all_pending("Private Step started");
+        }
+        self.private_step_guard.set_active(active);
     }
 
     // -------------------------------------------------------------------------
@@ -180,6 +185,7 @@ impl Shell {
         let url = self.committed_address().to_owned();
         let host = host_from_url(&url);
         let origin = if host.is_empty() { url } else { host };
+        self.access.pending = None;
         let decision_id = self.supervision.request_grant_modal(
             tab_id,
             client_label,
@@ -189,6 +195,8 @@ impl Shell {
         );
         self.chrome.open_overlay(OverlayKind::TrustModal);
         self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
         self.trust_modal_focus.focus(window, cx);
         self.sync_broker_private_step();
         cx.notify();
@@ -225,10 +233,20 @@ impl Shell {
     }
 
     pub(crate) fn approve_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let approved = self.supervision.approve_active_modal();
-        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
-            self.chrome.overlay = None;
+        if self.accept_access(false, window, cx) {
+            self.finish_approval(window, cx);
         }
+    }
+
+    pub(crate) fn remember_agent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.accept_access(true, window, cx) {
+            self.finish_approval(window, cx);
+        }
+    }
+
+    fn finish_approval(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let approved = self.supervision.approve_active_modal();
+        self.close_trust_overlay(window, cx);
         self.sync_broker_private_step();
         if let Some(sess) = approved {
             self.show_toast(
@@ -241,11 +259,18 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn deny_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.supervision.deny_active_modal();
+    fn close_trust_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.access.pending = None;
         if self.chrome.overlay == Some(OverlayKind::TrustModal) {
             self.chrome.overlay = None;
+            self.page_input
+                .update(cx, |p, cx| p.resume_from_overlay(window, cx));
         }
+    }
+
+    pub(crate) fn deny_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.supervision.deny_active_modal();
+        self.close_trust_overlay(window, cx);
         self.sync_broker_private_step();
         self.focus_page(window, cx);
         cx.notify();
@@ -257,11 +282,13 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_access(&session_id, true, cx);
         self.supervision.take_over_session(&session_id);
         if self.chrome.overlay == Some(OverlayKind::TrustModal)
             && self.supervision.active_modal.is_none()
         {
-            self.chrome.overlay = None;
+            self.close_trust_overlay(window, cx);
+            self.focus_page(window, cx);
         }
         self.sync_broker_private_step();
         self.show_toast("You took over control (external agent paused)", window, cx);
@@ -274,6 +301,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pause_access(&session_id, false, cx);
         self.supervision.hand_back_session(&session_id);
         self.sync_broker_private_step();
         self.show_toast("Handed control back to connected agent", window, cx);
@@ -286,11 +314,15 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.revoke_access(Some(&session_id), window, cx) {
+            return;
+        }
         self.supervision.disconnect_session(&session_id);
         if self.chrome.overlay == Some(OverlayKind::TrustModal)
             && self.supervision.active_modal.is_none()
         {
-            self.chrome.overlay = None;
+            self.close_trust_overlay(window, cx);
+            self.focus_page(window, cx);
         }
         self.sync_broker_private_step();
         self.show_toast("Disconnected external agent session", window, cx);
@@ -302,12 +334,20 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.revoke_access(None, window, cx) {
+            return;
+        }
         self.supervision.disconnect_all();
         if self.chrome.overlay == Some(OverlayKind::TrustModal) {
-            self.chrome.overlay = None;
+            self.close_trust_overlay(window, cx);
+            self.focus_page(window, cx);
         }
         self.sync_broker_private_step();
-        self.show_toast("Revoked all connected external agents", window, cx);
+        self.show_toast(
+            "Disconnected agents and cleared saved approvals",
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -545,18 +585,16 @@ impl Shell {
             }
         };
 
-        // W3C WebAuthn allows only one active ceremony per user agent at a time;
-        // if only a dev preview is open, replace it cleanly.
-        if let Some(existing) = self.passkey_session.as_ref() {
-            if !existing.is_preview() {
-                self.send_host_command(HostCommand::WebAuthnReject {
-                    request_id,
-                    view_id: view_id.raw(),
-                    dom_error_name: "InvalidStateError".to_owned(),
-                    message: "Another passkey ceremony is already in progress.".to_owned(),
-                });
-                return;
-            }
+        if self.controller.active_view_id() != Some(view_id) {
+            self.send_host_command(HostCommand::WebAuthnReject {
+                request_id,
+                view_id: view_id.raw(),
+                dom_error_name: "NotAllowedError".to_owned(),
+                message: "Activate the requesting tab before using a passkey.".to_owned(),
+            });
+            return;
+        }
+        if self.passkey_session.is_some() {
             self.finish_passkey_modal(None, window, cx);
         }
 
@@ -587,9 +625,12 @@ impl Shell {
             .with_frame(frame)
             .with_private_window(is_private_window);
 
-        match PasskeyModalSession::start_live(request_id.clone(), view_id, ctx, request) {
-            Ok(session) => {
-                self.present_passkey_session(session, window, cx);
+        match PasskeyModalSession::chromium_request(request_id.clone(), view_id, ctx, request) {
+            Ok(command) => {
+                self.native_passkeys.insert((view_id, request_id));
+                self.sync_broker_private_step();
+                self.send_host_command(command);
+                cx.notify();
             }
             Err(err) => {
                 self.send_host_command(HostCommand::WebAuthnReject {
@@ -609,6 +650,9 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.native_passkeys
+            .remove(&(view_id, request_id.to_owned()));
+        self.sync_broker_private_step();
         let matches = self
             .passkey_session
             .as_ref()
@@ -627,6 +671,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.native_passkeys.retain(|(id, _)| *id != view_id);
+        self.sync_broker_private_step();
         let matches = self
             .passkey_session
             .as_ref()
@@ -644,6 +690,8 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.native_passkeys.clear();
+        self.sync_broker_private_step();
         if self
             .passkey_session
             .as_ref()

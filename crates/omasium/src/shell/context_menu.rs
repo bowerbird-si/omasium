@@ -48,6 +48,12 @@ pub enum ContextMenuAction {
     ToggleReaderMode,
     SaveToReadingList,
     OpenPageDetails,
+    InspectForAgent {
+        view_id: u64,
+        document: u64,
+        x: i32,
+        y: i32,
+    },
     InspectElement {
         view_id: u64,
         x: i32,
@@ -160,6 +166,7 @@ pub enum ContextMenuTarget {
         can_go_forward: bool,
         is_loading: bool,
         reader_active: bool,
+        inspect_document: Option<u64>,
     },
     TabRow {
         tab_id: TabId,
@@ -361,6 +368,7 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             can_go_forward,
             is_loading,
             reader_active,
+            inspect_document,
         } => {
             let view_id = request.view_id;
 
@@ -710,6 +718,20 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                         enabled: !page_url.is_empty(),
                         destructive: false,
                         action: ContextMenuAction::ViewPageSource(page_url.clone()),
+                    },
+                    ContextMenuItem {
+                        id: "ctx-page-agent",
+                        label: "Inspect to Agent…".into(),
+                        icon: Icon::Code,
+                        shortcut: None,
+                        enabled: inspect_document.is_some(),
+                        destructive: false,
+                        action: ContextMenuAction::InspectForAgent {
+                            view_id,
+                            document: inspect_document.unwrap_or_default(),
+                            x: request.x,
+                            y: request.y,
+                        },
                     },
                     ContextMenuItem {
                         id: "ctx-page-inspect",
@@ -1820,6 +1842,7 @@ mod tests {
             can_go_forward: false,
             is_loading: false,
             reader_active: false,
+            inspect_document: Some(1),
         });
         let plain_ids = action_ids(&plain);
         assert!(plain_ids.contains(&"ctx-page-back"));
@@ -1857,6 +1880,7 @@ mod tests {
             can_go_forward: true,
             is_loading: true,
             reader_active: true,
+            inspect_document: None,
         });
         let rich_ids = action_ids(&rich);
         assert!(rich_ids.contains(&"ctx-link-new-tab"));

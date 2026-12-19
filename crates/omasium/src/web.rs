@@ -42,7 +42,7 @@ use super::page_input::{
     self, PAGE_KEY_CONTEXT, PageCopy, PageCut, PagePaste, PagePastePlain, PageRedo, PageSelectAll,
     PageUndo,
 };
-use super::shell::archive::{ArchiveScope, query_archive_entries};
+use super::shell::archive::{ArchiveScope, query_profile_archive};
 use super::shell::cef_engine::{
     EngineEffect, store_to_wire_shield_mode, wire_to_store_shield_mode,
 };
@@ -431,6 +431,7 @@ impl Render for WebCanvasView {
 
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
 pub(super) struct TabSurface {
+    pub(super) media_problem: Option<crate::media_details::MediaProblem>,
     mode: RenderMode,
     hidden: bool,
     surface: SurfaceState,
@@ -542,6 +543,7 @@ impl TabSurface {
 
         Self {
             mode,
+            media_problem: None,
             hidden: initially_hidden,
             surface: SurfaceState::new(layout),
             canvas_view,
@@ -914,7 +916,7 @@ impl Shell {
             Vec::new()
         } else {
             let fallback_visits = self.controller.recent_visits(60);
-            query_archive_entries(
+            query_profile_archive(
                 ArchiveScope::Visited,
                 &history_query,
                 self.controller.store(),
@@ -922,6 +924,7 @@ impl Shell {
                 &fallback_visits,
                 &persisted_downloads,
                 &live_downloads,
+                Some(self.controller.active_profile_id()),
             )
         };
         let site_routing_rule = if is_about
@@ -1036,7 +1039,7 @@ impl Shell {
             extensions: self
                 .extensions_manager
                 .snapshot(tab.is_some_and(|t| t.is_private)),
-            sync: self.sync_manager.snapshot(),
+            sync: self.sync_manager.borrow().snapshot(),
         }
     }
 
@@ -1641,7 +1644,8 @@ impl Shell {
             HostCommand::ConfigureDownloads {
                 download_dir,
                 write_origin_xattr,
-            } => host.configure_downloads(download_dir, write_origin_xattr),
+                ask_where,
+            } => host.configure_downloads(download_dir, write_origin_xattr, ask_where),
             HostCommand::PauseDownload { download_id } => host.pause_download(download_id),
             HostCommand::ResumeDownload { download_id } => host.resume_download(download_id),
             HostCommand::CancelDownload { download_id } => host.cancel_download(download_id),
@@ -1671,7 +1675,11 @@ impl Shell {
             return;
         };
         host.set_color_scheme(initial_dark, initial_bg_rgb);
-        host.configure_downloads(download_dir, write_origin_xattr);
+        match omasium::site_styles::load(self.config_manager.config_dir()) {
+            Ok(rules) => host.send_command(&HostCommand::SetSiteStyles { rules }),
+            Err(e) => eprintln!("omasium: cannot apply styles.json: {e}"),
+        }
+        host.configure_downloads(download_dir, write_origin_xattr, cfg.downloads.ask_where);
         host.set_default_shield_mode(store_to_wire_shield_mode(config_shield_to_store(
             cfg.shield.mode,
         )));
@@ -1866,6 +1874,10 @@ impl Shell {
             host.session.send(&HostCommand::SetHidden {
                 view_id: snap.view_id.raw(),
                 hidden: false,
+            });
+            host.session.send(&HostCommand::SetFloatingVideo {
+                view_id: snap.view_id.raw(),
+                active: self.window_mode == crate::WindowMode::Pip,
             });
             if snap.mode == RenderMode::Accelerated {
                 host.session
@@ -2696,10 +2708,19 @@ impl Shell {
 
         match event.kind {
             Update::Committed(route) => {
+                if !self.is_private_step_active() && !self.controller.view_is_private(view_id) {
+                    self.cdp_bridge.navigation(
+                        view_id.raw(),
+                        event.document,
+                        route.url(),
+                        self.now_wall_ms(),
+                    );
+                }
                 let deferred_frame = {
                     let host_ref = self.host.as_ref();
                     let view = self.views.get_mut(&view_id).expect("checked present");
                     view.surface.commit(event.document);
+                    view.media_problem = None;
                     view.logged_revision = 0;
                     view.logged_fallback_revision = 0;
                     view.title.clear();
@@ -3166,7 +3187,113 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if let HelperExtensionEvent::DownloadStarted {
+            download_id,
+            view_id,
+            url,
+            suggested_name,
+            mime_type,
+            total_bytes,
+            is_private: false,
+            ..
+        } = &event
+            && !self.controller.view_is_private(ViewId::new(*view_id))
+            && !self.is_private_step_active()
+        {
+            self.cdp_bridge.download(
+                *view_id,
+                omasium_automation::DownloadEvent {
+                    download_id: download_id.to_string(),
+                    url: url.clone(),
+                    suggested_filename: suggested_name.clone(),
+                    path: None,
+                    bytes_total: u64::try_from(*total_bytes).unwrap_or_default(),
+                    mime_type: Some(mime_type.clone()),
+                    state: "started".into(),
+                    timestamp_ms: self.now_wall_ms(),
+                },
+            );
+        }
         match event {
+            HelperExtensionEvent::ChooseDownloadPath {
+                view_id,
+                download_id,
+                suggested_name,
+            } => {
+                let Some(host) = &self.host else { return false };
+                // Reply to this exact helper even if another one is started while the chooser is open.
+                let sender = host.sender();
+                let dir =
+                    omasium_library::expand_tilde(&self.config_manager.config().downloads.dir);
+                let mut prompt = cx.prompt_for_new_path(&dir, Some(&suggested_name));
+                let mut timeout = cx
+                    .background_executor()
+                    .timer(std::time::Duration::from_secs(120));
+                cx.spawn_in(window, async move |this, cx| {
+                    use std::task::Poll;
+                    let result = std::future::poll_fn(|ctx| {
+                        if let Poll::Ready(value) = std::pin::Pin::new(&mut prompt).poll(ctx) {
+                            return Poll::Ready(Some(value));
+                        }
+                        std::pin::Pin::new(&mut timeout).poll(ctx).map(|_| None)
+                    })
+                    .await;
+                    let path = match result {
+                        Some(Ok(Ok(path))) => path
+                            .filter(|p| p.is_absolute())
+                            .and_then(|p| p.into_os_string().into_string().ok()),
+                        _ => {
+                            let _ = this.update_in(cx, |this, win, cx| {
+                                this.show_toast(
+                                    "Download canceled. File chooser unavailable or timed out.",
+                                    win,
+                                    cx,
+                                )
+                            });
+                            None
+                        }
+                    };
+                    sender.send(&HostCommand::ResolveDownloadPath {
+                        view_id,
+                        download_id,
+                        path,
+                    });
+                })
+                .detach();
+                true
+            }
+            HelperExtensionEvent::MediaError {
+                view_id,
+                document,
+                code,
+                h264,
+                aac,
+            } => {
+                let id = ViewId::new(view_id);
+                let Some(view) = self
+                    .views
+                    .get_mut(&id)
+                    .filter(|v| v.document_id() == document)
+                else {
+                    return false;
+                };
+                let Some(issue) = crate::media_details::MediaProblem::from_code(code, h264, aac)
+                else {
+                    return false;
+                };
+                if view.media_problem == Some(issue) {
+                    return false;
+                }
+                view.media_problem = Some(issue);
+                if self.controller.active_view_id() == Some(id) {
+                    self.show_toast(
+                        format!("{} See Page details (Ctrl+Shift+D).", issue.message),
+                        window,
+                        cx,
+                    );
+                }
+                true
+            }
             HelperExtensionEvent::FaviconUpdated {
                 view_id,
                 page_url,
@@ -3659,13 +3786,18 @@ impl Shell {
                         target_view_id: vid.raw(),
                         active: false,
                     });
-                    host.session.send(&HostCommand::InspectElementAt {
-                        target_view_id: vid.raw(),
-                        x: local_x,
-                        y: local_y,
-                    });
+                    if dt.agent_picker_document.is_none() {
+                        host.session.send(&HostCommand::InspectElementAt {
+                            target_view_id: vid.raw(),
+                            x: local_x,
+                            y: local_y,
+                        });
+                    }
                 }
                 self.bind_page_input_for_active_view(window, cx);
+                if let Some(doc) = dt.agent_picker_document {
+                    self.inspect_for_agent(vid, doc, local_x, local_y, window, cx);
+                }
                 cx.stop_propagation();
                 cx.notify();
                 return;

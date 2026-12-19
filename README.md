@@ -43,6 +43,8 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 ## Features
 
+See the [v0.3.0 implementation status](docs/implementation-status.md) for what has been tested since v0.2.0 and what still needs work.
+
 <table>
 <tr>
 <td width="50%" valign="top">
@@ -56,7 +58,7 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 **At home on Omarchy**
 
-Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig, and reapply live when you switch themes. Workspaces sit at the top of a collapsible tab rail with two-pane split view, multi-window (`Ctrl+N`), floating Little Omasium Peek (`Ctrl+Alt+O`, `app_id=omasium-peek`), and Picture-in-Picture (`Ctrl+Alt+P`, `app_id=omasium-pip`). Tab Overview and the Archive take the whole viewport instead of a cramped popup, one palette handles switching, navigation and commands, and 1-click `xdg-open` routing, MPRIS2 controls, and Wayland `text/uri-list` download drag-out come from the same desktop bridge.
+Chrome colors, spacing and fonts follow the active Omarchy theme and Fontconfig, and reapply live when you switch themes. Workspaces sit at the top of a collapsible tab rail with two-pane split view, multi-window (`Ctrl+N`), floating Little Omasium Peek (`Ctrl+Alt+O`, `app_id=omasium-peek`), and a floating video or tab (`Ctrl+Alt+P`, `app_id=omasium-pip`). Tab Overview and the Archive take the whole viewport instead of a cramped popup, one palette handles switching, navigation and commands, and 1-click `xdg-open` routing, MPRIS2 controls, and Wayland `text/uri-list` download drag-out come from the same desktop bridge.
 
 </td>
 </tr>
@@ -82,7 +84,7 @@ Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts pag
 
 **Shield, passkeys, vault & RAM engine**
 
-`omasium-shield` runs Brave's `adblock-rust` behind an `ArcSwap` inside the engine process with an interactive Element Zapper. Passkey prompts are a native GPUI modal (hybrid caBLE v2 vector QR, USB CTAP2, PIN entry, account chooser) with `rpId` checked in the browser process. `omasium-vault` passes through to 1Password, Bitwarden, KeePassXC or `pass` via a zero-storage GPUI Vault picker (`Ctrl+Shift+\`), while `omasium-extensions` verifies CRX3 signatures and `omasium-ram` tracks Linux PSI, zram, and cgroup v2 headroom live.
+`omasium-shield` runs Brave's `adblock-rust` behind an `ArcSwap` inside the engine process with an interactive Element Zapper. For phone or security-key sign-in use Chromium’s separate **Passkeys & Security Keys** window. The [passkey guide](docs/auth-extensions.md#42-phone-and-security-key-sign-in) covers older builds that leave an iPhone on “Connecting.” `omasium-vault` passes through to 1Password, Bitwarden, KeePassXC or `pass` via a zero-storage GPUI Vault picker (`Ctrl+Shift+\`), while `omasium-extensions` verifies CRX3 signatures and `omasium-ram` tracks Linux PSI, zram, and cgroup v2 headroom live.
 
 </td>
 </tr>
@@ -115,20 +117,20 @@ All captures are real Wayland sessions at 1440×900, not mockups.
 | ![Command palette opened in new-tab mode](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/06-command-palette.png) | ![Native GPUI reader mode with Reader, Markdown and Live page modes and an Outline toggle](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/05-reader-mode-with-outline.png) |
 | One palette for tabs, history, bookmarks and commands. `Ctrl+T` opens it in new-tab mode, and `Esc` leaves no stray empty tab. | The article as native text, with Reader, Markdown and Live page modes and an Outline toggle for the table of contents. |
 
-| Passkey modal | Tab Overview · `Ctrl+Shift+A` |
+| Passkey UI preview | Tab Overview · `Ctrl+Shift+A` |
 | :---: | :---: |
 | ![Native passkey modal with a hybrid QR code and a USB security key option](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-34/01-passkey-qr.png) | ![Full-viewport tab overview grid with search and filters](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/08-tab-overview.png) |
-| Scan the vector QR with a phone or touch a USB FIDO2 key. No Chromium popup. | Every tab and pin as a searchable, filterable grid you can drive with the arrow keys. |
+| Preview only. Scan the live code in Chromium’s separate dialog. | Every tab and pin as a searchable, filterable grid you can drive with the arrow keys. |
 
 | Archive · `Ctrl+H` / `Ctrl+J` | Redesigned right panel · `Ctrl+Alt+B` |
 | :---: | :---: |
 | ![Full-page archive listing visits by day](https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/07-unified-archive.png) | ![Redesigned right panel with two-line semantic tile deck and Shield, RAM, Sync and Extensions controls](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-panel-redesign/01-about-after.png) |
 | Visits, reading list, bookmarks, notes and downloads in one searchable full-page view, grouped by day. | Two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`), with live Shield, RAM, Sync and Routing disclosures. |
 
-| Little Omasium Peek · `Ctrl+Alt+O` | Floating Picture-in-Picture · `Ctrl+Alt+P` |
+| Little Omasium Peek · `Ctrl+Alt+O` | Floating tab · `Ctrl+Alt+P` |
 | :---: | :---: |
-| ![Floating Little Omasium Peek window with app_id omasium-peek over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/02-little-omasium-peek.png) | ![Floating Picture-in-Picture window with app_id omasium-pip over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/03-floating-pip-over-browser.png) |
-| Ephemeral floating quick-view window (`omasium-peek`) with `Ctrl+O` to promote into your main workspace. | Minimal frameless floating media window (`omasium-pip`) that follows Hyprland window rules. |
+| ![Floating Little Omasium Peek window with app_id omasium-peek over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/02-little-omasium-peek.png) | ![Floating tab window with app_id omasium-pip over the main browser](https://raw.githubusercontent.com/bowerbird-si/omasium/2b487910252ffff6e6dc46e5f59fe126c8bc7251/pr-wave4/03-floating-pip-over-browser.png) |
+| Ephemeral floating quick-view window (`omasium-peek`) with `Ctrl+O` to promote into your main workspace. | A playing top-level video fills the floating window when eligible. Other pages float as a whole tab. Return with `Ctrl+O`. |
 
 | Lend this tab (live redaction) | Connected agent supervision banner |
 | :---: | :---: |
@@ -162,7 +164,7 @@ Every surface is reachable without a pointer. `Ctrl+?` shows this list in the ap
 | <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>D</kbd> / <kbd>Ctrl</kbd> <kbd>D</kbd> | Save to Reading List / bookmark |
 | <kbd>Ctrl</kbd> <kbd>F</kbd> / <kbd>F12</kbd> | Find in page / docked DevTools |
 | <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>\\</kbd> | Zero-storage Vault autofill picker |
-| <kbd>Ctrl</kbd> <kbd>N</kbd> / <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>O</kbd> / <kbd>P</kbd> | New window / Little Omasium Peek / Floating PiP |
+| <kbd>Ctrl</kbd> <kbd>N</kbd> / <kbd>Ctrl</kbd> <kbd>Alt</kbd> <kbd>O</kbd> / <kbd>P</kbd> | New window / Little Omasium Peek / Floating tab |
 | <kbd>Ctrl</kbd> <kbd>W</kbd> / <kbd>Ctrl</kbd> <kbd>⇧</kbd> <kbd>T</kbd> | Close tab / reopen it |
 | <kbd>F6</kbd> / <kbd>⇧</kbd> <kbd>F6</kbd> | Cycle focus: rail, page, panel |
 
@@ -386,11 +388,13 @@ Omasium ships stock open-source CEF/Chromium 158 binaries on Linux Wayland (`x86
 | Area | Current Support | Details |
 | --- | --- | --- |
 | Web video & audio | Open codecs (`VP8`, `VP9`, `AV1`, `Opus`, `Vorbis`) out of the box | Stock CEF omits proprietary `H.264` / `AAC` / `HEVC` codecs and Google Widevine CDM (`DRM` streaming). See [Compatibility matrix](docs/phase-3-compat-matrix.md). |
-| Passkeys & WebAuthn | Native GPUI QR + USB/NFC modal with one-click Chromium dialog fallback | `hidraw` CTAP2 and BlueZ caBLE v2 protocol engines are wired; physical hardware validation is ongoing, and `"Use Chromium dialog…"` is always available. See [Auth & extensions](docs/phase-3-auth-extensions.md). |
+| Passkeys & WebAuthn | Chromium’s separate Passkeys & Security Keys window | Live dialog opening, cancellation and retry are covered. Physical phone and USB sign-in need verification. See [phone sign-in](docs/auth-extensions.md#42-phone-and-security-key-sign-in). |
 | Extensions (MV3) | Local unpacked & CRX3-verified extensions + native messaging host projection | Chrome Web Store sync and MV2 background pages are intentionally unsupported; extensions never load in Private workspaces. |
 | Compositor & GPU | Zero-copy Vulkan DMA-BUF on Wayland (`wl_drm` / `zwp_linux_dmabuf_v1`) | Automatically falls back to 60 Hz software rendering when DMA-BUF import is unavailable (override with `--software` / `--accelerated`). |
 
 ## Automation
+
+**Approve session** lets a local CLI or MCP client reconnect until the browser exits. **Always allow** remembers the same client build, path, name and profile. Use **Ctrl+K** and type `>Disconnect all external sessions` to revoke access. [Review the scope and CLI example](docs/implementation-status.md#let-a-local-agent-keep-working).
 
 External control goes through one action catalog, and the catalog is the only way in. Only `call` needs a running browser; the rest work offline.
 

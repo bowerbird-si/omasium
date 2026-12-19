@@ -1087,14 +1087,30 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .build(),
         // Playwright-Grade Live Page Automation & Sandboxed Lua 5.4 Workflows (Phase 9)
         SpecBuilder::new(
+            "page.screenshot",
+            ActionDomain::Tab,
+            "Save a viewport, element or bounded full-page capture to a new file",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Tab])
+        .param("path",ParamType::String,true,"New absolute output path")
+        .param("selector",ParamType::String,false,"Main document element selector")
+        .param("full_page",ParamType::Boolean,false,"Use the entire document")
+        .param("format",ParamType::String,false,"png or jpeg")
+        .build(),
+        SpecBuilder::new(
             "page.snapshot",
             ActionDomain::Tab,
-            "Capture a compact revision-pinned @eN ARIA snapshot of a live tab via internal CDP",
+            "Inspect @eN refs, expanded controls, selected items and pagination. If truncated, follow next_offset",
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Tab])
         .availability(ActionAvailability::Shipped)
+        .param("offset",ParamType::Integer,false,"Zero-based offset into visible snapshot nodes")
+        .param("limit",ParamType::Integer,false,"Visible nodes per page, 1–500 (default 240). Follow next_offset for more")
+        .param("selector",ParamType::String,false,"Restrict the snapshot to matching CSS roots and their descendants")
         .example("omasium-ctl call page.snapshot --focused --json")
+        .example("omasium-ctl call page.snapshot --args '{\"selector\":\"main\",\"offset\":0,\"limit\":100}'")
         .build(),
         SpecBuilder::new(
             "page.click",
@@ -1106,6 +1122,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("ref", ParamType::String, false, "Revision-pinned snapshot ref (e.g. @e4)")
         .param("selector", ParamType::String, false, "CSS selector (pierces open shadow DOM)")
         .param("role", ParamType::String, false, "ARIA role (e.g. button, link, textbox)")
+        .param("expanded", ParamType::Boolean, false, "Match the declared aria-expanded state for a role")
         .param("name", ParamType::String, false, "Accessible name filter when using role")
         .param("text", ParamType::String, false, "Visible text substring match")
         .param("timeout_ms", ParamType::Integer, false, "Actionability timeout in milliseconds")
@@ -1120,10 +1137,11 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Tab])
-        .param("value", ParamType::String, true, "Text value to fill into the element")
+        .param("value", ParamType::String, true, "Replace the field text through Chromium input. An empty value clears only the editable draft")
         .param("ref", ParamType::String, false, "Revision-pinned snapshot ref (e.g. @e7)")
         .param("selector", ParamType::String, false, "CSS selector")
         .param("role", ParamType::String, false, "ARIA role (e.g. textbox, searchbox)")
+        .param("expanded", ParamType::Boolean, false, "Match the declared aria-expanded state for a role")
         .param("name", ParamType::String, false, "Accessible name or label")
         .param("timeout_ms", ParamType::Integer, false, "Actionability timeout in milliseconds")
         .availability(ActionAvailability::Shipped)
@@ -1132,7 +1150,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "page.press",
             ActionDomain::Tab,
-            "Press a key or chord on the active element or matched target",
+            "Press a key such as ArrowDown on the active or matched control. Escape can clear multi-selects and is guarded",
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Tab])
@@ -1140,6 +1158,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("ref", ParamType::String, false, "Optional target @eN ref")
         .param("selector", ParamType::String, false, "Optional CSS selector")
         .param("role", ParamType::String, false, "Optional ARIA role")
+        .param("expanded", ParamType::Boolean, false, "Match the declared aria-expanded state for a role")
         .param("name", ParamType::String, false, "Optional accessible name")
         .availability(ActionAvailability::Shipped)
         .build(),
@@ -1153,6 +1172,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("selector", ParamType::String, false, "CSS selector to wait for")
         .param("text", ParamType::String, false, "Visible text substring to wait for")
         .param("role", ParamType::String, false, "ARIA role to wait for")
+        .param("expanded", ParamType::Boolean, false, "Match the declared aria-expanded state for a role")
         .param("name", ParamType::String, false, "Accessible name to wait for")
         .param("url", ParamType::String, false, "URL glob or substring to wait for")
         .param("timeout_ms", ParamType::Integer, false, "Wait timeout in milliseconds")
@@ -1483,6 +1503,45 @@ fn register_shield_actions() -> Vec<ActionSpec> {
 fn register_routing_and_peek_actions() -> Vec<ActionSpec> {
     vec![
         SpecBuilder::new(
+            "profile.create",
+            ActionDomain::Organization,
+            "Create an isolated human profile in a browser window",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Window])
+        .param("name", ParamType::String, true, "New profile name")
+        .example(r#"omasium-ctl call profile.create --auth-kind owner --args '{"name":"Studio"}'"#)
+        .build(),
+        SpecBuilder::new(
+            "launcher.focus",
+            ActionDomain::Window,
+            "Activate a current launcher entry by window and tab ID",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Tab])
+        .availability(ActionAvailability::Gated)
+        .build(),
+        SpecBuilder::new(
+            "launcher.list",
+            ActionDomain::Window,
+            "List eligible ordinary tabs for the opt-in desktop launcher",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Browser])
+        .availability(ActionAvailability::Gated)
+        .build(),
+        SpecBuilder::new(
+            "app.open",
+            ActionDomain::Routing,
+            "Launch or focus a web app in an existing browser profile",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .targets(&[TargetKind::Browser])
+        .param("url", ParamType::String, true, "HTTP or HTTPS web app URL")
+        .param("app_profile", ParamType::String, false, "Saved profile name, defaults to Main")
+        .example("omasium --app=https://docs.rs/")
+        .build(),
+        SpecBuilder::new(
             "peek.open",
             ActionDomain::Routing,
             "Summon keybind/CLI-only floating Little Omasium (app_id=omasium-peek)",
@@ -1491,9 +1550,6 @@ fn register_routing_and_peek_actions() -> Vec<ActionSpec> {
         .targets(&[TargetKind::Browser])
         .shortcut("Super+Alt+B")
         .param("url", ParamType::String, false, "Optional URL to open")
-        .param("clipboard", ParamType::Boolean, false, "Read initial URL from clipboard")
-        .param("profile", ParamType::String, false, "Optional profile name (Main|Studio|Private)")
-        .availability(ActionAvailability::Planned)
         .events(&["peek.opened"])
         .example("omasium --peek https://docs.rs/")
         .build(),
@@ -1505,7 +1561,6 @@ fn register_routing_and_peek_actions() -> Vec<ActionSpec> {
         )
         .targets(&[TargetKind::Window])
         .shortcut("Ctrl+O")
-        .availability(ActionAvailability::Planned)
         .events(&["peek.promoted"])
         .build(),
         SpecBuilder::new(
@@ -1515,7 +1570,6 @@ fn register_routing_and_peek_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Window])
-        .availability(ActionAvailability::Planned)
         .events(&["peek.closed"])
         .build(),
         SpecBuilder::new(
@@ -1584,7 +1638,12 @@ fn register_downloads_media_pip_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Tab, TargetKind::Download])
-        .param("destination", ParamType::String, true, "Explicit approved destination path")
+        .param(
+            "destination",
+            ParamType::String,
+            true,
+            "Explicit approved destination path",
+        )
         .cancellable()
         .availability(ActionAvailability::Planned)
         .events(&["download.started", "download.completed"])
@@ -1596,7 +1655,12 @@ fn register_downloads_media_pip_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Download])
-        .param("latest", ParamType::Boolean, false, "Use the most recently completed download")
+        .param(
+            "latest",
+            ParamType::Boolean,
+            false,
+            "Use the most recently completed download",
+        )
         .availability(ActionAvailability::Planned)
         .build(),
         SpecBuilder::new(
@@ -1673,7 +1737,12 @@ fn register_downloads_media_pip_actions() -> Vec<ActionSpec> {
         )
         .targets(&[TargetKind::Tab])
         .shortcut("Alt+Shift+M")
-        .param("muted", ParamType::Boolean, false, "Explicit mute state; toggles if omitted")
+        .param(
+            "muted",
+            ParamType::Boolean,
+            false,
+            "Explicit mute state; toggles if omitted",
+        )
         .availability(ActionAvailability::Planned)
         .events(&["media.mute_changed"])
         .build(),
@@ -1689,22 +1758,20 @@ fn register_downloads_media_pip_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "pip.toggle",
             ActionDomain::Pip,
-            "Toggle native GPUI floating Picture-in-Picture (app_id=omasium-pip) for a video tab",
+            "Move a live tab into or out of a compact floating window",
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Tab])
         .shortcut("Ctrl+Alt+P")
-        .availability(ActionAvailability::Planned)
         .events(&["pip.toggled"])
         .build(),
         SpecBuilder::new(
             "pip.close",
             ActionDomain::Pip,
-            "Close floating Picture-in-Picture (pausing regular media while keeping WebRTC calls alive)",
+            "Close the floating tab window",
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser])
-        .availability(ActionAvailability::Planned)
         .events(&["pip.closed"])
         .build(),
     ]
@@ -2024,6 +2091,15 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
         )
         .targets(&[TargetKind::Profile])
         .availability(ActionAvailability::Planned)
+        .build(),
+        SpecBuilder::new(
+            "supervision.status",
+            ActionDomain::Supervision,
+            "Check your pending, session or remembered approval and allowed actions. Reuse the same client ID and browser profile",
+            AuthorityRequirement::SessionRead,
+        )
+        .targets(&[TargetKind::Session, TargetKind::Window, TargetKind::Tab])
+        .example("omasium-ctl --json call supervision.status --auth-kind external --client-id my-agent")
         .build(),
         SpecBuilder::new(
             "supervision.request_grant",

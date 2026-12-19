@@ -1,0 +1,95 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Action fixture</title>
+<style>
+  button { display:flex; width:112px; }
+  [hidden] { display:none !important; }
+  nav { height:64px; overflow:auto }
+  nav a { display:block }
+  main { height:180px; overflow:auto }
+  form { margin-top:820px }
+</style>
+<h1>Log in</h1><a href="#help">Help</a><a href="#about">About</a>
+<button id="old" hidden>Continue with Google</button>
+<button id="go"><span>Continue with Google</span></button>
+<nav></nav>
+<main><form>
+  <input hidden name="name">
+  <label>Name <input name="name"></label>
+  <label>IPv4 address <input name="ipv4_address"></label>
+  <input type="password" value="dummy-password" aria-label="Test password">
+  <button type="button" disabled>Disabled</button>
+  <button type="button">Duplicate</button><button type="button">Duplicate</button>
+</form>
+<div role="group" id="hosts" aria-label="Widget settings">
+  <div id="chips">
+    <span data-chip>one.example.test<button type="button" aria-label="Remove one.example.test">×</button></span>
+    <span>two.example.test<button type="button" aria-label="Remove two.example.test">×</button></span>
+  </div>
+  <input role="combobox" aria-label="Hostnames" aria-expanded="false" aria-controls="choices"
+         aria-autocomplete="list" aria-describedby="chips" id="draft">
+  <button type="button" id="done">Done</button>
+</div>
+<div role="combobox" id="single" aria-expanded="false" aria-label="Region">
+  <input id="region" value="keep">
+</div>
+</main>
+<!-- The list is portalled outside the scoped editor, like a custom select. -->
+<div id="choices" role="listbox" aria-multiselectable="true" hidden>
+  <div role="option" aria-selected="true">one.example.test</div>
+  <div role="option" aria-selected="true">two.example.test</div>
+  <div role="option" id="suggestion" aria-selected="false">draft.example.test</div>
+</div>
+<select multiple aria-label="Zones" id="zones"></select>
+<script>
+  for (let i=0; i<18; i++) {
+    document.getElementById("zones").add(new Option("Zone " + i, String(i), true, true));
+  }
+  const nav = document.querySelector("nav");
+  for (let i=0; i<340; i++) {
+    const link=document.createElement("a");
+    link.href="#item-"+i;
+    link.textContent="Sidebar item "+i;
+    nav.append(link);
+  }
+  window.clicks = 0;
+  document.querySelector("#go").onclick = () => {
+    window.clicks++;
+    document.querySelector("h1").insertAdjacentHTML("beforebegin", "<a href='#added'>Inserted</a>");
+  };
+  window.edits = [];
+  document.addEventListener("input", e => window.edits.push([e.target.name,e.target.value]));
+  window.vetoes = 0;
+  window.singleEscape = false;
+  const region = document.getElementById("region");
+  region.onbeforeinput = e => {
+    window.vetoes++;
+    e.preventDefault();
+  };
+  region.onkeydown = e => { window.singleEscape = e.key === "Escape" && e.isTrusted; };
+  const draft = document.getElementById("draft");
+  const choices = document.getElementById("choices");
+  window.events = [];
+  for (const type of ["beforeinput","input","keydown","keyup"]) {
+    draft.addEventListener(type, e => window.events.push([type,e.isTrusted,e.key || ""]));
+  }
+  draft.onkeydown = e => {
+    // Deliberately destructive. The browser must never send these to
+    // clear a draft when there are selected hostnames.
+    if (e.key === "Escape" || (!draft.value && ["Backspace","Delete"].includes(e.key))) {
+      document.getElementById("chips").replaceChildren();
+      for (const option of choices.children) option.setAttribute("aria-selected","false");
+    }
+    if (e.key === "ArrowDown" && e.isTrusted) {
+      e.preventDefault();
+      draft.setAttribute("aria-expanded","true");
+      draft.setAttribute("aria-activedescendant","suggestion");
+      choices.hidden = false;
+    }
+  };
+  draft.onblur = () => {
+    choices.hidden = true;
+    draft.setAttribute("aria-expanded","false");
+    draft.removeAttribute("aria-activedescendant");
+  };
+</script>

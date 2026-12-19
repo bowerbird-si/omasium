@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""Exercise the CLI without consulting the user's desktop or application data."""
+
+import json
+import os
+import shutil
+import subprocess as sp
+import tempfile
+from pathlib import Path
+
+cli = Path(__file__).resolve().parents[1] / "target/debug/omasium-ctl"
+with tempfile.TemporaryDirectory() as work:
+    root = Path(work)
+    env = dict(
+        os.environ,
+        HOME=work,
+        XDG_CONFIG_HOME=work + "/config",
+        XDG_DATA_HOME=work + "/data",
+        PATH=work + ":" + os.environ["PATH"],
+    )
+    original = {"http": "first.desktop", "https": "second.desktop"}
+    for proto, value in original.items():
+        (root / proto).write_text(value)
+    tool = root / "xdg-mime"
+    tool.write_text("""#!/usr/bin/env python3
+from pathlib import Path
+import os, sys
+scheme = sys.argv[-1].split("/")[-1]
+p = Path(os.environ["HOME"])/scheme
+if sys.argv[1:3] == ["query", "default"]:
+    print(p.read_text())
+elif sys.argv[1] == "default":
+    if os.getenv("FAIL") == scheme and sys.argv[2] == "omasium.desktop":
+        raise SystemExit(1)
+    p.write_text(sys.argv[2])
+else:
+    raise SystemExit(2)
+""")
+    tool.chmod(0o700)
+
+    def call(*args, fail="", ok=True):
+        result = sp.run(
+            [cli, "--json", "desktop", *args],
+            check=False,
+            env=dict(env, FAIL=fail),
+            capture_output=True,
+            timeout=6,
+            text=True,
+        )
+        assert (result.returncode == 0) == ok, (args, result.stderr, result.stdout)
+        return json.loads(result.stdout)
+
+    assert call("status") == dict(original, can_restore=False)
+    call("set-default", fail="https", ok=False)
+    assert call("status") == dict(original, can_restore=False)
+    assert call("set-default") == {"http": "omasium.desktop", "https": "omasium.desktop", "can_restore": True}
+    (root / "https").write_text("third.desktop")
+    assert call("restore-default") == {
+        "http": "first.desktop",
+        "https": "third.desktop",
+        "can_restore": False,
+    }
+    args = ["install-app", "fixture", "Fixture App", "https://example.org/a%20b"]
+    entry = Path(call(*args)["installed"])
+    assert entry.is_file()
+    if shutil.which("desktop-file-validate"):
+        sp.run(["desktop-file-validate", entry], check=True, env=env)
+    call(*args, ok=False)
+    call("remove-app", "fixture")
+    assert not entry.exists()
+    print("Default browser rollback, undo, handler preservation and app entries passed")

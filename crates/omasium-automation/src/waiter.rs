@@ -66,17 +66,21 @@ impl ArmedWait {
     }
 
     /// Poll buffered events once without blocking, returning the first event accepted by `extract`.
-    pub fn try_poll_match<B, R, F>(&self, backend: &mut B, extract: &mut F) -> Option<R>
+    pub fn try_poll_match<B, R, F>(
+        &self,
+        backend: &mut B,
+        extract: &mut F,
+    ) -> Result<Option<R>, AutomationError>
     where
         B: PageBackend + ?Sized,
         F: FnMut(PageEvent) -> Option<R>,
     {
-        for evt in backend.poll_events(&self.tab_id, self.sub_id) {
+        for evt in backend.poll_events_checked(&self.tab_id, self.sub_id)? {
             if let Some(matched) = extract(evt) {
-                return Some(matched);
+                return Ok(Some(matched));
             }
         }
-        None
+        Ok(None)
     }
 
     /// Wait until a matching event arrives on this armed subscription, respecting
@@ -101,9 +105,12 @@ impl ArmedWait {
                 return Err(err);
             }
 
-            if let Some(matched) = self.try_poll_match(backend, &mut extract) {
-                backend.unsubscribe_events(&self.tab_id, self.sub_id);
-                return Ok(matched);
+            match self.try_poll_match(backend, &mut extract) {
+                Ok(None) => {}
+                result => {
+                    backend.unsubscribe_events(&self.tab_id, self.sub_id);
+                    return result.map(|value| value.expect("matched event"));
+                }
             }
 
             let now = Instant::now();

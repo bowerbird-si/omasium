@@ -72,7 +72,7 @@ pub struct BridgeCancelMessage {
 pub enum BridgeReplyMessage {
     /// Native GPUI Passkey Modal succeeded with a W3C credential response.
     Complete { credential: WebAuthnResponse },
-    /// Human clicked `"Use Chromium dialog…"`: replay the untouched original call
+    /// Replay the untouched original call
     /// through Chromium's built-in `CredentialsContainer.prototype.create/get`.
     FallbackChromium,
     /// Ceremony failed, timed out, or was cancelled (`DOMException(message, name)`).
@@ -302,7 +302,15 @@ const WEBAUTHN_BRIDGE_JS_DEFAULT: &str = r#"(function omasiumWebAuthnBootstrap()
           if (!ALLOW_CHROMIUM_FALLBACK) {
             throw new DOMException("Chromium fallback dialog is disabled.", "NotAllowedError");
           }
-          return origFn.call(container, options);
+          // Only the completion signal crosses the bridge. The credential stays
+          // in Chromium and the page that initiated the request.
+          return (async () => {
+            try {
+              return await origFn.call(container, options);
+            } finally {
+              try { bridge.cancel({ ceremonyId, reason: "native_finished" }); } catch (_) {}
+            }
+          })();
         }
         if (reply.action === "complete") {
           return buildCredential(kind, reply.credential);

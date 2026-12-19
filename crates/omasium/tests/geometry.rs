@@ -182,8 +182,16 @@ impl LiveHarness {
             let title_ok = title_needles
                 .iter()
                 .all(|needle| self.last_title.contains(needle));
-            if title_ok && let Some(paint) = frame.take() {
-                return paint;
+            // The compositor can resize the backing buffer before the page
+            // has reflowed. Title and paint notifications arrive independently.
+            // Wait for the fixture's center cross at the new size, then check
+            // each independent corner marker, scale and dimensions below.
+            if title_ok
+                && frame.as_ref().is_some_and(|paint| {
+                    !self.last_title.starts_with("geometry ") || center_lines_ready(paint)
+                })
+            {
+                return frame.take().unwrap();
             }
             let Some((event, pixels)) = self.next_message(deadline) else {
                 break;
@@ -285,6 +293,15 @@ impl Drop for LiveHarness {
 fn pixel_at(frame: &PaintFrame, x: u32, y: u32) -> [u8; 4] {
     let idx = ((y * frame.width + x) * 4) as usize;
     frame.pixels[idx..idx + 4].try_into().unwrap()
+}
+
+fn center_lines_ready(frame: &PaintFrame) -> bool {
+    // The fixture uses 1 CSS px hairlines at 50% of each axis. Allow
+    // subpixel rounding through 2x output scaling and 125% zoom.
+    let ink = [0x35, 0x3b, 0x21, 0xff];
+    let near_center = |size: u32| (size / 2).saturating_sub(2)..(size / 2 + 4).min(size);
+    near_center(frame.width).any(|x| pixel_at(frame, x, frame.height * 3 / 4) == ink)
+        && near_center(frame.height).any(|y| pixel_at(frame, frame.width * 3 / 4, y) == ink)
 }
 
 fn assert_corner_colors(frame: &PaintFrame) {

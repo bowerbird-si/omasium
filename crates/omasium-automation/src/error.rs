@@ -225,6 +225,9 @@ pub enum AutomationError {
         candidates: Vec<CandidateSummary>,
     },
 
+    #[error("snapshot ref '{0}' is no longer available. Request a new page.snapshot for this tab")]
+    DetachedSnapshotRef(String),
+
     #[error(
         "stale snapshot ref '{ref_id}': captured at document revision {expected_revision}, current revision is {current_revision}"
     )]
@@ -299,6 +302,21 @@ pub enum AutomationError {
     #[error("markdown extraction failed: {0}")]
     Extract(String),
 
+    #[error(
+        "{0} may remove selected items. To clear just the draft, use page.fill with an empty value and inspect page.snapshot"
+    )]
+    SelectionAtRisk(String),
+
+    #[error(
+        "The requested text could not be confirmed after one input attempt. Inspect the field before retrying"
+    )]
+    InputNotConfirmed,
+
+    #[error(
+        "The widget changed its selected items while editing. Inspect the form before continuing"
+    )]
+    SelectionChanged,
+
     #[error("unsupported automation operation: {0}")]
     Unsupported(String),
 
@@ -319,6 +337,7 @@ impl AutomationError {
                 reason: CancelReason::DeadlineExceeded,
             } => ActionStatus::Timeout,
             Self::StaleSnapshotRef { .. }
+            | Self::DetachedSnapshotRef(_)
             | Self::StaleDocument { .. }
             | Self::UnknownTab(_)
             | Self::UnknownFrame(_)
@@ -340,6 +359,9 @@ impl AutomationError {
                 reason: CancelReason::UserCancelled,
             } => ActionStatus::Disconnected,
             Self::InvalidLocator(_)
+            | Self::SelectionAtRisk(_)
+            | Self::InputNotConfirmed
+            | Self::SelectionChanged
             | Self::ActionabilityFailed { .. }
             | Self::InvalidRoutePattern { .. }
             | Self::LuaSyntax(_)

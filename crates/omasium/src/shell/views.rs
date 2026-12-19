@@ -366,6 +366,7 @@ pub fn render_overlay(
         )
         .into_any_element(),
         OverlayKind::Dialog => render_dialog_card(
+            shell,
             committed_address,
             document,
             a11y_nodes,
@@ -394,7 +395,14 @@ pub fn render_overlay(
         }
         OverlayKind::TrustModal => {
             if let Some(modal) = shell.active_trust_modal() {
-                render_trust_modal(modal, shell.trust_modal_focus(), theme, cx).into_any_element()
+                render_trust_modal(
+                    modal,
+                    shell.permission_description(),
+                    shell.trust_modal_focus(),
+                    theme,
+                    cx,
+                )
+                .into_any_element()
             } else {
                 div().into_any_element()
             }
@@ -470,6 +478,7 @@ fn modal_shell(
 }
 
 fn render_dialog_card(
+    shell: &Shell,
     address: &str,
     document: u64,
     a11y_nodes: usize,
@@ -525,6 +534,8 @@ fn render_dialog_card(
                     "Document {document} · {a11y_nodes} accessible nodes"
                 )),
         )
+        .child(shell.media_details(theme, cx))
+        .child(shell.site_details(theme, cx))
         .child(
             div()
                 .flex()

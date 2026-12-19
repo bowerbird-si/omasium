@@ -202,6 +202,14 @@ pub struct UlidGenerator {
 }
 
 impl UlidGenerator {
+    /// Each live owner needs a distinct sequence even when several windows are
+    /// created at the same clock tick. Tests may supply a deterministic seed.
+    #[must_use]
+    pub fn independent() -> Self {
+        use std::hash::BuildHasher;
+        Self::with_seed(std::collections::hash_map::RandomState::new().hash_one(std::process::id()))
+    }
+
     /// Create a generator seeded deterministically with `seed`.
     #[must_use]
     pub const fn with_seed(seed: u64) -> Self {

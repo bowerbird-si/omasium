@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Exercise the GPUI window in a private, headless Wayland session on Linux."""
+
 import json
 import os
-from pathlib import Path
 import platform
 import re
 import resource
@@ -10,9 +10,10 @@ import signal
 import subprocess as sp
 import tempfile
 import time
+from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-APP = ROOT / "target/debug/omasium"
+APP = Path(os.environ.get("OMASIUM_TEST_BIN_DIR", ROOT / "target/debug")) / "omasium"
 
 
 def require(condition, reason):
@@ -57,12 +58,18 @@ def renderers(pid):
             if not any(t.read_text().strip() == "Compositor" for t in proc.glob("task/*/comm")):
                 continue
             status = fields(proc / "status")
-            require(status["NoNewPrivs"].strip() == "1" and status["Seccomp"].strip() == "2"
-                    and int(status["Seccomp_filters"]) > 0 and int(status["CapEff"], 16) == 0,
-                    "renderer process restrictions missing")
+            require(
+                status["NoNewPrivs"].strip() == "1"
+                and status["Seccomp"].strip() == "2"
+                and int(status["Seccomp_filters"]) > 0
+                and int(status["CapEff"], 16) == 0,
+                "renderer process restrictions missing",
+            )
             for ns in ("pid", "user", "net"):
-                require(os.readlink(proc / "ns" / ns) != os.readlink(host / "ns" / ns),
-                        f"renderer shares {ns} namespace with shell")
+                require(
+                    os.readlink(proc / "ns" / ns) != os.readlink(host / "ns" / ns),
+                    f"renderer shares {ns} namespace with shell",
+                )
             found[child] = int(status["VmRSS"].split()[0])
         except FileNotFoundError:
             continue
@@ -80,7 +87,7 @@ def measure(pid):
     start, before = time.monotonic(), ticks()
     time.sleep(1)
     cpu = (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - start)
-    return dict(tree_pss_kib=pss, processes=len(tree), idle_cpu_percent=round(100 * cpu, 1))
+    return {"tree_pss_kib": pss, "processes": len(tree), "idle_cpu_percent": round(100 * cpu, 1)}
 
 
 def session_exists(leader):
@@ -111,26 +118,28 @@ def exercise(index, out, env):
         until(lambda: message in log.read_text(errors="replace"), f"missing {message} in {log}")
 
     def shot(name):
-        time.sleep(.35)
+        time.sleep(0.35)
         run("grim", "-s", "1", str(out / f"{name}.png"))
 
     def page_pixels():
-        return run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 3)[-1][960 * 3 * 42:]
+        return run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 3)[-1][960 * 3 * 42 :]
 
     def title(text):
         until(lambda: text.encode() in run("swaymsg", "-r", "-t", "get_tree"), f"missing title {text}")
 
     run("swaymsg", "output HEADLESS-1 mode 960x640 scale 1")
-    time.sleep(.15)
+    time.sleep(0.15)
     with log.open("wb") as stream:
         start = time.monotonic()
-        app = sp.Popen([APP], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+        app = sp.Popen(
+            [APP, "omasium://journal/"], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True
+        )
         try:
             expect("document 1 · first frame")
             result = {"observed_frame_ms": round((time.monotonic() - start) * 1000)}
             expect("document 1 · committed omasium://journal/")
             title("Following the Scheldt")
-            time.sleep(.5)
+            time.sleep(0.5)
             initial = page_pixels()
             require(initial.count(bytes.fromhex("f6f3eb")) > 50000, "missing paper background")
             result.update(measure(app.pid))
@@ -142,26 +151,59 @@ def exercise(index, out, env):
             if index == 1:
                 shot("journal")
                 keys("-k", "Page_Down")
-                time.sleep(.5)
+                time.sleep(0.5)
                 require(initial != page_pixels(), "page did not scroll")
                 shot("scroll")
                 keys("-k", "Home", "-s", "550", "-k", "Tab", "-s", "120", "-k", "Return")
                 expect("document 2 · committed omasium://draft/")
                 expect("document 2 · first frame")
                 title("Write a note")
-                keys("-d", "30", "Ferry stop", "-k", "Tab", "-s", "120", "-d", "30",
-                     "Ghent, 2026.", "-k", "Return", "-d", "30", "Before dawn!")
+                keys(
+                    "-d",
+                    "30",
+                    "Ferry stop",
+                    "-k",
+                    "Tab",
+                    "-s",
+                    "120",
+                    "-d",
+                    "30",
+                    "Ghent, 2026.",
+                    "-k",
+                    "Return",
+                    "-d",
+                    "30",
+                    "Before dawn!",
+                )
                 shot("draft")
                 keys("-k", "Tab", "-s", "120", "-k", "Return")
                 title("Note kept")
                 shot("saved")
+                before_resize = len(log.read_text())
                 run("swaymsg", "output HEADLESS-1 mode 1560x1040 scale 2")
-                time.sleep(.6)
+                time.sleep(0.6)
                 shot("resized")
-                require(run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 2)[1] == b"780 520",
-                        "resize did not reach compositor")
-                require(re.search(r"document 2 · first frame (780×478|1560×956)", log.read_text()),
-                        "resized frame did not reach GPUI")
+                require(
+                    run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 2)[1] == b"780 520",
+                    "resize did not reach compositor",
+                )
+                # CEF receives the content area after the docked rail and top bar.
+                width, height = (780 - 232), (520 - 30)
+                until(
+                    lambda: any(
+                        f"document 2 · first frame {width * s}×{height * s}"
+                        in log.read_text()[before_resize:]
+                        for s in (1, 2)
+                    ),
+                    "resized content frame did not reach GPUI",
+                )
+                before_fractional = len(log.read_text())
+                run("swaymsg", "output HEADLESS-1 mode 1440x960 scale 1.5")
+                until(
+                    lambda: "document 2 · first frame 1092×915" in log.read_text()[before_fractional:],
+                    "missing fractional-scale content frame",
+                )
+                shot("fractional")
                 keys(*chord("alt", "Left"))
                 expect("document 3 · committed omasium://journal/")
                 title("Following the Scheldt")
@@ -197,10 +239,14 @@ def exercise(index, out, env):
                 keys(*chord("ctrl", "w"))
             require(app.wait(timeout=7) == 0, "window exited with an error")
             expect("CEF shut down cleanly")
-            until(lambda: not session_exists(app.pid) and not any(Path(f"/proc/{p}").exists() for p in seen),
-                  "child survived close")
-            require(not re.search(rb'"app_id"\s*:\s*"omasium"', run("swaymsg", "-r", "-t", "get_tree")),
-                    "window survived close")
+            until(
+                lambda: not session_exists(app.pid) and not any(Path(f"/proc/{p}").exists() for p in seen),
+                "child survived close",
+            )
+            require(
+                not re.search(rb'"app_id"\s*:\s*"omasium"', run("swaymsg", "-r", "-t", "get_tree")),
+                "window survived close",
+            )
             return result
         finally:
             if app.poll() is None:
@@ -208,38 +254,1185 @@ def exercise(index, out, env):
                 app.wait(timeout=5)
 
 
+def broker(env, action, *options, succeeds=True):
+    proc = sp.run(
+        [APP.with_name("omasium-ctl"), "--json", "call", action, "--auth-kind", "owner", *options],
+        check=False,
+        capture_output=True,
+        timeout=6,
+        env=env,
+    )
+    require((proc.returncode == 0) == succeeds, f"{action} failed {proc.stdout[:320]} {proc.stderr[:160]}")
+    response = json.loads(proc.stdout)
+    return response["result"] if succeeds else response["error"]["code"]
+
+
+def approval(out, env):
+    """Separate external CLI processes, browser-owned consent, then real input."""
+    import runpy
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            if self.path == "/automation":
+                self.wfile.write((ROOT / "fixtures/compat-probe/automation.html").read_bytes())
+                return
+            self.wfile.write(b"""<!doctype html><title>Login fixture</title><style>
+                input{position:fixed;inset:0;width:100vw;height:100vh;background:#F7F1DC}</style>
+                <input id="name" aria-label="Test" onclick="document.title='Clicked'"
+                 oninput="document.title='Typed '+this.value">""")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=server.serve_forever, daemon=True).start()
+    url = f"http://127.0.0.1:{server.server_port}/"
+
+    def agent(action, *args, client="test-agent", status=0):
+        proc = sp.run(
+            [
+                APP.with_name("omasium-ctl"),
+                "--json",
+                "call",
+                action,
+                "--auth-kind",
+                "external",
+                "--client-id",
+                client,
+                *args,
+            ],
+            check=False,
+            capture_output=True,
+            timeout=10,
+            env=env,
+        )
+        payload = json.loads(proc.stdout)
+        require(
+            proc.returncode == status if status == 0 else payload.get("error", {}).get("code") == status,
+            f"{action}: {proc.stdout[:320]} {proc.stderr[:160]}",
+        )
+        if status in ("approval_required", "pending_decision"):
+            require("supervision.status" in payload["error"]["message"], "missing approval guidance")
+        if status == "pending_decision":
+            details = payload["error"]["details"]
+            require(
+                details["status_action"] == "supervision.status"
+                and details["client_id"] == client
+                and details["window_id"] == payload["target"]["window_id"],
+                "missing reconnect details",
+            )
+            return payload["decision_id"]
+        return payload.get("result")
+
+    def mcp(action, arguments, expected_error=None):
+        import select
+
+        # The stdio client starts unprivileged and must use its own approval.
+        with sp.Popen(
+            [APP.with_name("omasium-mcp"), "--client-id", "test-agent"],
+            stdin=sp.PIPE,
+            stdout=sp.PIPE,
+            stderr=sp.DEVNULL,
+            env=env,
+        ) as client:
+
+            def send(payload):
+                client.stdin.write(json.dumps(dict(jsonrpc="2.0", **payload)).encode() + b"\n")
+                client.stdin.flush()
+
+            def read():
+                require(select.select([client.stdout], [], [], 8)[0], "MCP response timed out")
+                data = json.loads(client.stdout.readline())
+                require("result" in data, f"Bad MCP reply {str(data)[:320]}")
+                return data["result"]
+
+            try:
+                send(
+                    {
+                        "id": 1,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": "2025-06-18",
+                            "capabilities": {},
+                            "clientInfo": {"name": "live-smoke", "version": "1"},
+                        },
+                    }
+                )
+                read()
+                send({"method": "notifications/initialized"})
+                send({"id": 2, "method": "tools/call", "params": {"name": action, "arguments": arguments}})
+                result = read()
+                data = result.get("structuredContent", {})
+                require(
+                    data and (data.get("error") or {}).get("code") == expected_error,
+                    f"MCP {action} returned {str(result)[:320]}",
+                )
+                return data.get("result")
+            finally:
+                client.stdin.close()
+                try:
+                    client.wait(timeout=4)
+                except sp.TimeoutExpired:
+                    client.kill()
+
+    def request():
+        decision = agent(
+            "supervision.request_grant",
+            "--args",
+            json.dumps({"requested_action": "tab.open"}),
+            status="pending_decision",
+        )
+        time.sleep(0.25)
+        return decision
+
+    def choose(x):
+        # The path in the consent text can wrap. Locate the card's lower edge
+        # along its empty left gutter rather than assuming a fixed window height.
+        def card_bottom():
+            ppm = sp.check_output(["grim", "-t", "ppm", "-"], timeout=5, env=env)
+            magic, dimensions, maximum, pixels = ppm.split(b"\n", 3)
+            require((magic, dimensions, maximum) == (b"P6", b"960 640", b"255"), "unexpected output")
+
+            def pixel(y):
+                offset = (y * 960 + 254) * 3
+                return pixels[offset : offset + 3]
+
+            if pixel(320) == pixel(80) or max(pixel(320)) > 80:
+                return None
+            return next((y for y in range(408, 580) if pixel(y) != pixel(320)), None)
+
+        bottom = None
+
+        def visible():
+            nonlocal bottom
+            bottom = card_bottom()
+            return bottom is not None
+
+        until(visible, "consent prompt missing")
+        pointer.move_abs(x, bottom - 32, 960, 640)
+        time.sleep(0.15)
+        pointer.left_click()
+        time.sleep(0.3)
+
+    def key(*args):
+        sp.run(["wtype", "-s", "140", *args, "-s", "250"], check=True, env=env, timeout=6)
+
+    def active():
+        return next((r["title"] for r in broker(env, "tab.list")["tabs"] if r["is_active"]), None)
+
+    def click_and_type(text):
+        pointer.move_abs(620, 389, 960, 640)
+        time.sleep(0.15)
+        pointer.left_click()
+        until(lambda: active() == "Clicked", "page click blocked by consent")
+        key("-M", "ctrl", "-k", "a", "-m", "ctrl", text)
+        until(lambda: active() == "Typed " + text, "keyboard blocked after decision")
+
+    def automation_checks():
+        request()
+        key("-M", "ctrl", "-k", "l", "-m", "ctrl")
+        require(not agent("supervision.status")["pending_decision"], "address shortcut left a hidden grant")
+        key("-k", "Escape")
+        request()
+        broker(env, "tab.open", "--args", json.dumps({"url": url + "background", "background": True}))
+        require(agent("supervision.status")["pending_decision"], "background tab cancelled consent")
+        tab = broker(env, "tab.open", "--args", json.dumps({"url": url + "automation"}))["tab_id"]
+        until(lambda: active() == "Action fixture", "foreground tab did not load")
+
+        def call(action, ok=True, revision=None, **args):
+            pin = [] if revision is None else ["--document", str(revision)]
+            return broker(env, action, "--tab", tab, *pin, "--args", json.dumps(args), succeeds=ok)
+
+        def observe(expr):
+            return call("page.eval", expression=expr)["value"]
+
+        focused = observe("document.hasFocus()")
+        snap = call("page.snapshot")
+        require(
+            snap["truncated"]
+            and snap["truncation_reason"] == "node_limit"
+            and "next_offset=240" in snap["compact"].splitlines()[0],
+            "missing early truncation notice",
+        )
+        button = next(n for n in snap["nodes"] if n["role"] == "button")
+        require(button["ref_id"] == "@e4", "fixture ref layout changed")
+        require(focused, "owner tab.open left the new document unfocused")
+        state = agent("supervision.status")
+        require(
+            not state["pending_decision"] and not state["approved"], "owner navigation left a pending grant"
+        )
+        key("-M", "ctrl", "-k", "l", "-m", "ctrl")
+        until(lambda: not observe("document.hasFocus()"), "address bar did not take focus")
+        call("page.snapshot")
+        require(not observe("document.hasFocus()"), "read-only snapshot stole keyboard focus")
+        revision = snap["document_revision"]
+        require(
+            call("page.click", ref=button["ref_id"], revision=revision + 1, ok=False) == "document_changed",
+            "mismatched document revision accepted",
+        )
+        require(not observe("document.hasFocus()"), "a stale command stole keyboard focus")
+        clicked = call("page.click", ref=button["ref_id"], revision=revision, timeout_ms=1400)
+        require(observe("document.hasFocus()"), "click left keyboard focus in browser chrome")
+        require(clicked["clicked"] and observe("window.clicks") == 1, "ref selected the hidden node")
+        call("page.click", ref="@e4")
+        call("page.click", role="button", name="Continue with Google")
+        require(observe("window.clicks") == 3, "ref drifted after a DOM insertion")
+        first = call("page.snapshot", limit=130)
+        require(
+            first["has_more"] and first["next_offset"] == 130 and first["node_count"] == 130,
+            "missing next page",
+        )
+        all_refs = []
+        page = first
+        while True:
+            all_refs.extend(n["ref_id"] for n in page["nodes"])
+            require("dummy-password" not in str(page), "password value exposed")
+            require(page["truncated"] == page["has_more"], "truncation disagrees with continuation")
+            if not page["has_more"]:
+                require(page["truncation_reason"] is None, "false truncation reason on final page")
+                break
+            require(page["next_offset"] == len(all_refs) and len(all_refs) < 500, "bad paging offset")
+            page = call("page.snapshot", offset=page["next_offset"], limit=130)
+        require(len(all_refs) == len(set(all_refs)) == first["total_nodes"] > 340, "paging overlaps")
+        require(
+            call("page.snapshot", selector="[", ok=False) == "automation_error",
+            "invalid CSS silently broadened scope",
+        )
+        form = call("page.snapshot", selector="main", revision=revision)
+        require(
+            "Sidebar item" not in form["compact"] and "IPv4 address" in form["compact"], "missing main form"
+        )
+        ip = next(n for n in form["nodes"] if n["name"] == "IPv4 address" and n["role"] == "textbox")
+        require(ip["ref_id"] in all_refs, "scoped snapshot changed a ref")
+        key("-M", "ctrl", "-k", "l", "-m", "ctrl")
+        until(lambda: not observe("document.hasFocus()"), "address bar did not take focus before fill")
+        call("page.fill", selector="input[name=name]", value="test")
+        require(observe("document.hasFocus()"), "fill left keyboard focus in browser chrome")
+        call("page.fill", selector="input[name=ipv4_address]", value="192.0.2.1")
+        call("page.fill", ref=ip["ref_id"], value="192.0.2.2")
+        require(
+            observe("window.edits")
+            == [["name", "test"], ["ipv4_address", "192.0.2.1"], ["ipv4_address", "192.0.2.2"]],
+            "fill hit a different control",
+        )
+        require(observe("document.activeElement.name") == "ipv4_address", "wrong focus after fill")
+        key("-M", "ctrl", "-k", "a", "-m", "ctrl", "manual")
+        require(observe("document.activeElement.value") == "manual", "typing missed the filled input")
+        call("page.click", role="button", name="Duplicate", ok=False, timeout_ms=500)
+        call("page.click", role="button", name="Disabled", ok=False, timeout_ms=500)
+        observe(
+            "document.querySelector('#go').replaceWith(document.querySelector('#go').cloneNode(true)); true"
+        )
+        require(
+            call("page.click", ref="@e4", ok=False, timeout_ms=500) == "stale_snapshot_ref",
+            "a replacement control inherited a stale reference",
+        )
+        original = ["one.example.test", "two.example.test"]
+
+        def widget(expanded, value):
+            scoped = call("page.snapshot", selector="#hosts", revision=revision)
+            require(
+                not scoped["truncated"] and "Sidebar item" not in scoped["compact"], "scoped widget clipped"
+            )
+            combo = next(n for n in scoped["nodes"] if n["role"] == "combobox")
+            require(
+                combo["multiselectable"] and combo["expanded"] is expanded and combo["controls"] == "choices",
+                f"wrong combo state {combo}",
+            )
+            require(
+                combo["selected_items"] == original
+                and combo["selected_count"] == 2
+                and not combo["selected_items_truncated"]
+                and combo["value"] == value,
+                f"draft changed the original selection or was not edited {combo}",
+            )
+            require(
+                "selected_count=2" in scoped["compact"]
+                and f"expanded={str(expanded).lower()}" in scoped["compact"],
+                "compact widget state missing",
+            )
+            return combo
+
+        native = call("page.snapshot", selector="#zones", limit=1)["nodes"][0]
+        require(
+            native["multiselectable"]
+            and native["selected_count"] == 18
+            and len(native["selected_items"]) == 16
+            and native["selected_items_truncated"],
+            "long selection summary was silently clipped",
+        )
+        ref = widget(False, "")["ref_id"]
+        call("page.fill", ref=ref, value="draft.example.test", revision=revision)
+        widget(False, "draft.example.test")
+        call("page.press", role="combobox", name="Hostnames", expanded=False, key="ArrowDown")
+        require(
+            widget(True, "draft.example.test")["active_descendant"] == "suggestion", "missing active option"
+        )
+        call(
+            "page.press",
+            role="combobox",
+            name="Hostnames",
+            expanded=False,
+            key="ArrowDown",
+            ok=False,
+            timeout_ms=300,
+        )
+        state = call(
+            "workflow.run",
+            script="""
+            local page = omasium.tab("current")
+            local scoped = page:snapshot({selector="#hosts"})
+            for _, node in ipairs(scoped.nodes) do
+                if node.role == "combobox" then
+                    return {expanded=node.expanded, first=node.selected_items[1], ref=node.ref}
+                end
+            end
+        """,
+        )["value"]
+        require(
+            state == {"expanded": True, "first": original[0], "ref": ref},
+            "workflow lost scoped control state",
+        )
+        options = call("page.snapshot", selector="#choices")["nodes"]
+        require([n["name"] for n in options if n.get("selected")] == original, "incorrect selected options")
+        require(
+            observe("window.events")
+            == [
+                ["beforeinput", True, ""],
+                ["input", True, ""],
+                ["keydown", True, "ArrowDown"],
+                ["keyup", True, "ArrowDown"],
+            ],
+            "missing trusted text or key events",
+        )
+        require(
+            call("page.press", key="Escape", ok=False) == "selection_at_risk", "unsafe Escape reached widget"
+        )
+        widget(True, "draft.example.test")
+        call("page.fill", ref=ref, value="")
+        widget(True, "")
+        for unsafe in ("Escape", "Backspace", "Delete"):
+            require(
+                call("page.press", ref=ref, key=unsafe, ok=False) == "selection_at_risk",
+                "selection guard missed a key",
+            )
+        require(
+            observe("window.events.slice(-2)") == [["beforeinput", True, ""], ["input", True, ""]],
+            "clear used synthetic events",
+        )
+        call("page.press", ref=ref, key="Tab")
+        widget(False, "")
+        require(observe("document.activeElement.id") == "done", "Tab missed next control")
+        require(observe("document.querySelector('#chips').childElementCount") == 2, "original chips lost")
+        require(
+            call("page.fill", role="combobox", name="Region", value="blocked", ok=False)
+            == "input_not_confirmed",
+            "cancelled beforeinput reported success",
+        )
+        require(
+            observe("window.vetoes===1 && document.getElementById('region').value==='keep'"),
+            "input was replayed after cancellation",
+        )
+        call("page.press", selector="#single", key="Escape")
+        require(observe("window.singleEscape"), "ordinary Escape did not reach the single-select editor")
+        widget(False, "")
+        return {
+            "focused": focused,
+            "refs": len(all_refs),
+            "clicks": 3,
+            "fills": 5,
+            "trusted_keyboard": True,
+            "chips_preserved": 2,
+        }
+
+    def launch(stream):
+        proc = sp.Popen([APP, url], stdout=stream, stderr=sp.STDOUT, env=env, start_new_session=True)
+        try:
+            until(
+                lambda: (Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").is_socket(), "missing socket"
+            )
+            time.sleep(0.55)
+            until(lambda: active() == "Login fixture", "page unavailable", 12)
+            return proc
+        except Exception:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGTERM)
+                proc.wait(timeout=8)
+            raise
+
+    def close(proc):
+        sp.run(["swaymsg", '[app_id="^omasium$"] kill'], env=env, check=True, timeout=5, capture_output=True)
+        require(proc.wait(timeout=10) == 0, "test browser failed to exit")
+        # Let the helper finish writing its disposable profile before the
+        # next test launch or recursive cleanup of this runtime.
+        until(lambda: not session_exists(proc.pid), "approval test helper survived close")
+
+    pointer = runpy.run_path(str(ROOT / "scripts/record-demo"))["WaylandVirtualPointer"](
+        str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
+    )
+    app = None
+    with (out / "approval.log").open("wb") as stream:
+        try:
+            app = launch(stream)
+            if "--automation" in os.sys.argv:
+                # Keep the Wayland seat active when one-shot wtype processes exit.
+                keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "90000"], env=env)
+                try:
+                    time.sleep(0.25)
+                    checks = automation_checks()
+                finally:
+                    keyboard.terminate()
+                    keyboard.wait(timeout=4)
+                close(app)
+                return checks
+            if "--inspect" in os.sys.argv:
+                click_and_type("fixture")
+                pointer.move_abs(620, 389, 960, 640)
+                time.sleep(0.15)
+                pointer.right_click()
+                time.sleep(0.35)
+                pointer.move_abs(100, 50, 960, 640)
+                key("-k", "Up", "-s", "100", "-k", "Up", "-s", "100", "-k", "Return")
+                time.sleep(0.7)
+                sp.run(["grim", str(out / "inspect.png")], check=False, timeout=5, env=env)
+                key("-k", "Tab", "-s", "140", "-k", "Return")
+
+                def copied():
+                    p = sp.run(
+                        ["wl-paste", "--no-newline"], check=False, timeout=3, env=env, capture_output=True
+                    )
+                    return p.stdout.startswith(b"Element input ") and b"fixture" not in p.stdout
+
+                until(copied, "could not copy bounded selection", 3)
+                click_and_type("after")
+                close(app)
+                return {"inspect": True, "redacted": True, "clicks": True}
+            agent("tab.list", status="approval_required")
+            decision = request()
+            require(decision and request() == decision, "duplicate prompt for the same client")
+            require(agent("tab.list", status="pending_decision") == decision, "lost pending CLI decision")
+            state = agent("supervision.status")
+            require(
+                state["pending_decision"]
+                and state["decision_id"] == decision
+                and state["requested_action"] == "tab.open"
+                and state["scope"] == "none"
+                and "Approve session" in state["next_step"],
+                "pending request invisible",
+            )
+            other = agent("supervision.status", client="different")
+            require(
+                not other["pending_decision"]
+                and other["decision_id"] is None
+                and not other["granted_actions"],
+                "other client saw the decision",
+            )
+            key("-k", "Escape")
+            click_and_type("denied")
+            agent("tab.list", status="approval_required")
+            request()
+            broker(env, "tab.open", "--args", json.dumps({"url": url + "signin"}))
+            until(lambda: active() == "Login fixture", "owner navigation failed")
+            click_and_type("owner")
+            agent("tab.list", status="approval_required")
+            request()
+            choose(505)
+            require(len(agent("tab.list")["tabs"]) == 2, "approval did not carry to next CLI process")
+            state = agent("supervision.status")
+            require(
+                state["scope"] == "session" and state["approved"] and state["decision_id"] is None,
+                "missing session scope",
+            )
+            click_and_type("session")
+            close(app)
+            app = launch(stream)
+            agent("tab.list", status="approval_required")
+            request()
+            choose(630)
+            state = agent("supervision.status")
+            require(state["remembered"] and state["scope"] == "always", "missing permission status")
+            require("page.click" in agent("capabilities")["session"]["granted_actions"], "missing grants")
+            agent("tab.open", "--args", json.dumps({"url": url + "working"}))
+            until(lambda: active() == "Login fixture", "agent navigation failed")
+            click_and_type("allowed")
+            agent("page.snapshot")
+            agent("page.click", "--args", json.dumps({"selector": "#name"}))
+            until(lambda: active() == "Clicked", "agent click did not reach the page")
+            agent("page.fill", "--args", json.dumps({"selector": "#name", "value": "assistant"}))
+            until(lambda: active() == "Typed assistant", "agent fill did not reach the page")
+            click_and_type("human")
+
+            def toggle_control():
+                pointer.move_abs(750, 44, 960, 640)
+                time.sleep(0.15)
+                pointer.left_click()
+                time.sleep(0.3)
+
+            toggle_control()
+            state = agent("supervision.status")
+            require(
+                state["paused"] and not state["approved"] and not state["granted_actions"],
+                "Take Over did not pause the agent",
+            )
+            agent("tab.list", status="agent_paused")
+            click_and_type("takeover")
+            toggle_control()
+            require(agent("supervision.status")["approved"], "Hand Back did not resume the agent")
+            agent("page.eval", status="owner_only")
+            agent("tab.list", client="different", status="approval_required")
+            mcp("tab.list", {}, "approval_required")
+            require(mcp("supervision.status", {})["scope"] == "none", "MCP inherited the CLI grant")
+            mcp("supervision.request_grant", {"requested_action": "tab.list"}, "pending_decision")
+            require(mcp("supervision.status", {})["pending_decision"], "pending MCP grant missing")
+            key("-M", "alt", "-k", "a", "-m", "alt")
+            require(mcp("tab.list", {})["tabs"], "MCP approval failed")
+            close(app)
+            app = launch(stream)
+            agent("tab.list")
+            grant = agent("supervision.request_grant", "--args", json.dumps({"requested_action": "tab.open"}))
+            require(grant["remembered"] and not grant["pending_decision"], "remembered approval forgotten")
+            key("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            key(">Disconnect all external sessions")
+            key("-k", "Return")
+            agent("tab.list", status="approval_required")
+            mcp("tab.list", {}, "approval_required")
+            require(agent("supervision.status")["scope"] == "none", "revocation left a grant")
+            click_and_type("revoked")
+            close(app)
+        except Exception:
+            sp.run(["grim", str(out / "approval.png")], check=False, timeout=5, env=env)
+            raise
+        finally:
+            pointer.close()
+            server.shutdown()
+            server.server_close()
+            if app and app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=7)
+    return {"reconnect": True, "remember": True, "revoke": True, "clicks": True, "typing": True, "mcp": True}
+
+
+def passkey(out, env):
+    """Observe the native dialog in disposable CEF. Never capture QR pixels."""
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    fixture = b"""<!doctype html><title>Passkey fixture</title><script>
+    async function run() {
+      for (let i=1; i<=2; ++i) {
+        const abort = new AbortController();
+        const timer = setTimeout(() => abort.abort(), 3300);
+        document.title = "Request " + i;
+        try {
+          await navigator.credentials.get({publicKey: {
+            rpId: "localhost", challenge: crypto.getRandomValues(new Uint8Array(32)),
+            userVerification: "preferred", timeout: 60000
+          }, signal: abort.signal});
+          document.title = "Unexpected success";
+          return;
+        } catch (e) {
+          document.title = e.name + " " + i;
+          if (e.name !== "AbortError") return;
+        } finally { clearTimeout(timer); }
+        await new Promise(resolve => setTimeout(resolve, 750));
+      }
+    }
+    window.addEventListener("load", () => setTimeout(run, 900));
+    </script>"""
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            self.wfile.write(fixture)
+
+        def log_message(self, *args):
+            pass
+
+    def titles():
+        tree = json.loads(sp.check_output(["swaymsg", "-t", "get_tree", "-r"], env=env, timeout=4))
+
+        def walk(node):
+            if node.get("name"):
+                yield node["name"]
+            for child in node.get("nodes", []) + node.get("floating_nodes", []):
+                yield from walk(child)
+
+        return list(walk(tree))
+
+    def native():
+        return any("Passkeys & Security Keys" in name for name in titles())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http, (out / "passkey.log").open("wb") as stream:
+        Thread(target=http.serve_forever, daemon=True).start()
+        app = sp.Popen(
+            [APP, f"http://localhost:{http.server_port}/"],
+            env=env,
+            stdout=stream,
+            stderr=sp.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            for index in (1, 2):
+                until(native, "native WebAuthn dialog missing", 10)
+                require(
+                    broker(env, "tab.list", succeeds=False) == "private_step_suspended",
+                    "passkey did not pause the application broker",
+                )
+                until(lambda: not native(), "native dialog did not close")
+                until(
+                    lambda index=index: any(f"AbortError {index}" in name for name in titles()),
+                    "page did not receive AbortError",
+                    2,
+                )
+                require(len(broker(env, "tab.list")["tabs"]) == 1, "broker did not resume")
+        except RuntimeError:
+            print("Fixture window titles", titles())
+            raise
+        finally:
+            http.shutdown()
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=5)
+    return {"native_dialog": True, "abort": True, "retry": True}
+
+
+def moves(out, env):
+    """Use the installed CLI protocol to ensure both directions reuse the same view."""
+
+    def rows():
+        return broker(env, "tab.list")["tabs"]
+
+    def draft():
+        return [r for r in rows() if r["url"] == "omasium://draft/"]
+
+    def has_socket():
+        return (Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").exists()
+
+    import base64
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    clip = sp.check_output(
+        [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=s=128x72:r=10:d=30",
+            "-threads",
+            "1",
+            "-c:v",
+            "libvpx-vp9",
+            "-cpu-used",
+            "8",
+            "-f",
+            "webm",
+            "-",
+        ],
+        timeout=20,
+    )
+    player = (
+        b"""<!doctype html><title>starting</title>
+        <div style="transform:translateX(1px);overflow:hidden;width:184px">
+          <video width="160" autoplay muted src="data:video/webm;base64,"""
+        + base64.b64encode(clip)
+        + b""""></video>
+        </div><script>
+          window.player = document.querySelector('video');
+          window.marker = crypto.randomUUID();
+          player.ontimeupdate = () => { if(player.currentTime > .4) document.title = "Playing"; };
+        </script>"""
+    )
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            self.end_headers()
+            if self.path == "/player":
+                self.wfile.write(player)
+                return
+            self.wfile.write(b"""<!doctype html><title>loading</title><body>App fixture<script>
+            if(!localStorage.fixture) localStorage.fixture = crypto.randomUUID();
+            const observe = setInterval(() => {
+                if (getComputedStyle(document.body).getPropertyValue("--omasium-test").trim() === "applied") {
+                    document.title = "Fixture " + localStorage.fixture;
+                    clearInterval(observe);
+                }
+            }, 50);
+            </script></body>""")
+
+        def log_message(self, *args):
+            pass
+
+    http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    Thread(target=http.serve_forever, daemon=True).start()
+    styles = Path(env["XDG_CONFIG_HOME"]) / "omasium/styles.json"
+    styles.parent.mkdir(parents=True, exist_ok=True)
+    styles.write_text(
+        json.dumps({f"http://127.0.0.1:{http.server_port}": "body { --omasium-test: applied; }"})
+    )
+    env = dict(env, OMASIUM_LAUNCHER="1")
+    with (out / "moves.log").open("wb") as stream:
+        app = sp.Popen([APP], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+        try:
+            until(has_socket, "broker unavailable")
+            time.sleep(0.45)
+            (start,) = rows()
+            require(start["url"].rstrip("/") == "omasium://start", "unexpected first run")
+            require(broker(env, "tab.detach", succeeds=False) == "window_action_failed", "lone tab detached")
+            sp.run(
+                [APP, "--peek", "omasium://draft/"],
+                env=env,
+                timeout=6,
+                check=True,
+                stdout=stream,
+                stderr=sp.STDOUT,
+            )
+            until(lambda: len(draft()) == 1 and not draft()[0]["is_loading"], "no live preview", 15)
+            (original,) = draft()
+            require(original["window_id"] != start["window_id"] and original["view_id"], "preview missing")
+            broker(env, "peek.promote", "--window", original["window_id"])
+
+            def same_view(floating):
+                current = draft()
+                return (
+                    len(current) == 1
+                    and current[0]["tab_id"] == original["tab_id"]
+                    and (
+                        current[0]["view_id"] == original["view_id"]
+                        and (current[0]["window_id"] != start["window_id"]) == floating
+                    )
+                )
+
+            until(lambda: same_view(False), "Peek reloaded or duplicated the draft")
+            for name, options in [
+                ("viewport", {}),
+                ("page", {"full_page": True}),
+                ("element", {"selector": "body"}),
+            ]:
+                dest = out / (name + ".png")
+                args = json.dumps(dict(path=str(dest), **options))
+                report = broker(env, "page.screenshot", "--args", args, "--tab", original["tab_id"])
+                require(
+                    report["width"] > 0 and report["height"] > 0 and dest.read_bytes().startswith(b"\x89PNG"),
+                    "capture was unavailable",
+                )
+                broker(env, "page.screenshot", "--args", args, "--tab", original["tab_id"], succeeds=False)
+            floated = broker(env, "pip.toggle", "--tab", original["tab_id"])
+            require(floated["view_id"] == original["view_id"], "floating view changed")
+            until(lambda: same_view(True), "floating window reloaded the draft")
+            broker(env, "pip.toggle", "--window", floated["window_id"])
+            until(lambda: same_view(False), "return from floating tab lost draft")
+            require(len(rows()) == 2, "wrong final tab count")
+            vid = broker(
+                env, "tab.open", "--args", json.dumps({"url": f"http://127.0.0.1:{http.server_port}/player"})
+            )["tab_id"]
+            until(
+                lambda: any(t["tab_id"] == vid and t["title"] == "Playing" for t in rows()),
+                "VP9 did not start",
+                12,
+            )
+
+            def position():
+                expression = """({ id:window.marker, time:player.currentTime, paused:player.paused,
+                    controls:player.controls, players:document.querySelectorAll('video').length,
+                    visible:player.matches(':popover-open') && player.offsetWidth===innerWidth &&
+                            player.offsetHeight===innerHeight, width:player.offsetWidth })"""
+                return broker(
+                    env, "page.eval", "--tab", vid, "--args", json.dumps({"expression": expression})
+                )["value"]
+
+            before = position()
+            floating = broker(env, "pip.toggle", "--tab", vid)
+            until(lambda: position()["visible"], "playing video did not fill floating window")
+            time.sleep(0.45)
+            during = position()
+            require(
+                during["controls"] and during["time"] > before["time"], "video stopped in floating window"
+            )
+            broker(env, "pip.toggle", "--window", floating["window_id"])
+            until(lambda: position()["width"] == 160, "video layout not restored")
+            time.sleep(0.45)
+            after = position()
+            require(
+                not after["controls"] and not after["visible"] and after["time"] > during["time"],
+                "video playback or controls not restored",
+            )
+            require(
+                all(
+                    p["id"] == before["id"] and not p["paused"] and p["players"] == 1 for p in (during, after)
+                ),
+                "duplicate player, paused or reloaded video",
+            )
+            broker(env, "tab.close", "--tab", vid)
+            broker(env, "profile.create", "--args", json.dumps({"name": "Studio"}))
+            app_url = f"http://127.0.0.1:{http.server_port}/test"
+
+            def launch_app(profile):
+                sp.run(
+                    [APP, f"--app={app_url}", f"--profile={profile}"],
+                    env=env,
+                    timeout=7,
+                    check=True,
+                    stdout=stream,
+                    stderr=sp.STDOUT,
+                )
+                return [
+                    w for w in broker(env, "window.list")["windows"] if w["app_id"].startswith("omasium-app-")
+                ]
+
+            (main_app,) = launch_app("Main")
+            (reused,) = launch_app("Main")
+            require(main_app["window_id"] == reused["window_id"], "duplicate app window")
+            apps = launch_app("Studio")
+            require(len({w["app_id"] for w in apps}) == 2, "profiles shared an app window")
+            require(
+                broker(
+                    env,
+                    "app.open",
+                    "--args",
+                    json.dumps({"url": app_url, "app_profile": "Missing"}),
+                    succeeds=False,
+                )
+                == "invalid_app",
+                "unknown profile silently reused Main",
+            )
+
+            def markers():
+                return {
+                    r["window_id"]: r["title"]
+                    for r in rows()
+                    if r["url"] == app_url and r["title"].startswith("Fixture ")
+                }
+
+            until(lambda: len(markers()) == 2, "app content missing", 12)
+            require(len(set(markers().values())) == 2, "app profiles share local storage")
+            studio_id = next(w["window_id"] for w in apps if w["window_id"] != main_app["window_id"])
+            studio_marker = markers()[studio_id]
+            require(not broker(env, "launcher.list")["entries"], "app or internal pages in launcher")
+            created = broker(env, "window.open")
+            require(
+                len(broker(env, "tab.list", "--window", created["window_id"])["tabs"]) == 1,
+                "new window ID missing",
+            )
+            broker(env, "tab.open", "--window", created["window_id"], "--args", json.dumps({"url": app_url}))
+            until(lambda: len(markers()) == 3, "new tab missing")
+            (eligible,) = broker(env, "launcher.list")["entries"]
+            require(
+                eligible["window_id"] == created["window_id"] and "/test" not in eligible["origin"],
+                "launcher scope",
+            )
+            broker(env, "launcher.focus", "--window", eligible["window_id"], "--tab", eligible["tab_id"])
+            require(
+                markers()[created["window_id"]] == markers()[main_app["window_id"]], "Main app context split"
+            )
+            # Exercise the real picker command with a disposable menu process.
+            # Two identical titles and origins must still address different tabs.
+            dup = broker(
+                env, "tab.open", "--window", created["window_id"], "--args", json.dumps({"url": app_url})
+            )
+
+            def choices():
+                return broker(env, "launcher.list")["entries"]
+
+            until(
+                lambda: len(choices()) == 2 and all(r["title"] == eligible["title"] for r in choices()),
+                "duplicate selection fixture did not load",
+            )
+            menu = Path(env["HOME"]) / "omarchy-menu-select"
+            menu.write_text("""#!/bin/sh
+set -eu
+read -r item
+printf '%s' "$item"
+""")
+            menu.chmod(0o700)
+            picked = sp.run(
+                [APP.with_name("omasium-ctl"), "--json", "desktop", "pick"],
+                check=False,
+                capture_output=True,
+                env=dict(env, PATH=env["HOME"] + ":" + env["PATH"]),
+                timeout=6,
+            )
+            require(
+                picked.returncode == 0
+                and json.loads(picked.stdout)["result"]["tab_id"] == choices()[0]["tab_id"],
+                f"menu selection failed {picked.stdout[:200]} {picked.stderr[:200]}",
+            )
+            broker(env, "tab.close", "--tab", dup["tab_id"])
+            require(
+                broker(
+                    env,
+                    "launcher.focus",
+                    "--window",
+                    created["window_id"],
+                    "--tab",
+                    dup["tab_id"],
+                    succeeds=False,
+                )
+                == "stale_selection",
+                "closed picker row activated",
+            )
+            time.sleep(2)
+            sp.run(
+                ["swaymsg", '[app_id="^omasium.*"] kill'],
+                env=env,
+                check=True,
+                timeout=5,
+                stdout=stream,
+                stderr=sp.STDOUT,
+            )
+            app.wait(timeout=10)
+            until(lambda: not has_socket(), "stale broker")
+            app = sp.Popen(
+                [APP, f"--app={app_url}", "--profile=Studio"],
+                env=env,
+                stdout=stream,
+                stderr=sp.STDOUT,
+                start_new_session=True,
+            )
+            until(has_socket, "app broker not restarted")
+            time.sleep(0.6)
+            until(lambda: studio_marker in markers().values(), "named profile did not survive restart", 12)
+        finally:
+            http.shutdown()
+            http.server_close()
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=5)
+    return {
+        "live_peek": True,
+        "floating_round_trip": True,
+        "playing_video": True,
+        "stable_view": True,
+        "apps": True,
+    }
+
+
+def recovery(out, env):
+    """Use the packaged shell's real keyboard and persistence paths."""
+    import sqlite3
+
+    env = dict(env, XDG_DATA_HOME=env["XDG_DATA_HOME"] + "-restore")
+    db = Path(env["XDG_DATA_HOME"]) / "omasium/omasium.sqlite"
+    config = Path(env["XDG_CONFIG_HOME"]) / "omasium/config.lua"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("""return {
+      commands = {
+        draft = {title="Test draft", action="tab.open", args={url="omasium://draft/"}},
+        geometry = {title="Test geometry", action="tab.open", args={url="omasium://geometry/"}},
+        controls = {title="Test controls", action="tab.open", args={url="omasium://controls/"}},
+      },
+      keys = {["Ctrl+Shift+Y"]="user.draft", ["Ctrl+Shift+G"]="user.geometry",
+              ["Ctrl+Shift+U"]="user.controls"},
+    }""")
+
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=6)
+
+    def tabs():
+        if not db.exists():
+            return []
+        with sqlite3.connect(db) as conn:
+            return conn.execute(
+                "SELECT window_id,id,url FROM tabs WHERE deleted_at IS NULL ORDER BY window_id,sort_key"
+            ).fetchall()
+
+    def windows():
+        tree = json.loads(run("swaymsg", "-r", "-t", "get_tree"))
+
+        def walk(node):
+            if node.get("app_id") == "omasium":
+                yield node
+            for child in node.get("nodes", []) + node.get("floating_nodes", []):
+                yield from walk(child)
+
+        return list(walk(tree))
+
+    def shortcut(key):
+        run(
+            "wtype",
+            "-s",
+            "200",
+            "-M",
+            "ctrl",
+            "-M",
+            "shift",
+            "-k",
+            key,
+            "-m",
+            "shift",
+            "-m",
+            "ctrl",
+            "-s",
+            "300",
+        )
+
+    def ready(name):
+        until(lambda: any(name in (w.get("name") or "") for w in windows()), f"missing {name}", 12)
+
+    def crash(proc):
+        if proc.poll() is None:
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=5)
+        until(lambda: not windows(), "stale windows after process exit")
+
+    with (out / "recovery.log").open("wb") as stream:
+
+        def launch(*args):
+            return sp.Popen([APP, *args], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+
+        app = launch("omasium://journal/")
+        try:
+            ready("Following the Scheldt")
+            shortcut("y")
+            ready("Write a note")
+            shortcut("o")
+            until(lambda: len(windows()) == 2, "detach did not create a second window")
+            ready("Write a note")
+            shortcut("g")
+            ready("geometry")
+            source = next(w for w in windows() if "Scheldt" in w["name"])
+            run("swaymsg", f"[con_id={source['id']}] focus")
+            shortcut("u")
+            ready("controls")
+            until(lambda: len(tabs()) == 4, "incomplete checkpoint")
+            before = tabs()
+            require(len({w for w, _, _ in before}) == 2, "windows were merged")
+            require(
+                [url for _, _, url in before]
+                == ["omasium://journal/", "omasium://controls/", "omasium://draft/", "omasium://geometry/"],
+                "wrong tab order",
+            )
+        finally:
+            crash(app)
+        app = launch()
+        try:
+            ready("geometry")
+            ready("controls")
+            require(len(windows()) == 2 and tabs() == before, "lost IDs or tabs after restart")
+            listed = broker(env, "window.list")["windows"]
+            require(len(listed) == 2, "client window list incomplete")
+            rows = broker(env, "tab.list")["tabs"]
+            require(len(rows) == 4, "client tab list incomplete")
+            first = rows[0]
+            other = next(w for w in listed if w["window_id"] != first["window_id"])
+            scoped = broker(env, "tab.list", "--window", first["window_id"])["tabs"]
+            require(len(scoped) == 2 and first in scoped, "wrong window scope")
+            require(
+                broker(
+                    env, "tab.list", "--window", other["window_id"], "--tab", first["tab_id"], succeeds=False
+                )
+                == "window_unavailable",
+                "mismatched target",
+            )
+            broker(env, "user.draft", "--window", other["window_id"])
+            require(
+                len(broker(env, "tab.list", "--window", other["window_id"])["tabs"]) == 3,
+                "user command missed the targeted window",
+            )
+        finally:
+            crash(app)
+        config.write_text("return {browsing={restore_tabs=false}}")
+        app = launch("omasium://draft/")
+        try:
+            ready("Write a note")
+            until(
+                lambda: [url for _, _, url in tabs()] == ["omasium://draft/"],
+                "restore-off ignored or recording disabled",
+            )
+        finally:
+            crash(app)
+    return {"recovered_tabs": 4, "recovered_windows": 2, "stable_ids": True, "restore_disabled": True}
+
+
 def main(exercise=exercise, indices=(1, 2, 3)):
     os.chdir(ROOT)
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    for key in ("SWAYSOCK", "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "HYPRLAND_INSTANCE_SIGNATURE"):
+    for key in (
+        "OMASIUM_CEF_ROOT_CACHE",
+        "OMASIUM_CEF_HELPER",
+        "OMASIUM_TOKEN",
+        "OMASIUM_SESSION_TOKEN",
+        "OMASIUM_SOCKET",
+        "OMASIUM_DISABLE_BROKER",
+        "SWAYSOCK",
+        "DISPLAY",
+        "WAYLAND_DISPLAY",
+        "WAYLAND_SOCKET",
+        "HYPRLAND_INSTANCE_SIGNATURE",
+    ):
         os.environ.pop(key, None)
     dest = ROOT / "target/live-smoke"
     dest.mkdir(parents=True, exist_ok=True)
     out = Path(tempfile.mkdtemp(prefix=platform.machine() + "-", dir=dest))
     print(out, flush=True)
-    with tempfile.TemporaryDirectory(prefix="omasium-wl.", dir="/tmp") as directory, (out / "sway.log").open("wb") as stream:
+    with (
+        tempfile.TemporaryDirectory(prefix="omasium-wl.", dir="/tmp") as directory,
+        (out / "sway.log").open("wb") as stream,
+    ):
         runtime = Path(directory)
         config = runtime / "sway.conf"
-        config.write_text("output * mode 960x640 scale 1\nxwayland disable\ndefault_border none\nfocus_follows_mouse no\n")
+        config.write_text(
+            "output * mode 960x640 scale 1\nxwayland disable\ndefault_border none\nfocus_follows_mouse no\n"
+        )
         # No user compositor, desktop bus, profiles or portal activation.
-        env = dict(os.environ, HOME=directory, XDG_RUNTIME_DIR=directory,
-                   XDG_CONFIG_HOME=f"{directory}/config", XDG_CACHE_HOME=f"{directory}/cache",
-                   XDG_DATA_HOME=f"{directory}/data", XDG_STATE_HOME=f"{directory}/state",
-                   DBUS_SESSION_BUS_ADDRESS=f"unix:path={directory}/unused",
-                   XDG_CURRENT_DESKTOP="sway", XDG_SESSION_TYPE="wayland",
-                   WLR_BACKENDS="headless", WLR_RENDERER="pixman", WLR_HEADLESS_OUTPUTS="1")
+        env = dict(
+            os.environ,
+            HOME=directory,
+            XDG_RUNTIME_DIR=directory,
+            XDG_CONFIG_HOME=f"{directory}/config",
+            XDG_CACHE_HOME=f"{directory}/cache",
+            XDG_DATA_HOME=f"{directory}/data",
+            XDG_STATE_HOME=f"{directory}/state",
+            DBUS_SESSION_BUS_ADDRESS=f"unix:path={directory}/unused",
+            XDG_CURRENT_DESKTOP="sway",
+            XDG_SESSION_TYPE="wayland",
+            WLR_BACKENDS="headless",
+            WLR_RENDERER="pixman",
+            WLR_HEADLESS_OUTPUTS="1",
+        )
+        for key in ("OMASIUM_TOKEN", "OMASIUM_SESSION_TOKEN", "OMASIUM_SOCKET", "OMASIUM_OWNER_TOKEN"):
+            env.pop(key, None)
         sway = sp.Popen(["sway", "--unsupported-gpu", "-c", config], env=env, stdout=stream, stderr=sp.STDOUT)
         try:
             ipc = runtime / f"sway-ipc.{os.getuid()}.{sway.pid}.sock"
-            until(lambda: ipc.is_socket() and (runtime / "wayland-1").is_socket(), "private compositor failed")
+            until(
+                lambda: ipc.is_socket() and (runtime / "wayland-1").is_socket(), "private compositor failed"
+            )
             env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
             runs = []
+            if any(case in os.sys.argv for case in ("--approval", "--inspect", "--automation")):
+                print(approval(out, env), flush=True)
+                return
+            if "--moves" in os.sys.argv:
+                print(moves(out, env), flush=True)
+                return
+            if "--passkey" in os.sys.argv:
+                print(passkey(out, env), flush=True)
+                return
+            if "--recovery" in os.sys.argv:
+                print(recovery(out, env), flush=True)
+                return
             for index in indices:
-                runs.append(exercise(index, out, env))
+                runs.append(exercise(index, out, dict(env, XDG_DATA_HOME=f"{directory}/data-{index}")))
                 print(index, runs[-1], flush=True)
-            report = dict(arch=platform.machine(), page_bytes=os.sysconf("SC_PAGE_SIZE"),
-                          kernel=platform.release(), compositor=sp.check_output(["sway", "--version"], text=True).strip(),
-                          runs=runs)
+            report = {
+                "arch": platform.machine(),
+                "page_bytes": os.sysconf("SC_PAGE_SIZE"),
+                "kernel": platform.release(),
+                "compositor": sp.check_output(["sway", "--version"], text=True).strip(),
+                "runs": runs,
+            }
             (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
         finally:
             if sway.poll() is None:

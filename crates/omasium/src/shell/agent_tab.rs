@@ -932,6 +932,18 @@ impl AgentTabController {
         }
     }
 
+    pub(crate) fn input_destination(&self) -> Option<(u32, String)> {
+        let AgentStatus::Running {
+            agent_name,
+            private_suspended: false,
+            ..
+        } = &self.status
+        else {
+            return None;
+        };
+        Some((self.pty.as_ref()?.child.id(), agent_name.clone()))
+    }
+
     pub fn write_bytes(&self, bytes: &[u8]) {
         if let Some(pty) = &self.pty {
             pty.write_bytes(bytes);

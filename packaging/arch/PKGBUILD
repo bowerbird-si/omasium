@@ -1,7 +1,7 @@
 # Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
 pkgname=omasium-bin
-pkgver=0.2.0
-_tagver=0.2.0
+pkgver=0.3.0
+_tagver=0.3.0
 # Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
 epoch=1
 pkgrel=1

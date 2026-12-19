@@ -86,6 +86,9 @@ jobs:
             esac
           done
 
+      - name: Check Nix release refresh and mismatched assets
+        run: scripts/test-refresh-release
+
       - name: Check Arch upgrades and generated metadata
         run: |
           docker run --rm -v "$PWD:/work:ro" -w /work archlinux:base-devel \
@@ -144,8 +147,16 @@ jobs:
         run: cargo test --locked --workspace
 
   cef-check:
-    name: CEF helper clippy (x86_64)
-    runs-on: ubuntu-latest
+    name: CEF build and integration (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-latest
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     steps:
@@ -198,16 +209,34 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: ci-cef-x86_64
+          key: ci-cef-${{ matrix.arch }}-${{ steps.cef.outputs.cef_pin }}
 
       - name: Cache CEF binary distribution
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: target/cef
-          key: cef-x86_64-${{ steps.cef.outputs.cef_pin }}
+          key: cef-${{ matrix.arch }}-${{ steps.cef.outputs.cef_pin }}
 
-      - name: Run Clippy on CEF engine helper
-        run: cargo clippy --locked -p omasium --features cef --bin omasium-cef -- -D warnings
+      - name: Compile every CEF test target
+        run: cargo test --locked --workspace --features cef --no-run
+
+      - name: Run Clippy on all CEF targets
+        run: cargo clippy --locked --workspace --all-targets --features cef -- -D warnings
+
+      - name: Exercise CEF integration on a private compositor
+        run: |
+          sudo apt-get install -y --no-install-recommends sway grim wtype wl-clipboard mesa-vulkan-drivers dbus-x11 ffmpeg
+          cargo test --locked --workspace --features cef
+          cargo build --locked --features cef -p omasium -p omasium-cli -p omasium-mcp --bins
+          scripts/test-desktop
+          scripts/compat-probe media-playback
+          scripts/live-smoke
+          scripts/live-smoke --recovery
+          scripts/live-smoke --passkey
+          scripts/live-smoke --moves
+          scripts/live-smoke --approval
+          scripts/live-smoke --automation
+          scripts/live-smoke --inspect
 
   dependency-review:
     name: Dependency review

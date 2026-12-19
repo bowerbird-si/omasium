@@ -31,6 +31,109 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Exact rows shown in Page details. No subsequent visit or changed decision
+/// may get swept up by confirmation of an older preview.
+#[derive(Clone, Debug)]
+pub struct SiteRecords {
+    profile: String,
+    origin: String,
+    visits: Vec<(String, String)>,
+    permissions: Vec<SitePermissionRecord>,
+}
+impl SiteRecords {
+    pub fn origin(&self) -> &str {
+        &self.origin
+    }
+    pub fn profile(&self) -> &str {
+        &self.profile
+    }
+    pub fn visit_count(&self) -> usize {
+        self.visits.len()
+    }
+    pub fn permissions(&self) -> &[SitePermissionRecord] {
+        &self.permissions
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SiteCategory {
+    History,
+    Permissions,
+}
+
+impl Store {
+    pub fn preview_site_records(
+        &self,
+        profile: ProfileId,
+        origin: &str,
+    ) -> Result<SiteRecords, StoreError> {
+        let profile = profile.as_ulid().to_string();
+        let permissions = self.list_site_permissions(&profile, Some(origin))?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url FROM visited_history WHERE profile_id=?1 AND deleted_at IS NULL
+             AND (url=?2 OR instr(url,?2||'/')=1 OR instr(url,?2||'?')=1)
+             ORDER BY visited_at_ms DESC, id LIMIT 500",
+        )?;
+        let visits = stmt
+            .query_map(params![profile, origin], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(SiteRecords {
+            profile,
+            origin: origin.to_owned(),
+            visits,
+            permissions,
+        })
+    }
+
+    pub fn clear_reviewed_site_records(
+        &mut self,
+        preview: &SiteRecords,
+        category: SiteCategory,
+        now_ms: u64,
+    ) -> Result<usize, StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut removed = 0;
+        match category {
+            SiteCategory::History => {
+                for (id, url) in &preview.visits {
+                    let ts = self.hlc.tick(now_ms).to_canonical_string();
+                    let changed=tx.execute("UPDATE visited_history SET title='',url='',host='',excerpt='',deleted_at=?4,hlc_ts=?4
+                    WHERE id=?1 AND profile_id=?2 AND url=?3 AND deleted_at IS NULL",params![id,preview.profile,url,ts])?;
+                    if changed != 0 {
+                        tx.execute("DELETE FROM visited_fts WHERE visit_id=?1", [id])?;
+                        removed += changed;
+                    }
+                }
+            }
+            SiteCategory::Permissions => {
+                for permission in &preview.permissions {
+                    removed+=tx.execute("DELETE FROM site_permissions
+                    WHERE profile_id=?1 AND origin=?2 AND permission=?3 AND decision=?4 AND updated_at_ms=?5",
+                    params![preview.profile,preview.origin,permission.permission,permission.decision.as_str(),permission.updated_at_ms])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(removed)
+    }
+}
+
+/// A GPUI window owns one ordinary window per workspace. Keep that grouping
+/// alongside the rows, in the same commit, so workspace tabs stay together.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct SessionGroup {
+    profiles: BTreeSet<String>,
+    workspaces: BTreeSet<String>,
+    windows: BTreeSet<String>,
+    folders: BTreeSet<String>,
+    tabs: BTreeSet<String>,
+    pins: BTreeSet<String>,
+    global_pins: BTreeSet<String>,
+    splits: BTreeSet<String>,
+}
+
 /// Sync-ready SQLite persistence store for Omasium.
 pub struct Store {
     conn: Connection,
@@ -201,8 +304,96 @@ impl Store {
         &mut self,
         state: &BrowserState,
     ) -> Result<SnapshotSummary, StoreError> {
-        let wall_ms = state.now_wall_ms();
+        self.write_session_groups(&[state], true)
+    }
+
+    /// Atomically replace the complete application checkpoint. Never reconcile
+    /// missing rows until every ordinary window has contributed its state.
+    pub fn save_session_groups(
+        &mut self,
+        states: &[&BrowserState],
+    ) -> Result<SnapshotSummary, StoreError> {
+        self.write_session_groups(states, false)
+    }
+
+    fn write_session_groups(
+        &mut self,
+        states: &[&BrowserState],
+        reconcile_profiles: bool,
+    ) -> Result<SnapshotSummary, StoreError> {
+        let wall_ms = states
+            .iter()
+            .map(|state| state.now_wall_ms())
+            .max()
+            .unwrap_or(0);
         let mut summary = SnapshotSummary::default();
+        let mut hlc_clock = self.hlc.clone();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut groups = Vec::new();
+        let mut active = SessionGroup::default();
+        for state in states {
+            let group = Self::write_group(&tx, state, &mut hlc_clock, &mut summary)?;
+            if !active.windows.is_disjoint(&group.windows) || !active.tabs.is_disjoint(&group.tabs)
+            {
+                return Err(StoreError::IntegrityFailed(
+                    "duplicate window or tab in session".into(),
+                ));
+            }
+            active.profiles.extend(group.profiles.iter().cloned());
+            active.workspaces.extend(group.workspaces.iter().cloned());
+            active.windows.extend(group.windows.iter().cloned());
+            active.folders.extend(group.folders.iter().cloned());
+            active.tabs.extend(group.tabs.iter().cloned());
+            active.pins.extend(group.pins.iter().cloned());
+            active.global_pins.extend(group.global_pins.iter().cloned());
+            active.splits.extend(group.splits.iter().cloned());
+
+            groups.push(group);
+        }
+        tx.execute("INSERT OR REPLACE INTO app_preferences(key,value,updated_at_ms) VALUES ('session.groups.v1',?1,?2)", params![serde_json::to_string(&groups)?,i64::try_from(wall_ms).unwrap_or(i64::MAX)])?;
+        // 9. Soft-delete tombstones for any previously saved rows absent from this snapshot.
+        tombstone_missing_rows(&tx, "split_pairs", &active.splits, &mut hlc_clock, wall_ms)?;
+        tombstone_missing_rows(
+            &tx,
+            "global_pins",
+            &active.global_pins,
+            &mut hlc_clock,
+            wall_ms,
+        )?;
+        tombstone_missing_rows(&tx, "pins", &active.pins, &mut hlc_clock, wall_ms)?;
+        tombstone_missing_rows(&tx, "tabs", &active.tabs, &mut hlc_clock, wall_ms)?;
+        tombstone_missing_rows(&tx, "folders", &active.folders, &mut hlc_clock, wall_ms)?;
+        tombstone_missing_rows(&tx, "windows", &active.windows, &mut hlc_clock, wall_ms)?;
+        tombstone_missing_rows(
+            &tx,
+            "workspaces",
+            &active.workspaces,
+            &mut hlc_clock,
+            wall_ms,
+        )?;
+        if reconcile_profiles {
+            tombstone_missing_rows(&tx, "profiles", &active.profiles, &mut hlc_clock, wall_ms)?;
+        }
+        tx.execute(
+            "INSERT INTO app_preferences(key, value, updated_at_ms) VALUES ('session.revision', '1', ?1)
+             ON CONFLICT(key) DO UPDATE SET value=CAST(value AS INTEGER)+1, updated_at_ms=excluded.updated_at_ms",
+            [i64::try_from(wall_ms).unwrap_or(i64::MAX)],
+        )?;
+
+        tx.commit()?;
+        self.hlc = hlc_clock;
+        Ok(summary)
+    }
+
+    fn write_group(
+        tx: &Transaction<'_>,
+        state: &BrowserState,
+        hlc_clock: &mut HlcClock,
+        summary: &mut SnapshotSummary,
+    ) -> Result<SessionGroup, StoreError> {
+        let wall_ms = state.now_wall_ms();
 
         // Collect all non-private profiles, workspaces, windows, tabs, folders, pins, global_pins, splits.
         let human_profiles: Vec<_> = state
@@ -211,6 +402,7 @@ impl Store {
             .filter(|p| p.kind == ProfileKind::Human)
             .collect();
         let workspaces = state.workspaces();
+        let mut group = SessionGroup::default();
 
         let mut ordinary_windows = Vec::new();
         for win in state.windows() {
@@ -321,14 +513,7 @@ impl Store {
             .map(|(t, ..)| t.id.as_ulid().to_string())
             .collect();
 
-        // Execute the complete save inside one atomic IMMEDIATE transaction.
-        let mut hlc_clock = self.hlc.clone();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
-
         // 1. Profiles
-        let mut active_profiles = BTreeSet::new();
         for (idx, prof) in human_profiles.iter().enumerate() {
             let id_str = prof.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -351,12 +536,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_profiles.insert(id_str);
+            group.profiles.insert(id_str);
             summary.profiles_saved += 1;
         }
 
         // 2. Workspaces
-        let mut active_workspaces = BTreeSet::new();
         for (idx, ws) in workspaces.iter().enumerate() {
             let id_str = ws.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -402,12 +586,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_workspaces.insert(id_str);
+            group.workspaces.insert(id_str);
             summary.workspaces_saved += 1;
         }
 
         // 3. Ordinary & Detached Windows (never Private)
-        let mut active_windows = BTreeSet::new();
         for (idx, win) in ordinary_windows.iter().enumerate() {
             let id_str = win.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -460,12 +643,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_windows.insert(id_str);
+            group.windows.insert(id_str);
             summary.windows_saved += 1;
         }
 
         // 4. Folders (depth 1 first, then depth 2 so parent FK always resolves)
-        let mut active_folders = BTreeSet::new();
         for (folder, sort_key) in ordered_folders_d1.iter().chain(ordered_folders_d2.iter()) {
             let id_str = folder.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -497,12 +679,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_folders.insert(id_str);
+            group.folders.insert(id_str);
             summary.folders_saved += 1;
         }
 
         // 5. Ordinary Tabs (strictly excluding private tabs, loans, and grants)
-        let mut active_tabs = BTreeSet::new();
         for (tab, sort_key, mru_rank, home_url, folder_id) in &ordered_tabs {
             let id_str = tab.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -548,12 +729,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_tabs.insert(id_str);
+            group.tabs.insert(id_str);
             summary.tabs_saved += 1;
         }
 
         // 6. Pins (top-level & folder pins)
-        let mut active_pins = BTreeSet::new();
         for (pin, sort_key) in &ordered_pins {
             let id_str = pin.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -593,12 +773,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_pins.insert(id_str);
+            group.pins.insert(id_str);
             summary.pins_saved += 1;
         }
 
         // 7. Global Pins
-        let mut active_global_pins = BTreeSet::new();
         for (idx, gpin) in state.global_pins().iter().enumerate() {
             let id_str = gpin.id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -630,12 +809,11 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_global_pins.insert(id_str);
+            group.global_pins.insert(id_str);
             summary.global_pins_saved += 1;
         }
 
         // 8. Split Pairs
-        let mut active_splits = BTreeSet::new();
         for pair in split_pairs.values() {
             let id_str = pair.pair_id.as_ulid().to_string();
             let hlc = hlc_clock.tick(wall_ms).to_canonical_string();
@@ -666,41 +844,72 @@ impl Store {
                     hlc
                 ],
             )?;
-            active_splits.insert(id_str);
+            group.splits.insert(id_str);
             summary.split_pairs_saved += 1;
         }
 
-        // 9. Soft-delete tombstones for any previously saved rows absent from this snapshot.
-        tombstone_missing_rows(&tx, "split_pairs", &active_splits, &mut hlc_clock, wall_ms)?;
-        tombstone_missing_rows(
-            &tx,
-            "global_pins",
-            &active_global_pins,
-            &mut hlc_clock,
-            wall_ms,
-        )?;
-        tombstone_missing_rows(&tx, "pins", &active_pins, &mut hlc_clock, wall_ms)?;
-        tombstone_missing_rows(&tx, "tabs", &active_tabs, &mut hlc_clock, wall_ms)?;
-        tombstone_missing_rows(&tx, "folders", &active_folders, &mut hlc_clock, wall_ms)?;
-        tombstone_missing_rows(&tx, "windows", &active_windows, &mut hlc_clock, wall_ms)?;
-        tombstone_missing_rows(
-            &tx,
-            "workspaces",
-            &active_workspaces,
-            &mut hlc_clock,
-            wall_ms,
-        )?;
-        tombstone_missing_rows(&tx, "profiles", &active_profiles, &mut hlc_clock, wall_ms)?;
-
-        tx.commit()?;
-        self.hlc = hlc_clock;
-        Ok(summary)
+        Ok(group)
     }
 
-    /// Load the latest ordered non-tombstoned [`SessionSnapshot`] from SQLite.
-    pub fn load_session_snapshot(&self) -> Result<SessionSnapshot, StoreError> {
-        let mut snap = SessionSnapshot::default();
+    /// Older releases stored a single set of workspaces without a manifest.
+    pub fn load_session_groups(&self) -> Result<Vec<SessionSnapshot>, StoreError> {
+        let snapshot = self.load_session_snapshot()?;
+        if snapshot.windows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(raw) = self.get_preference("session.groups.v1")? else {
+            return Ok(vec![snapshot]);
+        };
+        let groups: Vec<SessionGroup> = serde_json::from_str(&raw)?;
+        let mut result = Vec::new();
+        let mut windows = BTreeSet::new();
+        let mut tabs = BTreeSet::new();
+        for group in groups {
+            let mut s = snapshot.clone();
+            s.profiles.retain(|row| {
+                !row.is_default || group.profiles.contains(&row.id.as_ulid().to_string())
+            });
+            s.workspaces
+                .retain(|row| group.workspaces.contains(&row.id.as_ulid().to_string()));
+            s.windows
+                .retain(|row| group.windows.contains(&row.id.as_ulid().to_string()));
+            s.folders
+                .retain(|row| group.folders.contains(&row.id.as_ulid().to_string()));
+            s.tabs
+                .retain(|row| group.tabs.contains(&row.id.as_ulid().to_string()));
+            s.pins
+                .retain(|row| group.pins.contains(&row.id.as_ulid().to_string()));
+            s.global_pins
+                .retain(|row| group.global_pins.contains(&row.id.as_ulid().to_string()));
+            s.split_pairs
+                .retain(|row| group.splits.contains(&row.id.as_ulid().to_string()));
 
+            if !s.windows.iter().all(|w| windows.insert(w.id))
+                || !s
+                    .tabs
+                    .iter()
+                    .all(|t| tabs.insert(t.id) && s.windows.iter().any(|w| w.id == t.window_id))
+            {
+                return Err(StoreError::IntegrityFailed(
+                    "ambiguous session groups".into(),
+                ));
+            }
+            if !s.windows.is_empty() {
+                result.push(s);
+            }
+        }
+        if windows.len() != snapshot.windows.len() || tabs.len() != snapshot.tabs.len() {
+            return Err(StoreError::IntegrityFailed(
+                "incomplete session groups".into(),
+            ));
+        }
+        Ok(result)
+    }
+
+    /// Profiles belong to the browser. Closing the window that created a
+    /// profile must not invalidate an app or another window using it.
+    pub fn load_profiles(&self) -> Result<Vec<SavedProfile>, StoreError> {
+        let mut profiles = Vec::new();
         // Profiles
         {
             let mut stmt = self.conn.prepare(
@@ -719,7 +928,7 @@ impl Store {
             })?;
             for r in rows {
                 let (id, name, storage_key, is_def, sort_key, hlc) = r?;
-                snap.profiles.push(SavedProfile {
+                profiles.push(SavedProfile {
                     id: ProfileId::from_ulid(Ulid::from_str_checked(&id)?),
                     name,
                     storage_key,
@@ -729,6 +938,16 @@ impl Store {
                 });
             }
         }
+
+        Ok(profiles)
+    }
+
+    /// Load the latest ordered non-tombstoned [`SessionSnapshot`] from SQLite.
+    pub fn load_session_snapshot(&self) -> Result<SessionSnapshot, StoreError> {
+        let mut snap = SessionSnapshot {
+            profiles: self.load_profiles()?,
+            ..SessionSnapshot::default()
+        };
 
         // Workspaces
         {
@@ -1115,10 +1334,19 @@ impl Store {
         &self,
         clock: Arc<dyn Clock>,
         config: BrowserConfig,
+        engine: Option<&mut (dyn Engine + 'e)>,
+    ) -> Result<RestoredSession, StoreError> {
+        Self::restore_snapshot(&self.load_session_snapshot()?, clock, config, engine)
+    }
+
+    pub fn restore_snapshot<'e>(
+        snap: &SessionSnapshot,
+        clock: Arc<dyn Clock>,
+        config: BrowserConfig,
         mut engine: Option<&mut (dyn Engine + 'e)>,
     ) -> Result<RestoredSession, StoreError> {
-        let snap = self.load_session_snapshot()?;
-        let mut state = BrowserState::with_clock_and_config(clock, config);
+        let main = snap.profiles.iter().find(|p| p.is_default).map(|p| p.id);
+        let mut state = BrowserState::with_main_profile(clock, config, main);
 
         let mut profile_id_map = BTreeMap::new();
         let mut workspace_id_map = BTreeMap::new();
@@ -1132,7 +1360,8 @@ impl Store {
             if prof.is_default {
                 profile_id_map.insert(prof.id, state.default_profile_id());
             } else {
-                let new_id = state.create_profile(prof.name.clone())?;
+                let new_id =
+                    state.restore_profile(&prof.name, prof.id, prof.storage_key.as_deref())?;
                 profile_id_map.insert(prof.id, new_id);
             }
         }
@@ -1142,11 +1371,12 @@ impl Store {
             let mapped_prof = ws
                 .assigned_profile_id
                 .and_then(|old| profile_id_map.get(&old).copied());
-            let new_ws = state.create_workspace(
+            let new_ws = state.create_workspace_with_id(
                 ws.name.clone(),
                 mapped_prof,
                 ws.project_link.clone(),
                 ws.desktop_mapping.clone(),
+                Some(ws.id),
             )?;
             if let Some(icon) = ws.icon.clone() {
                 let _ = state.set_workspace_icon(new_ws, Some(icon));
@@ -1162,7 +1392,7 @@ impl Store {
             let mapped_ws = win
                 .workspace_id
                 .and_then(|old| workspace_id_map.get(&old).copied());
-            let new_win = state.create_window(mapped_ws)?;
+            let new_win = state.create_window_with_id(mapped_ws, Some(win.id))?;
             state.set_window_rail_folded(new_win, win.rail_folded)?;
             window_id_map.insert(win.id, new_win);
         }
@@ -1180,11 +1410,12 @@ impl Store {
                     .get(&saved_tab.profile_id)
                     .copied()
                     .unwrap_or_else(|| state.default_profile_id());
-                let new_tab = state.restore_cold_tab(
+                let new_tab = state.restore_cold_tab_with_id(
                     new_win,
                     saved_tab.url.clone(),
                     saved_tab.title.clone(),
                     Some(mapped_prof),
+                    Some(saved_tab.id),
                 )?;
                 tab_id_map.insert(saved_tab.id, new_tab);
             }
@@ -1457,7 +1688,59 @@ impl Store {
     // -------------------------------------------------------------------------
 
     pub fn upsert_bookmark(&mut self, rec: &BookmarkRecord) -> Result<(), StoreError> {
-        self.conn.execute(
+        Self::write_bookmark(&self.conn, rec)
+    }
+
+    pub fn upsert_bookmark_batch(&mut self, records: &[BookmarkRecord]) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for rec in records {
+            Self::write_bookmark(&tx, rec)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn undo_bookmark_batch(
+        &mut self,
+        changes: &[(BookmarkRecord, Option<BookmarkRecord>)],
+        now_ms: u64,
+    ) -> Result<(), StoreError> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (after, before) in changes {
+            let id = after.id.to_string();
+            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM bookmarks WHERE id=?1 AND profile_id=?2 AND hlc_ts=?3 AND deleted_at IS NULL)",
+                params![id,after.profile_id.as_ulid().to_string(),after.hlc_ts.to_canonical_string()],|r|r.get(0))?;
+            if !valid
+                || before
+                    .as_ref()
+                    .is_some_and(|b| b.id != after.id || b.profile_id != after.profile_id)
+            {
+                return Err(StoreError::InvalidData(
+                    "A bookmark changed after the import".into(),
+                ));
+            }
+            let hlc = self.hlc.tick(now_ms);
+            if let Some(before) = before {
+                let mut rec = before.clone();
+                rec.hlc_ts = hlc;
+                Self::write_bookmark(&tx, &rec)?;
+            } else {
+                tx.execute(
+                    "UPDATE bookmarks SET hlc_ts=?1,deleted_at=?1 WHERE id=?2",
+                    params![hlc.to_canonical_string(), id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn write_bookmark(conn: &Connection, rec: &BookmarkRecord) -> Result<(), StoreError> {
+        conn.execute(
             "INSERT INTO bookmarks (
                 id, profile_id, url, canonical_url, title, path_tags, sort_key,
                 created_at_ms, hlc_ts, deleted_at
@@ -2075,7 +2358,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let id_str = rec.id.to_string();
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO visited_history (
                 id, profile_id, workspace_id, url, host, title, excerpt,
                 visited_at_ms, hlc_ts, deleted_at
@@ -2087,7 +2370,9 @@ impl Store {
                 excerpt = excluded.excerpt,
                 visited_at_ms = excluded.visited_at_ms,
                 hlc_ts = excluded.hlc_ts,
-                deleted_at = excluded.deleted_at",
+                deleted_at = excluded.deleted_at
+             WHERE visited_history.deleted_at IS NULL
+               AND visited_history.profile_id = excluded.profile_id",
             params![
                 id_str,
                 rec.profile_id.as_ulid().to_string(),
@@ -2103,6 +2388,10 @@ impl Store {
                     .map(HlcTimestamp::to_canonical_string),
             ],
         )?;
+        // A late title or address callback must never resurrect a forgotten visit.
+        if changed == 0 {
+            return Ok(());
+        }
         tx.execute(
             "DELETE FROM visited_fts WHERE visit_id = ?1",
             params![id_str],
@@ -2128,6 +2417,41 @@ impl Store {
         Ok(())
     }
 
+    /// Expire a bounded batch of visits and their search rows atomically.
+    /// A zero-day policy explicitly retains all history.
+    pub fn expire_history(
+        &mut self,
+        now_ms: u64,
+        days: u32,
+        limit: u32,
+    ) -> Result<usize, StoreError> {
+        if days == 0 || limit == 0 {
+            return Ok(0);
+        }
+        let cutoff = now_ms.saturating_sub(u64::from(days) * 86_400_000);
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = {
+            let mut stmt=tx.prepare("SELECT id FROM visited_history WHERE deleted_at IS NULL AND visited_at_ms < ?1 ORDER BY visited_at_ms LIMIT ?2")?;
+            stmt.query_map(
+                params![i64::try_from(cutoff).unwrap_or(i64::MAX), limit],
+                |row| row.get::<_, String>(0),
+            )?
+            .collect::<Result<Vec<_>, _>>()?
+        };
+        for id in &ids {
+            let hlc = self.hlc.tick(now_ms).to_canonical_string();
+            tx.execute("DELETE FROM visited_fts WHERE visit_id=?1", [id])?;
+            tx.execute(
+                "UPDATE visited_history SET title='',url='',host='',excerpt='',deleted_at=?1,hlc_ts=?1 WHERE id=?2",
+                params![hlc, id],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ids.len())
+    }
+
     pub fn soft_delete_visited(&mut self, id: Ulid, now_wall_ms: u64) -> Result<bool, StoreError> {
         let hlc = self.hlc.tick(now_wall_ms).to_canonical_string();
         let id_str = id.to_string();
@@ -2135,7 +2459,7 @@ impl Store {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let changed = tx.execute(
-            "UPDATE visited_history SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+            "UPDATE visited_history SET title='', url='', host='', excerpt='', deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![hlc, id_str],
         )?;
         tx.execute(

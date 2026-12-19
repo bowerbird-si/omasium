@@ -2248,6 +2248,7 @@ struct MultiTabRegistry {
     private_views: std::collections::BTreeSet<u64>,
     private_request_context: Option<RequestContext>,
     profile_request_contexts: HashMap<String, RequestContext>,
+    pending_profiles: HashMap<String, HashMap<u64, Vec<HostCommand>>>,
     devtools_for_target: HashMap<u64, u64>,
     devtools_target_for_view: HashMap<u64, u64>,
     shutting_down: bool,
@@ -2263,6 +2264,7 @@ struct MultiTabContext {
     cdp: Arc<cdp_bridge::AutomationCdpRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
     favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    styles: Mutex<omasium::site_styles::Styles>,
     color_scheme: Mutex<(bool, u32)>,
     next_cdp_id: AtomicI32,
     root_cache_dir: Option<std::path::PathBuf>,
@@ -2276,14 +2278,39 @@ struct MultiTabContext {
     shared_texture_enabled: bool,
 }
 
+impl MultiTabContext {
+    fn apply_styles(
+        &self,
+        vid: u64,
+        frame: &Frame,
+        url: &str,
+        previous: &omasium::site_styles::Styles,
+    ) {
+        let private = self.downloads_media.is_view_private(vid);
+        let script = omasium::site_styles::update_script(
+            url,
+            private,
+            previous,
+            &self.styles.lock().unwrap(),
+        );
+        if let Some(script) = script {
+            frame.execute_java_script(
+                Some(&script.as_str().into()),
+                Some(&"omasium://site-styles".into()),
+                0,
+            );
+        }
+    }
+}
+
 fn sanitize_profile_storage_key(raw: &str) -> Option<String> {
-    let clean: String = raw
-        .trim()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .take(64)
-        .collect();
-    (!clean.is_empty()).then_some(clean)
+    // Never collapse distinct named profiles by filtering or truncating IDs.
+    (!raw.is_empty()
+        && raw.len() <= 220
+        && raw
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
+    .then(|| raw.to_owned())
 }
 
 fn decode_media_permission_names(mask: u32) -> Vec<String> {
@@ -3194,7 +3221,7 @@ wrap_load_handler! {
             self.state
                 .ctx
                 .downloads_media
-                .on_document_committed(self.state.view_id);
+                .on_document_committed(self.state.view_id, document);
             self.state
                 .ctx
                 .webauthn
@@ -3203,6 +3230,7 @@ wrap_load_handler! {
                 .ctx
                 .shield
                 .on_load_start_main_frame(self.state.view_id, frame, &url);
+            self.state.ctx.apply_styles(self.state.view_id, frame, &url, &Default::default());
             let resolved = if self.state.devtools_target.is_some()
                 && (url.starts_with("devtools://")
                     || url.starts_with("chrome-devtools://")
@@ -3780,10 +3808,59 @@ wrap_task! {
     }
 }
 
+// Disk-backed Chrome profiles can initialize asynchronously. CreateBrowserSync
+// is legal only after CEF has finished initializing the request context.
+wrap_request_context_handler! {
+    struct ProfileInit { ctx: std::sync::Weak<MultiTabContext>, key: String }
+    impl RequestContextHandler {
+        fn on_request_context_initialized(&self, _context: Option<&mut RequestContext>) {
+            // Even a synchronous callback must wait for the registry lock to be released.
+            if let Some(ctx) = self.ctx.upgrade() {
+                let mut task = ProfileReady::new(ctx, self.key.clone());
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct ProfileReady { ctx: Arc<MultiTabContext>, key: String }
+    impl Task {
+        fn execute(&self) {
+            let waiting = {
+                let mut reg = self.ctx.registry.lock().unwrap();
+                if reg.shutting_down { return; }
+                reg.pending_profiles.remove(&self.key).unwrap_or_default()
+            };
+            for commands in waiting.into_values() {
+                for command in commands {
+                    DispatchMulti::new(Arc::clone(&self.ctx), command).execute();
+                }
+            }
+        }
+    }
+}
+
 wrap_task! {
     struct DispatchMulti { ctx: Arc<MultiTabContext>, command: HostCommand }
     impl Task {
         fn execute(&self) {
+            if let HostCommand::ViewControl{view_id,..} | HostCommand::SetHidden{view_id,..}
+                | HostCommand::CloseView{view_id,..} | HostCommand::StartDownload{view_id,..} = &self.command {
+                let mut reg = self.ctx.registry.lock().unwrap();
+                for pending in reg.pending_profiles.values_mut() {
+                    if let Some(queue) = pending.get_mut(view_id) {
+                        if matches!(self.command, HostCommand::CloseView{..}) {
+                            pending.remove(view_id);
+                            drop(reg);
+                            write_helper_message(&self.ctx.socket, &HelperMessage::ViewClosed {view_id:*view_id}, &[]);
+                        } else if queue.len() < 256 {
+                            queue.push(self.command.clone());
+                        }
+                        return;
+                    }
+                }
+            }
             match &self.command {
                 HostCommand::CreateView {
                     view_id,
@@ -3819,8 +3896,15 @@ wrap_task! {
                         let mut reg = self.ctx.registry.lock().unwrap();
                         if !reg.profile_request_contexts.contains_key(&key) {
                             let cache_path = if let Some(root) = &self.ctx.root_cache_dir {
-                                let dir = root.join("profiles").join(&key);
-                                let _ = std::fs::create_dir_all(&dir);
+                                // Chromium only recognizes profiles immediately below
+                                // the user data directory. Nested paths become off-record.
+                                let dir = root.join(format!("profile-{key}"));
+                                if std::fs::create_dir_all(&dir).is_err() {
+                                    write_helper_message(&self.ctx.socket, &HelperMessage::ViewCreateFailed {
+                                        view_id, reason: "Cannot open the selected profile directory".into()
+                                    }, &[]);
+                                    return;
+                                }
                                 CefString::from(dir.to_string_lossy().as_ref())
                             } else {
                                 CefString::default()
@@ -3832,16 +3916,26 @@ wrap_task! {
                                 persist_session_cookies,
                                 ..Default::default()
                             };
-                            if let Some(rc) =
-                                request_context_create_context(Some(&settings), None)
-                            {
+                            let mut handler = ProfileInit::new(Arc::downgrade(&self.ctx), key.clone());
+                            if let Some(rc) = request_context_create_context(Some(&settings), Some(&mut handler)) {
+                                reg.pending_profiles.insert(key.clone(),HashMap::new());
                                 reg.profile_request_contexts.insert(key.clone(), rc);
                             }
+                        }
+                        if let Some(pending) = reg.pending_profiles.get_mut(&key) {
+                            pending.insert(view_id,vec![self.command.clone()]);
+                            return;
                         }
                         reg.profile_request_contexts.get(&key).cloned()
                     } else {
                         None
                     };
+                    if (is_private || profile_storage_key.is_some()) && custom_ctx.is_none() {
+                        write_helper_message(&self.ctx.socket, &HelperMessage::ViewCreateFailed {
+                            view_id, reason: "Cannot initialize the selected browser context".into()
+                        }, &[]);
+                        return;
+                    }
                     let a11y_socket = Arc::clone(&self.ctx.socket);
                     let a11y = A11yBridge::new(Arc::new(move |document, kind| {
                         let msg = HelperMessage::ViewEvent {
@@ -4193,6 +4287,30 @@ wrap_task! {
                         .downloads_media
                         .set_view_private(*view_id, *is_private);
                 }
+                HostCommand::SetFloatingVideo {view_id,active} => {
+                    let bid = self.ctx.registry.lock().unwrap().views.get(view_id).map(|entry| entry.browser_id);
+                    if let Some(frame) = bid.and_then(browser_host_get_browser_by_identifier).and_then(|b| b.main_frame()) {
+                        let script = if *active {
+                            include_str!("floating_video.js")
+                        } else {
+                            "document.dispatchEvent(new Event('omasium-leave-floating-video'));"
+                        };
+                        frame.execute_java_script(Some(&script.into()), Some(&"omasium://floating-video".into()),0);
+                    }
+                }
+                HostCommand::SetSiteStyles { rules } => {
+                    let old = std::mem::replace(&mut *self.ctx.styles.lock().unwrap(), rules.clone());
+                    if old != *rules {
+                        let views: Vec<_> = self.ctx.registry.lock().unwrap().views.iter()
+                            .map(|(&vid, entry)| (vid,entry.browser_id)).collect();
+                        for (vid,bid) in views {
+                            if let Some(frame) = browser_host_get_browser_by_identifier(bid).and_then(|b| b.main_frame()) {
+                                let url = CefString::from(&frame.url()).to_string();
+                                self.ctx.apply_styles(vid, &frame, &url, &old);
+                            }
+                        }
+                    }
+                }
                 HostCommand::SetDefaultShieldMode { mode } => {
                     let registry = &self.ctx.registry;
                     self.ctx.shield.set_default_mode(*mode, |vid| {
@@ -4261,11 +4379,14 @@ wrap_task! {
                 }
                 HostCommand::ConfigureDownloads {
                     download_dir,
-                    write_origin_xattr,
+                    write_origin_xattr,ask_where,
                 } => {
                     self.ctx
                         .downloads_media
-                        .configure_downloads(download_dir, *write_origin_xattr);
+                        .configure_downloads(download_dir, *write_origin_xattr,*ask_where);
+                }
+                HostCommand::ResolveDownloadPath{view_id,download_id,path}=>{
+                    self.ctx.downloads_media.resolve_path(*view_id,*download_id,path.as_deref());
                 }
                 HostCommand::StartDownload { view_id, url } => {
                     let bid = self
@@ -4968,11 +5089,13 @@ fn run_multi_tab() -> Result<()> {
             private_views: std::collections::BTreeSet::new(),
             private_request_context: None,
             profile_request_contexts: HashMap::new(),
+            pending_profiles: HashMap::new(),
             devtools_for_target: HashMap::new(),
             devtools_target_for_view: HashMap::new(),
             shutting_down: false,
         })),
         favicon_cache: Arc::new(Mutex::new(HashMap::new())),
+        styles: Mutex::default(),
         color_scheme: Mutex::new((initial_dark, initial_bg_rgb)),
         next_cdp_id: AtomicI32::new(600_000),
         root_cache_dir,

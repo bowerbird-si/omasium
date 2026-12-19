@@ -832,6 +832,11 @@ impl<E: Engine> BrokerHost<E> {
                 Ok(())
             }
             CallerIdentity::ExternalClient { session_id, .. } => {
+                // Status reads only the authenticated session after the
+                // same privacy and target checks as any other session action.
+                if req.action.as_str() == "supervision.status" {
+                    return Ok(());
+                }
                 // Explicit grant/loan approval request verbs return PendingDecision (unless requesting forbidden action!).
                 if req.action.as_str() == "supervision.request_grant" {
                     let requested_str = req
@@ -1413,7 +1418,34 @@ impl<E: Engine> BrokerHost<E> {
             "memory.wake" | "tab.wake" => self.exec_tab_wake(req),
             "memory.keep_awake" | "tab.keep_awake" => self.exec_tab_keep_awake(req),
 
-            // --- Loans & Private step ---
+            // --- Supervision, loans & Private Step ---
+            "supervision.status" => {
+                let identity = caller.summary();
+                let pending = self
+                    .pending_decisions
+                    .values()
+                    .filter(|d| {
+                        d.caller.id == identity.id
+                            && d.caller.kind == identity.kind
+                            && d.status == DecisionStatus::Pending
+                    })
+                    .max_by_key(|d| d.created_at_ms);
+                let caps = self.session_capabilities(caller);
+                let approved = caller.is_owner() || !caps.granted_actions.is_empty();
+                ActionResponse::ok(
+                    req,
+                    json!({
+                        "client_id": identity.label,
+                        "scope": if approved {"connection"} else {"none"},
+                        "approved":approved, "remembered":false, "paused":false,
+                        "pending_decision":pending.is_some(),
+                        "decision_id":pending.map(|d| &d.decision_id),
+                        "requested_action":pending.map(|d| d.requested_action.as_ref().unwrap_or(&d.action)),
+                        "granted_actions":caps.granted_actions,
+                        "private_step_active":self.global_private_step,
+                    }),
+                )
+            }
             "loan.read" => self.exec_loan_read(caller, req),
             "supervision.private_step_enter" => self.exec_private_step_enter(req),
 

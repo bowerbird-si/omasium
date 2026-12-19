@@ -149,8 +149,19 @@ impl BrowserState {
     /// [`BrowserConfig`]. Automatically initializes the default `Main` profile.
     #[must_use]
     pub fn with_clock_and_config(clock: Arc<dyn Clock>, config: BrowserConfig) -> Self {
-        let mut ulids = UlidGenerator::default();
-        let main_id = ProfileId::from_ulid(ulids.generate(clock.now_wall_ms()));
+        Self::with_main_profile(clock, config, None)
+    }
+
+    /// Keep persisted profile references valid across restarts. Distinct states
+    /// created during one display frame must never allocate the same row IDs.
+    pub fn with_main_profile(
+        clock: Arc<dyn Clock>,
+        config: BrowserConfig,
+        main: Option<ProfileId>,
+    ) -> Self {
+        let mut ulids = UlidGenerator::independent();
+        let main_id =
+            main.unwrap_or_else(|| ProfileId::from_ulid(ulids.generate(clock.now_wall_ms())));
         let main_profile = Profile {
             id: main_id,
             name: DEFAULT_PROFILE_NAME.to_owned(),
@@ -286,6 +297,15 @@ impl BrowserState {
 
     /// Create a new named persistent human profile (e.g. `Studio`).
     pub fn create_profile(&mut self, name: impl Into<String>) -> Result<ProfileId, CoreError> {
+        self.create_profile_with_id(name, None)
+    }
+
+    /// Preserve a stable identity on restore or live view transfer.
+    pub fn create_profile_with_id(
+        &mut self,
+        name: impl Into<String>,
+        saved: Option<ProfileId>,
+    ) -> Result<ProfileId, CoreError> {
         let name = name.into().trim().to_owned();
         if name.is_empty() {
             return Err(CoreError::InvalidName(
@@ -295,7 +315,10 @@ impl BrowserState {
         if self.profile_by_name(&name).is_some() {
             return Err(CoreError::DuplicateProfileName(name));
         }
-        let id = self.next_profile_id();
+        let id = saved.unwrap_or_else(|| self.next_profile_id());
+        if self.profiles.contains_key(&id) {
+            return Err(CoreError::DuplicateId(id.to_string()));
+        }
         let slug = sanitize_storage_key(&name, id);
         self.profiles.insert(
             id,
@@ -309,6 +332,28 @@ impl BrowserState {
         );
         self.profile_order.push(id);
         Ok(id)
+    }
+
+    /// Reuse a renamed profile's original browser storage directory.
+    pub fn restore_profile(
+        &mut self,
+        name: &str,
+        id: ProfileId,
+        storage_key: Option<&str>,
+    ) -> Result<ProfileId, CoreError> {
+        let key = storage_key.filter(|key| {
+            !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        });
+        let profile_id = self.create_profile_with_id(name, Some(id))?;
+        if let Some(key) = key
+            && let Some(profile) = self.profiles.get_mut(&profile_id)
+        {
+            profile.storage_key = Some(key.to_owned());
+        }
+        Ok(profile_id)
     }
 
     /// Rename a human profile while preserving its stable [`ProfileId`].
@@ -403,6 +448,24 @@ impl BrowserState {
         project_link: Option<ProjectLink>,
         desktop_mapping: Option<DesktopMapping>,
     ) -> Result<WorkspaceId, CoreError> {
+        self.create_workspace_with_id(
+            name,
+            assigned_profile_id,
+            project_link,
+            desktop_mapping,
+            None,
+        )
+    }
+
+    /// Preserve a stable identity on restore or live view transfer.
+    pub fn create_workspace_with_id(
+        &mut self,
+        name: impl Into<String>,
+        assigned_profile_id: Option<ProfileId>,
+        project_link: Option<ProjectLink>,
+        desktop_mapping: Option<DesktopMapping>,
+        saved: Option<WorkspaceId>,
+    ) -> Result<WorkspaceId, CoreError> {
         let name = name.into().trim().to_owned();
         if name.is_empty() {
             return Err(CoreError::InvalidName(
@@ -415,7 +478,10 @@ impl BrowserState {
         if let Some(pid) = assigned_profile_id {
             self.require_human_profile(pid)?;
         }
-        let id = self.next_workspace_id();
+        let id = saved.unwrap_or_else(|| self.next_workspace_id());
+        if self.workspaces.contains_key(&id) {
+            return Err(CoreError::DuplicateId(id.to_string()));
+        }
         self.workspaces.insert(
             id,
             Workspace {
@@ -587,12 +653,24 @@ impl BrowserState {
         &mut self,
         workspace_id: Option<WorkspaceId>,
     ) -> Result<WindowId, CoreError> {
+        self.create_window_with_id(workspace_id, None)
+    }
+
+    /// Preserve a stable identity on restore or live view transfer.
+    pub fn create_window_with_id(
+        &mut self,
+        workspace_id: Option<WorkspaceId>,
+        saved: Option<WindowId>,
+    ) -> Result<WindowId, CoreError> {
         if let Some(ws_id) = workspace_id
             && !self.workspaces.contains_key(&ws_id)
         {
             return Err(CoreError::UnknownWorkspace(ws_id));
         }
-        let id = self.next_window_id();
+        let id = saved.unwrap_or_else(|| self.next_window_id());
+        if self.windows.contains_key(&id) {
+            return Err(CoreError::DuplicateId(id.to_string()));
+        }
         self.windows.insert(
             id,
             Window {
@@ -858,6 +936,18 @@ impl BrowserState {
         options: OpenTabOptions,
         engine: &mut dyn Engine,
     ) -> Result<TabId, CoreError> {
+        self.open_tab_with_id(window_id, url, options, engine, None)
+    }
+
+    /// Preserve a stable identity on restore or live view transfer.
+    pub fn open_tab_with_id(
+        &mut self,
+        window_id: WindowId,
+        url: impl Into<String>,
+        options: OpenTabOptions,
+        engine: &mut dyn Engine,
+        saved: Option<TabId>,
+    ) -> Result<TabId, CoreError> {
         let url = url.into();
         let (is_private, profile_id, window_has_slot) = {
             let win = self
@@ -892,7 +982,10 @@ impl BrowserState {
 
         let should_activate = options.activate || (!options.cold && !window_has_slot);
         let now = self.now_monotonic();
-        let tab_id = self.next_tab_id();
+        let tab_id = saved.unwrap_or_else(|| self.next_tab_id());
+        if self.tabs.contains_key(&tab_id) {
+            return Err(CoreError::DuplicateId(tab_id.to_string()));
+        }
 
         if options.cold && !should_activate {
             let tab = Tab {
@@ -988,6 +1081,18 @@ impl BrowserState {
         title: impl Into<String>,
         profile_id: Option<ProfileId>,
     ) -> Result<TabId, CoreError> {
+        self.restore_cold_tab_with_id(window_id, url, title, profile_id, None)
+    }
+
+    /// Preserve a stable identity on restore or live view transfer.
+    pub fn restore_cold_tab_with_id(
+        &mut self,
+        window_id: WindowId,
+        url: impl Into<String>,
+        title: impl Into<String>,
+        profile_id: Option<ProfileId>,
+        saved: Option<TabId>,
+    ) -> Result<TabId, CoreError> {
         let win = self
             .windows
             .get(&window_id)
@@ -1008,7 +1113,10 @@ impl BrowserState {
                 None => self.default_profile_id,
             },
         };
-        let tab_id = self.next_tab_id();
+        let tab_id = saved.unwrap_or_else(|| self.next_tab_id());
+        if self.tabs.contains_key(&tab_id) {
+            return Err(CoreError::DuplicateId(tab_id.to_string()));
+        }
         let now = self.now_monotonic();
         self.tabs.insert(
             tab_id,

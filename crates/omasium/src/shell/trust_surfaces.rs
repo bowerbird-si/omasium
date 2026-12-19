@@ -505,7 +505,7 @@ impl SupervisionManager {
         Some(found)
     }
 
-    fn upsert_session(&mut self, sess: ConnectedAgentSession) {
+    pub(crate) fn upsert_session(&mut self, sess: ConnectedAgentSession) {
         self.sync_bar_entry(&sess);
         self.sessions.insert(sess.session_id.clone(), sess);
         self.publish_bar_chip();
@@ -837,6 +837,7 @@ pub fn render_connected_tab_banner(
 /// Omarchy-themed GPUI Trust Surface modal (`PairingConsent` / `LendTab` / `PrivateHandoff`).
 pub fn render_trust_modal(
     modal: &TrustModalState,
+    remember: Option<String>,
     focus: &FocusHandle,
     theme: &Theme,
     cx: &Context<Shell>,
@@ -892,7 +893,11 @@ pub fn render_trust_modal(
                 div()
                     .text_size(px(theme.text_meta()))
                     .text_color(rgb(theme.muted))
-                    .child("Private windows, owner notes, vault passwords, and passkeys remain strictly off-limits."),
+                    .child(remember.clone().unwrap_or_else(||"This connection may read, type, click and manage ordinary tabs in the current profile.".into())),
+            )
+            .child(
+                div().text_size(px(theme.text_meta())).text_color(rgb(theme.muted))
+                    .child("Private tabs, notes, vault and passkeys stay protected. Disconnect to revoke access."),
             )
             .child(
                 div()
@@ -942,7 +947,16 @@ pub fn render_trust_modal(
                                 this.approve_trust_modal(window, cx);
                             }))
                             .child("Approve session"),
-                    ),
+                    )
+                    .when(remember.is_some(),|row| row.child(
+                        div().id("trust-modal-remember").role(Role::Button).aria_label("Always allow")
+                            .cursor_pointer().h(px(28.)).px(px(10.)).rounded(px(6.))
+                            .bg(rgb(theme.accent)).text_color(rgb(theme.background))
+                            .text_size(px(theme.text_meta())).font_weight(FontWeight::MEDIUM)
+                            .flex().items_center()
+                            .on_click(cx.listener(|this,_,window,cx|this.remember_agent(window,cx)))
+                            .child("Always allow · Alt+A")
+                    )),
             ),
 
         TrustModalState::LendTab {

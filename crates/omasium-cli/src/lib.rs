@@ -5,6 +5,7 @@
 //! discovery, Lua config validation, DOM-to-Markdown extraction, owner-only
 //! notes, and read-only Linux vault/passkey diagnostics directly (`docs/cli.md`).
 
+mod desktop;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use omasium_broker::{
     BrokerClient, ClientHandshake, GrantToken, LoanToken, PairingToken, default_socket_path,
@@ -50,6 +51,11 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Manage web apps, default browser selection and live tab discovery.
+    Desktop {
+        #[command(subcommand)]
+        subcommand: desktop::DesktopCommand,
+    },
     /// List public action definitions in the unified catalog.
     Commands {
         /// Optional domain filter (e.g. tab, window, organization, note, auth, panel).
@@ -135,7 +141,7 @@ pub struct CallArgs {
     #[arg(long, value_enum)]
     pub auth_kind: Option<AuthKindArg>,
 
-    /// Client identifier when connecting as an unprivileged external client.
+    /// Reuse this external client ID for approval, supervision.status and subsequent calls.
     #[arg(long, default_value = "omasium-ctl")]
     pub client_id: String,
 
@@ -188,7 +194,7 @@ pub struct CallArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Queue a human decision prompt (`PendingDecision`) when eligible instead of immediate denial.
+    /// Ask for browsing access in Omasium. Check supervision.status with the same --client-id.
     #[arg(long)]
     pub request_approval: bool,
 
@@ -481,6 +487,9 @@ pub fn execute<W1: Write, W2: Write>(cli: Cli, stdout: &mut W1, stderr: &mut W2)
         .unwrap_or_else(ConfigManager::resolve_user_config_dir);
 
     match cli.command {
+        Command::Desktop { subcommand } => {
+            desktop::execute(&config_dir, subcommand, json_mode, stdout, stderr)
+        }
         Command::Commands { domain } => cmd_commands(domain.as_deref(), json_mode, stdout, stderr),
         Command::Describe { action } => cmd_describe(&action, json_mode, stdout, stderr),
         Command::Call(args) => cmd_call(*args, json_mode, stdout, stderr),
@@ -1560,6 +1569,38 @@ fn cmd_run<W1: Write, W2: Write>(
     cmd_call(call, json_mode, stdout, stderr)
 }
 
+fn owner_call(
+    action: &str,
+    args_json: Value,
+    socket: Option<PathBuf>,
+    token: Option<String>,
+) -> CallArgs {
+    CallArgs {
+        action: action.to_owned(),
+        socket,
+        token,
+        auth_kind: Some(AuthKindArg::Owner),
+        client_id: "omasium-ctl".to_owned(),
+        args: args_json.to_string(),
+        request_id: None,
+        window: None,
+        tab: None,
+        workspace: None,
+        profile: None,
+        folder: None,
+        pin: None,
+        split_pair: None,
+        batch: None,
+        host: None,
+        document: None,
+        session: None,
+        focused: false,
+        dry_run: false,
+        request_approval: false,
+        timeout_ms: Some(10_000),
+    }
+}
+
 fn cmd_sync<W1: Write, W2: Write>(
     config_dir: &Path,
     subcommand: SyncCommand,
@@ -1567,37 +1608,6 @@ fn cmd_sync<W1: Write, W2: Write>(
     stdout: &mut W1,
     stderr: &mut W2,
 ) -> i32 {
-    let make_call = |action: &str,
-                     args_json: Value,
-                     socket: Option<PathBuf>,
-                     token: Option<String>|
-     -> CallArgs {
-        CallArgs {
-            action: action.to_owned(),
-            socket,
-            token,
-            auth_kind: Some(AuthKindArg::Owner),
-            client_id: "omasium-ctl".to_owned(),
-            args: args_json.to_string(),
-            request_id: None,
-            window: None,
-            tab: None,
-            workspace: None,
-            profile: None,
-            folder: None,
-            pin: None,
-            split_pair: None,
-            batch: None,
-            host: None,
-            document: None,
-            session: None,
-            focused: false,
-            dry_run: false,
-            request_approval: false,
-            timeout_ms: Some(10_000),
-        }
-    };
-
     match subcommand {
         SyncCommand::Status { socket, token } => {
             let sock_path = socket
@@ -1606,7 +1616,7 @@ fn cmd_sync<W1: Write, W2: Write>(
                 .unwrap_or_else(default_socket_path);
             if sock_path.exists() {
                 cmd_call(
-                    make_call("sync.status", json!({}), socket, token),
+                    owner_call("sync.status", json!({}), socket, token),
                     json_mode,
                     stdout,
                     stderr,
@@ -1667,7 +1677,7 @@ fn cmd_sync<W1: Write, W2: Write>(
             }
         }
         SyncCommand::Now { socket, token } => cmd_call(
-            make_call("sync.now", json!({}), socket, token),
+            owner_call("sync.now", json!({}), socket, token),
             json_mode,
             stdout,
             stderr,
@@ -1683,7 +1693,7 @@ fn cmd_sync<W1: Write, W2: Write>(
                 body["passphrase"] = Value::String(p);
             }
             cmd_call(
-                make_call("sync.export", body, socket, token),
+                owner_call("sync.export", body, socket, token),
                 json_mode,
                 stdout,
                 stderr,
@@ -1700,7 +1710,7 @@ fn cmd_sync<W1: Write, W2: Write>(
                 body["passphrase"] = Value::String(p);
             }
             cmd_call(
-                make_call("sync.import", body, socket, token),
+                owner_call("sync.import", body, socket, token),
                 json_mode,
                 stdout,
                 stderr,

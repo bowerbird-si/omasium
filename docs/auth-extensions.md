@@ -76,22 +76,19 @@ Omasium **never** ships a built-in password database or proprietary master-passw
 
 ## 4. Three-path Linux passkeys & WebAuthn (Phase 3 gate)
 
-Working Linux passkeys are a **hard daily-driver release gate** ([implementation.md](implementation.md#phase-3-compatibility-decisions)). Omasium supports all three real-world passkey paths with clean conflict handling and a strict security boundary:
+Working Linux passkeys are a **hard daily-driver release gate** ([implementation.md](implementation.md#phase-3-compatibility-decisions)). The live hardware flow uses Chromium. Physical-device sign-in remains a release check.
 
 ### 4.1 Path 1 · Password-manager extension passkeys (1Password, Bitwarden, Proton Pass)
 - Modern MV3 password managers register content scripts in **`"world": "MAIN"`** to intercept `navigator.credentials.create()` and `navigator.credentials.get()` directly in page JavaScript — requiring **no** Chrome C++ Views WebAuthn modal.
 - **Dual-extension conflict detector:** Enabling two passkey-capable extensions simultaneously in the same profile causes Main World hook races that silently lock users out of passkey sign-in. Omasium detects >1 enabled passkey-capable extension per profile and surfaces a single clear warning in **`About`** and **`Archive → Extensions`** so the owner designates one active provider.
 
-### 4.2 Path 2 · Native GPUI Passkey Modal (`omasium-webauthn` — Hybrid QR + USB FIDO2)
-- **Primary architecture (100% integrated Omarchy-themed GPUI modal — never a separate Chromium window by default):**
-  - CEF 158 does not expose Chromium's internal `AuthenticatorRequestDialogDelegate` publicly, so letting Chromium handle `navigator.credentials` spawns an unstyled, separate Chromium Views popup window (`"Passkeys & Security Keys"`).
-  - Instead, `omasium-cef` intercepts `navigator.credentials.create({ publicKey })` and `navigator.credentials.get({ publicKey })` at document-start V8 context creation (immune to page CSP, with browser-process verification of `frame.url()`, `rpId` eTLD+1 suffix, and cross-origin `Permissions-Policy`) and delegates the ceremony to Omasium's pure-Rust **`crates/omasium-webauthn`** engine (`webauthn-authenticator-rs` CTAP2 USB `hidraw` + Hybrid/caBLE v2 Bluetooth + Noise WebSocket tunnel).
-  - All user interaction renders inside a **trusted, Omarchy-themed GPUI Passkey Modal** anchored directly inside the active Omasium window (warm scrim, zero separate OS window):
-    - Verified Relying Party (`rpId`), active profile, and `"Sign in with passkey"` / `"Create passkey"` header (`Esc` rejects cleanly with `NotAllowedError`).
-    - **Phone / Tablet (Hybrid caBLE v2):** generates the real `FIDO:/...` pairing URI and renders a crisp, high-contrast **native GPUI vector QR code** with live stage feedback (`Scan with phone camera` → `Connecting over Bluetooth…` → `Confirm on phone`).
-    - **USB / NFC Security Key (`hidraw` CTAP2):** runs concurrently, detecting insertion live (`Touch your security key`), rendering an Omarchy-themed masked **PIN input** with live retry count, and an **Account Chooser** for multi-account resident keys.
-    - **Inline diagnostics:** if `/dev/hidraw*` udev rules or BlueZ (`bluetoothd`) are unavailable, surfaces a calm 1-line fix inline instead of hanging silently.
-- **Explicit fallback escape hatch:** A subtle bottom link (*"Use Chromium dialog…"*) and *"Open in external browser"* remain available on explicit click for obscure WebAuthn extensions not yet handled natively — never popped up automatically as a separate Chromium window.
+### 4.2 Phone and security-key sign-in
+
+After the shell checks the active view, origin, relying party and frame policy, Chromium handles the original request in its **Passkeys & Security Keys** window. Choose a phone or tablet there and scan the code in that window. Keep Bluetooth enabled on both devices. Chromium owns discovery, the connection and the credential response. The shell pauses external clients until the browser operation finishes or the view goes away.
+
+Older builds may show an in-window QR that leaves the phone on **Connecting**. Choose **Use Chromium dialog…** and scan the new code. The custom QR generator has no working phone transport. It is now restricted to `--preview-passkey`. Both values of the legacy hardware host preference use Chromium for live requests.
+
+Test with `scripts/live-smoke --passkey`. A separate physical check must confirm a successful phone sign-in, cancellation, retry and security-key sign-in without recording QR codes or credentials.
 
 ### 4.3 Path 3 · Hard security & authority boundaries
 - **Owner-only & profile-bound:** Extensions, native messaging, `omasium-vault`, and WebAuthn/passkeys belong strictly to the active human profile (`Main` vs. `Studio` never share extension storage, vault queries, or resident credentials).
@@ -167,7 +164,7 @@ return {
   },
   passkeys = {
     warn_multiple_extensions = true,      -- flag Main World WebAuthn hook races
-    hardware_host = "chrome_popup",       -- "chrome_popup" (primary) | "gpui_ctap2" (contingency fallback)
+    hardware_host = "chrome_popup",       -- legacy "gpui_ctap2" also uses Chromium for live requests
   },
 }
 ```

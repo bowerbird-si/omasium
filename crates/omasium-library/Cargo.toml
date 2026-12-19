@@ -7,6 +7,8 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+tempfile = "3"
 hex = "0.4"
 omasium-config = { path = "../omasium-config" }
 omasium-core = { path = "../omasium-core" }
@@ -20,4 +22,3 @@ url = "2"
 
 [dev-dependencies]
 omasium-engine = { path = "../omasium-engine" }
-tempfile = "3"
