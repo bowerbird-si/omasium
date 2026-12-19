@@ -1,6 +1,6 @@
 # Omasium v0.3.0
 
-19 December 2026 · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+[Published 19 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.3.0) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
 These features require v0.3.0. Installed v0.2.0 packages still have the older behavior. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
 
@@ -124,9 +124,9 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
-| P1 | Relocated stripped archive checks, version checks, desktop validation and runtime and media metadata. | Actual installed package matrix and both CPU architectures in release mode. |
-| P2 | Arch epoch and channel checks. Upgrade testing opens a 0.2.0 profile in the new browser, checks restored pages and bookmarks, then restarts it. AUR publication can be explicitly paused. | Coordinate downstream releases and test their package transactions. |
-| P3 | Manifest and archive verification with a repeatable Nix update patch. | Nix builds, downstream publication, channel expansion and release documentation automation. |
+| P1 | The [release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50548889565) passed on ARM64 and x86_64, including checks of the extracted archives, desktop files, media and upgrades. | Install and exercise Debian and RPM packages on their target distributions. |
+| P2 | Arch version ordering and a local ARM64 pacman upgrade in an isolated root passed. The published package retained the v0.2.0 tab and bookmark through a restart. | Verify downstream package transactions. The v0.3.0 workflow skipped AUR publication. |
+| P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives. | Nix builds, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
 ## Package and upgrade checks
