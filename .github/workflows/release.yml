@@ -134,8 +134,12 @@ jobs:
 
       - name: Build release binaries (shell, CEF engine, CLI, MCP)
         run: |
+          # Re-run the runtime copy even when Cargo restored a warm fingerprint.
+          cargo clean --locked --profile release --package cef-dll-sys
           cargo build --release --locked -p omasium --bin omasium
           cargo build --release --locked -p omasium --features cef --bin omasium-cef
+          test -s target/release/libcef.so
+          test -s target/release/locales/en-US.pak
           cargo build --release --locked -p omasium-cli --bin omasium-ctl
           cargo build --release --locked -p omasium-mcp --bin omasium-mcp
 

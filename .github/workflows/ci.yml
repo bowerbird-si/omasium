@@ -218,7 +218,13 @@ jobs:
           key: cef-${{ matrix.arch }}-${{ steps.cef.outputs.cef_pin }}
 
       - name: Compile every CEF test target
-        run: cargo test --locked --workspace --features cef --no-run
+        run: |
+          # rust-cache can restore the build script's fingerprint without the
+          # runtime files it copied to target/debug. Keep the cached download.
+          cargo clean --locked --profile dev --package cef-dll-sys
+          cargo test --locked --workspace --features cef --no-run
+          test -s target/debug/libcef.so
+          test -s target/debug/locales/en-US.pak
 
       - name: Run Clippy on all CEF targets
         run: cargo clippy --locked --workspace --all-targets --features cef -- -D warnings
