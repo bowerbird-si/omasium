@@ -55,34 +55,51 @@ install -m755 "${TARGET_DIR}/omasium-ctl" "${BUNDLE}/bin/omasium-ctl"
 install -m755 "${TARGET_DIR}/omasium-mcp" "${BUNDLE}/bin/omasium-mcp"
 
 # 2. CEF runtime libraries, resources, and locales staged by cef-dll-sys
-CEF_FILES=(
+CEF_REQUIRED_FILES=(
   libcef.so
+  chrome-sandbox
+  icudtl.dat
+  v8_context_snapshot.bin
+  chrome_100_percent.pak
+  chrome_200_percent.pak
+  resources.pak
+)
+CEF_OPTIONAL_FILES=(
   libEGL.so
   libGLESv2.so
   libvk_swiftshader.so
   libvulkan.so.1
   vk_swiftshader_icd.json
-  chrome-sandbox
-  icudtl.dat
-  v8_context_snapshot.bin
   snapshot_blob.bin
-  chrome_100_percent.pak
-  chrome_200_percent.pak
-  resources.pak
 )
 
-for f in "${CEF_FILES[@]}"; do
+for f in "${CEF_REQUIRED_FILES[@]}"; do
+  if [[ ! -f "${TARGET_DIR}/${f}" ]]; then
+    echo "Missing required CEF runtime file: ${TARGET_DIR}/${f}" >&2
+    exit 1
+  fi
+  cp -a "${TARGET_DIR}/${f}" "${BUNDLE}/lib/omasium/${f}"
+done
+
+for f in "${CEF_OPTIONAL_FILES[@]}"; do
   if [[ -f "${TARGET_DIR}/${f}" ]]; then
     cp -a "${TARGET_DIR}/${f}" "${BUNDLE}/lib/omasium/${f}"
   fi
 done
 
-if [[ -d "${TARGET_DIR}/locales" ]]; then
-  cp -a "${TARGET_DIR}/locales" "${BUNDLE}/lib/omasium/locales"
+if [[ ! -f "${TARGET_DIR}/locales/en-US.pak" ]]; then
+  echo "Missing required CEF locale pack: ${TARGET_DIR}/locales/en-US.pak" >&2
+  exit 1
 fi
+cp -a "${TARGET_DIR}/locales" "${BUNDLE}/lib/omasium/locales"
 
-# Locate Chromium CREDITS.html from target/cef cache if present
-CREDITS_SRC="$(find target/cef -maxdepth 4 -name CREDITS.html -print -quit 2>/dev/null || true)"
+# Locate Chromium CREDITS.html from target dir or target/cef cache
+CREDITS_SRC=""
+if [[ -f "${TARGET_DIR}/CREDITS.html" ]]; then
+  CREDITS_SRC="${TARGET_DIR}/CREDITS.html"
+else
+  CREDITS_SRC="$(find target/cef -maxdepth 4 -name CREDITS.html -print -quit 2>/dev/null || true)"
+fi
 if [[ -n "$CREDITS_SRC" && -f "$CREDITS_SRC" ]]; then
   install -m644 "$CREDITS_SRC" "${BUNDLE}/share/licenses/omasium/CHROMIUM_CREDITS.html"
 fi
@@ -107,9 +124,11 @@ install -m644 packaging/omasium.desktop "${BUNDLE}/share/applications/omasium.de
 install -m644 packaging/omasium.svg "${BUNDLE}/share/icons/hicolor/scalable/apps/omasium.svg"
 install -m644 README.md "${BUNDLE}/README.md"
 install -m644 SECURITY.md "${BUNDLE}/SECURITY.md"
-if [[ -f LICENSE ]]; then
-  install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
+if [[ ! -f LICENSE ]]; then
+  echo "Missing repository root LICENSE file" >&2
+  exit 1
 fi
+install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
 
 # 4. Reproducible BUILD_MANIFEST.json recording exact revisions & checksums
 python3 - "$VERSION" "$ARCH" "${BUNDLE}/BUILD_MANIFEST.json" <<'PY'
@@ -141,10 +160,33 @@ PY
 
 cp "${BUNDLE}/BUILD_MANIFEST.json" "${OUTPUT_DIR}/${BUNDLE_NAME}.manifest.json"
 
-# 5. Deterministic compressed archives (.tar.zst primary + .tar.gz fallback)
-TAR_OPTS=(--sort=name --owner=0 --group=0 --numeric-owner -C "${STAGE_ROOT}" "${BUNDLE_NAME}")
-tar "${TAR_OPTS[@]}" | zstd -T0 -19 -o "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.zst"
-tar "${TAR_OPTS[@]}" | gzip -9n > "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.gz"
+# 5. Compressed release archives (.tar.zst primary + .tar.gz fallback)
+TAR_OPTS=(--sort=name --owner=0 --group=0 --numeric-owner "--mtime=@${SOURCE_DATE_EPOCH:-0}" -C "${STAGE_ROOT}" "${BUNDLE_NAME}")
+tar -cf - "${TAR_OPTS[@]}" | zstd -T0 -19 -o "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.zst"
+tar -cf - "${TAR_OPTS[@]}" | gzip -9n > "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.gz"
 
-echo "Staged release bundles:"
+# 6. Verify both generated archives extract cleanly with all required files
+VERIFY_ROOT="${STAGE_ROOT}/verify"
+mkdir -p "${VERIFY_ROOT}/zst" "${VERIFY_ROOT}/gz"
+zstd -dc "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.zst" | tar -xf - -C "${VERIFY_ROOT}/zst"
+tar -xzf "${OUTPUT_DIR}/${BUNDLE_NAME}.tar.gz" -C "${VERIFY_ROOT}/gz"
+for flavor in zst gz; do
+  for req in \
+    "${BUNDLE_NAME}/bin/omasium" \
+    "${BUNDLE_NAME}/bin/omasium-ctl" \
+    "${BUNDLE_NAME}/bin/omasium-mcp" \
+    "${BUNDLE_NAME}/lib/omasium/omasium" \
+    "${BUNDLE_NAME}/lib/omasium/omasium-cef" \
+    "${BUNDLE_NAME}/lib/omasium/libcef.so" \
+    "${BUNDLE_NAME}/lib/omasium/locales/en-US.pak" \
+    "${BUNDLE_NAME}/share/licenses/omasium/LICENSE" \
+    "${BUNDLE_NAME}/BUILD_MANIFEST.json"; do
+    if [[ ! -e "${VERIFY_ROOT}/${flavor}/${req}" ]]; then
+      echo "Archive verification (${flavor}) missing expected entry: ${req}" >&2
+      exit 1
+    fi
+  done
+done
+
+echo "Staged and verified release bundles:"
 ls -lh "${OUTPUT_DIR}/${BUNDLE_NAME}".*

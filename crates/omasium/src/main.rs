@@ -1934,10 +1934,40 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(url) = self.controller.tab(tab_id).map(|t| t.current_url.clone()) else {
+        let Some(tab) = self.controller.tab(tab_id).cloned() else {
             return;
         };
-        let page = Page::from_stored_url(&url);
+        // Guard against leaking Private or named-profile browsing context into Main
+        // until live view ownership transfer across windows lands (`Astra P0`).
+        if tab.is_private {
+            self.show_toast(
+                "Private tabs stay isolated in their Private window",
+                window,
+                cx,
+            );
+            return;
+        }
+        if tab
+            .view_id
+            .and_then(|vid| self.controller.view_profile_storage_key(vid))
+            .is_some()
+            || !self
+                .controller
+                .active_profile_name()
+                .eq_ignore_ascii_case("Main")
+        {
+            self.show_toast(
+                "Profile-isolated tabs stay in their workspace window",
+                window,
+                cx,
+            );
+            return;
+        }
+        if self.controller.tab_count() <= 1 {
+            self.show_toast("Already the only tab in this window", window, cx);
+            return;
+        }
+        let page = Page::from_stored_url(&tab.current_url);
         open_omasium_window(
             page,
             false,
@@ -1947,10 +1977,8 @@ impl Shell {
             true,
             cx,
         );
-        if self.controller.tab_count() > 1 {
-            self.close_tab_by_id(tab_id, window, cx);
-        }
-        self.show_toast("Detached tab to new window", window, cx);
+        self.close_tab_by_id(tab_id, window, cx);
+        self.show_toast("Moved URL to new window", window, cx);
     }
 
     pub(crate) fn open_peek_window(&mut self, url: Option<String>, cx: &mut Context<Self>) {
@@ -1995,23 +2023,34 @@ impl Shell {
         let current_win_id = window.window_handle().window_id();
 
         // First try zero-blocking same-process promotion directly into an open primary Browser window.
-        for handle in cx.windows() {
-            if handle.window_id() == current_win_id {
-                continue;
-            }
-            if let Some(shell_win) = handle.downcast::<Shell>() {
-                let is_browser = shell_win
-                    .read_with(cx, |shell, _| shell.window_mode == WindowMode::Browser)
-                    .unwrap_or(false);
-                if is_browser {
-                    let page_clone = page.clone();
-                    let _ = shell_win.update(cx, |shell, target_win, cx| {
-                        shell.open_page_in_new_tab(page_clone, target_win, cx);
-                        target_win.activate_window();
-                    });
-                    window.remove_window();
-                    return;
+        // Note: windows use `gpui_base::Root` as their root view, so look up live Browser `Shell`
+        // entities via `OpenBrowserWindows` instead of downcasting the window handle to `Shell`.
+        let target_browser = cx.try_global::<OpenBrowserWindows>().and_then(|reg| {
+            reg.entries.iter().find_map(|(win_handle, shell_weak)| {
+                if win_handle.window_id() == current_win_id {
+                    return None;
                 }
+                let shell = shell_weak.upgrade()?;
+                if shell.read(cx).window_mode == WindowMode::Browser {
+                    Some((*win_handle, shell))
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some((target_win_handle, target_shell)) = target_browser {
+            let page_clone = page.clone();
+            if target_win_handle
+                .update(cx, |_, target_win, cx| {
+                    target_shell.update(cx, |shell, cx| {
+                        shell.open_page_in_new_tab(page_clone, target_win, cx);
+                    });
+                    target_win.activate_window();
+                })
+                .is_ok()
+            {
+                window.remove_window();
+                return;
             }
         }
 
@@ -11301,6 +11340,16 @@ fn main() {
         });
 }
 
+/// Process-wide registry of open `Shell` entities paired with their `gpui_base::Root`
+/// window handles so same-process Peek promotion and cross-window coordination resolve
+/// live Browser windows directly without downcasting `Root` to `Shell`.
+#[derive(Default)]
+struct OpenBrowserWindows {
+    entries: Vec<(gpui::WindowHandle<gpui_base::Root>, WeakEntity<Shell>)>,
+}
+
+impl gpui::Global for OpenBrowserWindows {}
+
 fn open_omasium_window(
     page: Page,
     allow_restore: bool,
@@ -11336,7 +11385,18 @@ fn open_omasium_window(
                 cx,
             )
         });
-        cx.new(|cx| gpui_base::Root::new(shell, window, cx))
+        let shell_weak = shell.downgrade();
+        let root = cx.new(|cx| gpui_base::Root::new(shell, window, cx));
+        if let Some(root_handle) = window.window_handle().downcast::<gpui_base::Root>() {
+            if cx.try_global::<OpenBrowserWindows>().is_none() {
+                cx.set_global(OpenBrowserWindows::default());
+            }
+            cx.update_global::<OpenBrowserWindows, _>(|reg, _| {
+                reg.entries.retain(|(_, w)| w.upgrade().is_some());
+                reg.entries.push((root_handle, shell_weak));
+            });
+        }
+        root
     });
     cx.spawn(async move |_| {
         if let Err(error) = opening.await {

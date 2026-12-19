@@ -229,7 +229,7 @@ A workspace of 21 crates, Rust 1.100.1, Edition 2024. **Linked into** shows whic
 
 ## Install & Build
 
-There is no binary release yet, so build from a checkout. The [Arch `PKGBUILD`](packaging/arch/PKGBUILD) (`omasium-bin`) is ready for the first tagged release and installs `omasium`, `omasium-ctl` and `omasium-mcp`.
+Download prebuilt Linux `x86_64` or `aarch64` bundles (with `SHA256SUMS.txt`, SPDX SBOM, Sigstore provenance, and Arch `PKGBUILD`) from [GitHub Releases](https://github.com/bowerbird-si/omasium/releases), or build from source below. The [Arch `PKGBUILD`](packaging/arch/PKGBUILD) (`omasium-bin`) installs `omasium`, `omasium-ctl` and `omasium-mcp`.
 
 **Arch / Omarchy**
 

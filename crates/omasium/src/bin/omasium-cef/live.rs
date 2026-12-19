@@ -3936,20 +3936,21 @@ wrap_task! {
                         && let Some(browser) = browser_host_get_browser_by_identifier(bid)
                         && let Some(host) = browser.host()
                     {
-                        if *hidden {
-                            host.was_hidden(1);
-                            // Phase 3 E4: retire hidden GPU slot pools immediately on WasHidden(true).
-                            #[cfg(target_os = "linux")]
-                            if let Some(accel) = &self.ctx.accel {
-                                accel.lock().unwrap().on_view_hidden(*view_id, true);
-                            }
+                        #[cfg(target_os = "linux")]
+                        let transitioned = if let Some(accel) = &self.ctx.accel {
+                            accel.lock().unwrap().on_view_hidden(*view_id, *hidden)
                         } else {
-                            #[cfg(target_os = "linux")]
-                            if let Some(accel) = &self.ctx.accel {
-                                accel.lock().unwrap().on_view_hidden(*view_id, false);
+                            true
+                        };
+                        #[cfg(not(target_os = "linux"))]
+                        let transitioned = true;
+                        if transitioned {
+                            if *hidden {
+                                host.was_hidden(1);
+                            } else {
+                                host.was_hidden(0);
+                                host.invalidate(PaintElementType::VIEW);
                             }
-                            host.was_hidden(0);
-                            host.invalidate(PaintElementType::VIEW);
                         }
                     }
                 }

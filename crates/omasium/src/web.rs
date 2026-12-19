@@ -350,10 +350,12 @@ impl HostRouter {
     }
 }
 
+type SharedAccelUnavailable = Arc<Mutex<Option<(String, Vec<String>)>>>;
+
 struct SharedHost {
     mode: RenderMode,
     session: Arc<engine::HostSession>,
-    accelerated_unavailable: Option<(String, Vec<String>)>,
+    accelerated_unavailable: SharedAccelUnavailable,
     projected_native_hosts: usize,
     router: Arc<Mutex<HostRouter>>,
     closed: Arc<AtomicBool>,
@@ -362,6 +364,10 @@ struct SharedHost {
 impl SharedHost {
     fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire)
+    }
+
+    fn current_accelerated_unavailable(&self) -> Option<(String, Vec<String>)> {
+        self.accelerated_unavailable.lock().unwrap().clone()
     }
 
     fn attach(
@@ -1700,13 +1706,16 @@ impl Shell {
                 })
                 .detach();
 
+            let shared_accel_unavail = Arc::new(Mutex::new(accelerated_unavailable.clone()));
+
             // GPU frame pump: routes `ProducerMessage`s by `session` (`view_id`) to the
             // owning window's `WgpuAtlas` consumer, releasing frames for closed windows
-            // immediately and surfacing unexpected channel EOF (`Astra P1 #16`).
+            // immediately and recording sticky channel EOF (`Astra P1 #16`).
             if let Some(frame_rx) = channels.frames {
                 let frame_router = Arc::clone(&router);
                 let frame_closed = Arc::clone(&closed);
                 let frame_session = Arc::downgrade(&session);
+                let frame_unavail = Arc::clone(&shared_accel_unavail);
                 cx.background_executor()
                     .spawn(async move {
                         while let Ok(msg) = frame_rx.recv().await {
@@ -1718,6 +1727,8 @@ impl Shell {
                                     ..
                                 } = msg
                                 {
+                                    *frame_unavail.lock().unwrap() =
+                                        Some((reason.clone(), missing_guarantees.clone()));
                                     let targets: Vec<_> = {
                                         let guard = frame_router.lock().unwrap();
                                         guard
@@ -1762,6 +1773,10 @@ impl Shell {
                             }
                         }
                         if !frame_closed.load(Ordering::Acquire) {
+                            let reason = "GPU frame channel closed unexpectedly".to_owned();
+                            let missing = vec!["SCM_RIGHTS frame channel disconnected".to_owned()];
+                            *frame_unavail.lock().unwrap() =
+                                Some((reason.clone(), missing.clone()));
                             let targets: Vec<_> = {
                                 let guard = frame_router.lock().unwrap();
                                 guard
@@ -1774,10 +1789,8 @@ impl Shell {
                                 let _ = tx
                                     .send(ProducerMessage::AcceleratedUnavailable {
                                         session: SessionId(0),
-                                        reason: "GPU frame channel closed unexpectedly".into(),
-                                        missing_guarantees: vec![
-                                            "SCM_RIGHTS frame channel disconnected".into(),
-                                        ],
+                                        reason: reason.clone(),
+                                        missing_guarantees: missing.clone(),
                                     })
                                     .await;
                             }
@@ -1789,7 +1802,7 @@ impl Shell {
             let shared = Arc::new(SharedHost {
                 mode,
                 session,
-                accelerated_unavailable: accelerated_unavailable.clone(),
+                accelerated_unavailable: shared_accel_unavail,
                 projected_native_hosts,
                 router,
                 closed,
@@ -1857,7 +1870,7 @@ impl Shell {
         });
 
         let effective_unavail =
-            accelerated_unavailable.or_else(|| shared.accelerated_unavailable.clone());
+            accelerated_unavailable.or_else(|| shared.current_accelerated_unavailable());
         let session = Arc::clone(&shared.session);
         self.host = Some(LiveHost {
             shared,
@@ -2326,10 +2339,10 @@ impl Shell {
         self.abort_live_passkey_on_disconnect(window, cx);
         self.cdp_bridge
             .fail_all_pending("Switching browser engine to Software mode");
-        // Use the single rehydration transaction in `ensure_host` so every surviving
-        // tab AND visible split sibling recreates seamlessly in Software mode (`Astra P1 #14`).
+        // Snapshot affected view IDs BEFORE `ensure_host` drains `self.views` so a
+        // startup failure still marks every affected tab cleanly (`Astra P1 #14`).
+        let affected: Vec<ViewId> = self.views.keys().copied().collect();
         if let Err(err) = self.ensure_host(RenderMode::Software, window, cx) {
-            let affected: Vec<ViewId> = self.views.keys().copied().collect();
             self.shutdown_all_views(window, cx);
             self.controller.on_cef_host_disconnected(affected);
             self.last_disconnect_error = Some(err);

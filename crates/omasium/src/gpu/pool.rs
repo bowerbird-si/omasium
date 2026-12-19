@@ -256,13 +256,14 @@ impl<T> SlotPool<T> {
     }
 
     /// Release an `InUse` slot after GPU completion (`InUse -> Released -> Free`).
-    /// If the slot belonged to an earlier retired pool generation, returns
-    /// `Ok(Some(resource))` so the caller can destroy the retired GPU image.
+    /// If the slot was retired (either by `retire_active()` prior to reallocation
+    /// or by an earlier pool generation), returns `Ok(Some(resource))` so the
+    /// caller immediately destroys the retired GPU image.
     pub fn release(&mut self, generation: u64, index: usize) -> Result<Option<T>, GpuError> {
+        if let Some((_, resource)) = self.retired_in_use.remove(&(generation, index)) {
+            return Ok(Some(resource));
+        }
         if generation != self.generation {
-            if let Some((_, resource)) = self.retired_in_use.remove(&(generation, index)) {
-                return Ok(Some(resource));
-            }
             return Err(GpuError::InvalidSlot {
                 generation,
                 slot_index: index,
@@ -349,6 +350,34 @@ mod tests {
 
         // Releasing the retired gen1 slot returns its resource for destruction.
         assert_eq!(pool.release(gen1, idx0).expect("release gen1"), Some(10));
+        assert_eq!(pool.stats().retired_in_use_slots, 0);
+    }
+
+    #[test]
+    fn release_before_reallocation_frees_retired_in_use_slot() {
+        let mut pool = SlotPool::new(1, vec![10u32, 20]);
+        let (gen1, idx0, seq0) = pool.begin_copy().expect("begin 0");
+        pool.finish_copy(idx0, seq0).expect("finish 0");
+        pool.acquire_slot(gen1, idx0).expect("acquire 0");
+
+        // Resize retires idle slots without advancing generation yet.
+        let freed = pool.retire_active();
+        assert_eq!(freed, vec![20]);
+        assert_eq!(pool.capacity(), 0);
+        assert_eq!(pool.stats().retired_in_use_slots, 1);
+
+        // Consumer release arrives BEFORE replacement pool allocation:
+        // must immediately return the retired image rather than failing with InvalidSlot.
+        assert_eq!(
+            pool.release(gen1, idx0).expect("release before reallocate"),
+            Some(10)
+        );
+        assert_eq!(pool.stats().retired_in_use_slots, 0);
+
+        // Subsequent replacement pool allocation starts cleanly with zero stranded slots.
+        let extra = pool.reallocate(vec![30, 40]);
+        assert!(extra.is_empty());
+        assert_eq!(pool.generation(), 2);
         assert_eq!(pool.stats().retired_in_use_slots, 0);
     }
 }
