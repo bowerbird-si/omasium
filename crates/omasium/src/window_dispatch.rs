@@ -3,6 +3,16 @@ use super::*;
 use omasium_protocol::{ActionResponse, ActionStatus};
 use serde_json::json;
 
+// A GPUI browser window owns one core window per visited workspace. Only
+// owner discovery and explicit activation may cross that workspace boundary.
+fn discoverable(shell: &Shell, id: omasium_core::WindowId) -> bool {
+    let ctrl = &shell.controller;
+    id == ctrl.window_id()
+        || (shell.window_mode == WindowMode::Browser
+            && !ctrl.is_private_workspace_active()
+            && ctrl.state().window(id).is_some_and(|w| !w.is_private()))
+}
+
 pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
     let focused = cx.active_window().map(|w| w.window_id());
     let live: Vec<_> = cx
@@ -78,7 +88,7 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
             }
             let ctrl = &shell.controller;
             for row in builder.build_from_browser_state(ctrl.state()).entries {
-                if row.window_id == ctrl.window_id()
+                if discoverable(shell, row.window_id)
                     && shell.supervision.session_for_tab(row.tab_id).is_none()
                 {
                     entries.push(json!({"title":row.title,"origin":row.origin,"profile":row.profile_name,
@@ -184,7 +194,7 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
             .and_then(Page::resolve)
             .unwrap_or(Page::Start);
         let primary = if cx.try_global::<Session>().is_none() {
-            start_session(false, parse_render_preference_env(), cx)
+            start_session(crate::Startup::Normal, parse_render_preference_env(), cx)
         } else {
             None
         };
@@ -236,14 +246,27 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                 "window.list" | "tabs.list" | "tab.list" | "capabilities" => true,
                 _ => explicit || mode == WindowMode::Browser,
             };
+            let cross_workspace = owner
+                && (matches!(action, "tab.list" | "tabs.list")
+                    || (requested_tab.is_some() && matches!(action, "tab.activate" | "tab.focus")));
+            let matches_window = |id: omasium_core::WindowId| {
+                requested_window.is_none_or(|raw| raw == id.to_string())
+                    && (id == ctrl.window_id() || (cross_workspace && discoverable(shell, id)))
+            };
             role_matches
-                && requested_window.is_none_or(|raw| raw == ctrl.window_id().to_string())
-                && requested_tab.is_none_or(|raw| {
+                && if let Some(raw) = requested_tab {
                     raw.parse::<TabId>()
                         .ok()
                         .and_then(|tid| ctrl.tab(tid))
-                        .is_some_and(|t| t.window_id == ctrl.window_id())
-                })
+                        .is_some_and(|t| matches_window(t.window_id))
+                } else if requested_window.is_some() && cross_workspace {
+                    ctrl.state()
+                        .windows()
+                        .into_iter()
+                        .any(|w| matches_window(w.id))
+                } else {
+                    matches_window(ctrl.window_id())
+                }
         })
         .collect();
     let target = candidates
@@ -306,25 +329,76 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                 .collect();
             json!({"windows":windows})
         } else {
-            let tabs: Vec<_> = candidates
-                .iter()
-                .flat_map(|(_, s)| shell::broker_bridge::tab_summaries(&s.read(cx).controller))
-                .filter(|row| requested_tab.is_none_or(|id| row["tab_id"] == id))
-                .collect();
-            json!({"tabs":tabs, "window_id":ctrl.window_id().to_string(),
-                "active_tab_id":ctrl.active_tab_id().map(|t| t.to_string())})
+            let mut tabs = Vec::new();
+            for (_, entry) in &candidates {
+                let shell = entry.read(cx);
+                let controller = &shell.controller;
+                for w in controller.state().windows() {
+                    if discoverable(shell, w.id)
+                        && requested_window.is_none_or(|id| id == w.id.to_string())
+                    {
+                        tabs.extend(
+                            shell::broker_bridge::workspace_tabs(controller, w.id)
+                                .into_iter()
+                                .filter(|row| requested_tab.is_none_or(|id| row["tab_id"] == id)),
+                        );
+                    }
+                }
+            }
+            let window_id =
+                requested_window.map_or_else(|| ctrl.window_id().to_string(), str::to_owned);
+            let active = ctrl
+                .active_tab_id()
+                .filter(|_| window_id == ctrl.window_id().to_string());
+            json!({"tabs":tabs, "window_id":window_id,"active_tab_id":active.map(|t| t.to_string())})
         };
         let _ = envelope.reply_tx.send(ActionResponse::ok(request, result));
         return;
     }
     let activate = owner && matches!(action, "tab.activate" | "tab.focus" | "window.focus");
+    let switch_to = if activate {
+        let ctrl = &entity.read(cx).controller;
+        requested_tab
+            .and_then(|id| id.parse::<TabId>().ok())
+            .and_then(|id| ctrl.tab(id))
+            .map(|t| t.window_id)
+            .filter(|id| *id != ctrl.window_id())
+    } else {
+        None
+    };
     let mut pending = Some(envelope);
     let updated = handle.update(cx, |_, window, cx| {
         if let Some(env) = pending.take() {
             if activate {
                 window.activate_window();
             }
-            entity.update(cx, |shell, cx| shell.handle_broker_request(env, window, cx));
+            entity.update(cx, |shell, cx| {
+                if let Some(id) = switch_to {
+                    let ctrl = &shell.controller;
+                    let index = ctrl
+                        .state()
+                        .window(id)
+                        .and_then(|w| {
+                            ctrl.workspace_items()
+                                .into_iter()
+                                .find(|item| item.workspace_id == w.workspace_id)
+                        })
+                        .map(|item| item.index);
+                    if let Some(index) = index {
+                        shell.switch_workspace(index, window, cx);
+                    }
+                    if shell.controller.window_id() != id {
+                        let _ = env.reply_tx.send(ActionResponse::err(
+                            &env.request,
+                            ActionStatus::StaleTarget,
+                            "workspace_unavailable",
+                            "The workspace could not be activated",
+                        ));
+                        return;
+                    }
+                }
+                shell.handle_broker_request(env, window, cx);
+            });
         }
     });
     if updated.is_err()

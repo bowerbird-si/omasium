@@ -1682,10 +1682,17 @@ pub(crate) fn window_summary(controller: &ShellController, panel: &RightPanelSta
 }
 
 pub(crate) fn tab_summaries(controller: &ShellController) -> Vec<Value> {
+    workspace_tabs(controller, controller.window_id())
+}
+
+pub(crate) fn workspace_tabs(
+    controller: &ShellController,
+    id: omasium_core::WindowId,
+) -> Vec<Value> {
     let active_id = controller.active_tab_id();
     controller
         .state()
-        .window(controller.window_id())
+        .window(id)
         .map(|w| {
             w.tabs
                 .iter()
@@ -1703,6 +1710,8 @@ pub(crate) fn tab_summaries(controller: &ShellController) -> Vec<Value> {
                         "index": idx,
                         "tab_id": tid.to_string(),
                         "window_id": tab.window_id.to_string(),
+                        "workspace_id": w.workspace_id.map(|ws| ws.to_string()),
+                        "workspace_active": id == controller.window_id(),
                         "url": tab.current_url,
                         "title": tab.title,
                         "is_active": active_id == Some(tid),

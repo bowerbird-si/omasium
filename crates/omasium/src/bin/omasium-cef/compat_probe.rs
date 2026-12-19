@@ -339,6 +339,40 @@ impl Drop for CompatHttpServer {
     }
 }
 
+// Single byte ranges used by the local progressive playback fixtures.
+fn media_range(value: &str, len: usize) -> Option<std::ops::Range<usize>> {
+    let (a, b) = value.trim().strip_prefix("bytes=")?.split_once('-')?;
+    let (start, end) = if a.is_empty() {
+        (len.saturating_sub(b.parse().ok()?), len)
+    } else {
+        let start = a.parse().ok()?;
+        let end = if b.is_empty() {
+            len
+        } else {
+            b.parse::<usize>().ok()?.saturating_add(1).min(len)
+        };
+        (start, end)
+    };
+    (start < end).then_some(start..end)
+}
+
+#[test]
+fn fixture_ranges_cover_seek_suffix_and_unavailable_data() {
+    assert_eq!(media_range("bytes=10-19", 42), Some(10..20));
+    assert_eq!(media_range("bytes=10-", 42), Some(10..42));
+    assert_eq!(media_range("bytes=-12", 42), Some(30..42));
+    assert_eq!(media_range("bytes=39-100", 42), Some(39..42));
+    for malformed in [
+        "bytes=42-",
+        "bytes=-0",
+        "bytes=1-2,3-4",
+        "bytes=3-2",
+        "bytes=-",
+    ] {
+        assert_eq!(media_range(malformed, 42), None);
+    }
+}
+
 fn serve_fixture_request(
     mut stream: TcpStream,
     fixtures_dir: &Path,
@@ -397,6 +431,9 @@ fn serve_fixture_request(
         Some("html") => "text/html; charset=utf-8",
         Some("js") => "application/javascript; charset=utf-8",
         Some("pdf") => "application/pdf",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("m4a") => "audio/mp4",
         Some("wav") => "audio/wav",
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
@@ -408,17 +445,43 @@ fn serve_fixture_request(
         body = text.replace("__CROSS_ORIGIN__", cross_origin).into_bytes();
     }
 
-    let header = format!(
-        "HTTP/1.1 200 OK\r\n\
+    let len = body.len();
+    let mut status = "200 OK";
+    let mut extra = String::new();
+    let mut data = body.as_slice();
+    if content_type.starts_with("video/") || content_type.starts_with("audio/") {
+        extra.push_str("Accept-Ranges: bytes\r\n");
+        if let Some((_, value)) = req
+            .lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(key, _)| key.eq_ignore_ascii_case("range"))
+        {
+            if let Some(range) = media_range(value, len) {
+                status = "206 Partial Content";
+                extra.push_str(&format!(
+                    "Content-Range: bytes {}-{}/{len}\r\n",
+                    range.start,
+                    range.end - 1
+                ));
+                data = &body[range];
+            } else {
+                status = "416 Range Not Satisfiable";
+                extra.push_str(&format!("Content-Range: bytes */{len}\r\n"));
+                data = &[];
+            }
+        }
+    }
+    write!(
+        stream,
+        "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
+         {extra}Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Connection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(&body)?;
+        data.len()
+    )?;
+    stream.write_all(data)?;
     stream.flush()
 }
 

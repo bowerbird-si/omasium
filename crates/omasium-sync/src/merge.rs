@@ -865,6 +865,10 @@ impl SyncState {
     /// without touching local Hyprland mappings, and tombstones via `deleted_at`)
     /// into an [`omasium_store::Store`].
     pub fn apply_to_store(&self, store: &mut Store) -> Result<StoreSyncReport, SyncError> {
+        store.apply_remote_batch(|db| self.materialize(db))
+    }
+
+    fn materialize(&self, store: &mut Store) -> Result<StoreSyncReport, SyncError> {
         let mut report = StoreSyncReport::default();
 
         // Pass 1: Persist synced profiles so downstream FK constraints resolve.

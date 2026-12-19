@@ -249,7 +249,7 @@ Choose a [Linux release](https://github.com/bowerbird-si/omasium/releases) for `
 Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
 
 ```sh
-gh release download v0.2.0 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
+gh release download v0.3.0 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
   grep '  PKGBUILD$' SHA256SUMS.txt | sha256sum -c - &&
   makepkg -si
@@ -259,20 +259,20 @@ Once published, install from the AUR with `yay -S omasium-bin`.
 
 ### Debian, Ubuntu and Fedora
 
-Choose the v0.2.0 package for your distribution.
+Choose the v0.3.0 package for your distribution.
 
 ```sh
 # Debian / Ubuntu
-file="omasium-0.2.0-linux-$(uname -m).deb"
-gh release download v0.2.0 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.3.0-linux-$(uname -m).deb"
+gh release download v0.3.0 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo apt install "./$file"
 ```
 
 ```sh
 # Fedora / Nobara
-file="omasium-0.2.0-linux-$(uname -m).rpm"
-gh release download v0.2.0 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.3.0-linux-$(uname -m).rpm"
+gh release download v0.3.0 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo dnf install "./$file"
 ```
@@ -292,7 +292,7 @@ nix run github:bowerbird-si/omasium
 Use GitHub CLI and GNU tar with zstd support. Verify the checksum list and the matching archive before extracting.
 
 ```sh
-version=0.2.0
+version=0.3.0
 bundle="omasium-$version-linux-$(uname -m)"
 gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p SHA256SUMS.txt &&
   gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&

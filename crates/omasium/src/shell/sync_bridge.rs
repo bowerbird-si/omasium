@@ -26,7 +26,7 @@ use omasium_store::{
 };
 use omasium_sync::{
     DeviceId, EntityKey, FolderSyncReport, FolderTransport, SYNC_SCHEMA_VERSION, SyncBookmark,
-    SyncCategory, SyncEngine, SyncError, SyncFolder, SyncOp, SyncPin, SyncReadingItem,
+    SyncCategory, SyncEngine, SyncError, SyncFolder, SyncOp, SyncPayload, SyncPin, SyncReadingItem,
     SyncWorkspace, export_bundle, import_bundle,
 };
 use serde::{Deserialize, Serialize};
@@ -439,6 +439,111 @@ impl LiveSyncManager {
         }
     }
 
+    pub fn track_library(&mut self, store: &Store) {
+        let active = self.engine.config().mode == SyncMode::Folder
+            && !self.engine.config().folder.encrypt
+            && self.local_state_dir.is_some();
+        let allows = |cat| active && self.engine.filter().allows_category(cat);
+        if let Err(e) = store.track_library_changes(
+            allows(SyncCategory::Bookmarks),
+            allows(SyncCategory::ReadingList),
+        ) {
+            self.last_error = Some(format!("Cannot journal library edits. {e}"));
+        }
+    }
+
+    /// Recover changes missed by UI notifications (including a crash between
+    /// SQLite commit and log append). Never infer a deletion from a missing row.
+    fn journal_library(&mut self, store: &mut Store, now: u64) -> Result<(), SyncError> {
+        if self.engine.config().mode != SyncMode::Folder
+            || self.engine.config().folder.encrypt
+            || self.local_state_dir.is_none()
+        {
+            return Ok(());
+        }
+        let mut queued = Vec::new();
+        for (reading, cat) in [
+            (false, SyncCategory::Bookmarks),
+            (true, SyncCategory::ReadingList),
+        ] {
+            if !self.engine.filter().allows_category(cat) {
+                continue;
+            }
+            let changes = store.pending_library_changes(reading)?;
+            if changes.is_empty() {
+                continue;
+            }
+            let mut rows = std::collections::BTreeMap::new();
+            if reading {
+                for rec in store.list_reading_items()? {
+                    rows.insert(
+                        rec.id,
+                        (
+                            rec.hlc_ts.to_canonical_string(),
+                            SyncPayload::UpsertReadingItem(SyncReadingItem::from_record(
+                                &rec, None, None,
+                            )),
+                        ),
+                    );
+                }
+            } else {
+                for rec in store.list_bookmarks()? {
+                    rows.insert(
+                        rec.id,
+                        (
+                            rec.hlc_ts.to_canonical_string(),
+                            SyncPayload::UpsertBookmark(SyncBookmark::from_record(&rec)),
+                        ),
+                    );
+                }
+            }
+            for (id, revision, deleted) in changes {
+                let payload = if deleted {
+                    SyncPayload::Tombstone {
+                        reason: Some("user_deleted".into()),
+                    }
+                } else {
+                    let Some((_, mut payload)) =
+                        rows.remove(&id).filter(|(stamp, _)| stamp == &revision)
+                    else {
+                        return Err(SyncError::InvalidOp(
+                            "Library changed during sync. Retry sync".into(),
+                        ));
+                    };
+                    if let SyncPayload::UpsertReadingItem(item) = &mut payload {
+                        item.body_markdown =
+                            store.get_reading_item_body(id)?.filter(|s| !s.is_empty());
+                    }
+                    payload
+                };
+                queued.push((cat, id, revision, payload));
+            }
+        }
+        if queued.is_empty() {
+            return Ok(());
+        }
+        let mut ack = Vec::with_capacity(queued.len());
+        // One filesystem write for the entire import. A retry or a notification
+        // already recorded by the shell must not allocate another sequence.
+        let pending: std::collections::BTreeMap<_, _> = self
+            .engine
+            .local_ops()
+            .iter()
+            .filter(|op| op.seq > self.exported_seq)
+            .map(|op| ((op.category, op.entity_id.clone()), op.payload.clone()))
+            .collect();
+        for (cat, id, revision, payload) in queued {
+            let key = id.to_string();
+            if pending.get(&(cat, key.clone())) != Some(&payload) {
+                self.engine.emit_op(cat, key, payload, now)?;
+            }
+            ack.push((cat == SyncCategory::ReadingList, id, revision));
+        }
+        self.persist_local_device_state()?;
+        store.acknowledge_library_changes(&ack)?;
+        Ok(())
+    }
+
     /// Seed any live Tier-A records from SQLite `Store` that are not yet tracked in the
     /// CRDT state (avoiding duplicate ops on repeated sync cycles and preserving
     /// Reading List Markdown body content from `reading_fts` / mirrored files).
@@ -526,7 +631,7 @@ impl LiveSyncManager {
     /// is true (explicit user "Sync now" click); automatic ticks stay strictly silent when `Off`.
     pub fn sync_now(
         &mut self,
-        store: Option<&mut Store>,
+        mut store: Option<&mut Store>,
         now_wall_ms: u64,
         allow_when_off: bool,
     ) -> Result<FolderSyncReport, SyncError> {
@@ -552,6 +657,10 @@ impl LiveSyncManager {
         let transport = FolderTransport::open(&self.folder_dir, self.engine.device_id().clone())?;
         let disk_max = transport.local_shard_max_seq()?;
         self.engine.advance_local_sequence_to(disk_max);
+
+        if let Some(st) = store.as_deref_mut() {
+            self.journal_library(st, now_wall_ms)?;
+        }
 
         // Pull remote peer shards BEFORE seeding from SQLite so restarted devices
         // never overwrite newer remote edits or deletions with stale local store rows.
@@ -635,6 +744,10 @@ impl LiveSyncManager {
         now_wall_ms: u64,
     ) -> Result<usize, SyncError> {
         let bundle = import_bundle(path, passphrase)?;
+        let mut store = store;
+        if let Some(st) = store.as_deref_mut() {
+            self.journal_library(st, now_wall_ms)?;
+        }
         let summary = self.engine.import_bundle_ops(&bundle, now_wall_ms)?;
         if let Some(store) = store {
             let _ = self.engine.persist_to_store(store)?;
@@ -840,6 +953,128 @@ mod tests {
             .unwrap();
         assert_eq!(imported, 1);
         assert_eq!(dev_c.snapshot().live_entities, 1);
+    }
+
+    #[test]
+    fn library_commit_survives_crash_and_remote_failure_without_echo() {
+        let home = tempfile::tempdir().unwrap();
+        let db_path = home.path().join("b.sqlite");
+        let cfg = SyncConfig {
+            mode: SyncMode::Folder,
+            folder: omasium_config::SyncFolderConfig {
+                path: home.path().join("shared").display().to_string(),
+                encrypt: false,
+            },
+            ..SyncConfig::default()
+        };
+        let open = |name| LiveSyncManager::open(cfg.clone(), &home.path().join(name)).unwrap();
+        let mut a = open("machine-a");
+        let mut b = open("machine-b");
+        let mut db_a = Store::open_in_memory("a").unwrap();
+        let mut db_b = Store::open(&db_path, "b").unwrap();
+        a.track_library(&db_a);
+        b.track_library(&db_b);
+        let id = Ulid::from_u128(101);
+        let bookmark = BookmarkRecord {
+            id,
+            profile_id: ProfileId::from_ulid(Ulid::from_u128(11)),
+            url: "https://example.org/".into(),
+            canonical_url: "https://example.org/".into(),
+            title: "Initial".into(),
+            path_tags: "dev".into(),
+            sort_key: "a".into(),
+            created_at_ms: 100,
+            hlc_ts: db_a.next_hlc(100),
+            deleted_at: None,
+        };
+        a.record_bookmark_upsert(&bookmark, 100);
+        a.sync_now(Some(&mut db_a), 110, false).unwrap();
+        b.sync_now(Some(&mut db_b), 120, false).unwrap();
+        assert!(db_b.pending_library_changes(false).unwrap().is_empty());
+
+        let mut edited = db_b.list_bookmarks().unwrap().remove(0);
+        edited.title = "Edited while offline".into();
+        edited.path_tags = "moved".into();
+        edited.hlc_ts = db_b.next_hlc(130);
+        db_b.upsert_bookmark_batch(&[edited]).unwrap();
+        let body = "# Offline article";
+        let article = ReadingItemRecord {
+            id: Ulid::from_u128(202),
+            url: "https://example.org/article".into(),
+            canonical_url: "https://example.org/article".into(),
+            title: "Offline".into(),
+            site: "example.org".into(),
+            author: None,
+            file_path: "offline.md".into(),
+            content_sha256: omasium_sync::sha256_hex(body.as_bytes()),
+            status: ReadingStatus::Unread,
+            scroll_pct: 0.0,
+            word_count: 2,
+            tags: vec![],
+            saved_at_ms: 131,
+            hlc_ts: db_b.next_hlc(131),
+            deleted_at: None,
+        };
+        db_b.upsert_reading_item(&article, body).unwrap();
+        drop((b, db_b));
+        let mut b = open("machine-b");
+        let mut db_b = Store::open(&db_path, "b").unwrap();
+        b.track_library(&db_b);
+        assert_eq!(
+            b.sync_now(Some(&mut db_b), 140, false)
+                .unwrap()
+                .ops_appended,
+            2
+        );
+        // Failing late in the incoming batch must also roll back the bookmark
+        // edited earlier in the transaction, including all index changes.
+        db_a.connection()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_insert BEFORE INSERT ON reading_list
+            BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        assert!(a.sync_now(Some(&mut db_a), 150, false).is_err());
+        assert_eq!(db_a.list_bookmarks().unwrap()[0].title, "Initial");
+        assert_eq!(db_a.get_reading_item_body(article.id).unwrap(), None);
+        db_a.connection()
+            .execute_batch("DROP TRIGGER fail_insert;")
+            .unwrap();
+        a.sync_now(Some(&mut db_a), 160, false).unwrap();
+        assert_eq!(db_a.list_bookmarks().unwrap()[0].path_tags, "moved");
+        assert_eq!(
+            db_a.get_reading_item_body(article.id).unwrap().as_deref(),
+            Some(body)
+        );
+        assert!(db_a.pending_library_changes(false).unwrap().is_empty());
+        assert!(db_a.pending_library_changes(true).unwrap().is_empty());
+        assert_eq!(
+            a.sync_now(Some(&mut db_a), 170, false)
+                .unwrap()
+                .ops_appended,
+            0
+        );
+        db_b.soft_delete_bookmark(id, 180).unwrap();
+        db_b.soft_delete_reading_item(article.id, 181).unwrap();
+        drop((b, db_b));
+        let mut b = open("machine-b");
+        let mut db_b = Store::open(&db_path, "b").unwrap();
+        b.track_library(&db_b);
+        assert_eq!(
+            b.sync_now(Some(&mut db_b), 190, false)
+                .unwrap()
+                .ops_appended,
+            2
+        );
+        a.sync_now(Some(&mut db_a), 200, false).unwrap();
+        assert!(db_a.list_bookmarks().unwrap().is_empty());
+        assert_eq!(db_a.get_reading_item_body(article.id).unwrap(), None);
+        assert_eq!(
+            a.sync_now(Some(&mut db_a), 210, false)
+                .unwrap()
+                .ops_appended,
+            0
+        );
     }
 
     #[test]

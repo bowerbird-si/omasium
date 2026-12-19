@@ -7,15 +7,16 @@ async function measurePlayback(samples) {
       media.muted = true;
       media.preload = "auto";
       document.body.appendChild(media);
+      const checks = {};
       let done = false;
       let objectUrl;
-      const timer = setTimeout(() => finish("timeout"), 7500);
+      const timer = setTimeout(() => finish("timeout"), 10500);
       const finish = (state, reason) => {
         if (done) return;
         done = true;
         clearTimeout(timer);
         const frames = media.getVideoPlaybackQuality?.().totalVideoFrames || 0;
-        resolve({name, mime, state, reason, seconds: media.currentTime, frames,
+        resolve({name, mime, state, reason, ...checks, seconds: media.currentTime, frames,
           width: media.videoWidth, code: media.error?.code || 0,
           pipeline: media.error?.message?.match(/(?:DEMUXER|PIPELINE|DECODER)_ERROR_[A-Z_]+/)?.[0],
           mse: typeof MediaSource !== "undefined" && MediaSource.isTypeSupported(mime)});
@@ -41,6 +42,37 @@ async function measurePlayback(samples) {
             } catch (e) { finish("error", e.name); }
           };
           media.load();
+        } else if (name.startsWith("seek-")) {
+          // Verify actual range responses, an interrupted first pass and
+          // uninterrupted replay of the same element without replacing src.
+          media.onended = () => {
+            if (checks.replayed) return finish("ended");
+            checks.replayed = true;
+            media.currentTime = 0;
+            play();
+          };
+          media.ontimeupdate = async () => {
+            if (done || checks.paused || media.currentTime < 0.15) return;
+            media.pause();
+            checks.paused = true;
+            const at = media.currentTime;
+            await new Promise(ok => setTimeout(ok, 120));
+            if (done) return;
+            if (!media.paused || Math.abs(media.currentTime - at) > 0.05)
+              return finish("pause-error");
+            media.onseeked = () => {
+              media.onseeked = null;
+              checks.sought = Math.abs(media.currentTime - 3.25) < 0.15;
+              play();
+            };
+            media.currentTime = 3.25;
+          };
+          fetch(name, {headers: {Range: "bytes=32-63"}}).then(async response => {
+            checks.range_ok = response.status === 206 &&
+              /^bytes 32-63\/\d+$/.test(response.headers.get("Content-Range")) &&
+              (await response.arrayBuffer()).byteLength === 32;
+            if (!done) play();
+          }).catch(e => finish("range-error", e.name));
         } else play();
         return;
       }

@@ -304,7 +304,7 @@ impl Store {
         &mut self,
         state: &BrowserState,
     ) -> Result<SnapshotSummary, StoreError> {
-        self.write_session_groups(&[state], true)
+        self.write_session_groups(&[state], true, None)
     }
 
     /// Atomically replace the complete application checkpoint. Never reconcile
@@ -313,13 +313,38 @@ impl Store {
         &mut self,
         states: &[&BrowserState],
     ) -> Result<SnapshotSummary, StoreError> {
-        self.write_session_groups(states, false)
+        self.write_session_groups(states, false, None)
+    }
+
+    /// Look up the recovery checkpoint without creating a database, performing
+    /// migrations or taking ownership of the session.
+    pub fn read_recovery(path: &Path) -> Result<Option<Vec<SessionSnapshot>>, StoreError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let saved: Option<String> = conn
+            .query_row(
+                "SELECT value FROM app_preferences WHERE key='session.recovery.v1'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(saved.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    }
+
+    /// The previous checkpoint must rotate in the very same transaction as the
+    /// first durable session of the new process. A failed save keeps both intact.
+    pub fn save_session_with_recovery(
+        &mut self,
+        states: &[&BrowserState],
+        previous: &str,
+    ) -> Result<SnapshotSummary, StoreError> {
+        self.write_session_groups(states, false, Some(previous))
     }
 
     fn write_session_groups(
         &mut self,
         states: &[&BrowserState],
         reconcile_profiles: bool,
+        recovery: Option<&str>,
     ) -> Result<SnapshotSummary, StoreError> {
         let wall_ms = states
             .iter()
@@ -331,6 +356,13 @@ impl Store {
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(raw) = recovery {
+            tx.execute(
+                "INSERT OR REPLACE INTO app_preferences(key,value,updated_at_ms)
+                 VALUES ('session.recovery.v1', ?1, ?2)",
+                params![raw, i64::try_from(wall_ms).unwrap_or(i64::MAX)],
+            )?;
+        }
         let mut groups = Vec::new();
         let mut active = SessionGroup::default();
         for state in states {
@@ -1824,9 +1856,7 @@ impl Store {
         rec: &ReadingItemRecord,
         body_markdown: &str,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let tags_json = serde_json::to_string(&rec.tags)?;
         let id_str = rec.id.to_string();
         tx.execute(
@@ -1898,9 +1928,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let hlc = self.hlc.tick(now_wall_ms).to_canonical_string();
         let id_str = id.to_string();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let changed = tx.execute(
             "UPDATE reading_list SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![hlc, id_str],
@@ -2030,9 +2058,7 @@ impl Store {
         rec: &NoteMetaRecord,
         body_markdown: &str,
     ) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let id_str = rec.id.to_string();
         tx.execute(
             "INSERT INTO notes_meta (
@@ -2091,9 +2117,7 @@ impl Store {
     ) -> Result<bool, StoreError> {
         let hlc = self.hlc.tick(now_wall_ms).to_canonical_string();
         let id_str = id.to_string();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let changed = tx.execute(
             "UPDATE notes_meta SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![hlc, id_str],
@@ -2354,9 +2378,7 @@ impl Store {
     }
 
     pub fn upsert_visited_history(&mut self, rec: &VisitedHistoryRecord) -> Result<(), StoreError> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let id_str = rec.id.to_string();
         let changed = tx.execute(
             "INSERT INTO visited_history (
@@ -2455,9 +2477,7 @@ impl Store {
     pub fn soft_delete_visited(&mut self, id: Ulid, now_wall_ms: u64) -> Result<bool, StoreError> {
         let hlc = self.hlc.tick(now_wall_ms).to_canonical_string();
         let id_str = id.to_string();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.conn.savepoint()?;
         let changed = tx.execute(
             "UPDATE visited_history SET title='', url='', host='', excerpt='', deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2 AND deleted_at IS NULL",
             params![hlc, id_str],
@@ -2542,6 +2562,108 @@ impl Store {
     // -------------------------------------------------------------------------
     // App Preferences & Persistent Bookmark Folders (Migration v2)
     // -------------------------------------------------------------------------
+
+    /// Connection-local triggers make the row and its pending change durable
+    /// together. Only IDs and revisions are journalled. Nothing is copied to
+    /// the shared folder while the user is editing or importing a library.
+    pub fn track_library_changes(&self, bookmarks: bool, reading: bool) -> Result<(), StoreError> {
+        self.conn
+            .execute_batch("CREATE TEMP TABLE IF NOT EXISTS applying_sync (guard INTEGER)")?;
+        for (table, enabled) in [("bookmarks", bookmarks), ("reading_list", reading)] {
+            for event in ["INSERT", "UPDATE"] {
+                let name = format!("observe_{table}_{event}");
+                if !enabled {
+                    self.conn
+                        .execute_batch(&format!("DROP TRIGGER IF EXISTS temp.{name}"))?;
+                    continue;
+                }
+                self.conn.execute_batch(&format!(
+                    "CREATE TEMP TRIGGER IF NOT EXISTS {name} AFTER {event} ON main.{table}
+                     WHEN NOT EXISTS (SELECT 1 FROM applying_sync)
+                     BEGIN
+                         INSERT INTO app_preferences(key,value,updated_at_ms)
+                         VALUES ('sync.local.{table}.' || NEW.id, NEW.hlc_ts, 0)
+                         ON CONFLICT(key) DO UPDATE SET value=excluded.value;
+                     END;"
+                ))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Match the exact persisted revision. Missing rows are never deletions.
+    pub fn pending_library_changes(
+        &self,
+        reading: bool,
+    ) -> Result<Vec<(Ulid, String, bool)>, StoreError> {
+        let table = if reading { "reading_list" } else { "bookmarks" };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT r.id, r.hlc_ts, r.deleted_at IS NOT NULL FROM {table} AS r
+             JOIN app_preferences AS p ON p.key='sync.local.{table}.' || r.id AND r.hlc_ts=p.value
+             ORDER BY r.id"
+        ))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get(1)?, row.get(2)?))
+        })?;
+        rows.map(|row| {
+            let (id, revision, deleted) = row?;
+            Ok((Ulid::from_str_checked(&id)?, revision, deleted))
+        })
+        .collect()
+    }
+
+    /// Acknowledge only what has reached the durable local operation log.
+    pub fn acknowledge_library_changes(
+        &mut self,
+        changes: &[(bool, Ulid, String)],
+    ) -> Result<(), StoreError> {
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for (reading, id, revision) in changes {
+            let table = if *reading {
+                "reading_list"
+            } else {
+                "bookmarks"
+            };
+            tx.execute(
+                "DELETE FROM app_preferences WHERE key = ?1 AND value = ?2",
+                params![format!("sync.local.{table}.{id}"), revision],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// All remote rows and search index writes commit together. The guard is
+    /// connection-local so simultaneous edits in other windows still journal.
+    pub fn apply_remote_batch<T, E: From<StoreError>>(
+        &mut self,
+        write: impl FnOnce(&mut Self) -> Result<T, E>,
+    ) -> Result<T, E> {
+        let clock = self.hlc.clone();
+        let exec = |db: &Connection, sql: &str| db.execute_batch(sql).map_err(StoreError::from);
+        exec(
+            &self.conn,
+            "CREATE TEMP TABLE IF NOT EXISTS applying_sync (guard INTEGER); BEGIN IMMEDIATE;",
+        )?;
+        let result = (|| {
+            exec(&self.conn, "INSERT INTO applying_sync VALUES(1);")?;
+            let result = write(self)?;
+            exec(&self.conn, "DELETE FROM applying_sync; COMMIT;")?;
+            Ok(result)
+        })();
+        if result.is_err() {
+            self.hlc = clock;
+            if !self.conn.is_autocommit() {
+                exec(&self.conn, "ROLLBACK;")?;
+            }
+        }
+        result
+    }
 
     /// Read a key from `app_preferences`.
     pub fn get_preference(&self, key: &str) -> Result<Option<String>, StoreError> {

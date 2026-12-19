@@ -13,7 +13,7 @@ mod presentation;
 mod session;
 mod shell;
 mod site_details;
-use session::Session;
+use session::{Session, Startup};
 mod shell_auth;
 mod shell_context;
 mod shell_reader;
@@ -649,6 +649,9 @@ impl Shell {
             cx.set_global(SharedSync(shared.clone()));
             shared
         };
+        if let Some(store) = controller.store() {
+            sync_manager.borrow_mut().track_library(store);
+        }
         let cdp_bridge = Arc::new(LiveCdpBridge::new());
         if window_mode.is_minimal_chrome() || (!effective_restore && !cfg.rail.visible) {
             controller.set_rail_folded(true);
@@ -2711,12 +2714,14 @@ impl Shell {
         if self.right_panel.editing_bookmark_folder_id == Some(id) {
             self.right_panel.editing_bookmark_folder_id = None;
         }
-        if let Some(store) = self.controller.store_mut() {
-            let _ = store.soft_delete_bookmark(id, now_ms);
+        if self.controller.saved_bookmarks().iter().any(|b| b.id == id)
+            && let Some(store) = self.controller.store_mut()
+            && matches!(store.soft_delete_bookmark(id, now_ms), Ok(true))
+        {
+            self.sync_manager
+                .borrow_mut()
+                .record_bookmark_delete(&id.to_string(), now_ms);
         }
-        self.sync_manager
-            .borrow_mut()
-            .record_bookmark_delete(&id.to_string(), now_ms);
         cx.notify();
     }
 
@@ -3712,10 +3717,12 @@ impl Shell {
             })
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("omasium");
-        if !self.window_mode.is_ephemeral() && self.controller.store().is_some() {
-            self.sync_manager
-                .borrow_mut()
-                .reload_config(cfg.sync.clone(), &sync_data_dir);
+        if !self.window_mode.is_ephemeral()
+            && let Some(store) = self.controller.store()
+        {
+            let mut sync = self.sync_manager.borrow_mut();
+            sync.reload_config(cfg.sync.clone(), &sync_data_dir);
+            sync.track_library(store);
         }
         self.mpris.update_config(cfg.media.clone());
         match omasium::site_styles::load(self.config_manager.config_dir()) {
@@ -7531,7 +7538,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
-    let usage = "Usage: omasium [--recover-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
@@ -7551,7 +7558,17 @@ fn main() {
         });
     let mut positional = Vec::new();
     let mut app_url = None;
-    let mut recover = false;
+    if raw_args.len() == 1 && raw_args[0] == "--list-recovery" {
+        if let Err(err) = shell::cef_engine::default_store_path()
+            .ok_or_else(|| "No session database path".to_owned())
+            .and_then(|path| session::list_recovery(&path))
+        {
+            eprintln!("omasium: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut startup = Startup::Normal;
     let mut profile = None;
     for arg in raw_args {
         if arg == "--version" || arg == "-V" {
@@ -7560,8 +7577,29 @@ fn main() {
         } else if arg == "--help" || arg == "-h" {
             println!("{usage}");
             return;
-        } else if arg == "--recover-session" {
-            recover = true;
+        } else if arg == "--recover-session"
+            || arg == "--fresh-session"
+            || arg
+                .to_str()
+                .is_some_and(|s| s.starts_with("--recover-session="))
+        {
+            if startup != Startup::Normal {
+                eprintln!("{usage}");
+                std::process::exit(2);
+            }
+            startup = if arg == "--fresh-session" {
+                Startup::Fresh
+            } else if let Some(ids) = arg
+                .to_str()
+                .and_then(|s| s.strip_prefix("--recover-session="))
+            {
+                Startup::selected(ids).unwrap_or_else(|err| {
+                    eprintln!("omasium: {err}");
+                    std::process::exit(2);
+                })
+            } else {
+                Startup::RecoverAll
+            };
         } else if arg == "--accelerated" {
             render_preference = RenderPreference::Accelerated;
         } else if arg == "--software" {
@@ -7593,13 +7631,13 @@ fn main() {
             positional.push(arg);
         }
     }
-    if recover
+    if startup != Startup::Normal
         && (app_url.is_some()
             || !positional.is_empty()
             || window_mode != WindowMode::Browser
             || preview_passkey.is_some())
     {
-        eprintln!("Use --recover-session on its own with the browser closed");
+        eprintln!("Use one session option on its own with the browser closed");
         std::process::exit(2);
     }
     let app_launch = if let Some(url) = app_url {
@@ -7685,7 +7723,7 @@ fn main() {
             (resolved, false)
         }
     };
-    if !recover
+    if startup == Startup::Normal
         && (!positional.is_empty() || window_mode == WindowMode::Browser)
         && preview_passkey.is_none()
     {
@@ -7820,7 +7858,7 @@ fn main() {
             .detach();
 
             let primary = if window_mode == WindowMode::Browser && preview_passkey.is_none() {
-                start_session(recover, render_preference, cx)
+                start_session(startup, render_preference, cx)
             } else {
                 None
             };
@@ -7977,7 +8015,7 @@ struct SharedSync(std::rc::Rc<std::cell::RefCell<LiveSyncManager>>);
 impl gpui::Global for SharedSync {}
 
 fn start_session(
-    recover: bool,
+    startup: Startup,
     render_preference: RenderPreference,
     cx: &mut App,
 ) -> Option<omasium_store::SessionSnapshot> {
@@ -7993,10 +8031,11 @@ fn start_session(
         .with_known_profiles(profiles.into_iter().map(|p| p.name));
     config.load_initial();
     let cfg = config.config();
+    let explicit = startup != Startup::Normal;
     let (session, groups) =
-        match Session::open(&path, cfg.browsing.restore_tabs, cfg.history.days, recover) {
+        match Session::open(&path, cfg.browsing.restore_tabs, cfg.history.days, startup) {
             Ok(result) => result,
-            Err(err) if recover => {
+            Err(err) if explicit => {
                 eprintln!("omasium: cannot recover session: {err}");
                 std::process::exit(1);
             }

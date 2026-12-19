@@ -3869,12 +3869,10 @@ impl ShellController {
                 }
             }
         }
-        if let Ok(bms) = store.list_bookmarks() {
-            for bm in bms {
-                let (path_tag, _) = omasium_library::decode_path_tags(&bm.path_tags);
-                if !path_tag.is_empty() {
-                    folders.insert(path_tag);
-                }
+        for bm in self.saved_bookmarks() {
+            let (path_tag, _) = omasium_library::decode_path_tags(&bm.path_tags);
+            if !path_tag.is_empty() {
+                folders.insert(path_tag);
             }
         }
         folders.into_iter().collect()
@@ -3898,6 +3896,7 @@ impl ShellController {
 
     /// Delete a bookmark folder and safely move any bookmarks inside it back to Unfiled (root).
     pub fn delete_bookmark_folder(&mut self, folder_path: &str) -> Result<usize, String> {
+        let profile = self.active_profile_id();
         let norm = omasium_library::normalize_path_tag_str(folder_path);
         if norm.is_empty() {
             return Ok(0);
@@ -3909,7 +3908,7 @@ impl ShellController {
         let _ = store.delete_bookmark_folder(&norm);
         let mut moved = 0usize;
         if let Ok(bms) = store.list_bookmarks() {
-            for mut bm in bms {
+            for mut bm in bms.into_iter().filter(|bm| bm.profile_id == profile) {
                 let (path_tag, extra_tags) = omasium_library::decode_path_tags(&bm.path_tags);
                 let matches = path_tag == norm
                     || path_tag
@@ -3933,6 +3932,7 @@ impl ShellController {
         bookmark_id: Ulid,
         folder: Option<&str>,
     ) -> Result<(), String> {
+        let profile = self.active_profile_id();
         let norm_folder = folder
             .map(omasium_library::normalize_path_tag_str)
             .filter(|s| !s.is_empty());
@@ -3947,7 +3947,7 @@ impl ShellController {
             .list_bookmarks()
             .map_err(|e| e.to_string())?
             .into_iter()
-            .find(|b| b.id == bookmark_id)
+            .find(|b| b.id == bookmark_id && b.profile_id == profile)
         else {
             return Err("Bookmark not found".into());
         };
@@ -3983,7 +3983,9 @@ impl ShellController {
             let _ = store.create_bookmark_folder(f, now_ms as i64);
         }
         if let Ok(existing) = store.list_bookmarks()
-            && let Some(mut found) = existing.into_iter().find(|b| b.canonical_url == canon)
+            && let Some(mut found) = existing
+                .into_iter()
+                .find(|b| b.profile_id == tab.profile_id && b.canonical_url == canon)
         {
             let (_, extra_tags) = omasium_library::decode_path_tags(&found.path_tags);
             found.path_tags = omasium_library::encode_path_tags(

@@ -18,6 +18,9 @@ SAMPLES = {
     "high.mp4": ('video/mp4; codecs="avc1.64001F,mp4a.40.2"', ["h264", "aac"]),
     "aac.m4a": ('audio/mp4; codecs="mp4a.40.2"', ["aac"]),
     "vp9-opus.webm": ('video/webm; codecs="vp9,opus"', ["vp9", "opus"]),
+    "seek-avc.mp4": ('video/mp4; codecs="avc1.64001F,mp4a.40.2"', ["h264", "aac"]),
+    "seek-vp9.webm": ('video/webm; codecs="vp9,opus"', ["vp9", "opus"]),
+    "av1-aac.mp4": ('video/mp4; codecs="av01.0.04M.08,mp4a.40.2"', ["av1", "aac"]),
     "av1.mp4": ('video/mp4; codecs="av01.0.04M.08"', ["av1"]),
 }
 
@@ -64,13 +67,41 @@ def generate(directory):
     for flag, name, frag in [("-an", "avc.mp4", "video-frag.mp4"), ("-vn", "aac.m4a", "audio-frag.mp4")]:
         ff("-i", "avc-aac.mp4", flag, "-c", "copy", name)
         ff("-i", name, "-c", "copy", "-movflags", "+frag_keyframe+empty_moov+default_base_moof", frag)
+    ff("-i", "av1.mp4", "-i", "aac.m4a", "-map", "0:v", "-map", "1:a", "-c", "copy", "av1-aac.mp4")
+    long_src = [x.replace(":d=1", ":d=4").replace(":duration=1", ":duration=4") for x in src]
+    ff(
+        *long_src,
+        "-g",
+        "12",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-level",
+        "3.1",
+        "-c:a",
+        "aac",
+        "-movflags",
+        "+faststart",
+        "seek-avc.mp4",
+    )
+    ff(*long_src, "-g", "12", "-c:v", "libvpx-vp9", "-c:a", "libopus", "seek-vp9.webm")
     (directory / "broken.mp4").write_bytes((directory / "avc.mp4").read_bytes()[:32])
     for name, (_, expected) in SAMPLES.items():
         data = json.loads(
-            sp.check_output(["ffprobe", "-v", "error", "-show_streams", "-of", "json", name], cwd=directory)
+            sp.check_output(
+                ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", name],
+                cwd=directory,
+            )
         )
         if [s["codec_name"] for s in data["streams"]] != expected:
             raise RuntimeError(f"Bad fixture {name}")
+        if name.startswith("seek-") and abs(float(data["format"]["duration"]) - 4.0) > 0.1:
+            raise RuntimeError(f"Bad seek duration for {name}")
+        if expected[0] == "h264":
+            profile = "High" if name in {"high.mp4", "seek-avc.mp4"} else "Constrained Baseline"
+            if data["streams"][0]["profile"] != profile:
+                raise RuntimeError(f"Bad profile for {name}")
     samples = [[k, fmt] for k, (fmt, _) in SAMPLES.items()] + [["broken.mp4", "video/mp4"]]
     page = directory / "media-webgl-pdf.html"
     start = "window.__compatMediaReport = report;"
@@ -131,12 +162,22 @@ def main():
             r = playback[name]
             return r["state"] == "ended" and r["seconds"] >= 0.85 and r["frames"] >= 3 and r["width"] == 128
 
+        def seeks(name):
+            r = playback[name]
+            return (
+                plays(name)
+                and r["seconds"] >= 3.9
+                and all(r.get(k) for k in ("range_ok", "paused", "sought", "replayed"))
+            )
+
         controls = (
-            all(plays(n) for n in ("vp9-opus.webm", "av1.mp4", "webm-mse"))
+            seeks("seek-vp9.webm")
+            and all(plays(n) for n in ("vp9-opus.webm", "av1.mp4", "webm-mse"))
             and playback["broken.mp4"]["state"] == "error"
         )
         avc = (
-            all(plays(n) for n in ("avc-aac.mp4", "avc.mp4", "high.mp4", "avc-aac-mse"))
+            seeks("seek-avc.mp4")
+            and all(plays(n) for n in ("av1-aac.mp4", "avc-aac.mp4", "avc.mp4", "high.mp4", "avc-aac-mse"))
             and playback["aac.m4a"]["state"] == "decoded"
         )
         # The older sites-media-child combines WebGL and media. In software

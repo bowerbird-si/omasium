@@ -2,7 +2,7 @@
 
 19 December 2026 · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
-These features require v0.3.0. Installed v0.2.0 packages still have the older behavior. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your browser data before testing a development build with a daily profile.
+These features require v0.3.0. Installed v0.2.0 packages still have the older behavior. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
 
 ## Let a local agent keep working
 
@@ -74,13 +74,20 @@ The stock ARM64 helper rejects H.264 and AAC, including fragmented MP4 through M
 
 Run `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` to require H.264 and AAC. A stock build is expected to fail that check. The [runtime tool](../scripts/cef-runtime) identifies, builds and stages a complete pinned distribution. A codec-enabled engine still needs an x86-64 build host, runtime checks, distribution review and live playback evidence. Keep the strict gate enabled for any candidate claiming support.
 
+## Recover windows
+
+With Omasium closed, use `omasium --list-recovery` to see the previous checkpoint's window IDs and tab, workspace and pin counts. Listing uses a read-only database connection and leaves URLs and titles out of the result. If no checkpoint exists, the command exits with an explanation.
+
+- `omasium --recover-session` replaces the current session with all windows in that checkpoint.
+- `omasium --recover-session=ID1,ID2` restores only the listed windows and their workspaces. Use IDs from the same recovery listing. Unknown or repeated IDs cancel recovery. The complete checkpoint remains available until the next ordinary session rotates it.
+- `omasium --fresh-session --software` starts with a fresh tab, retaining profiles, workspaces and pins. The previous windows can be recovered with the commands above. Disabling tab restore in the configuration skips automatic reopening and retains a checkpoint after an interruption.
+
 ## Other workflows
 
 - **Ctrl+Alt+P** floats the playing video with controls. **Ctrl+O** returns to the original page layout. The browser uses the largest visible, eligible playing video in the top-level document. It preserves the player and falls back to floating the entire tab when the player is unavailable or opts out.
-- Start with `omasium --recover-session` while the browser is closed to load the previous recovery checkpoint. Recovery applies to the whole saved session. Disabling tab restore keeps profiles, workspaces and pins.
 - Import a selected Netscape HTML export, Chromium-family `Bookmarks` file or Firefox `places.sqlite` from Start. Review the counts and destination before merging. Undo the latest import in the same window and profile. A later edit to an affected bookmark cancels the entire undo.
 - Use `omasium-ctl desktop status`, `set-default` and `restore-default` for HTTP(S) handling. Run `omasium --app=https://example.org/ --profile=Main` for a profile-bound window. `omasium-ctl desktop install-app example Example https://example.org/ --profile Main` adds a per-user entry and `omasium-ctl desktop remove-app example` removes it.
-- Start with `OMASIUM_LAUNCHER=1` for opt-in `omasium-ctl desktop tabs` and `omasium-ctl desktop focus WINDOW TAB`. Use `omasium-ctl desktop pick` to search these tabs with `omarchy-menu-select`. The client queries the live application without maintaining a disk index.
+- Start with `OMASIUM_LAUNCHER=1` for opt-in `omasium-ctl desktop tabs` and `omasium-ctl desktop focus WINDOW TAB`. Use `omasium-ctl desktop pick` to search these tabs with `omarchy-menu-select`. The client queries the live application without maintaining a disk index. Picking a tab in an inactive workspace switches to that workspace. Owner `tab.list` includes the `workspace_id` and `workspace_active` fields. Activate an inactive tab before sending input.
 - **Ctrl+L** accepts configured searches and `!gh`, `!mdn` and `!arch`. **Ctrl+Alt+D** saves to the Reading List. **Ctrl+Shift+D** opens Page details. Review the exact origin and profile before clearing visits or saved permissions. Clearing either leaves cookies and site storage intact.
 - Use **Inspect to Agent** in the context menu or DevTools. The preview includes visible element geometry and selected styles. Copy it or insert it in the already running Agent tab. The browser checks the document and summary again before delivery and never presses Enter for you.
 - Add an exact origin to `$XDG_CONFIG_HOME/omasium/styles.json`, for example `{"https://example.org":"p { line-height: 1.6 }"}`. Reload configuration to apply it. Remove the entry and reload to undo. Rules are local and shared across ordinary profiles. Private pages are excluded.
@@ -92,19 +99,19 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | Item | v0.3.0 | Still open |
 | --- | --- | --- |
 | R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Confirm hosted runs and accelerated graphics gates. Local 100%, 150% and 200% frame tests passed. |
-| R2 | Wayland keyboard initialization handles late maps. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
+| R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
 | R3 | One application session registry checkpoints all ordinary windows in a SQLite transaction. Four tabs in two windows retained IDs and order after forced termination. | Shared workspace changes across independently held window models, monitor placement and the full split and restore matrix. |
-| R4 | Background snapshots, writer lock, retry, clean-exit marker and previous checkpoint recovery. | Selective recovery UI, extension-safe startup, full disk and power-loss tests. |
+| R4 | Background snapshots, writer lock, retry, clean-exit marker, transactional recovery checkpoint rotation, selective CLI restore and reversible fresh start. | Graphical recovery picker, extension-safe startup, full disk and power-loss tests. |
 | R5 | Lua shortcuts, unbinds, site passthrough and supported user commands use the live dispatchers. Corrected shortcut conflicts. | Complete action parity, generated labels and conflict checks for every binding. |
 | R6 | History retention and Save As are connected. CEF tests cover acceptance, cancellation and stale responses. | Desktop portal walkthrough, retention preview and complete settings audit. |
-| R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Inactive-workspace enumeration and full MCP target parity across moves. |
-| M1 | Nine deterministic cases, sample hashes, direct playback, decoding, MSE and malformed data checks. Stripped builds record results. | Verify hosted x86-64 and ARM64 artifacts against the same fixtures. |
+| R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Full MCP target parity across moves. |
+| M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Verify hosted x86-64 and ARM64 artifacts against the same fixtures. |
 | M2 | Media failure categories, codec support and user-initiated page handoff. | Trace selected tracks on X, compare controls and check network and Shield behavior. |
 | M3 | Pinned CEF build and isolated candidate staging tools, checksums and strict media gate. | Build, validate and qualify a distributable codec-enabled runtime. |
 | M4 | Reproducible stock failure and positive open-codec controls. | Native X playback, seeking, audio, fullscreen, power use and upgrade sign-off. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
 | D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
-| D3 | Shared device writer, pending operation journal, Reading List and bookmark changes, restart tests. | Atomic local edit and sync journal, complete live convergence, Markdown note conflicts and folder watcher. |
+| D3 | Shared device writer, atomic bookmark and Reading List change tracking, incoming SQLite and search index rollback, two-device restart and retry tests. | Workspace and pin mutation journaling, complete live convergence, Markdown note conflicts and folder watcher. |
 | D4 | Peek and floating-tab promotion preserve the live view. Transfer rollback and stable IDs are exercised. | Cross-window drag, split and move undo across every layout. |
 | D5 | A playing VP9 video fills the floating window with native controls. The same player keeps advancing both ways and restores its size and controls. | Cross-origin players, complex sites, audio continuity, camera, microphone, conferencing and screen-share qualification. |
 | D6 | Bounded navigation and download event streams with cancellation, stale document handling and explicit unsupported errors. | Remaining event categories, supported request routing and developer-tool coverage. |
@@ -116,7 +123,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E4 | Owner viewport, element and bounded page PNG captures. Live tests verify three files and refusal to overwrite. | Very tall page tiling, fractional reference pixels, attachment UI and clipboard export. |
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
-| E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers duplicate titles and stale selections. | Live desktop menu walkthrough, screen-lock behavior and inactive workspace support. |
+| E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
 | P1 | Relocated stripped archive checks, version checks, desktop validation and runtime and media metadata. | Actual installed package matrix and both CPU architectures in release mode. |
 | P2 | Arch epoch and channel upgrade assertions. AUR publication can be explicitly paused. | Test real upgrades and coordinate downstream releases. |
 | P3 | Manifest and archive verification with a repeatable Nix update patch. | Nix builds, downstream publication, channel expansion and release documentation automation. |
@@ -132,6 +139,8 @@ cargo test --locked --workspace --features cef
 cargo clippy --locked --workspace --all-targets --features cef -- -D warnings
 cargo build --locked --features cef -p omasium -p omasium-cli -p omasium-mcp --bins
 scripts/live-smoke
+scripts/startup-smoke
+scripts/presentation-smoke
 scripts/live-smoke --recovery
 scripts/live-smoke --moves
 scripts/live-smoke --passkey

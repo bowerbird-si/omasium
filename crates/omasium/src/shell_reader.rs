@@ -1382,14 +1382,16 @@ impl Shell {
 
     pub(crate) fn delete_reading_item(&mut self, id: Ulid, cx: &mut Context<Self>) {
         let now_ms = self.now_wall_ms();
-        if self.controller.delete_reading_item(id).is_err()
-            && let Some(store) = self.controller.store_mut()
-        {
-            let _ = store.soft_delete_reading_item(id, now_ms);
+        let removed = self.controller.delete_reading_item(id).unwrap_or_else(|_| {
+            self.controller
+                .store_mut()
+                .is_some_and(|store| matches!(store.soft_delete_reading_item(id, now_ms), Ok(true)))
+        });
+        if removed {
+            self.sync_manager
+                .borrow_mut()
+                .record_reading_item_delete(&id.to_string(), now_ms);
         }
-        self.sync_manager
-            .borrow_mut()
-            .record_reading_item_delete(&id.to_string(), now_ms);
         cx.notify();
     }
 

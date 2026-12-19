@@ -3,13 +3,83 @@
 use omasium_core::BrowserState;
 use omasium_store::{SessionSnapshot, Store};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::OpenOptions;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::Duration;
+
+#[derive(Debug, Default, PartialEq)]
+pub(crate) enum Startup {
+    #[default]
+    Normal,
+    Fresh,
+    RecoverAll,
+    Selected(BTreeSet<String>),
+}
+
+fn group_id(snapshot: &SessionSnapshot) -> Result<String, String> {
+    snapshot
+        .windows
+        .first()
+        .map(|w| w.id.as_ulid().to_string())
+        .ok_or_else(|| "Invalid empty recovery window".into())
+}
+
+pub(crate) fn list_recovery(path: &Path) -> Result<(), String> {
+    let groups = Store::read_recovery(path)
+        .map_err(|e| e.to_string())?
+        .ok_or("No recovery checkpoint is available")?;
+    let windows = groups
+        .iter()
+        .map(|g| {
+            Ok(serde_json::json!({
+                "window_id": group_id(g)?, "tabs": g.tabs.len(), "workspaces": g.workspaces.len(),
+                "pins": g.pins.len()+g.global_pins.len(),
+            }))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    println!("{}", serde_json::json!({"windows":windows}));
+    Ok(())
+}
+
+impl Startup {
+    pub fn selected(ids: &str) -> Result<Self, String> {
+        let mut selected = BTreeSet::new();
+        for id in ids.split(',') {
+            if id.len() != 26
+                || !id.bytes().all(|c| c.is_ascii_alphanumeric())
+                || !selected.insert(id.to_ascii_uppercase())
+            {
+                return Err("Supply distinct window IDs from --list-recovery".into());
+            }
+        }
+        Ok(Self::Selected(selected))
+    }
+
+    fn recover(&self, raw: &str) -> Result<Vec<SessionSnapshot>, String> {
+        let mut groups: Vec<SessionSnapshot> =
+            serde_json::from_str(raw).map_err(|e| e.to_string())?;
+        let mut seen = BTreeSet::new();
+        for group in &groups {
+            if !seen.insert(group_id(group)?) {
+                return Err("Ambiguous recovery window IDs".into());
+            }
+        }
+        if let Self::Selected(ids) = self {
+            if !ids.is_subset(&seen) {
+                return Err("Unknown recovery window. Run --list-recovery again".into());
+            }
+            groups.retain(|group| ids.contains(&group.windows[0].id.as_ulid().to_string()));
+        }
+        if groups.is_empty() {
+            return Err("No recovery windows are available".into());
+        }
+        Ok(groups)
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Session(Rc<Owner>);
@@ -42,7 +112,7 @@ impl Session {
         path: &Path,
         restore: bool,
         days: u32,
-        recover: bool,
+        startup: Startup,
     ) -> Result<(Self, Vec<SessionSnapshot>), String> {
         let mut store = Store::open(path, "session").map_err(|e| e.to_string())?;
         let lock = OpenOptions::new()
@@ -56,15 +126,26 @@ impl Session {
         let preference = |key| store.get_preference(key).map_err(|e| e.to_string());
         let interrupted = preference("session.clean_exit")?.as_deref() == Some("0");
         let backup_key = "session.recovery.v1";
+        let recover = matches!(startup, Startup::RecoverAll | Startup::Selected(_));
+        let restore = restore && startup != Startup::Fresh;
+        let mut previous = None;
         let groups = if recover {
             let raw = preference(backup_key)?.ok_or("No recovery checkpoint is available")?;
-            serde_json::from_str::<Vec<SessionSnapshot>>(&raw).map_err(|e| e.to_string())?
+            startup.recover(&raw)?
         } else if restore {
             let mut groups = store.load_session_groups().map_err(|e| e.to_string())?;
             groups
                 .retain(|g| !g.tabs.is_empty() || !g.pins.is_empty() || !g.global_pins.is_empty());
             groups
         } else {
+            // Keep a deliberate fresh start reversible. When restoration is
+            // disabled retain the interrupted work only for explicit recovery.
+            if interrupted || startup == Startup::Fresh {
+                let latest = store.load_session_groups().map_err(|e| e.to_string())?;
+                if !latest.is_empty() {
+                    previous = Some(serde_json::to_string(&latest).map_err(|e| e.to_string())?);
+                }
+            }
             // Disabling open-tab restore must not discard the library, profiles
             // or workspace assignments on the next complete checkpoint.
             let mut library = store.load_session_snapshot().map_err(|e| e.to_string())?;
@@ -98,9 +179,9 @@ impl Session {
         let mut backup = if restore && !recover && !groups.is_empty() {
             Some(serde_json::to_string(&groups).map_err(|e| e.to_string())?)
         } else {
-            None
+            previous
         };
-        if !restore && !recover {
+        if !restore && !recover && backup.is_none() {
             store
                 .set_preference(backup_key, None, now())
                 .map_err(|e| e.to_string())?;
@@ -140,11 +221,11 @@ impl Session {
                     if let Some(states) = checkpoint.or_else(|| retry.take()) {
                         let views: Vec<_> = states.iter().map(AsRef::as_ref).collect();
                         let result = if let Some(raw) = &backup {
-                            store.set_preference(backup_key, Some(raw), now())
+                            store.save_session_with_recovery(&views, raw)
                         } else {
-                            Ok(())
+                            store.save_session_groups(&views)
                         };
-                        match result.and_then(|_| store.save_session_groups(&views)) {
+                        match result {
                             Ok(_) => {
                                 backup = None;
                                 retry = None;
@@ -280,7 +361,7 @@ mod tests {
         let mut shell = ShellController::new_with_initial_page(Page::About, None).0;
         store.save_session_groups(&[shell.state()]).unwrap();
         let old = store.load_session_groups().unwrap();
-        let (owner, _) = Session::open(&db, true, 0, false).unwrap();
+        let (owner, _) = Session::open(&db, true, 0, Startup::Normal).unwrap();
         shell.open_new_tab(Page::Start, None, true).unwrap();
         owner.publish(1, shell.state());
         owner.restored();
@@ -300,8 +381,8 @@ mod tests {
         store
             .set_preference("session.groups.v1", Some("broken"), 0)
             .unwrap();
-        assert!(Session::open(&db, true, 0, false).is_err());
-        let (_owner, recovered) = Session::open(&db, true, 0, true).unwrap();
+        assert!(Session::open(&db, true, 0, Startup::Normal).is_err());
+        let (_owner, recovered) = Session::open(&db, true, 0, Startup::RecoverAll).unwrap();
         assert_eq!(recovered, old);
     }
 
@@ -309,8 +390,8 @@ mod tests {
     fn application_checkpoint_is_atomic_across_detach_restart_and_close() {
         let home = tempfile::tempdir().unwrap();
         let db = home.path().join("session.sqlite");
-        let (owner, _) = Session::open(&db, true, 0, false).unwrap();
-        assert!(Session::open(&db, true, 0, false).is_err());
+        let (owner, _) = Session::open(&db, true, 0, Startup::Normal).unwrap();
+        assert!(Session::open(&db, true, 0, Startup::Normal).is_err());
         let mut a = ShellController::new_with_initial_page(
             Page::Web(Route::Journal),
             Some(Store::open(&db, "reader").unwrap()),
@@ -364,7 +445,7 @@ mod tests {
         assert_eq!(last.len(), 1);
         assert_eq!(last[0].windows[0].id, b.window_id());
         drop((a, b, owner));
-        let (_owner, library) = Session::open(&db, false, 0, false).unwrap();
+        let (_owner, library) = Session::open(&db, false, 0, Startup::Normal).unwrap();
         assert_eq!(library.len(), 1);
         assert!(library[0].tabs.is_empty());
         assert_eq!(library[0].profiles, last[0].profiles);

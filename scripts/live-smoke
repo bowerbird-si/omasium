@@ -981,6 +981,7 @@ def moves(out, env):
     styles.write_text(
         json.dumps({f"http://127.0.0.1:{http.server_port}": "body { --omasium-test: applied; }"})
     )
+    styles.with_name("config.lua").write_text('return {workspaces={{name="Reading"}}}')
     env = dict(env, OMASIUM_LAUNCHER="1")
     with (out / "moves.log").open("wb") as stream:
         app = sp.Popen([APP], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
@@ -1182,6 +1183,28 @@ printf '%s' "$item"
                 == "stale_selection",
                 "closed picker row activated",
             )
+            sp.run(
+                ["wtype", "-s", "180", "-M", "alt", "-k", "2", "-m", "alt", "-s", "250"],
+                env=env,
+                check=True,
+                timeout=5,
+            )
+
+            def original_row():
+                return next(r for r in rows() if r["tab_id"] == eligible["tab_id"])
+
+            until(lambda: not original_row()["workspace_active"], "workspace did not switch")
+            require(choices() == [eligible], "launcher lost inactive workspace")
+            require(
+                broker(env, "tab.list", "--window", eligible["window_id"])["active_tab_id"] is None,
+                "inactive workspace claiming focus",
+            )
+            require(
+                broker(env, "tab.close", "--tab", eligible["tab_id"], succeeds=False) == "window_unavailable",
+                "unexpected mutation of an inactive workspace",
+            )
+            broker(env, "launcher.focus", "--window", eligible["window_id"], "--tab", eligible["tab_id"])
+            until(lambda: original_row()["is_active"], "wrong workspace after launcher selection")
             time.sleep(2)
             sp.run(
                 ["swaymsg", '[app_id="^omasium.*"] kill'],
@@ -1342,6 +1365,43 @@ def recovery(out, env):
             )
         finally:
             crash(app)
+        checkpoint = json.loads(run(APP, "--list-recovery"))["windows"]
+        require({w["window_id"] for w in checkpoint} == {w for w, _, _ in before}, "missing checkpoint")
+        require(all(w["tabs"] == 2 and "url" not in w for w in checkpoint), "wrong recovery summaries")
+        unknown = "0" * 26
+        previous = tabs()
+        invalid = sp.run(
+            [APP, f"--recover-session={unknown}"], check=False, env=env, capture_output=True, timeout=8
+        )
+        require(invalid.returncode == 1 and tabs() == previous, "unknown recovery ID mutated session")
+        chosen = before[-1][0]
+        app = launch(f"--recover-session={chosen}")
+        try:
+            ready("geometry")
+            until(lambda: tabs() == [t for t in before if t[0] == chosen], "wrong selected recovery")
+            require(len(windows()) == 1, "unselected recovery window opened")
+        finally:
+            crash(app)
+        app = launch("--recover-session")
+        try:
+            ready("geometry")
+            ready("controls")
+            until(lambda: tabs() == before, "selective recovery lost the original checkpoint")
+        finally:
+            crash(app)
+        app = launch("--fresh-session")
+        try:
+            until(lambda: len(windows()) == 1 and len(tabs()) == 1, "fresh session reopened old windows")
+            require(tabs()[0][2].startswith("omasium://start"), "fresh session opened old tab")
+        finally:
+            crash(app)
+        app = launch("--recover-session")
+        try:
+            ready("geometry")
+            ready("controls")
+            until(lambda: tabs() == before, "fresh session lost the previous windows")
+        finally:
+            crash(app)
         config.write_text("return {browsing={restore_tabs=false}}")
         app = launch("omasium://draft/")
         try:
@@ -1352,7 +1412,14 @@ def recovery(out, env):
             )
         finally:
             crash(app)
-    return {"recovered_tabs": 4, "recovered_windows": 2, "stable_ids": True, "restore_disabled": True}
+    return {
+        "recovered_tabs": 4,
+        "recovered_windows": 2,
+        "stable_ids": True,
+        "selective_recovery": True,
+        "fresh_start": True,
+        "restore_disabled": True,
+    }
 
 
 def main(exercise=exercise, indices=(1, 2, 3)):

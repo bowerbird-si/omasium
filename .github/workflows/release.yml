@@ -272,8 +272,11 @@ jobs:
           python3 - <<'PY'
           import os, pathlib
           v = os.environ["VERSION"]
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          section = changelog.partition(f"## v{v} ")[2].partition("\n")[2].split("\n## ", 1)[0].strip()
           notes = (
-              "## Verification\n\n"
+              (f"## What's changed\n\n{section}\n\n" if section else "")
+              + "## Verification\n\n"
               "Verify download integrity and Sigstore/SLSA build provenance before installing:\n\n"
               "```bash\n"
               "gh attestation verify SHA256SUMS.txt --repo bowerbird-si/omasium\n"

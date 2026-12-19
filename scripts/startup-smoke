@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Exercise repeated launches and late Wayland seat changes in private Sway."""
+
+import argparse
+import os
+import runpy
+import signal
+import subprocess as sp
+import time
+from pathlib import Path
+
+live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
+until, require = live["until"], live["require"]
+
+
+def exercise(index, out, env):
+    attached = index == 2
+
+    def send(*args):
+        return sp.check_output(args, env=env, timeout=6)
+
+    keyboard = None
+    if attached:
+        keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "600000"], env=env)
+        time.sleep(0.25)
+    try:
+        for iteration in range(options.cycles):
+            log = out / f"launch-{index}-{iteration}.log"
+            with log.open("wb") as stream:
+                app = sp.Popen(
+                    [live["APP"], "omasium://journal/"],
+                    stdout=stream,
+                    stderr=sp.STDOUT,
+                    start_new_session=True,
+                    env=dict(env, XDG_DATA_HOME=env["XDG_DATA_HOME"] + f"-{iteration}"),
+                )
+                try:
+
+                    def ready(app=app, log=log):
+                        require(app.poll() is None, f"startup failed, see {log}")
+                        return b"Following the Scheldt" in send("swaymsg", "-r", "-t", "get_tree")
+
+                    until(ready, f"first page missing in {log}", timeout=15)
+                    if keyboard:
+                        require(keyboard.poll() is None, "persistent keyboard disconnected")
+                        send("wtype", "-s", "120", "-M", "ctrl", "-k", "w", "-m", "ctrl")
+                    else:
+                        send("swaymsg", '[app_id="^omasium$"] kill')
+                    require(app.wait(timeout=10) == 0, f"unclean exit, see {log}")
+                    until(lambda pid=app.pid: not live["session_exists"](pid), "orphaned subprocess")
+                    require(b"panicked at" not in log.read_bytes(), f"panic, see {log}")
+                finally:
+                    if app.poll() is None:
+                        os.killpg(app.pid, signal.SIGTERM)
+                        app.wait(timeout=8)
+        return {"persistent_keyboard": attached, "launches": options.cycles}
+    finally:
+        if keyboard:
+            keyboard.terminate()
+            keyboard.wait(timeout=5)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--cycles", type=int, default=50)
+    options = parser.parse_args()
+    if options.cycles < 1:
+        parser.error("--cycles must be positive")
+    live["main"](exercise, (1, 2))
