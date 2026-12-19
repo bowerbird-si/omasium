@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing to Omasium!
 
+Questions before you start, or stuck along the way? Ask the Bowerbird community on [Discord](https://bowerbird.si/community).
+
 ## Development Prerequisites
 
 Omasium targets native Wayland Linux on two Tier-1 architectures:

@@ -24,7 +24,8 @@
   <a href="#architecture">Architecture</a> ·
   <a href="#install--build">Install &amp; Build</a> ·
   <a href="#automation">Automation</a> ·
-  <a href="#security">Security</a>
+  <a href="#security">Security</a> ·
+  <a href="https://bowerbird.si/community">Community</a>
 </p>
 
 <img src="https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/01-main-shell.png" width="100%" alt="Omasium main shell on Wayland: collapsible tab rail with the workspace switcher on the left, centered address pill, page content rendered by Chromium" />
@@ -445,6 +446,8 @@ Found something? Please do not open a public issue. Use [private vulnerability r
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start: it covers the toolchain, the CEF cache, and the rule that any change to the chrome ships with live Wayland screenshots. The [Code of Conduct](CODE_OF_CONDUCT.md) applies everywhere in the project.
+
+Questions, help and ideas: join the Bowerbird community on [Discord](https://bowerbird.si/community).
 
 ## License
 
