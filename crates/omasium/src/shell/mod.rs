@@ -33,6 +33,7 @@ pub mod origin;
 pub mod overview;
 pub mod palette;
 pub mod panel;
+pub mod panel_history_downloads;
 pub mod panel_kit;
 pub mod passkey_modal;
 pub mod peek_pip;
