@@ -143,6 +143,7 @@ def exercise(index, out, env):
             time.sleep(.6)
             wait_title(styled + re.escape("|/other"))
             require(server.visits == 1, "presentation change reloaded the page")
+            live["close_test_browser"](app, env)
             return {"article_requests": server.visits, "scroll": scroll}
         finally:
             if app.poll() is None:

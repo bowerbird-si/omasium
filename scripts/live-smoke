@@ -102,6 +102,20 @@ def session_exists(leader):
     return False
 
 
+def close_test_browser(proc, env):
+    # Give CEF time to flush the profile before another process reopens
+    # it or TemporaryDirectory starts removing the private runtime.
+    sp.run(
+        ["swaymsg", '[app_id="^omasium(-app-.*)?$"] kill'],
+        env=env,
+        check=True,
+        timeout=5,
+        capture_output=True,
+    )
+    require(proc.wait(timeout=10) == 0, "test browser failed to exit")
+    until(lambda: not session_exists(proc.pid), "browser helper survived close")
+
+
 def exercise(index, out, env):
     log = out / f"window-{index}.log"
 
@@ -666,11 +680,7 @@ def approval(out, env):
             raise
 
     def close(proc):
-        sp.run(["swaymsg", '[app_id="^omasium$"] kill'], env=env, check=True, timeout=5, capture_output=True)
-        require(proc.wait(timeout=10) == 0, "test browser failed to exit")
-        # Let the helper finish writing its disposable profile before the
-        # next test launch or recursive cleanup of this runtime.
-        until(lambda: not session_exists(proc.pid), "approval test helper survived close")
+        close_test_browser(proc, env)
 
     pointer = runpy.run_path(str(ROOT / "scripts/record-demo"))["WaylandVirtualPointer"](
         str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
@@ -903,6 +913,7 @@ def passkey(out, env):
                     2,
                 )
                 require(len(broker(env, "tab.list")["tabs"]) == 1, "broker did not resume")
+            close_test_browser(app, env)
         except RuntimeError:
             print("Fixture window titles", sorted(observed | set(titles())))
             raise
@@ -1217,15 +1228,7 @@ printf '%s' "$item"
             broker(env, "launcher.focus", "--window", eligible["window_id"], "--tab", eligible["tab_id"])
             until(lambda: original_row()["is_active"], "wrong workspace after launcher selection")
             time.sleep(2)
-            sp.run(
-                ["swaymsg", '[app_id="^omasium.*"] kill'],
-                env=env,
-                check=True,
-                timeout=5,
-                stdout=stream,
-                stderr=sp.STDOUT,
-            )
-            app.wait(timeout=10)
+            close_test_browser(app, env)
             until(lambda: not has_socket(), "stale broker")
             app = sp.Popen(
                 [APP, f"--app={app_url}", "--profile=Studio"],
@@ -1237,6 +1240,7 @@ printf '%s' "$item"
             until(has_socket, "app broker not restarted")
             time.sleep(0.6)
             until(lambda: studio_marker in markers().values(), "named profile did not survive restart", 12)
+            close_test_browser(app, env)
         finally:
             http.shutdown()
             http.server_close()
