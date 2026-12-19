@@ -1,6 +1,6 @@
 # Omasium changelog
 
-## v0.2.0 (unreleased)
+## v0.2.0 (2026-12-19)
 
 - Add Debian and RPM packages for x86_64 and aarch64, AppStream metadata and a Nix flake.
 - Correct Arch prerelease ordering and add optional stable AUR publishing.
