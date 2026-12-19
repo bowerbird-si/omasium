@@ -62,6 +62,7 @@ pub enum ContextMenuAction {
     CloseSplitView,
     DuplicateTab(TabId),
     DetachTabToWindow(TabId),
+    MoveTabToOtherWindow(TabId),
     OpenInPeek(String),
     MoveTabToWorkspace {
         tab_id: TabId,
@@ -169,6 +170,7 @@ pub enum ContextMenuTarget {
         is_in_split: bool,
         is_private: bool,
         has_other_tabs: bool,
+        has_other_window: bool,
         other_unpinned_count: usize,
         current_folder_id: Option<FolderId>,
         available_folders: Vec<(FolderId, String, bool)>,
@@ -735,6 +737,7 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
             is_in_split,
             is_private,
             has_other_tabs,
+            has_other_window,
             other_unpinned_count,
             current_folder_id,
             available_folders,
@@ -787,10 +790,21 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                 label: "Detach to new window".into(),
                 icon: Icon::Maximize,
                 shortcut: None,
-                enabled: true,
+                enabled: has_other_tabs,
                 destructive: false,
                 action: ContextMenuAction::DetachTabToWindow(tab_id),
             });
+            if has_other_window {
+                primary.push(ContextMenuItem {
+                    id: "ctx-tab-move-window",
+                    label: "Move to other window".into(),
+                    icon: Icon::ExternalLink,
+                    shortcut: None,
+                    enabled: has_other_tabs,
+                    destructive: false,
+                    action: ContextMenuAction::MoveTabToOtherWindow(tab_id),
+                });
+            }
             primary.push(ContextMenuItem {
                 id: "ctx-tab-peek",
                 label: "Open in Little Omasium Peek".into(),
@@ -1882,6 +1896,7 @@ mod tests {
             is_in_split: false,
             is_private: false,
             has_other_tabs: true,
+            has_other_window: false,
             other_unpinned_count: 3,
             current_folder_id: None,
             available_folders: vec![],
@@ -1927,6 +1942,7 @@ mod tests {
                 is_in_split: false,
                 is_private: false,
                 has_other_tabs: true,
+                has_other_window: false,
                 other_unpinned_count: 3,
                 current_folder_id: None,
                 available_folders: vec![],

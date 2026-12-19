@@ -2266,6 +2266,8 @@ struct MultiTabContext {
     root_cache_dir: Option<std::path::PathBuf>,
     pending_media_perms: Arc<Mutex<HashMap<u64, (u64, MediaAccessCallback)>>>,
     pending_browser_perms: Arc<Mutex<HashMap<u64, (u64, PermissionPromptCallback)>>>,
+    pending_cooperative_close: Arc<Mutex<std::collections::BTreeSet<u64>>>,
+    pending_before_unload: Arc<Mutex<HashMap<u64, JsdialogCallback>>>,
     next_perm_prompt_id: AtomicU64,
     #[cfg(target_os = "linux")]
     accel: Option<Arc<Mutex<MultiTabAccel>>>,
@@ -2759,6 +2761,75 @@ wrap_client! {
     }
 }
 
+wrap_jsdialog_handler! {
+    struct MultiJsDialogs {
+        state: Arc<MultiViewBridge>,
+    }
+    impl JsdialogHandler {
+        fn on_before_unload_dialog(
+            &self,
+            _browser: Option<&mut Browser>,
+            _message_text: Option<&CefString>,
+            is_reload: i32,
+            callback: Option<&mut JsdialogCallback>,
+        ) -> i32 {
+            let vid = self.state.view_id;
+            let was_cooperative_close = self
+                .state
+                .ctx
+                .pending_cooperative_close
+                .lock()
+                .unwrap()
+                .remove(&vid);
+            if was_cooperative_close {
+                // Cooperative hibernation/RAM close MUST never silently discard an
+                // unsaved draft (`docs/memory.md` §2.4): cancel immediately and notify
+                // the shell so the tab is promoted to ActiveDraft protection.
+                if let Some(cb) = callback {
+                    cb.cont(0, None);
+                }
+                write_extension_event_force(
+                    &self.state.ctx.socket,
+                    &HelperExtensionEvent::BeforeUnloadCancelled { view_id: vid },
+                );
+                return 1;
+            }
+            if let Some(cb) = callback {
+                self.state
+                    .ctx
+                    .pending_before_unload
+                    .lock()
+                    .unwrap()
+                    .insert(vid, cb.clone());
+                write_extension_event_force(
+                    &self.state.ctx.socket,
+                    &HelperExtensionEvent::BeforeUnloadRequested {
+                        view_id: vid,
+                        is_reload: is_reload != 0,
+                    },
+                );
+                return 1;
+            }
+            0
+        }
+        fn on_reset_dialog_state(&self, _browser: Option<&mut Browser>) {
+            let vid = self.state.view_id;
+            self.state
+                .ctx
+                .pending_before_unload
+                .lock()
+                .unwrap()
+                .remove(&vid);
+            self.state
+                .ctx
+                .pending_cooperative_close
+                .lock()
+                .unwrap()
+                .remove(&vid);
+        }
+    }
+}
+
 wrap_client! {
     struct MultiClient { state: Arc<MultiViewBridge> }
     impl Client {
@@ -2770,6 +2841,9 @@ wrap_client! {
         fn find_handler(&self) -> Option<FindHandler> { Some(MultiFindHandler::new(self.state.clone())) }
         fn permission_handler(&self) -> Option<PermissionHandler> {
             Some(MultiPermissionHandler::new(self.state.clone()))
+        }
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            Some(MultiJsDialogs::new(self.state.clone()))
         }
         fn load_handler(&self) -> Option<LoadHandler> { Some(MultiLoads::new(self.state.clone())) }
         fn request_handler(&self) -> Option<RequestHandler> { Some(MultiRequests::new(self.state.clone())) }
@@ -2878,6 +2952,18 @@ wrap_life_span_handler! {
                 .ctx
                 .cdp
                 .fail_pending_for_view(self.state.view_id, "view closed");
+            self.state
+                .ctx
+                .pending_cooperative_close
+                .lock()
+                .unwrap()
+                .remove(&self.state.view_id);
+            self.state
+                .ctx
+                .pending_before_unload
+                .lock()
+                .unwrap()
+                .remove(&self.state.view_id);
             // Cancel any pending permission callbacks owned by this view.
             {
                 let mut media = self.state.ctx.pending_media_perms.lock().unwrap();
@@ -3912,15 +3998,50 @@ wrap_task! {
                         .views
                         .get(view_id)
                         .map(|e| e.browser_id);
-                    #[cfg(target_os = "linux")]
-                    if let Some(accel) = &self.ctx.accel {
-                        accel.lock().unwrap().remove_view(*view_id);
+                    if *forced {
+                        self.ctx
+                            .pending_cooperative_close
+                            .lock()
+                            .unwrap()
+                            .remove(view_id);
+                        self.ctx
+                            .pending_before_unload
+                            .lock()
+                            .unwrap()
+                            .remove(view_id);
+                        #[cfg(target_os = "linux")]
+                        if let Some(accel) = &self.ctx.accel {
+                            accel.lock().unwrap().remove_view(*view_id);
+                        }
+                    } else {
+                        self.ctx
+                            .pending_cooperative_close
+                            .lock()
+                            .unwrap()
+                            .insert(*view_id);
                     }
                     if let Some(bid) = bid
                         && let Some(browser) = browser_host_get_browser_by_identifier(bid)
                         && let Some(host) = browser.host()
                     {
                         host.close_browser(i32::from(*forced));
+                    }
+                }
+                HostCommand::RespondBeforeUnload { view_id, allow } => {
+                    let cb = self
+                        .ctx
+                        .pending_before_unload
+                        .lock()
+                        .unwrap()
+                        .remove(view_id);
+                    if let Some(cb) = cb {
+                        cb.cont(i32::from(*allow), None);
+                        if !*allow {
+                            write_extension_event_force(
+                                &self.ctx.socket,
+                                &HelperExtensionEvent::BeforeUnloadCancelled { view_id: *view_id },
+                            );
+                        }
                     }
                 }
                 HostCommand::SetHidden { view_id, hidden } => {
@@ -4661,21 +4782,10 @@ wrap_task! {
                         .views
                         .get(view_id)
                         .map(|e| e.browser_id);
-                    if let Some(bid) = bid
-                        && let Some(browser) = browser_host_get_browser_by_identifier(bid)
-                        && let Some(host) = browser.host()
-                    {
-                        let cdp_id = self.ctx.next_cdp_id.fetch_add(1, Ordering::Relaxed);
-                        let state = if *frozen { "frozen" } else { "active" };
-                        let payload = serde_json::json!({
-                            "id": cdp_id,
-                            "method": "Page.setWebLifecycleState",
-                            "params": { "state": state }
-                        });
-                        if let Ok(bytes) = serde_json::to_vec(&payload) {
-                            let _ = host.send_dev_tools_message(Some(&bytes));
-                        }
-                    }
+                    let browser = bid.and_then(browser_host_get_browser_by_identifier);
+                    self.ctx
+                        .cdp
+                        .set_web_lifecycle_state(*view_id, *frozen, browser.as_ref());
                 }
                 HostCommand::FillVaultCredentials {
                     view_id,
@@ -4856,6 +4966,8 @@ fn run_multi_tab() -> Result<()> {
         root_cache_dir,
         pending_media_perms: Arc::new(Mutex::new(HashMap::new())),
         pending_browser_perms: Arc::new(Mutex::new(HashMap::new())),
+        pending_cooperative_close: Arc::new(Mutex::new(std::collections::BTreeSet::new())),
+        pending_before_unload: Arc::new(Mutex::new(HashMap::new())),
         next_perm_prompt_id: AtomicU64::new(1000),
         #[cfg(target_os = "linux")]
         accel,

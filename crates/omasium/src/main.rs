@@ -60,7 +60,9 @@ use shell::broker_bridge::{
     BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects,
     dispatch_broker_action_with_private_step,
 };
-use shell::cef_engine::{Page, ShellController, open_default_store, store_to_wire_shield_mode};
+use shell::cef_engine::{
+    DetachedTabTransfer, Page, ShellController, open_default_store, store_to_wire_shield_mode,
+};
 use shell::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
 use shell::desktop_drag::export_download_uri_to_wayland;
 use shell::devtools::{DevToolsDock, DevToolsDrawerState, render_devtools_header};
@@ -120,7 +122,7 @@ use shell::views::{
     OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
 };
 use theme::Theme;
-use web::{LiveHost, TabSurface};
+use web::{DetachedSurfaceSnapshot, LiveHost, TabSurface};
 
 actions!(
     omasium,
@@ -277,6 +279,7 @@ pub(crate) struct Shell {
     devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
     find_bar: FindBarState,
     pending_permissions: Vec<PendingPermissionPrompt>,
+    pending_before_unload: Option<(ViewId, bool)>,
     next_pdf_request_id: u64,
     held_ctrl: HeldCtrlHints,
     ctrl_hint_task: Option<Task<()>>,
@@ -477,6 +480,7 @@ impl Shell {
     fn new(
         page: Page,
         extra_pages: Vec<Page>,
+        detached_transfer: Option<(DetachedTabTransfer, Option<DetachedSurfaceSnapshot>)>,
         allow_restore: bool,
         render_preference: RenderPreference,
         preview_passkey: Option<PasskeyPreviewStage>,
@@ -506,29 +510,99 @@ impl Shell {
         let right_panel = RightPanelState::from_config(&cfg.panel);
 
         // Run 4-stage external URL routing (hygiene -> OAuth guard -> rules -> reuse)
-        // enriched with Hyprland `source_app` on CLI-launched `http(s)://` URLs.
-        let initial_page = if !allow_restore
+        // enriched with Hyprland `source_app` on CLI-launched `http(s)://` URLs,
+        // preserving full `(workspace, profile, cross_profile_toast)` metadata.
+        let cli_route_expl = if detached_transfer.is_none()
+            && !allow_restore
             && let Page::Web(Route::Web(ref raw_url)) = page
-            && let Some(expl) = resolve_cli_launch_url(raw_url, &cfg, config_manager.config_dir())
         {
-            Page::from_stored_url(decision_url(&expl.decision))
+            resolve_cli_launch_url(raw_url, &cfg, config_manager.config_dir())
         } else {
-            page
+            None
         };
+        let (initial_page, routed_workspace, routed_profile, startup_route_toast) =
+            if let Some(ref expl) = cli_route_expl {
+                let (ws, prof) = match &expl.decision {
+                    omasium_routing::RouteDecision::OpenTab {
+                        workspace, profile, ..
+                    }
+                    | omasium_routing::RouteDecision::OAuthActiveProfile {
+                        workspace,
+                        profile,
+                        ..
+                    } => (workspace.clone(), Some(profile.clone())),
+                    omasium_routing::RouteDecision::ReuseTab {
+                        workspace, profile, ..
+                    } => (workspace.clone(), Some(profile.clone())),
+                    _ => (None, None),
+                };
+                let toast = expl
+                    .cross_profile_toast
+                    .as_ref()
+                    .map(|t| format!("{} [{}]", t.message, t.undo_label));
+                (
+                    Page::from_stored_url(decision_url(&expl.decision)),
+                    ws,
+                    prof,
+                    toast,
+                )
+            } else {
+                (page, None, None, None)
+            };
 
         let page_input = cx.new(|cx| PageInput::new(window.is_window_active(), cx));
-        let store = if window_mode.is_ephemeral() {
+        let store = if window_mode.is_ephemeral()
+            || detached_transfer
+                .as_ref()
+                .is_some_and(|(t, _)| t.is_private)
+        {
             None
         } else {
             open_default_store()
         };
-        let effective_restore =
-            allow_restore && !is_secondary_window && !window_mode.is_ephemeral();
-        let (mut controller, initial_effects) =
-            ShellController::new_restoring_or_default(initial_page, store, effective_restore);
+        let effective_restore = detached_transfer.is_none()
+            && allow_restore
+            && !is_secondary_window
+            && !window_mode.is_ephemeral();
+        let (mut controller, mut initial_effects, adopted_surface) =
+            if let Some((transfer, surf_snap)) = detached_transfer {
+                let (ctrl, fx) = ShellController::new_with_detached_tab(&transfer, store);
+                (ctrl, fx, surf_snap)
+            } else {
+                let (ctrl, fx) = ShellController::new_restoring_or_default(
+                    initial_page.clone(),
+                    store,
+                    effective_restore,
+                );
+                (ctrl, fx, None)
+            };
         controller.set_reading_list_config(&cfg.reading_list);
         controller.apply_memory_config(&cfg.memory);
         controller.sync_configured_workspaces(&cfg.workspaces);
+        if let Some(ref ws_name) = routed_workspace
+            && let Some(ws_fx) = controller.activate_workspace_by_name(ws_name)
+        {
+            initial_effects.extend(ws_fx);
+            let profile_override = routed_profile
+                .as_deref()
+                .filter(|p| !p.trim().is_empty() && !p.eq_ignore_ascii_case("Main"))
+                .and_then(|prof_name| {
+                    controller
+                        .profiles()
+                        .into_iter()
+                        .find(|p| p.name.eq_ignore_ascii_case(prof_name))
+                        .map(|p| p.id)
+                        .or_else(|| controller.create_profile(prof_name).ok())
+                });
+            if let Ok((_, open_fx)) = controller.open_new_tab_in_profile(
+                initial_page.clone(),
+                None,
+                profile_override,
+                true,
+            ) {
+                initial_effects.extend(open_fx);
+            }
+        }
         let active_profile_key = controller.active_profile_name();
         let extensions_manager = ExtensionsManager::open_default(&active_profile_key);
         let sync_data_dir = std::env::var_os("XDG_DATA_HOME")
@@ -1218,6 +1292,7 @@ impl Shell {
             devtools_resize_drag: None,
             find_bar: FindBarState::default(),
             pending_permissions: Vec::new(),
+            pending_before_unload: None,
             next_pdf_request_id: 1,
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
@@ -1252,8 +1327,16 @@ impl Shell {
             right_panel_view,
         };
         shell.apply_engine_effects(initial_effects, window, cx);
+        if let Some(snap) = adopted_surface
+            && let Err(err) = shell.attach_transferred_view_surface(snap, window, cx)
+        {
+            eprintln!("omasium: failed to attach transferred view: {err}");
+        }
         for extra_page in extra_pages {
             shell.open_page_in_new_tab(extra_page, window, cx);
+        }
+        if let Some(msg) = startup_route_toast {
+            shell.show_toast(msg, window, cx);
         }
         shell.tick_ram_engine(window, cx);
         shell.sync_active_native_page(window, cx);
@@ -1908,6 +1991,7 @@ impl Shell {
         open_omasium_window(
             initial,
             Vec::new(),
+            None,
             false,
             self.render_preference,
             None,
@@ -1923,43 +2007,28 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(tab) = self.controller.tab(tab_id).cloned() else {
-            return;
-        };
-        // Guard against leaking Private or named-profile browsing context into Main
-        // until live view ownership transfer across windows lands (`Astra P0`).
-        if tab.is_private {
-            self.show_toast(
-                "Private tabs stay isolated in their Private window",
-                window,
-                cx,
-            );
-            return;
-        }
-        if tab
-            .view_id
-            .and_then(|vid| self.controller.view_profile_storage_key(vid))
-            .is_some()
-            || !self
-                .controller
-                .active_profile_name()
-                .eq_ignore_ascii_case("Main")
-        {
-            self.show_toast(
-                "Profile-isolated tabs stay in their workspace window",
-                window,
-                cx,
-            );
-            return;
-        }
         if self.controller.tab_count() <= 1 {
             self.show_toast("Already the only tab in this window", window, cx);
             return;
         }
-        let page = Page::from_stored_url(&tab.current_url);
+        let Ok((transfer, detach_effects)) = self.controller.detach_tab_live(tab_id) else {
+            return;
+        };
+        let surface_snap = transfer
+            .view_id
+            .and_then(|vid| self.detach_view_surface_for_transfer(vid, window, cx));
+        let fallback_page = Page::from_stored_url(&transfer.url);
+        let is_private = transfer.is_private;
+        self.apply_engine_effects(detach_effects, window, cx);
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.controller.save_session_snapshot();
+        cx.notify();
+
         open_omasium_window(
-            page,
+            fallback_page,
             Vec::new(),
+            Some((transfer, surface_snap)),
             false,
             self.render_preference,
             None,
@@ -1967,8 +2036,87 @@ impl Shell {
             true,
             cx,
         );
-        self.close_tab_by_id(tab_id, window, cx);
-        self.show_toast("Moved URL to new window", window, cx);
+        self.show_toast(
+            if is_private {
+                "Detached live Private tab to new window"
+            } else {
+                "Detached live tab to new window"
+            },
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn move_tab_to_other_window(
+        &mut self,
+        tab_id: TabId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.controller.tab_count() <= 1 {
+            self.show_toast("Already the only tab in this window", window, cx);
+            return;
+        }
+        let Some(tab_private) = self.controller.tab(tab_id).map(|t| t.is_private) else {
+            return;
+        };
+        let current_win_id = window.window_handle().window_id();
+        let target_browser = cx.try_global::<OpenBrowserWindows>().and_then(|reg| {
+            reg.entries
+                .iter()
+                .rev()
+                .find_map(|(win_handle, shell_weak)| {
+                    if win_handle.window_id() == current_win_id {
+                        return None;
+                    }
+                    let shell = shell_weak.upgrade()?;
+                    let read = shell.read(cx);
+                    if read.window_mode != WindowMode::Browser {
+                        return None;
+                    }
+                    // Keep Private and non-Private windows strictly isolated.
+                    if read.controller.is_private_workspace_active() != tab_private {
+                        return None;
+                    }
+                    Some((*win_handle, shell))
+                })
+        });
+        let Some((target_win_handle, target_shell)) = target_browser else {
+            self.detach_tab_to_new_window(tab_id, window, cx);
+            return;
+        };
+        let Ok((transfer, detach_effects)) = self.controller.detach_tab_live(tab_id) else {
+            return;
+        };
+        let surface_snap = transfer
+            .view_id
+            .and_then(|vid| self.detach_view_surface_for_transfer(vid, window, cx));
+        self.apply_engine_effects(detach_effects, window, cx);
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.controller.save_session_snapshot();
+        cx.notify();
+
+        let _ = target_win_handle.update(cx, |_, target_win, cx| {
+            target_shell.update(cx, |shell, cx| {
+                if let Ok((_, attach_fx)) = shell.controller.attach_detached_tab(&transfer) {
+                    shell.apply_engine_effects(attach_fx, target_win, cx);
+                    if let Some(snap) = surface_snap
+                        && let Err(err) =
+                            shell.attach_transferred_view_surface(snap, target_win, cx)
+                    {
+                        eprintln!("omasium: failed attaching moved tab surface: {err}");
+                    }
+                    shell.sync_active_native_page(target_win, cx);
+                    shell.sync_note_editor_for_active_tab(target_win, cx);
+                    shell.controller.save_session_snapshot();
+                    shell.focus_page(target_win, cx);
+                    shell.show_toast("Moved live tab here", target_win, cx);
+                    cx.notify();
+                }
+            });
+            target_win.activate_window();
+        });
     }
 
     pub(crate) fn open_peek_window(&mut self, url: Option<String>, cx: &mut Context<Self>) {
@@ -1979,6 +2127,7 @@ impl Shell {
         open_omasium_window(
             page,
             Vec::new(),
+            None,
             false,
             self.render_preference,
             None,
@@ -1996,6 +2145,7 @@ impl Shell {
         open_omasium_window(
             page,
             Vec::new(),
+            None,
             false,
             self.render_preference,
             None,
@@ -2085,6 +2235,7 @@ impl Shell {
                     open_omasium_window(
                         page,
                         Vec::new(),
+                        None,
                         false,
                         render_pref,
                         None,
@@ -7263,6 +7414,17 @@ impl Shell {
             .active_split()
             .is_some_and(|s| s.primary == tab_id || s.secondary == tab_id);
         let has_other_tabs = self.controller.tab_count() > 1;
+        let current_win_id = window.window_handle().window_id();
+        let has_other_window = cx.try_global::<OpenBrowserWindows>().is_some_and(|reg| {
+            reg.entries.iter().any(|(win_handle, shell_weak)| {
+                win_handle.window_id() != current_win_id
+                    && shell_weak.upgrade().is_some_and(|s| {
+                        let read = s.read(cx);
+                        read.window_mode == WindowMode::Browser
+                            && read.controller.is_private_workspace_active() == is_private
+                    })
+            })
+        });
         let other_unpinned_count = self.controller.other_unpinned_tab_count(tab_id);
         let current_folder_id = tab.folder_id;
         let available_folders = if is_private {
@@ -7296,6 +7458,7 @@ impl Shell {
                 is_in_split,
                 is_private,
                 has_other_tabs,
+                has_other_window,
                 other_unpinned_count,
                 current_folder_id,
                 available_folders,
@@ -7597,6 +7760,9 @@ impl Shell {
             }
             ContextMenuAction::DetachTabToWindow(tab_id) => {
                 self.detach_tab_to_new_window(tab_id, window, cx);
+            }
+            ContextMenuAction::MoveTabToOtherWindow(tab_id) => {
+                self.move_tab_to_other_window(tab_id, window, cx);
             }
             ContextMenuAction::OpenInPeek(url) => {
                 self.open_peek_window(Some(url), cx);
@@ -9470,6 +9636,25 @@ impl Shell {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub(crate) fn resolve_before_unload(
+        &mut self,
+        view_id: ViewId,
+        allow: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .pending_before_unload
+            .is_some_and(|(v, _)| v == view_id)
+        {
+            self.pending_before_unload = None;
+        }
+        let fx = self.controller.respond_before_unload(view_id, allow);
+        self.apply_engine_effects(fx, window, cx);
+        cx.notify();
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn handle_site_permission_requested(
         &mut self,
         prompt_id: u64,
@@ -10433,6 +10618,10 @@ impl Render for Shell {
                 viewport_base
             };
 
+        let active_before_unload = self.controller.active_view_id().and_then(|vid| {
+            self.pending_before_unload
+                .filter(|(pending_vid, _)| *pending_vid == vid)
+        });
         let active_permission_prompt = self.controller.active_view_id().and_then(|vid| {
             self.pending_permissions
                 .iter()
@@ -10454,6 +10643,76 @@ impl Render for Shell {
             .flex_col()
             .when_some(active_connected_session, |wrap, sess| {
                 wrap.child(render_connected_tab_banner(&sess, &theme, cx))
+            })
+            .when_some(active_before_unload, |wrap, (vid, is_reload)| {
+                let leave_label = if is_reload {
+                    "Reload page"
+                } else {
+                    "Leave page"
+                };
+                let hover_bg = theme.wash;
+                let danger = theme.danger;
+                wrap.child(
+                    div()
+                        .id("before-unload-banner")
+                        .w_full()
+                        .px(px(14.))
+                        .py(px(8.))
+                        .bg(rgb(theme.field))
+                        .border_b_1()
+                        .border_color(rgb(theme.hairline))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.))
+                        .child(
+                            div()
+                                .text_size(px(theme.text_ui()))
+                                .text_color(rgb(theme.foreground))
+                                .child("This page has unsaved changes."),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("before-unload-stay")
+                                        .role(Role::Button)
+                                        .cursor_pointer()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.foreground))
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.resolve_before_unload(vid, false, window, cx);
+                                        }))
+                                        .child("Stay"),
+                                )
+                                .child(
+                                    div()
+                                        .id("before-unload-leave")
+                                        .role(Role::Button)
+                                        .cursor_pointer()
+                                        .px(px(10.))
+                                        .py(px(4.))
+                                        .rounded(px(5.))
+                                        .bg(rgb(danger))
+                                        .text_size(px(theme.text_meta()))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(0xffffff))
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.resolve_before_unload(vid, true, window, cx);
+                                        }))
+                                        .child(leave_label),
+                                ),
+                        ),
+                )
             })
             .child(main_plus_devtools)
             .when(self.find_bar.open, |wrap| {
@@ -11413,6 +11672,7 @@ fn main() {
             open_omasium_window(
                 page,
                 extra_pages,
+                None,
                 allow_restore,
                 render_preference,
                 preview_passkey,
@@ -11606,6 +11866,7 @@ impl gpui::Global for OpenBrowserWindows {}
 fn open_omasium_window(
     page: Page,
     extra_pages: Vec<Page>,
+    detached_transfer: Option<(DetachedTabTransfer, Option<DetachedSurfaceSnapshot>)>,
     allow_restore: bool,
     render_preference: RenderPreference,
     preview_passkey: Option<PasskeyPreviewStage>,
@@ -11634,6 +11895,7 @@ fn open_omasium_window(
             Shell::new(
                 page,
                 extra_pages,
+                detached_transfer,
                 allow_restore,
                 render_preference,
                 preview_passkey,

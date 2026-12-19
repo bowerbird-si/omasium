@@ -5,10 +5,12 @@
 //! Discord, Obsidian, Hyprland terminals) accept dropped or pasted files directly.
 
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use gpui::{Context, FontWeight, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, ExternalDragPayload, FileDragPaths, FontWeight, Window, div, prelude::*, px, rgb,
+};
 
 use crate::Theme;
 
@@ -31,6 +33,20 @@ impl DownloadDragPayload {
             path,
             uri_list,
         }
+    }
+
+    /// Resolve a native GPUI [`ExternalDragPayload::Files`] for Wayland
+    /// `wl_data_device.start_drag` (`text/uri-list`) when the dragged file exists on disk.
+    #[must_use]
+    pub fn to_external_drag_payload(&self) -> Option<ExternalDragPayload> {
+        let path = PathBuf::from(self.path.trim());
+        if !path.is_absolute() || !path.exists() {
+            return None;
+        }
+        let is_dir = path.is_dir();
+        Some(ExternalDragPayload::Files(FileDragPaths::new([(
+            path, is_dir,
+        )])))
     }
 }
 
@@ -145,5 +161,23 @@ mod tests {
     fn rejects_empty_and_relative_paths() {
         assert!(path_to_file_uri("").is_none());
         assert!(path_to_file_uri("Downloads/foo.pdf").is_none());
+    }
+
+    #[test]
+    fn external_drag_payload_resolves_real_absolute_files_only() {
+        let missing = DownloadDragPayload::from_path("ghost.bin", "/nonexistent/ghost.bin");
+        assert!(missing.to_external_drag_payload().is_none());
+
+        let relative = DownloadDragPayload::from_path("rel.txt", "rel.txt");
+        assert!(relative.to_external_drag_payload().is_none());
+
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("report.pdf");
+        std::fs::write(&file_path, b"%PDF-1.7").unwrap();
+        let real = DownloadDragPayload::from_path("report.pdf", file_path.display().to_string());
+        let Some(ExternalDragPayload::Files(paths)) = real.to_external_drag_payload() else {
+            panic!("expected ExternalDragPayload::Files for existing download");
+        };
+        assert_eq!(paths.entries(), &[(file_path, false)]);
     }
 }
