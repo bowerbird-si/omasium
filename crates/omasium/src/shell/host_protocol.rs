@@ -201,6 +201,9 @@ pub enum HostCommand {
     /// Mark a view as Private so downloads suppress `user.xdg.origin.url` xattrs
     /// and carry `is_private = true` (never persisted to SQLite `Archive -> Downloads`).
     SetViewPrivacy { view_id: u64, is_private: bool },
+    /// Update the shared `omasium-shield` global default posture (`Off | Standard | Strict`)
+    /// from Settings Control Centre or `config.lua` without discarding per-host overrides.
+    SetDefaultShieldMode { mode: ShieldMode },
     /// Update the shared `omasium-shield` per-host posture (`Off | Standard | Strict`)
     /// and reload open views currently committed to `host` (`docs/shield.md` §3).
     SetHostShieldMode { host: String, mode: ShieldMode },
@@ -1044,6 +1047,9 @@ mod tests {
             HostCommand::SetViewPrivacy {
                 view_id: 1,
                 is_private: true,
+            },
+            HostCommand::SetDefaultShieldMode {
+                mode: ShieldMode::Strict,
             },
             HostCommand::SetHostShieldMode {
                 host: "example.com".into(),

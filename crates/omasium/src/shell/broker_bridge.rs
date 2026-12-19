@@ -9,11 +9,11 @@
 //! can drive the live browser safely.
 
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::Shutdown;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -95,10 +95,54 @@ pub struct BrokerUiEffects {
     pub open_archive_scope: Option<ArchiveScope>,
 }
 
+/// Forward one or more CLI / `xdg-open` (`%U`) URLs to an already-running local
+/// Omasium instance via its owner-authenticated broker socket.
+///
+/// Returns `true` when every URL was accepted by the live instance so the
+/// launching process can exit immediately without competing for the socket.
+#[must_use]
+pub fn try_forward_urls_to_running_instance(socket_path: &Path, urls: &[String]) -> bool {
+    if is_broker_disabled_by_env() || urls.is_empty() || !socket_path.exists() {
+        return false;
+    }
+    let token_path = PathBuf::from(format!("{}.token", socket_path.display()));
+    let Ok(raw_token) = fs::read_to_string(&token_path) else {
+        return false;
+    };
+    let trimmed = raw_token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(mut client) = omasium_broker::BrokerClient::connect_owner(
+        socket_path,
+        PairingToken::from_raw(trimmed.to_owned()),
+    ) else {
+        return false;
+    };
+    let mut forwarded = 0usize;
+    for (idx, url) in urls.iter().enumerate() {
+        let req = ActionRequest::new(
+            format!("cli-forward-{idx}"),
+            omasium_protocol::ActionId::new("tab.open"),
+        )
+        .with_args(json!({
+            "url": url,
+            "activate": idx + 1 == urls.len(),
+        }));
+        match client.send(&req) {
+            Ok(resp) if resp.status == ActionStatus::Ok => forwarded += 1,
+            _ => return false,
+        }
+    }
+    forwarded == urls.len()
+}
+
 /// Live local owner-only `0600` Unix socket server speaking the exact
 /// `omasium-broker` JSON Lines protocol.
 pub struct BrokerBridgeServer {
     socket_path: PathBuf,
+    bound_socket_id: Option<(u64, u64)>,
+    _lock_file: File,
     owner_token: PairingToken,
     request_rx: Option<async_channel::Receiver<BrokerRequestEnvelope>>,
     shutdown: Arc<AtomicBool>,
@@ -142,6 +186,30 @@ impl BrokerBridgeServer {
             fs::create_dir_all(parent)?;
             fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
         }
+        // Acquire a non-blocking exclusive singleton lock BEFORE touching any
+        // existing socket pathname so a concurrent launch can never unlink or
+        // hijack a live Omasium broker (`Astra P1`).
+        let lock_path = PathBuf::from(format!("{}.lock", socket_path.display()));
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        let _ = fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600));
+        match lock_file.try_lock() {
+            Ok(()) => {}
+            Err(TryLockError::WouldBlock) => {
+                return Err(BrokerError::Io(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!(
+                        "another live Omasium instance already owns {}",
+                        socket_path.display()
+                    ),
+                )));
+            }
+            Err(TryLockError::Error(err)) => return Err(BrokerError::Io(err)),
+        }
         if let Ok(meta) = fs::symlink_metadata(&socket_path)
             && meta.file_type().is_socket()
         {
@@ -151,6 +219,9 @@ impl BrokerBridgeServer {
         let owner_token = PairingToken::generate()?;
         let listener = UnixListener::bind(&socket_path)?;
         fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o600))?;
+        let bound_socket_id = fs::symlink_metadata(&socket_path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()));
         let token_path = PathBuf::from(format!("{}.token", socket_path.display()));
         if fs::write(&token_path, format!("{}\n", owner_token.as_str())).is_ok() {
             let _ = fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600));
@@ -216,6 +287,8 @@ impl BrokerBridgeServer {
 
         Ok(Self {
             socket_path,
+            bound_socket_id,
+            _lock_file: lock_file,
             owner_token,
             request_rx: Some(request_rx),
             shutdown,
@@ -227,9 +300,17 @@ impl BrokerBridgeServer {
 
     /// Activate or lift Private Step suspension (e.g. while the GPUI Passkey Modal
     /// is open, `docs/auth-extensions.md` §4.3).
+    #[cfg(test)]
     pub fn set_private_step_suspended(&self, suspended: bool) {
         self.private_step_suspended
             .store(suspended, Ordering::SeqCst);
+    }
+
+    /// Clone the shared Private Step suspension flag so multi-window shells can
+    /// update suspension without owning the broker server directly.
+    #[must_use]
+    pub fn private_step_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.private_step_suspended)
     }
 
     /// True when Private Step suspension is currently active on this broker server.
@@ -273,14 +354,23 @@ impl BrokerBridgeServer {
                 let _ = s.shutdown(Shutdown::Both);
             }
         }
-        // Wake blocking `UnixListener::incoming()` cleanly without sleeps or polling.
-        let _ = UnixStream::connect(&self.socket_path);
-        if let Some(handle) = self.accept_thread.take() {
-            let _ = handle.join();
+        let still_owns_socket = self.bound_socket_id.is_some_and(|expected| {
+            fs::symlink_metadata(&self.socket_path)
+                .ok()
+                .is_some_and(|meta| (meta.dev(), meta.ino()) == expected)
+        });
+        if still_owns_socket {
+            // Wake blocking `UnixListener::incoming()` cleanly without sleeps or polling.
+            let _ = UnixStream::connect(&self.socket_path);
+            if let Some(handle) = self.accept_thread.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(&self.socket_path);
+            let token_path = PathBuf::from(format!("{}.token", self.socket_path.display()));
+            let _ = fs::remove_file(token_path);
+        } else {
+            self.accept_thread.take();
         }
-        let _ = fs::remove_file(&self.socket_path);
-        let token_path = PathBuf::from(format!("{}.token", self.socket_path.display()));
-        let _ = fs::remove_file(token_path);
     }
 }
 
@@ -2139,5 +2229,28 @@ mod tests {
         drop(ext);
         server.shutdown();
         ui_thread.join().unwrap();
+    }
+
+    #[test]
+    fn second_bind_refuses_to_clobber_live_broker_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("broker.sock");
+        let first = BrokerBridgeServer::bind(&sock).expect("first bind succeeds");
+
+        // A concurrent second bind on the same socket path must fail with AddrInUse
+        // without unlinking or replacing the live socket.
+        let second = BrokerBridgeServer::bind(&sock);
+        assert!(
+            second.is_err(),
+            "second bind must fail while first holds lock"
+        );
+        assert!(sock.exists(), "live socket must remain intact");
+
+        first.shutdown();
+        assert!(!sock.exists(), "owner shutdown cleans up socket");
+
+        // After clean shutdown, binding succeeds again.
+        let third = BrokerBridgeServer::bind(&sock).expect("bind after shutdown succeeds");
+        third.shutdown();
     }
 }

@@ -3,7 +3,7 @@
 //! immediate GPU pool retirement on tab hide, layered CEF popup composition,
 //! cursor updates, and top-down pointer routing. View code never touches Vulkan
 //! handles or raw descriptors.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -54,7 +54,6 @@ use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layou
 use super::shell::origin::host_from_url;
 use super::shell::panel::{ReaderOutlineSummary, RightPanelInfo, config_shield_to_store};
 use super::shell::shortcuts::{FocusRegion, is_shell_shortcut};
-use super::shell::vault_picker::vault_about_summary;
 use super::shell::views::{OverlayKind, pointer_button};
 use super::{RenderPreference, Shell, Theme};
 
@@ -285,8 +284,116 @@ impl gpui::Global for AppCefHost {}
 
 static NEXT_SHARED_HOST_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
 
+struct ClientControlQueueState {
+    events: VecDeque<engine::HostMessage>,
+    latest_paints: HashMap<u64, engine::HostMessage>,
+    closed: bool,
+}
+
+/// Per-window coalescing mailbox for helper control messages (`Astra P1`).
+///
+/// Preserves every lifecycle/navigation/UI event in strict FIFO order while
+/// coalescing software `Update::Paint` buffers to at most one unread frame per
+/// `view_id`, preventing unbounded RAM growth when a window stalls in software mode.
+struct ClientControlMailbox {
+    state: Mutex<ClientControlQueueState>,
+    wake_tx: async_channel::Sender<()>,
+}
+
+struct ClientControlReceiver {
+    mailbox: Arc<ClientControlMailbox>,
+    wake_rx: async_channel::Receiver<()>,
+}
+
+impl ClientControlMailbox {
+    fn channel() -> (Arc<Self>, ClientControlReceiver) {
+        let (wake_tx, wake_rx) = async_channel::bounded(1);
+        let mailbox = Arc::new(Self {
+            state: Mutex::new(ClientControlQueueState {
+                events: VecDeque::new(),
+                latest_paints: HashMap::new(),
+                closed: false,
+            }),
+            wake_tx,
+        });
+        let receiver = ClientControlReceiver {
+            mailbox: Arc::clone(&mailbox),
+            wake_rx,
+        };
+        (mailbox, receiver)
+    }
+
+    fn push(&self, msg: engine::HostMessage) {
+        {
+            let mut guard = self.state.lock().unwrap();
+            if guard.closed {
+                return;
+            }
+            match &msg.packet {
+                HelperPacket::Core(HelperMessage::ViewEvent { view_id, event })
+                    if matches!(event.kind, Update::Paint { .. }) =>
+                {
+                    guard.latest_paints.insert(*view_id, msg);
+                }
+                HelperPacket::Core(HelperMessage::ViewEvent { view_id, event })
+                    if matches!(
+                        event.kind,
+                        Update::Committed(_) | Update::Failed(_) | Update::RendererExited(_)
+                    ) =>
+                {
+                    guard.latest_paints.remove(view_id);
+                    guard.events.push_back(msg);
+                }
+                HelperPacket::Core(HelperMessage::ViewClosed { view_id }) => {
+                    guard.latest_paints.remove(view_id);
+                    guard.events.push_back(msg);
+                }
+                HelperPacket::Core(_) | HelperPacket::Extended(_) => {
+                    guard.events.push_back(msg);
+                }
+            }
+        }
+        let _ = self.wake_tx.try_send(());
+    }
+
+    fn close(&self) {
+        self.state.lock().unwrap().closed = true;
+        let _ = self.wake_tx.try_send(());
+    }
+
+    fn drain_now(&self) -> Vec<engine::HostMessage> {
+        let mut guard = self.state.lock().unwrap();
+        let mut out = Vec::with_capacity(guard.events.len() + guard.latest_paints.len());
+        while let Some(msg) = guard.events.pop_front() {
+            out.push(msg);
+        }
+        for (_, paint) in guard.latest_paints.drain() {
+            out.push(paint);
+        }
+        out
+    }
+}
+
+impl ClientControlReceiver {
+    async fn recv_batch(&self) -> Option<Vec<engine::HostMessage>> {
+        loop {
+            let batch = self.mailbox.drain_now();
+            if !batch.is_empty() {
+                return Some(batch);
+            }
+            if self.mailbox.state.lock().unwrap().closed {
+                return None;
+            }
+            if self.wake_rx.recv().await.is_err() {
+                let batch = self.mailbox.drain_now();
+                return (!batch.is_empty()).then_some(batch);
+            }
+        }
+    }
+}
+
 struct WindowHostEndpoint {
-    control_tx: async_channel::Sender<Vec<engine::HostMessage>>,
+    control_mailbox: Arc<ClientControlMailbox>,
     frame_tx: Option<async_channel::Sender<ProducerMessage>>,
     views: BTreeSet<u64>,
 }
@@ -300,14 +407,14 @@ struct HostRouter {
 impl HostRouter {
     fn register_client(
         &mut self,
-        control_tx: async_channel::Sender<Vec<engine::HostMessage>>,
+        control_mailbox: Arc<ClientControlMailbox>,
         frame_tx: Option<async_channel::Sender<ProducerMessage>>,
     ) -> u64 {
         let id = NEXT_SHARED_HOST_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
         self.clients.insert(
             id,
             WindowHostEndpoint {
-                control_tx,
+                control_mailbox,
                 frame_tx,
                 views: BTreeSet::new(),
             },
@@ -374,10 +481,10 @@ impl SharedHost {
         self: &Arc<Self>,
     ) -> (
         u64,
-        async_channel::Receiver<Vec<engine::HostMessage>>,
+        ClientControlReceiver,
         Option<async_channel::Receiver<ProducerMessage>>,
     ) {
-        let (control_tx, control_rx) = async_channel::unbounded();
+        let (control_mailbox, control_rx) = ClientControlMailbox::channel();
         let (frame_tx, frame_rx) = if self.mode == RenderMode::Accelerated {
             let (tx, rx) = async_channel::unbounded();
             (Some(tx), Some(rx))
@@ -388,7 +495,7 @@ impl SharedHost {
             .router
             .lock()
             .unwrap()
-            .register_client(control_tx, frame_tx);
+            .register_client(control_mailbox, frame_tx);
         (client_id, control_rx, frame_rx)
     }
 }
@@ -455,6 +562,11 @@ impl LiveHost {
 
     pub(super) fn send_command(&self, command: &HostCommand) {
         self.session.send(command);
+    }
+
+    pub(super) fn set_default_shield_mode(&self, mode: WireShieldMode) {
+        self.session
+            .send(&HostCommand::SetDefaultShieldMode { mode });
     }
 
     pub(super) fn set_host_shield_mode(&mut self, host: impl Into<String>, mode: WireShieldMode) {
@@ -1181,7 +1293,7 @@ impl Shell {
         } else {
             (config_shield_to_store(cfg.shield.mode), false)
         };
-        let vault_backend_label = vault_about_summary(&cfg.vault);
+        let vault_backend_label = self.cached_vault_summary();
         let site_passthrough_summary = if self.is_ctrl_k_passthrough_active() {
             "Ctrl K passed to site".into()
         } else {
@@ -1519,16 +1631,25 @@ impl Shell {
         if !visible {
             self.cancel_scroll_inertia();
         }
-        let Some(active_vid) = self.controller.active_view_id() else {
-            return;
-        };
-        let host = self.host.as_ref();
-        if let Some(view) = self.views.get_mut(&active_vid)
-            && !view.hidden
-            && let Some(consumer) = &mut view.gpu_consumer
-        {
-            consumer.set_visible(visible);
-            view.flush_frame_control(host);
+        let host_ref = self.host.as_ref();
+        let mut visible_views = Vec::new();
+        for (&vid, view) in &mut self.views {
+            if view.hidden {
+                continue;
+            }
+            if let Some(consumer) = &mut view.gpu_consumer {
+                consumer.set_visible(visible);
+                view.flush_frame_control(host_ref);
+            }
+            visible_views.push(vid);
+        }
+        if let Some(host) = &self.host {
+            for vid in visible_views {
+                host.session.send(&HostCommand::SetHidden {
+                    view_id: vid.raw(),
+                    hidden: !visible,
+                });
+            }
         }
     }
 
@@ -1666,20 +1787,16 @@ impl Shell {
             let router = Arc::new(Mutex::new(HostRouter::default()));
             let closed = Arc::new(AtomicBool::new(false));
 
-            // Control pump: routes each `HostMessage` by `view_id` to its owning GPUI window.
+            // Control pump: routes each `HostMessage` by `view_id` to its owning GPUI window's
+            // coalescing `ClientControlMailbox`.
             let control_rx = channels.control;
             let control_router = Arc::clone(&router);
             let control_closed = Arc::clone(&closed);
             cx.background_executor()
                 .spawn(async move {
                     while let Some(batch) = control_rx.recv_batch().await {
-                        let mut per_client: BTreeMap<
-                            u64,
-                            (
-                                async_channel::Sender<Vec<engine::HostMessage>>,
-                                Vec<engine::HostMessage>,
-                            ),
-                        > = BTreeMap::new();
+                        let mut routed: Vec<(Arc<ClientControlMailbox>, engine::HostMessage)> =
+                            Vec::with_capacity(batch.len());
                         {
                             let guard = control_router.lock().unwrap();
                             for msg in batch {
@@ -1687,22 +1804,29 @@ impl Shell {
                                 if let Some(&cid) = guard.view_owner.get(&vid)
                                     && let Some(ep) = guard.clients.get(&cid)
                                 {
-                                    per_client
-                                        .entry(cid)
-                                        .or_insert_with(|| (ep.control_tx.clone(), Vec::new()))
-                                        .1
-                                        .push(msg);
+                                    routed.push((Arc::clone(&ep.control_mailbox), msg));
                                 }
                             }
                         }
-                        for (_, (tx, msgs)) in per_client {
-                            let _ = tx.send(msgs).await;
+                        for (mailbox, msg) in routed {
+                            mailbox.push(msg);
                         }
                     }
                     control_closed.store(true, Ordering::Release);
-                    let mut guard = control_router.lock().unwrap();
-                    guard.clients.clear();
-                    guard.view_owner.clear();
+                    let mailboxes: Vec<_> = {
+                        let mut guard = control_router.lock().unwrap();
+                        let m = guard
+                            .clients
+                            .values()
+                            .map(|ep| Arc::clone(&ep.control_mailbox))
+                            .collect();
+                        guard.clients.clear();
+                        guard.view_owner.clear();
+                        m
+                    };
+                    for mailbox in mailboxes {
+                        mailbox.close();
+                    }
                 })
                 .detach();
 
@@ -1822,7 +1946,7 @@ impl Shell {
 
         let (client_id, rx, frame_rx) = shared.attach();
         let listener = cx.spawn_in(window, async move |this, cx| {
-            while let Ok(batch) = rx.recv().await {
+            while let Some(batch) = rx.recv_batch().await {
                 if this
                     .update_in(cx, |shell, window, cx| {
                         shell.update_host_batch(batch, window, cx)
@@ -1949,6 +2073,7 @@ impl Shell {
             return;
         };
         match command {
+            HostCommand::SetDefaultShieldMode { mode } => host.set_default_shield_mode(mode),
             HostCommand::SetHostShieldMode {
                 host: site_host,
                 mode,
@@ -2000,6 +2125,9 @@ impl Shell {
         };
         host.set_color_scheme(initial_dark, initial_bg_rgb);
         host.configure_downloads(download_dir, write_origin_xattr);
+        host.set_default_shield_mode(store_to_wire_shield_mode(config_shield_to_store(
+            cfg.shield.mode,
+        )));
 
         // 1. Apply declarative `config.lua` per-site Shield rules first.
         for (site_host, rule) in &cfg.sites {
@@ -4732,10 +4860,10 @@ mod tests {
     #[test]
     fn host_router_isolates_multi_window_views_and_teardown() {
         let mut router = HostRouter::default();
-        let (tx1, _rx1) = async_channel::unbounded();
-        let (tx2, _rx2) = async_channel::unbounded();
-        let c1 = router.register_client(tx1, None);
-        let c2 = router.register_client(tx2, None);
+        let (mb1, _rx1) = ClientControlMailbox::channel();
+        let (mb2, _rx2) = ClientControlMailbox::channel();
+        let c1 = router.register_client(mb1, None);
+        let c2 = router.register_client(mb2, None);
 
         router.bind_view(101, c1);
         router.bind_view(102, c1);
@@ -4754,5 +4882,68 @@ mod tests {
         router.unbind_view(101, c1);
         assert!(!router.view_owner.contains_key(&101));
         assert_eq!(router.view_owner.get(&102), Some(&c1));
+    }
+
+    #[test]
+    fn client_control_mailbox_coalesces_software_paints_and_drops_stale_on_commit() {
+        let (mailbox, _rx) = ClientControlMailbox::channel();
+        let mk_paint = |view_id: u64, rev: u64, byte: u8| engine::HostMessage {
+            packet: HelperPacket::Core(HelperMessage::ViewEvent {
+                view_id,
+                event: omasium::Event {
+                    document: 1,
+                    kind: Update::Paint {
+                        layout_revision: rev,
+                        logical_width: 2,
+                        logical_height: 2,
+                        scale: 1.0,
+                        scale_mode: ScaleMode::Exact,
+                        width: 2,
+                        height: 2,
+                    },
+                },
+            }),
+            pixels: vec![byte; 16],
+        };
+        mailbox.push(mk_paint(7, 1, 0x11));
+        mailbox.push(mk_paint(7, 2, 0x22));
+        mailbox.push(mk_paint(7, 3, 0x33));
+        mailbox.push(engine::HostMessage {
+            packet: HelperPacket::Core(HelperMessage::ViewCreated { view_id: 7 }),
+            pixels: Vec::new(),
+        });
+
+        let drained = mailbox.drain_now();
+        assert_eq!(drained.len(), 2);
+        assert!(matches!(
+            drained[0].packet,
+            HelperPacket::Core(HelperMessage::ViewCreated { view_id: 7 })
+        ));
+        assert_eq!(drained[1].pixels, vec![0x33; 16]);
+
+        // Pushing paints followed by Committed drops stale paints before the commit.
+        mailbox.push(mk_paint(7, 3, 0x44));
+        mailbox.push(engine::HostMessage {
+            packet: HelperPacket::Core(HelperMessage::ViewEvent {
+                view_id: 7,
+                event: omasium::Event {
+                    document: 2,
+                    kind: Update::Committed(omasium::Route::Journal),
+                },
+            }),
+            pixels: Vec::new(),
+        });
+        let drained2 = mailbox.drain_now();
+        assert_eq!(drained2.len(), 1);
+        assert!(matches!(
+            drained2[0].packet,
+            HelperPacket::Core(HelperMessage::ViewEvent {
+                view_id: 7,
+                event: omasium::Event {
+                    document: 2,
+                    kind: Update::Committed(_)
+                }
+            })
+        ));
     }
 }

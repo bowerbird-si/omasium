@@ -6,10 +6,11 @@ mod shell;
 mod theme;
 mod web;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use gpui::{
@@ -29,7 +30,7 @@ use omasium::gpu_surface::{
 };
 use omasium::pointer::{KineticNext, KineticScroller, KineticWheelEvent, PointerButton};
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
-use omasium_config::{ConfigManager, PanelTab};
+use omasium_config::{ConfigManager, PanelTab, VaultBackend};
 use omasium_core::{
     FolderId, FolderKind, PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator,
 };
@@ -83,9 +84,9 @@ use shell::overview::{
 };
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
-    RightPanelState, RightPanelSurface, open_note_in_external_editor, open_path_with_xdg,
-    page_has_note, render_right_panel, resolve_active_note_key, reveal_path_in_folder,
-    save_note_with_privacy_guard,
+    RightPanelState, RightPanelSurface, config_shield_to_store, open_note_in_external_editor,
+    open_path_with_xdg, page_has_note, render_right_panel, resolve_active_note_key,
+    reveal_path_in_folder, save_note_with_privacy_guard,
 };
 use shell::passkey_modal::{
     PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
@@ -114,7 +115,7 @@ use shell::topbar::{
 use shell::trust_surfaces::{
     LoanDuration, SupervisionManager, TrustModalState, render_connected_tab_banner,
 };
-use shell::vault_picker::VaultPickerSession;
+use shell::vault_picker::{VaultPickerSession, vault_about_summary};
 use shell::views::{
     OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
 };
@@ -284,11 +285,12 @@ pub(crate) struct Shell {
     download_pill_task: Option<Task<()>>,
     mpris: MprisBridge,
     _mpris_cmd_task: Option<Task<()>>,
-    broker_server: Option<BrokerBridgeServer>,
-    _broker_task: Option<Task<()>>,
+    private_step_guard: WindowPrivateStepGuard,
     passkey_session: Option<PasskeyModalSession>,
     passkey_poll_task: Option<Task<()>>,
     vault_session: Option<VaultPickerSession>,
+    vault_summary_cache: (VaultBackend, String),
+    vault_probe_inflight: bool,
     supervision: SupervisionManager,
     extensions_manager: ExtensionsManager,
     cdp_bridge: Arc<LiveCdpBridge>,
@@ -474,6 +476,7 @@ impl Shell {
     #[allow(clippy::too_many_arguments)]
     fn new(
         page: Page,
+        extra_pages: Vec<Page>,
         allow_restore: bool,
         render_preference: RenderPreference,
         preview_passkey: Option<PasskeyPreviewStage>,
@@ -1071,9 +1074,7 @@ impl Shell {
         cx.on_app_quit(|this, cx| {
             this.controller.save_session_snapshot();
             this.agent_tab.shutdown();
-            if let Some(broker) = this.broker_server.take() {
-                broker.shutdown();
-            }
+            this.private_step_guard.set_active(false);
             let mpris_done = this.mpris.begin_shutdown();
             let bg = cx.background_executor().clone();
             this.host.take();
@@ -1100,28 +1101,11 @@ impl Shell {
             })
         });
 
-        let mut broker_server = if is_secondary_window || window_mode.is_ephemeral() {
-            None
-        } else {
-            BrokerBridgeServer::try_start_from_env()
-        };
-        let broker_task = broker_server
-            .as_mut()
-            .and_then(BrokerBridgeServer::take_request_rx)
-            .map(|req_rx| {
-                cx.spawn_in(window, async move |this, cx| {
-                    while let Ok(envelope) = req_rx.recv().await {
-                        if this
-                            .update_in(cx, |shell, window, cx| {
-                                shell.handle_broker_request(envelope, window, cx);
-                            })
-                            .is_err()
-                        {
-                            return;
-                        }
-                    }
-                })
-            });
+        let private_step_guard = WindowPrivateStepGuard::new(cx);
+        let initial_vault_summary = (
+            cfg.vault.backend,
+            vault_placeholder_summary(cfg.vault.backend),
+        );
 
         cx.subscribe_in(
             &extension_path_input,
@@ -1242,11 +1226,12 @@ impl Shell {
             download_pill_task: None,
             mpris,
             _mpris_cmd_task: mpris_cmd_task,
-            broker_server,
-            _broker_task: broker_task,
+            private_step_guard,
             passkey_session: None,
             passkey_poll_task: None,
             vault_session: None,
+            vault_summary_cache: initial_vault_summary,
+            vault_probe_inflight: false,
             supervision: SupervisionManager::new(),
             extensions_manager,
             cdp_bridge,
@@ -1267,6 +1252,9 @@ impl Shell {
             right_panel_view,
         };
         shell.apply_engine_effects(initial_effects, window, cx);
+        for extra_page in extra_pages {
+            shell.open_page_in_new_tab(extra_page, window, cx);
+        }
         shell.tick_ram_engine(window, cx);
         shell.sync_active_native_page(window, cx);
         shell.sync_note_editor_for_active_tab(window, cx);
@@ -1919,6 +1907,7 @@ impl Shell {
         let initial = page.unwrap_or(Page::Start);
         open_omasium_window(
             initial,
+            Vec::new(),
             false,
             self.render_preference,
             None,
@@ -1970,6 +1959,7 @@ impl Shell {
         let page = Page::from_stored_url(&tab.current_url);
         open_omasium_window(
             page,
+            Vec::new(),
             false,
             self.render_preference,
             None,
@@ -1988,6 +1978,7 @@ impl Shell {
         let page = Page::from_stored_url(&raw);
         open_omasium_window(
             page,
+            Vec::new(),
             false,
             self.render_preference,
             None,
@@ -2004,6 +1995,7 @@ impl Shell {
         let page = Page::from_stored_url(&raw);
         open_omasium_window(
             page,
+            Vec::new(),
             false,
             self.render_preference,
             None,
@@ -2092,6 +2084,7 @@ impl Shell {
                 cx.update(|app| {
                     open_omasium_window(
                         page,
+                        Vec::new(),
                         false,
                         render_pref,
                         None,
@@ -2217,9 +2210,8 @@ impl Shell {
     }
 
     fn sync_broker_private_step(&self) {
-        if let Some(ref server) = self.broker_server {
-            server.set_private_step_suspended(self.is_private_step_active());
-        }
+        self.private_step_guard
+            .set_active(self.is_private_step_active());
     }
 
     // -------------------------------------------------------------------------
@@ -3203,6 +3195,7 @@ impl Shell {
             .map(|s| s.fetch_totp_for_item(item_id, &vault_cfg));
         match result {
             Some(Ok(Some((code, clear_secs)))) => {
+                let expected_code = code.clone();
                 cx.write_to_clipboard(ClipboardItem::new_string(code));
                 if let Some(session) = self.vault_session.as_mut() {
                     session.notice = Some(if clear_secs > 0 {
@@ -3217,7 +3210,14 @@ impl Shell {
                             .timer(Duration::from_secs(clear_secs))
                             .await;
                         cx.update(|cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                            if cx
+                                .read_from_clipboard()
+                                .and_then(|item| item.text())
+                                .as_deref()
+                                == Some(expected_code.as_str())
+                            {
+                                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+                            }
                         });
                     })
                     .detach();
@@ -5096,12 +5096,47 @@ impl Shell {
     // Right Panel Controls, Resize, Maximize, Shield, Saved & Notes (`BWB-1512..1520`)
     // -------------------------------------------------------------------------
 
+    pub(crate) fn cached_vault_summary(&self) -> String {
+        let backend = self.config_manager.config().vault.backend;
+        if self.vault_summary_cache.0 == backend {
+            self.vault_summary_cache.1.clone()
+        } else {
+            vault_placeholder_summary(backend)
+        }
+    }
+
+    pub(crate) fn refresh_vault_summary_async(&mut self, cx: &mut Context<Self>) {
+        if self.vault_probe_inflight {
+            return;
+        }
+        let vault_cfg = self.config_manager.config().vault.clone();
+        let backend = vault_cfg.backend;
+        self.vault_probe_inflight = true;
+        cx.spawn(async move |this, cx| {
+            let summary = cx
+                .background_executor()
+                .spawn(async move { vault_about_summary(&vault_cfg) })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                shell.vault_probe_inflight = false;
+                if shell.config_manager.config().vault.backend == backend {
+                    shell.vault_summary_cache = (backend, summary);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn toggle_right_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         let opened = self.right_panel.toggle();
         if opened {
             self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
             match self.right_panel.active_surface {
+                RightPanelSurface::Tab(PanelTab::About) => {
+                    self.refresh_vault_summary_async(cx);
+                }
                 RightPanelSurface::Tab(PanelTab::Note) => {
                     self.sync_note_editor_for_active_tab(window, cx);
                 }
@@ -5134,7 +5169,9 @@ impl Shell {
         self.cancel_held_ctrl_hints(cx);
         self.chrome.ultra_narrow_active_side = UltraNarrowSide::RightPanel;
         self.right_panel.open_tab(tab);
-        if tab == PanelTab::Note {
+        if tab == PanelTab::About {
+            self.refresh_vault_summary_async(cx);
+        } else if tab == PanelTab::Note {
             self.sync_note_editor_for_active_tab(window, cx);
         } else if tab == PanelTab::Agent {
             self.ensure_agent_started_if_active(window, cx);
@@ -5223,6 +5260,9 @@ impl Shell {
     ) {
         self.right_panel.select_surface(surface);
         match surface {
+            RightPanelSurface::Tab(PanelTab::About) => {
+                self.refresh_vault_summary_async(cx);
+            }
             RightPanelSurface::Tab(PanelTab::Note) => {
                 self.sync_note_editor_for_active_tab(window, cx);
             }
@@ -5934,7 +5974,7 @@ impl Shell {
     // Embedded Omarchy Default Agent Tab (`Ctrl+Alt+A`, lazy-spawned)
     // -------------------------------------------------------------------------
 
-    fn build_agent_launch_context(&self) -> AgentLaunchContext {
+    fn build_agent_launch_context(&self, cx: &App) -> AgentLaunchContext {
         let tab = self.controller.active_tab();
         let tab_id = tab.map(|t| t.id.to_string()).unwrap_or_default();
         let is_private = tab.is_some_and(|t| t.is_private);
@@ -5960,18 +6000,13 @@ impl Shell {
             linked_repo,
             &self.config_manager.config().agent.fallback_dir,
         );
-        let socket_path = self
-            .broker_server
-            .as_ref()
+        let broker = cx.try_global::<AppBroker>().and_then(|b| b.server.as_ref());
+        let socket_path = broker
             .map(|srv| srv.socket_path().to_path_buf())
             .unwrap_or_else(default_omasium_socket_path);
         // Strictly strip the broker owner session token when the active tab is Private!
         let session_token = (!is_private)
-            .then(|| {
-                self.broker_server
-                    .as_ref()
-                    .map(|srv| srv.owner_token().as_str().to_owned())
-            })
+            .then(|| broker.map(|srv| srv.owner_token().as_str().to_owned()))
             .flatten();
         AgentLaunchContext {
             socket_path,
@@ -5987,14 +6022,14 @@ impl Shell {
         if !self.right_panel.open || self.right_panel.active_tab != PanelTab::Agent {
             return;
         }
-        let ctx = self.build_agent_launch_context();
+        let ctx = self.build_agent_launch_context(cx);
         let agent_cfg = self.config_manager.config().agent.clone();
         self.agent_tab
             .ensure_started(&agent_cfg, ctx, 80, 28, window, cx);
     }
 
     pub(crate) fn restart_agent_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ctx = self.build_agent_launch_context();
+        let ctx = self.build_agent_launch_context(cx);
         let agent_cfg = self.config_manager.config().agent.clone();
         self.agent_tab
             .start_fresh(&agent_cfg, ctx, 80, 28, window, cx);
@@ -6412,6 +6447,15 @@ impl Shell {
             download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
             write_origin_xattr: cfg.downloads.write_origin_xattr,
         });
+        self.send_host_command(HostCommand::SetDefaultShieldMode {
+            mode: store_to_wire_shield_mode(config_shield_to_store(cfg.shield.mode)),
+        });
+        self.vault_summary_cache = (
+            cfg.vault.backend,
+            vault_placeholder_summary(cfg.vault.backend),
+        );
+        self.vault_probe_inflight = false;
+        self.refresh_vault_summary_async(cx);
         for reader in self.reader_tabs.values_mut() {
             reader.font_size = (cfg.reader.font_size as f32).clamp(12.0, 32.0);
         }
@@ -8163,9 +8207,7 @@ impl Shell {
     fn quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.controller.save_session_snapshot();
         self.agent_tab.shutdown();
-        if let Some(broker) = self.broker_server.take() {
-            broker.shutdown();
-        }
+        self.private_step_guard.set_active(false);
         let _ = self.mpris.begin_shutdown();
         self.shutdown_all_views(window, cx);
         self.clear_synthetic_surface(window);
@@ -9714,6 +9756,9 @@ impl Shell {
         self.suspend_page_interaction(window, cx);
         self.page_input
             .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        if kind == OverlayKind::Settings {
+            self.refresh_vault_summary_async(cx);
+        }
         if kind == OverlayKind::TabOverview {
             self.chrome.overview_selected = 0;
             self.overview_filter_input.update(cx, |input, cx| {
@@ -11189,9 +11234,9 @@ fn main() {
             positional.push(arg);
         }
     }
-    let (page, allow_restore) = match positional.as_slice() {
-        [] if engine::installed() => (Some(Page::Web(Route::Journal)), preview_passkey.is_none()),
-        [] => (Some(Page::Start), preview_passkey.is_none()),
+    let (pages, allow_restore) = match positional.as_slice() {
+        [] if engine::installed() => (vec![Page::Web(Route::Journal)], preview_passkey.is_none()),
+        [] => (vec![Page::Start], preview_passkey.is_none()),
         [arg] if arg == "--check-engine" || arg == "--check-fixture" => {
             if let Err(error) = engine::check(arg == "--check-fixture") {
                 eprintln!("omasium: {error}");
@@ -11214,19 +11259,53 @@ fn main() {
                 }
             }
         }
-        [address] => (
-            address
+        [address] => {
+            let Some(page) = address
                 .to_str()
                 .filter(|s| !s.starts_with('-'))
-                .and_then(Page::resolve),
-            false,
-        ),
-        _ => (None, false),
+                .and_then(Page::resolve)
+            else {
+                eprintln!("{usage}");
+                std::process::exit(2);
+            };
+            (vec![page], false)
+        }
+        many => {
+            // Desktop `%U` multi-URL launch: every argument must be an explicit
+            // `http(s)://` or `omasium://` URI (reject stray bare words or flags).
+            let mut resolved = Vec::with_capacity(many.len());
+            for raw in many {
+                let Some(page) = raw
+                    .to_str()
+                    .filter(|s| {
+                        !s.starts_with('-')
+                            && (s.starts_with("http://")
+                                || s.starts_with("https://")
+                                || s.starts_with("omasium://"))
+                    })
+                    .and_then(Page::resolve)
+                else {
+                    eprintln!("{usage}");
+                    std::process::exit(2);
+                };
+                resolved.push(page);
+            }
+            (resolved, false)
+        }
     };
-    let Some(page) = page else {
+    if !positional.is_empty() && window_mode == WindowMode::Browser && preview_passkey.is_none() {
+        let forward_urls: Vec<String> = pages.iter().map(|p| p.address().to_owned()).collect();
+        let sock = shell::broker_bridge::resolve_broker_socket_path();
+        if shell::broker_bridge::try_forward_urls_to_running_instance(&sock, &forward_urls) {
+            return;
+        }
+    }
+    let mut pages_iter = pages.into_iter();
+    let Some(page) = pages_iter.next() else {
         eprintln!("{usage}");
         std::process::exit(2);
     };
+    let extra_pages: Vec<Page> = pages_iter.collect();
     gpui_platform::application()
         .with_assets(shell::icons::OmasiumAssets)
         .run(move |cx: &mut App| {
@@ -11328,8 +11407,12 @@ fn main() {
             })
             .detach();
 
+            if window_mode == WindowMode::Browser {
+                ensure_app_broker_started(cx);
+            }
             open_omasium_window(
                 page,
+                extra_pages,
                 allow_restore,
                 render_preference,
                 preview_passkey,
@@ -11338,6 +11421,175 @@ fn main() {
                 cx,
             );
         });
+}
+
+fn vault_placeholder_summary(kind: VaultBackend) -> String {
+    match kind {
+        VaultBackend::Off => "Off (zero-storage)".to_owned(),
+        VaultBackend::OnePassword => "1Password · checking…".to_owned(),
+        VaultBackend::Bitwarden => "Bitwarden · checking…".to_owned(),
+        VaultBackend::KeePassXc => "KeePassXC · checking…".to_owned(),
+        VaultBackend::Pass => "pass · checking…".to_owned(),
+        VaultBackend::Gopass => "gopass · checking…".to_owned(),
+    }
+}
+
+static NEXT_WINDOW_PRIVATE_STEP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// App-level broker socket owner (`Astra P1`).
+///
+/// Decoupling the Unix broker server from Window 1's `Shell` guarantees that
+/// closing the initial window while Window 2 stays open never tears down the
+/// broker socket, and all Browser windows share the same owner token & dispatch loop.
+struct AppBroker {
+    server: Option<BrokerBridgeServer>,
+    private_step_windows: Arc<Mutex<BTreeSet<u64>>>,
+    private_step_flag: Option<Arc<AtomicBool>>,
+    _dispatch_task: Option<Task<()>>,
+}
+
+impl gpui::Global for AppBroker {}
+
+type PrivateStepSyncHandle = (Arc<Mutex<BTreeSet<u64>>>, Arc<AtomicBool>);
+
+struct WindowPrivateStepGuard {
+    id: u64,
+    sync: Option<PrivateStepSyncHandle>,
+}
+
+impl WindowPrivateStepGuard {
+    fn new(cx: &App) -> Self {
+        let id = NEXT_WINDOW_PRIVATE_STEP_ID.fetch_add(1, Ordering::Relaxed);
+        let sync = cx.try_global::<AppBroker>().and_then(|broker| {
+            broker
+                .private_step_flag
+                .as_ref()
+                .map(|flag| (Arc::clone(&broker.private_step_windows), Arc::clone(flag)))
+        });
+        Self { id, sync }
+    }
+
+    fn set_active(&self, active: bool) {
+        if let Some((ref windows, ref flag)) = self.sync
+            && let Ok(mut guard) = windows.lock()
+        {
+            if active {
+                guard.insert(self.id);
+            } else {
+                guard.remove(&self.id);
+            }
+            flag.store(!guard.is_empty(), Ordering::SeqCst);
+        }
+    }
+}
+
+impl Drop for WindowPrivateStepGuard {
+    fn drop(&mut self) {
+        self.set_active(false);
+    }
+}
+
+fn ensure_app_broker_started(cx: &mut App) {
+    if cx.try_global::<AppBroker>().is_some() {
+        return;
+    }
+    let mut server = BrokerBridgeServer::try_start_from_env();
+    let private_step_flag = server.as_ref().map(BrokerBridgeServer::private_step_flag);
+    let dispatch_task = server
+        .as_mut()
+        .and_then(BrokerBridgeServer::take_request_rx)
+        .map(|req_rx| {
+            cx.spawn(async move |cx| {
+                while let Ok(envelope) = req_rx.recv().await {
+                    cx.update(|app| {
+                        dispatch_broker_envelope_to_open_window(envelope, app);
+                    });
+                }
+            })
+        });
+    cx.set_global(AppBroker {
+        server,
+        private_step_windows: Arc::new(Mutex::new(BTreeSet::new())),
+        private_step_flag,
+        _dispatch_task: dispatch_task,
+    });
+    cx.on_app_quit(|cx| {
+        let broker = cx
+            .try_global::<AppBroker>()
+            .is_some()
+            .then(|| {
+                cx.update_global::<AppBroker, _>(|b, _| {
+                    b._dispatch_task = None;
+                    b.server.take()
+                })
+            })
+            .flatten();
+        let bg = cx.background_executor().clone();
+        async move {
+            if let Some(srv) = broker {
+                bg.spawn(async move {
+                    srv.shutdown();
+                })
+                .await;
+            }
+        }
+    })
+    .detach();
+}
+
+fn dispatch_broker_envelope_to_open_window(envelope: BrokerRequestEnvelope, cx: &mut App) {
+    let active_win_id = cx.active_window().map(|w| w.window_id());
+    let target = cx.try_global::<OpenBrowserWindows>().and_then(|reg| {
+        let live: Vec<_> = reg
+            .entries
+            .iter()
+            .filter_map(|(win_handle, shell_weak)| {
+                let shell = shell_weak.upgrade()?;
+                let mode = shell.read(cx).window_mode;
+                Some((*win_handle, shell, mode))
+            })
+            .collect();
+        live.iter()
+            .find(|(h, _, mode)| {
+                *mode == WindowMode::Browser && Some(h.window_id()) == active_win_id
+            })
+            .or_else(|| {
+                live.iter()
+                    .rev()
+                    .find(|(_, _, mode)| *mode == WindowMode::Browser)
+            })
+            .or_else(|| live.last())
+            .map(|(h, s, _)| (*h, s.clone()))
+    });
+    if let Some((win_handle, shell)) = target {
+        let mut pending = Some(envelope);
+        let updated = win_handle.update(cx, |_, window, cx| {
+            if let Some(env) = pending.take() {
+                shell.update(cx, |shell, cx| {
+                    shell.handle_broker_request(env, window, cx);
+                });
+            }
+        });
+        if updated.is_err()
+            && let Some(env) = pending
+        {
+            let _ = env.reply_tx.send(omasium_protocol::ActionResponse::err(
+                &env.request,
+                omasium_protocol::ActionStatus::Disconnected,
+                "window_unavailable",
+                "target browser window closed before handling request",
+            ));
+        }
+    } else {
+        let _ = envelope
+            .reply_tx
+            .send(omasium_protocol::ActionResponse::err(
+                &envelope.request,
+                omasium_protocol::ActionStatus::Disconnected,
+                "no_browser_window",
+                "no active Omasium browser window available",
+            ));
+    }
 }
 
 /// Process-wide registry of open `Shell` entities paired with their `gpui_base::Root`
@@ -11350,8 +11602,10 @@ struct OpenBrowserWindows {
 
 impl gpui::Global for OpenBrowserWindows {}
 
+#[allow(clippy::too_many_arguments)]
 fn open_omasium_window(
     page: Page,
+    extra_pages: Vec<Page>,
     allow_restore: bool,
     render_preference: RenderPreference,
     preview_passkey: Option<PasskeyPreviewStage>,
@@ -11359,6 +11613,9 @@ fn open_omasium_window(
     is_secondary_window: bool,
     cx: &mut App,
 ) {
+    if window_mode == WindowMode::Browser {
+        ensure_app_broker_started(cx);
+    }
     let options = WindowOptions {
         app_id: Some(window_mode.app_id().into()),
         titlebar: None,
@@ -11376,6 +11633,7 @@ fn open_omasium_window(
         let shell = cx.new(|cx| {
             Shell::new(
                 page,
+                extra_pages,
                 allow_restore,
                 render_preference,
                 preview_passkey,

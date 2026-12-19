@@ -138,6 +138,72 @@ jobs:
       - name: Run workspace test suite
         run: cargo test --locked --workspace
 
+  cef-check:
+    name: CEF helper clippy (x86_64)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve pinned CEF version
+        id: cef
+        run: |
+          CEF_PIN="$(python3 -c 'import tomllib, pathlib; d = tomllib.loads(pathlib.Path("crates/omasium/Cargo.toml").read_text())["dependencies"]["cef"]; print((d["version"] if isinstance(d, dict) else d).lstrip("=^~"))')"
+          echo "cef_pin=${CEF_PIN}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Linux native GPUI & CEF build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bzip2 \
+            clang \
+            cmake \
+            libasound2-dev \
+            libatk-bridge2.0-dev \
+            libatk1.0-dev \
+            libcairo2-dev \
+            libcups2-dev \
+            libdbus-1-dev \
+            libdrm-dev \
+            libfontconfig1-dev \
+            libfreetype-dev \
+            libgbm-dev \
+            libnss3-dev \
+            libpango1.0-dev \
+            libudev-dev \
+            libvulkan-dev \
+            libwayland-dev \
+            libxcomposite-dev \
+            libxdamage-dev \
+            libxfixes-dev \
+            libxkbcommon-dev \
+            libxrandr-dev \
+            pkg-config
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ci-cef-x86_64
+
+      - name: Cache CEF binary distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: target/cef
+          key: cef-x86_64-${{ steps.cef.outputs.cef_pin }}
+
+      - name: Run Clippy on CEF engine helper
+        run: cargo clippy --locked -p omasium --features cef --bin omasium-cef -- -D warnings
+
   dependency-review:
     name: Dependency review
     if: github.event_name == 'pull_request'

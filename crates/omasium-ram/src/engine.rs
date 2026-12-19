@@ -416,7 +416,7 @@ pub enum ArchitectureTarget {
 pub enum DisplayScale {
     /// `1280x800 @ 1x` (`12.38 MiB` per visible 3-slot pool, measured `E4`).
     Standard1x,
-    /// `1728x1080 @ 2x` (`3456x2160` Apple tiled compressed: `87.56 MiB` per visible 3-slot pool, measured `E4`).
+    /// `1728x1080 @ 2x` (`3456x2160` Apple tiled compressed: `~58.37 MiB` per visible 2-slot Retina pool).
     Retina2x,
 }
 
@@ -490,7 +490,8 @@ impl FootprintEstimate {
         };
         let pool_per_view_mib = match scale {
             DisplayScale::Standard1x => 12.38,
-            DisplayScale::Retina2x => 87.56,
+            // 2-slot cap for high-pixel Retina surfaces (>= 3.5M px, 2 * 29.19 MiB).
+            DisplayScale::Retina2x => 58.37,
         };
         let active_worker_inc = match arch {
             ArchitectureTarget::AsahiArm64_16KiB => 220.0, // E5 headless ~155 MiB cgroup / <250 MiB ceiling
