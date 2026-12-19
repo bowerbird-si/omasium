@@ -107,7 +107,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Full MCP target parity across moves. |
 | M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Verify hosted x86-64 and ARM64 artifacts against the same fixtures. |
 | M2 | Media failure categories, codec support and user-initiated page handoff. | Trace selected tracks on X, compare controls and check network and Shield behavior. |
-| M3 | Pinned CEF build and isolated candidate staging tools, checksums and strict media gate. | Build, validate and qualify a distributable codec-enabled runtime. |
+| M3 | Pinned CEF build, isolated linking and staging, resource checksums and a strict media gate. The ARM64 stock control was compiled and tested. | Build, validate and qualify a distributable codec-enabled runtime. |
 | M4 | Reproducible stock failure and positive open-codec controls. | Native X playback, seeking, audio, fullscreen, power use and upgrade sign-off. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
 | D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
@@ -125,7 +125,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
 | P1 | Relocated stripped archive checks, version checks, desktop validation and runtime and media metadata. | Actual installed package matrix and both CPU architectures in release mode. |
-| P2 | Arch epoch and channel upgrade assertions. AUR publication can be explicitly paused. | Test real upgrades and coordinate downstream releases. |
+| P2 | Arch epoch and channel checks. Upgrade testing opens a 0.2.0 profile in the new browser, checks restored pages and bookmarks, then restarts it. AUR publication can be explicitly paused. | Coordinate downstream releases and test their package transactions. |
 | P3 | Manifest and archive verification with a repeatable Nix update patch. | Nix builds, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 

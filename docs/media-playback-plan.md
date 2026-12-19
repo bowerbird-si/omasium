@@ -68,6 +68,21 @@ The error UI should distinguish unsupported format, network failure, autoplay an
 
 **Rollback.** Keep the previous compatible package and a tested stock-runtime build from the same supported revision. Roll back the complete engine, resources and helper together. Re-run launch, restore, M1 and input tests. Preserve profiles and disclose any lost media capability.
 
+### Building a pinned candidate
+
+Run these commands from the repository root on the target architecture. Use a reviewed distribution matching the pinned CEF revision, Chromium version and API. Obtain the expected digest independently from the approved builder. `identify` prints the hash of the runtime, locale packs and API headers for comparison. Recording a digest alone makes no claim about source provenance or distribution rights.
+
+```sh
+scripts/cef-runtime identify --dist "$CEF_DIST"
+scripts/cef-runtime compile --dist "$CEF_DIST" --digest "$APPROVED_SHA256" --output target/codec-candidate
+scripts/cef-runtime verify --dist target/codec-candidate
+OMASIUM_TEST_ARCHIVES=1 scripts/stage-release.sh --version 0.3.0 --target-dir target/codec-candidate --output-dir target/codec-archives
+```
+
+The build points `cef-dll-sys` at a verified directory with the layout it expects and disables the automatic CEF download. Cargo outputs are isolated by architecture and digest. A changed copied runtime file fails the build. The candidate must play the codec samples before the output directory becomes available. Packaging checks the input digest again and repeats the media tests on the stripped binary. The existing `stage` command with prebuilt binaries remains available for compatibility experiments only.
+
+For a control run against the stock engine, add `--stock-control` to `compile`. The control still needs successful VP9, Opus, AV1, byte range, pause, seek and replay results. Set `OMASIUM_REQUIRE_AVC=1` to enforce the full codec requirement for any build.
+
 ## M4. Sign off on playback
 
 Release engineering records a result per package and target. The following are proposed acceptance criteria.

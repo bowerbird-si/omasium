@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """Exercise automatic Reader and Styler against a loopback article in private Sway."""
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
-from pathlib import Path
 import re
 import runpy
 import signal
 import subprocess as sp
 import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
 until, require = live["until"], live["require"]
@@ -27,6 +27,9 @@ class Article(BaseHTTPRequestHandler):
             for i in range(45)
         )
         html = """<!doctype html><title>Presentation</title><link rel="icon" href="data:,">
+        <!-- Typeface changes reflow text differently with each runner's fonts.
+             Exclude Chromium's automatic scroll anchoring from the pixel check. -->
+        <style>html { overflow-anchor: none; }</style>
         <body style="background-color:#faeee1"><article><h1>Testing presentation</h1>
         <input><a href="#target">Jump</a>""" + paragraphs + """</article><script>
         const input = document.querySelector('input');

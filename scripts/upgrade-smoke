@@ -26,8 +26,12 @@ def exercise(index, out, env):
     def run(*cmd):
         return sp.check_output(cmd, env=env, timeout=8)
 
-    def title():
-        return b"Following the Scheldt" in run("swaymsg", "-r", "-t", "get_tree")
+    def journal_visible():
+        # A saved title can be present before the renderer paints anything.
+        if b"Following the Scheldt" not in run("swaymsg", "-r", "-t", "get_tree"):
+            return False
+        pixels = run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 3)[-1]
+        return pixels.count(bytes.fromhex("f6f3eb")) > 50000
 
     versions = []
     tabs = []
@@ -61,7 +65,7 @@ def exercise(index, out, env):
                         "-s",
                         "300",
                     )
-                until(title, f"fixture missing {phase}", timeout=18)
+                until(journal_visible, f"fixture missing {phase}", timeout=18)
                 run("grim", str(out / f"{phase}.png"))
                 if phase == "before":
                     run("wtype", "-s", "250", "-M", "ctrl", "-k", "d", "-m", "ctrl", "-s", "250")

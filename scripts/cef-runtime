@@ -91,15 +91,84 @@ def dist_files(path):
     return files
 
 
+def compile_candidate(stage, digest, arch, debug):
+    # cef-dll-sys reads archive.json from CEF_PATH, links libcef.so there
+    # and copies the runtime to the Cargo profile directory. A missing or
+    # unusable path normally triggers a stock download. Fail closed instead.
+    target = ROOT / "target/engines" / f"{arch}-{digest}"
+    metadata = stage / "archive.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "name": f"cef_binary_{CEF}+g{REV[:7]}+chromium-{CHROMIUM}_linux_{arch}",
+                "type": "local-directory",
+                "sha1": "",
+                "directory_sha256": digest,
+            }
+        )
+    )
+    env = dict(os.environ, CEF_PATH=str(stage), CEF_DOWNLOAD_URL="file:///nonexistent/")
+    for variable in ("FLATPAK", "NIX_CEF_BINARY"):
+        env.pop(variable, None)
+    cmd = [
+        "cargo",
+        "build",
+        "--locked",
+        "--target-dir",
+        target,
+        "-p",
+        "omasium",
+        "-p",
+        "omasium-cli",
+        "-p",
+        "omasium-mcp",
+        "--bins",
+        "--features",
+        "cef",
+    ]
+    if not debug:
+        cmd.append("--release")
+    sp.run(cmd, check=True, cwd=ROOT, env=env)
+    metadata.unlink()
+    return target / ("debug" if debug else "release")
+
+
 def candidate(args):
     files = dist_files(args.dist)
+    for header in ("cef_version.h", "cef_api_versions.h"):
+        files["include/" + header] = args.dist / "include" / header
+    api = (files["include/cef_api_versions.h"]).read_text()
+    if "#define CEF_API_VERSION_LAST CEF_API_VERSION_15800" not in api.splitlines():
+        raise SystemExit("Distribution uses a different CEF API")
+    with files["libcef.so"].open("rb") as binary:
+        elf = binary.read(20)
+    arch = {62: "x86_64", 183: "aarch64"}.get(int.from_bytes(elf[18:20], "little"))
+    if elf[:6] != b"\x7fELF\x02\x01" or arch is None:
+        raise SystemExit("Unsupported libcef ELF format")
     identity = {key: sha(file) for key, file in sorted(files.items())}
     digest = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
     if args.command == "identify":
         print(digest)
         return
+    if args.command == "verify":
+        info = json.loads((args.dist / "engine.json").read_text())
+        if (
+            info["distribution_sha256"] != digest
+            or info["files"] != identity
+            or info["architecture"] != arch
+            or arch != platform.machine()
+            or info["revision"] != REV
+            or info["cef_api"] != 15800
+        ):
+            raise SystemExit("Engine distribution changed after verification")
+        if not info["linked_and_verified"]:
+            raise SystemExit("Use compile to link the candidate before packaging it")
+        print("require-avc" if info["require_avc"] else "stock-control")
+        return
     if args.digest != digest:
         raise SystemExit("Pinned runtime digest differs from the selected distribution")
+    if arch != platform.machine():
+        raise SystemExit(f"Run candidate verification on a native {arch} host")
     dest = args.output.resolve()
     if dest.exists():
         raise SystemExit("Choose a fresh candidate directory")
@@ -107,12 +176,21 @@ def candidate(args):
     with tempfile.TemporaryDirectory(dir=dest.parent) as tmp:
         stage = Path(tmp) / "runtime"
         (stage / "locales").mkdir(parents=True)
+        (stage / "include").mkdir()
         for key, path in files.items():
             shutil.copy2(path, stage / key)
             if sha(stage / key) != identity[key]:
                 raise SystemExit(f"Runtime changed while staging {key}")
+        linked = args.command == "compile"
+        bins = compile_candidate(stage, digest, arch, args.debug) if linked else args.bins
+        if linked:
+            for name, expected in identity.items():
+                if name.startswith("include/"):
+                    continue
+                if sha(bins / name) != expected:
+                    raise SystemExit(f"Cargo selected a different CEF resource: {name}")
         for exe in ("omasium", "omasium-cef", "omasium-ctl", "omasium-mcp"):
-            shutil.copy2(args.bins / exe, stage / exe)
+            shutil.copy2(bins / exe, stage / exe)
         # Bindings and libcef share the same C API. The helper independently
         # validates the API hash, revision and complete Chromium version.
         report = stage / "media.json"
@@ -123,7 +201,19 @@ def candidate(args):
         if json.loads(report.read_text())["libcef_sha256"] != identity["libcef.so"]:
             raise SystemExit("Unexpected staged CEF")
         (stage / "engine.json").write_text(
-            json.dumps({"revision": REV, "distribution_sha256": digest, "files": identity}, indent=2) + "\n"
+            json.dumps(
+                {
+                    "revision": REV,
+                    "architecture": arch,
+                    "cef_api": 15800,
+                    "linked_and_verified": linked,
+                    "require_avc": not args.stock_control,
+                    "distribution_sha256": digest,
+                    "files": identity,
+                },
+                indent=2,
+            )
+            + "\n"
         )
         stage.rename(dest)
 
@@ -134,12 +224,15 @@ b = sub.add_parser("build")
 b.add_argument("--source", type=Path, required=True)
 b.add_argument("--work", type=Path, required=True)
 b.add_argument("--arch", choices=["x86_64", "aarch64"], required=True)
-for command in ("identify", "stage"):
+for command in ("identify", "stage", "compile", "verify"):
     p = sub.add_parser(command)
     p.add_argument("--dist", type=Path, required=True)
-    if command == "stage":
+    if command in ("stage", "compile"):
         p.add_argument("--digest", required=True)
-        p.add_argument("--bins", type=Path, default=ROOT / "target/release")
+        if command == "stage":
+            p.add_argument("--bins", type=Path, default=ROOT / "target/release")
+        else:
+            p.add_argument("--debug", action="store_true", help="compile a development build")
         p.add_argument("--output", type=Path, required=True)
         p.add_argument("--stock-control", action="store_true")
 args = parser.parse_args()

@@ -50,6 +50,14 @@ mkdir -p \
   "${BUNDLE}/share/licenses/omasium" \
   "${OUTPUT_DIR}"
 
+# Check the complete, unstripped engine before copying or running a candidate.
+# Ordinary stock builds use the versioned CEF cache directly.
+require_avc=${OMASIUM_REQUIRE_AVC:-0}
+if [[ -f "$TARGET_DIR/engine.json" ]]; then
+  engine_mode=$(scripts/cef-runtime verify --dist "$TARGET_DIR")
+  if [[ $engine_mode == require-avc ]]; then require_avc=1; fi
+fi
+
 # 1. Core executables
 for bin in omasium omasium-cef omasium-ctl omasium-mcp; do
   if [[ ! -x "${TARGET_DIR}/${bin}" ]]; then
@@ -152,7 +160,7 @@ test_helper_profile() {
 }
 test_helper_profile "$BUNDLE"
 media_flags=()
-if [[ "${OMASIUM_REQUIRE_AVC:-0}" == 1 ]]; then media_flags+=(--require-avc); fi
+if [[ "$require_avc" == 1 ]]; then media_flags+=(--require-avc); fi
 scripts/media-playback --helper "$BUNDLE/lib/omasium/omasium-cef" --out "$STAGE_ROOT/media.json" "${media_flags[@]}" >/dev/null
 if [[ -f "$TARGET_DIR/engine.json" ]]; then
   cp "$TARGET_DIR/engine.json" "$BUNDLE/ENGINE_SOURCE.json"
