@@ -38,7 +38,7 @@
 Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust on [GPUI](https://www.gpui.rs/). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
 
 > [!NOTE]
-> **Pre-1.0 and moving fast.** Omasium is open source under the [MIT License](LICENSE), shipping Linux `x86_64` and `aarch64` prereleases on [GitHub Releases](https://github.com/bowerbird-si/omasium/releases) alongside [building from source](#install--build). Every one of the 21 workspace crates is linked live into the shipped binaries; see the [crate map](#crate-map).
+> **Pre-1.0 and moving fast.** Omasium is open source under the [MIT License](LICENSE), shipping Linux `x86_64` and `aarch64` builds on [GitHub Releases](https://github.com/bowerbird-si/omasium/releases) alongside [building from source](#install--build). Every one of the 21 workspace crates is linked live into the shipped binaries; see the [crate map](#crate-map).
 
 ## Features
 
@@ -229,7 +229,67 @@ A workspace of 21 crates, Rust 1.100.1, Edition 2024. **Linked into** shows whic
 
 ## Install & Build
 
-Download prebuilt Linux `x86_64` or `aarch64` bundles (with `SHA256SUMS.txt`, SPDX SBOM, Sigstore provenance, and Arch `PKGBUILD`) from [GitHub Releases](https://github.com/bowerbird-si/omasium/releases), or build from source below. The [Arch `PKGBUILD`](packaging/arch/PKGBUILD) (`omasium-bin`) installs `omasium`, `omasium-ctl` and `omasium-mcp`.
+Choose a [Linux release](https://github.com/bowerbird-si/omasium/releases) for `x86_64` or `aarch64`. Each includes the browser, `omasium-ctl` and `omasium-mcp`. See the [changelog](CHANGELOG.md) for version details.
+
+### Arch Linux and Omarchy
+
+Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
+
+```sh
+gh release download v0.2.0-alpha.1 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
+gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
+  grep '  PKGBUILD$' SHA256SUMS.txt | sha256sum -c - &&
+  makepkg -si
+```
+
+Once published, install from the AUR with `yay -S omasium-bin`.
+
+### Debian, Ubuntu and Fedora
+
+Native packages start with v0.2.0. After its release, choose one command for your distribution.
+
+```sh
+# Debian / Ubuntu
+file="omasium-0.2.0-linux-$(uname -m).deb"
+gh release download v0.2.0 -R bowerbird-si/omasium -p "$file" &&
+  gh attestation verify "$file" -R bowerbird-si/omasium &&
+  sudo apt install "./$file"
+```
+
+```sh
+# Fedora / Nobara
+file="omasium-0.2.0-linux-$(uname -m).rpm"
+gh release download v0.2.0 -R bowerbird-si/omasium -p "$file" &&
+  gh attestation verify "$file" -R bowerbird-si/omasium &&
+  sudo dnf install "./$file"
+```
+
+On Bazzite, use `rpm-ostree install "./$file"` for the verified RPM and reboot into the new deployment.
+
+### Nix
+
+With flakes enabled, run the pinned release directly or add the default package to Home Manager.
+
+```sh
+nix run github:bowerbird-si/omasium
+```
+
+### Portable archive
+
+Use GitHub CLI and GNU tar with zstd support. Verify the checksum list and the matching archive before extracting.
+
+```sh
+version=0.2.0-alpha.1
+bundle="omasium-$version-linux-$(uname -m)"
+gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p SHA256SUMS.txt &&
+  gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
+  awk -v file="$bundle.tar.zst" '$2 == file' SHA256SUMS.txt | sha256sum -c - &&
+  gh attestation verify "$bundle.tar.zst" -R bowerbird-si/omasium &&
+  tar --zstd -xf "$bundle.tar.zst" &&
+  "./$bundle/bin/omasium"
+```
+
+### Build from source
 
 **Arch / Omarchy**
 
@@ -307,15 +367,6 @@ Exports committed `HEAD` to a temporary directory, builds from an empty target a
 ### Test text input
 
 `scripts/input-smoke` starts its own Wayland display, session bus and Fcitx5 with Mozc in a temporary home, then exercises insertion, focus, palette navigation, Japanese conversion, clipboard and emoji deletion. See the [input verification record](docs/phase-2.md#26-keyboard-text-input-and-clipboard).
-
-### Verify signed releases
-
-Release archives ship with `SHA256SUMS.txt`, SPDX SBOMs and Sigstore/SLSA build provenance. Verify a download before you run it:
-
-```sh
-sha256sum -c SHA256SUMS.txt
-gh attestation verify omasium-*.tar.zst --repo bowerbird-si/omasium
-```
 
 ## Compatibility & Support Boundaries
 

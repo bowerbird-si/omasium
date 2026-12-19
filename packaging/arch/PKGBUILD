@@ -1,7 +1,9 @@
 # Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
 pkgname=omasium-bin
-pkgver=0.1.0
-_tagver=0.1.0
+pkgver=0.2.0
+_tagver=0.2.0
+# Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
+epoch=1
 pkgrel=1
 pkgdesc="Keyboard-first native Wayland browser built with Rust, GPUI, and CEF for Omarchy"
 arch=('x86_64' 'aarch64')
@@ -64,6 +66,8 @@ package() {
   install -Dm755 "${_root}/bin/omasium-ctl" "${pkgdir}/usr/bin/omasium-ctl"
   install -Dm755 "${_root}/bin/omasium-mcp" "${pkgdir}/usr/bin/omasium-mcp"
 
+  install -Dm644 "${_root}/share/metainfo/org.omasium.Browser.metainfo.xml" \
+    "${pkgdir}/usr/share/metainfo/org.omasium.Browser.metainfo.xml"
   install -Dm644 "${_root}/share/applications/omasium.desktop" \
     "${pkgdir}/usr/share/applications/omasium.desktop"
   install -Dm644 "${_root}/share/icons/hicolor/scalable/apps/omasium.svg" \

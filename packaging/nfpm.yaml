@@ -1,0 +1,59 @@
+name: omasium
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${NFPM_VERSION}"
+version_schema: none
+release: "1"
+maintainer: Omasium Maintainers <356658607+bowerbird-si@users.noreply.github.com>
+description: Keyboard-first Wayland browser with a native Rust shell and Chromium engine
+homepage: https://github.com/bowerbird-si/omasium
+license: MIT
+section: web
+contents:
+  - src: ./lib/omasium
+    dst: /usr/lib/omasium
+    type: tree
+  - src: /usr/lib/omasium/omasium
+    dst: /usr/bin/omasium
+    type: symlink
+  - src: ./bin/omasium-*
+    dst: /usr/bin/
+  - src: ./share
+    dst: /usr/share
+    type: tree
+  - src: ./BUILD_MANIFEST.json
+    dst: /usr/share/doc/omasium/BUILD_MANIFEST.json
+overrides:
+  deb:
+    depends:
+      - libasound2t64 | libasound2
+      - libatk-bridge2.0-0t64 | libatk-bridge2.0-0
+      - libatk1.0-0t64 | libatk1.0-0
+      - libcairo2
+      - libcups2t64 | libcups2
+      - libdbus-1-3
+      - libdrm2
+      - libexpat1
+      - libfontconfig1
+      - libfreetype6
+      - libgbm1
+      - libglib2.0-0t64 | libglib2.0-0
+      - libnspr4
+      - libnss3
+      - libpango-1.0-0
+      - libudev1
+      - libvulkan1
+      - libwayland-client0
+      - libx11-6
+      - libxcb1
+      - libxcomposite1
+      - libxdamage1
+      - libxext6
+      - libxfixes3
+      - libxkbcommon0
+      - libxrandr2
+  rpm:
+    depends: [alsa-lib, at-spi2-core, cairo, cups-libs, dbus-libs, expat, fontconfig,
+      freetype, glib2, libdrm, libwayland-client, libX11, libxcb, libXcomposite,
+      libXdamage, libXext, libXfixes, libxkbcommon, libXrandr, mesa-libgbm, nspr,
+      nss, pango, systemd-libs, vulkan-loader]

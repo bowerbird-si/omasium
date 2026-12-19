@@ -86,6 +86,11 @@ jobs:
             esac
           done
 
+      - name: Check Arch upgrades and generated metadata
+        run: |
+          docker run --rm -v "$PWD:/work:ro" -w /work archlinux:base-devel \
+            bash -ec 'useradd -m builder; runuser -u builder -- scripts/test-arch-release.sh'
+
   check-and-test:
     name: Build, clippy & test (${{ matrix.arch }})
     runs-on: ${{ matrix.runner }}

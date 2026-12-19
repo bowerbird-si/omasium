@@ -56,6 +56,7 @@ jobs:
             IS_TAG="false"
           fi
           VERSION="${TAG#v}"
+          [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z][a-zA-Z0-9.]*)?$ ]] || exit 2
           CEF_PIN="$(python3 -c 'import tomllib, pathlib; d = tomllib.loads(pathlib.Path("crates/omasium/Cargo.toml").read_text())["dependencies"]["cef"]; print((d["version"] if isinstance(d, dict) else d).lstrip("=^~"))')"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -126,6 +127,21 @@ jobs:
             --target-dir "target/release" \
             --output-dir "dist"
 
+      - name: Build native Debian and RPM packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -m)" in
+            x86_64) arch=x86_64; sha=494554fc9105c0bcea5c5e8e6cb9b4ac155ff5b22f27501c9e9e8d8803ca1c15 ;;
+            aarch64) arch=arm64; sha=c8fbda66464c76d0dff238ac6edbca5d818c14b333a10611f7dd9a492b7cefde ;;
+            *) exit 2 ;;
+          esac
+          archive="nfpm_2.49.2_Linux_$arch.tar.gz"
+          gh release download v2.49.2 -R goreleaser/nfpm -p "$archive"
+          echo "$sha  $archive" | sha256sum -c -
+          tar xzf "$archive" -C "$RUNNER_TEMP" nfpm
+          PATH="$RUNNER_TEMP:$PATH" scripts/package-linux.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
+
       - name: Generate deterministic SPDX 2.3 SBOM from Cargo metadata
         env:
           RELEASE_VERSION: ${{ steps.meta.outputs.version }}
@@ -171,10 +187,7 @@ jobs:
       - name: Attest build provenance (Sigstore / SLSA)
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: |
-            dist/omasium-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.zst
-            dist/omasium-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.tar.gz
-            dist/omasium-${{ steps.meta.outputs.version }}-linux-${{ matrix.arch }}.spdx.json
+          subject-path: dist/*
 
       - name: Upload release architecture bundle
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -187,6 +200,9 @@ jobs:
   publish-release:
     name: Publish GitHub Release & Arch PKGBUILD
     needs: build-linux
+    outputs:
+      prerelease: ${{ steps.finalize.outputs.prerelease }}
+      recipe_sha: ${{ steps.finalize.outputs.recipe_sha }}
     if: startsWith(github.ref, 'refs/tags/v') && !inputs.dry_run
     runs-on: ubuntu-latest
     permissions:
@@ -211,24 +227,16 @@ jobs:
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           VERSION="${TAG#v}"
-          PKGVER="${VERSION//-/.}"
+          scripts/render-pkgbuild.sh "$VERSION"
           IS_PRERELEASE="false"
           if [[ "$VERSION" == *-* ]]; then
             IS_PRERELEASE="true"
           fi
 
           cd release-assets
-          SHA_X86="$(sha256sum "omasium-${VERSION}-linux-x86_64.tar.zst" | awk '{print $1}')"
-          SHA_ARM="$(sha256sum "omasium-${VERSION}-linux-aarch64.tar.zst" | awk '{print $1}')"
-
-          sed \
-            -e "s/^pkgver=.*/pkgver=${PKGVER}/" \
-            -e "s/^_tagver=.*/_tagver=${VERSION}/" \
-            -e "s/^sha256sums_x86_64=.*/sha256sums_x86_64=('${SHA_X86}')/" \
-            -e "s/^sha256sums_aarch64=.*/sha256sums_aarch64=('${SHA_ARM}')/" \
-            ../packaging/arch/PKGBUILD > PKGBUILD
-
           sha256sum \
+            omasium-"${VERSION}"-linux-*.deb \
+            omasium-"${VERSION}"-linux-*.rpm \
             omasium-"${VERSION}"-linux-*.tar.zst \
             omasium-"${VERSION}"-linux-*.tar.gz \
             omasium-"${VERSION}"-linux-*.spdx.json \
@@ -236,6 +244,7 @@ jobs:
             PKGBUILD > SHA256SUMS.txt
 
           cat SHA256SUMS.txt
+          echo "recipe_sha=$(sha256sum PKGBUILD | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "prerelease=${IS_PRERELEASE}" >> "$GITHUB_OUTPUT"
@@ -243,7 +252,9 @@ jobs:
       - name: Attest SHA256SUMS.txt provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: release-assets/SHA256SUMS.txt
+          subject-path: |
+            release-assets/SHA256SUMS.txt
+            release-assets/PKGBUILD
 
       - name: Publish GitHub Release via gh CLI
         env:
@@ -259,8 +270,9 @@ jobs:
               "## Verification\n\n"
               "Verify download integrity and Sigstore/SLSA build provenance before installing:\n\n"
               "```bash\n"
-              "sha256sum -c SHA256SUMS.txt\n"
-              f"gh attestation verify omasium-{v}-linux-*.tar.zst --repo bowerbird-si/omasium\n"
+              "gh attestation verify SHA256SUMS.txt --repo bowerbird-si/omasium\n"
+              "sha256sum --ignore-missing -c SHA256SUMS.txt\n"
+              f"gh attestation verify omasium-{v}-linux-$(uname -m).tar.zst --repo bowerbird-si/omasium\n"
               "```\n\n"
               "## Install (Arch Linux / Omarchy)\n\n"
               "Download the attached `PKGBUILD` (pre-populated with this release's `x86_64` and `aarch64` SHA-256 sums) "
@@ -278,9 +290,52 @@ jobs:
             --title "Omasium $TAG" \
             --notes-file release-notes.md \
             "${EXTRA_ARGS[@]}" \
-            release-assets/omasium-"${VERSION}"-linux-*.tar.zst \
-            release-assets/omasium-"${VERSION}"-linux-*.tar.gz \
-            release-assets/omasium-"${VERSION}"-linux-*.spdx.json \
-            release-assets/omasium-"${VERSION}"-linux-*.manifest.json \
-            release-assets/PKGBUILD \
-            release-assets/SHA256SUMS.txt
+            release-assets/*
+
+  publish-aur:
+    needs: publish-release
+    if: github.event_name == 'push' && needs.publish-release.outputs.prerelease == 'false' && vars.AUR_PUBLISH_PAUSED != 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Check publishing key availability
+        id: key
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          if [[ -n "$AUR_KEY" ]]; then echo "enabled=true" >> "$GITHUB_OUTPUT"; fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.key.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+
+      - name: Generate .SRCINFO from this run's PKGBUILD
+        if: steps.key.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download "$GITHUB_REF_NAME" -p PKGBUILD -D recipe
+          echo "${{ needs.publish-release.outputs.recipe_sha }}  recipe/PKGBUILD" | sha256sum -c -
+          docker run --rm -v "$PWD:/work" -w /work archlinux:base-devel \
+            bash -ec 'useradd -m builder; chown builder recipe; runuser -u builder -- scripts/generate-srcinfo.sh recipe'
+
+      - name: Update omasium-bin
+        if: steps.key.outputs.enabled == 'true'
+        env:
+          AUR_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          key=$(mktemp)
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$AUR_KEY" > "$key"
+          unset AUR_KEY
+          export GIT_SSH_COMMAND="ssh -i $key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$PWD/packaging/arch/known_hosts"
+          git clone ssh://aur@aur.archlinux.org/omasium-bin.git aur
+          cp recipe/{PKGBUILD,.SRCINFO} aur/
+          cd aur
+          git add PKGBUILD .SRCINFO
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions[bot] -c user.email=41898282+github-actions[bot]@users.noreply.github.com \
+            commit -m "Update omasium-bin to $GITHUB_REF_NAME"
+          git push origin HEAD:master
