@@ -78,6 +78,22 @@ struct PaintSnapshot {
     frame: PresentedFrame,
 }
 
+/// Lightweight snapshot of a detached `TabSurface`'s view metadata transferred
+/// across windows without reloading the backing `omasium-cef` browser (`Wave C`).
+#[derive(Clone)]
+pub(super) struct DetachedSurfaceSnapshot {
+    pub(super) view_id: ViewId,
+    pub(super) document: u64,
+    pub(super) layout_revision: u64,
+    pub(super) title: String,
+    pub(super) back: bool,
+    pub(super) forward: bool,
+    pub(super) busy: bool,
+    pub(super) zoom_level: f64,
+    pub(super) mode: RenderMode,
+    pub(super) favicon: Option<Arc<gpui::Image>>,
+}
+
 /// Geometry, document, and frame-presentation state machine kept free of GPUI
 /// handles so transitions can be unit tested directly.
 #[derive(Debug)]
@@ -2012,6 +2028,7 @@ impl Shell {
         if is_fresh_host {
             self.replay_host_startup_state(initial_dark, initial_bg_rgb);
         }
+        self.controller.set_live_lifecycle_ack_mode(true);
         if !surviving_views.is_empty() {
             let (wake_tx, host_unavail, host_fps) = {
                 let host = self.host.as_ref().expect("host ensured");
@@ -2220,6 +2237,128 @@ impl Shell {
         });
     }
 
+    /// Detach a live `TabSurface` from this window WITHOUT closing its CEF browser,
+    /// releasing only this window's GPU/software image handles and unbinding the
+    /// view from this window's `HostRouter` endpoint (`Wave C`).
+    pub(super) fn detach_view_surface_for_transfer(
+        &mut self,
+        view_id: ViewId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<DetachedSurfaceSnapshot> {
+        if self.bound_input_view == Some(view_id) {
+            self.page_input.update(cx, |p, _| p.detach_sink());
+            self.bound_input_view = None;
+        }
+        let favicon = self.favicons_by_view.remove(&view_id);
+        let mut view = self.views.remove(&view_id)?;
+        let snapshot = DetachedSurfaceSnapshot {
+            view_id,
+            document: view.surface.document,
+            layout_revision: view.surface.layout.revision,
+            title: view.title.clone(),
+            back: view.back,
+            forward: view.forward,
+            busy: view.busy,
+            zoom_level: view.surface.zoom_level,
+            mode: view.mode,
+            favicon,
+        };
+        view.a11y.clear();
+        view.clear_popup(window);
+        view.clear_surface(self.host.as_ref(), window);
+        if let Some(host) = &self.host {
+            host.unbind_view(view_id);
+        }
+        self.remove_reader_state_for_view(view_id);
+        self.remove_mpris_for_view(view_id);
+        Some(snapshot)
+    }
+
+    /// Adopt an already-live CEF view into this window's shared `AppCefHost` and
+    /// `HostRouter`, requesting a fresh frame/GPU pool for this window's atlas
+    /// without reloading the page (`Wave C`).
+    pub(super) fn attach_transferred_view_surface(
+        &mut self,
+        snap: DetachedSurfaceSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        self.last_disconnect_error = None;
+        self.ensure_host(snap.mode, window, cx)?;
+        let (wake_tx, host_unavail) = {
+            let host = self.host.as_ref().expect("host ensured");
+            (
+                host.release_wake_tx.clone(),
+                host.accelerated_unavailable.clone(),
+            )
+        };
+        let bounds = self.chrome_layout(window).page_bounds;
+        let scale = window.scale_factor();
+        let next_rev = snap.layout_revision.saturating_add(1).max(2);
+        let layout = PageLayout::new(next_rev, bounds, scale);
+        let a11y_enabled = window.is_a11y_active();
+        let mut surface = TabSurface::new(
+            snap.view_id,
+            layout,
+            snap.mode,
+            false,
+            self.surface_registry.as_ref(),
+            wake_tx.as_ref(),
+            host_unavail,
+            cx,
+        );
+        surface.surface.document = snap.document;
+        surface.surface.zoom_level = snap.zoom_level;
+        surface.title = snap.title;
+        surface.back = snap.back;
+        surface.forward = snap.forward;
+        surface.busy = snap.busy;
+        if let Some(consumer) = &mut surface.gpu_consumer {
+            if snap.document > 0 {
+                let _ = consumer.set_document(DocumentId(snap.document));
+            }
+            let _ = consumer.set_geometry(GeometryRevision(layout.revision));
+            consumer.set_visible(true);
+        }
+        let a11y_cmd = surface.a11y.sync_active(a11y_enabled);
+        if let Some(favicon) = snap.favicon {
+            self.favicons_by_view.insert(snap.view_id, favicon);
+        }
+        if let Some(host) = &self.host {
+            // Rebind router ownership BEFORE requesting resize / GPU pool rebuild
+            // so the very next PoolAllocate & FrameReady route straight here.
+            host.bind_view(snap.view_id);
+            surface.flush_frame_control(Some(host));
+            host.session
+                .sender()
+                .send_view(snap.view_id.raw(), Control::Resize(layout));
+            host.session.send(&HostCommand::SetHidden {
+                view_id: snap.view_id.raw(),
+                hidden: false,
+            });
+            if snap.mode == RenderMode::Accelerated {
+                host.session
+                    .send_frame_control(&ConsumerMessage::RequestPoolRebuild {
+                        session: SessionId(snap.view_id.raw()),
+                        geometry: GeometryRevision(layout.revision),
+                        surface: SurfaceKind::MainPage,
+                        reason: PoolRebuildReason::GeometryChanged,
+                    });
+            }
+            if let Some(cmd) = a11y_cmd {
+                host.session.sender().send_view(snap.view_id.raw(), cmd);
+            }
+        }
+        self.views.insert(snap.view_id, surface);
+        self.bind_page_input_for_active_view(window, cx);
+        self.sync_window_title(window);
+        if !self.editing(window, cx) {
+            self.restore_address(window, cx);
+        }
+        Ok(())
+    }
+
     pub(super) fn apply_engine_effects(
         &mut self,
         effects: Vec<EngineEffect>,
@@ -2405,26 +2544,44 @@ impl Shell {
                         });
                     }
                 }
+                EngineEffect::RespondBeforeUnload { view_id, allow } => {
+                    if let Some(host) = &self.host {
+                        host.session.send(&HostCommand::RespondBeforeUnload {
+                            view_id: view_id.raw(),
+                            allow,
+                        });
+                    }
+                }
                 EngineEffect::CloseCefView { view_id, forced } => {
                     if let Some(host) = &self.host {
                         host.session.send(&HostCommand::CloseView {
                             view_id: view_id.raw(),
                             forced,
                         });
-                        host.unbind_view(view_id);
+                        if forced {
+                            host.unbind_view(view_id);
+                        }
                     }
-                    if self.bound_input_view == Some(view_id) {
-                        self.page_input.update(cx, |p, _| p.detach_sink());
-                        self.bound_input_view = None;
+                    if forced {
+                        if self.bound_input_view == Some(view_id) {
+                            self.page_input.update(cx, |p, _| p.detach_sink());
+                            self.bound_input_view = None;
+                        }
+                        if self
+                            .pending_before_unload
+                            .is_some_and(|(v, _)| v == view_id)
+                        {
+                            self.pending_before_unload = None;
+                        }
+                        if let Some(mut view) = self.views.remove(&view_id) {
+                            view.a11y.clear();
+                            view.clear_popup(window);
+                            view.clear_surface(self.host.as_ref(), window);
+                        }
+                        self.abort_passkey_for_view(view_id, window, cx);
+                        self.cdp_bridge.fail_view(view_id.raw(), "view closed");
+                        self.remove_mpris_for_view(view_id);
                     }
-                    if let Some(mut view) = self.views.remove(&view_id) {
-                        view.a11y.clear();
-                        view.clear_popup(window);
-                        view.clear_surface(self.host.as_ref(), window);
-                    }
-                    self.abort_passkey_for_view(view_id, window, cx);
-                    self.cdp_bridge.fail_view(view_id.raw(), "view closed");
-                    self.remove_mpris_for_view(view_id);
                 }
             }
         }
@@ -2441,6 +2598,8 @@ impl Shell {
             .update(cx, |p, cx| p.on_document_invalidated(window, cx));
         self.page_input.update(cx, |p, _| p.detach_sink());
         self.bound_input_view = None;
+        self.pending_before_unload = None;
+        self.controller.set_live_lifecycle_ack_mode(false);
         self.host.take();
         self.last_disconnect_error = Some("Browser engine disconnected".into());
 
@@ -2946,7 +3105,18 @@ impl Shell {
             HelperMessage::ViewCreated { .. } => return false,
             HelperMessage::ViewClosed { view_id } => {
                 let vid = ViewId::new(view_id);
+                if let Some(host) = &self.host {
+                    host.unbind_view(vid);
+                }
+                if self.bound_input_view == Some(vid) {
+                    self.page_input.update(cx, |p, _| p.detach_sink());
+                    self.bound_input_view = None;
+                }
+                if self.pending_before_unload.is_some_and(|(v, _)| v == vid) {
+                    self.pending_before_unload = None;
+                }
                 self.abort_passkey_for_view(vid, window, cx);
+                self.cdp_bridge.fail_view(vid.raw(), "view closed");
                 self.remove_reader_state_for_view(vid);
                 self.remove_mpris_for_view(vid);
                 self.favicons_by_view.remove(&vid);
@@ -2954,6 +3124,10 @@ impl Shell {
                     view.a11y.clear();
                     view.clear_popup(window);
                     view.clear_surface(self.host.as_ref(), window);
+                }
+                let fx = self.controller.on_cef_view_closed_ack(vid);
+                if !fx.is_empty() {
+                    self.apply_engine_effects(fx, window, cx);
                 }
                 return true;
             }
@@ -3629,6 +3803,42 @@ impl Shell {
                     },
                 );
                 false
+            }
+            HelperExtensionEvent::WebLifecycleStateApplied {
+                view_id,
+                frozen,
+                ok,
+            } => {
+                let fx = self.controller.on_web_lifecycle_state_applied(
+                    ViewId::new(view_id),
+                    frozen,
+                    ok,
+                );
+                if !fx.is_empty() {
+                    self.apply_engine_effects(fx, window, cx);
+                }
+                true
+            }
+            HelperExtensionEvent::BeforeUnloadRequested { view_id, is_reload } => {
+                let vid = ViewId::new(view_id);
+                if self.controller.on_before_unload_requested(vid, is_reload) {
+                    let fx = self.controller.respond_before_unload(vid, false);
+                    self.apply_engine_effects(fx, window, cx);
+                } else {
+                    self.pending_before_unload = Some((vid, is_reload));
+                }
+                true
+            }
+            HelperExtensionEvent::BeforeUnloadCancelled { view_id } => {
+                let vid = ViewId::new(view_id);
+                if self.pending_before_unload.is_some_and(|(v, _)| v == vid) {
+                    self.pending_before_unload = None;
+                }
+                let fx = self.controller.on_before_unload_cancelled(vid);
+                if !fx.is_empty() {
+                    self.apply_engine_effects(fx, window, cx);
+                }
+                true
             }
             other => {
                 let event = other;

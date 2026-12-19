@@ -27,9 +27,15 @@ const CDP_CALL_TIMEOUT_MS: i64 = 5_000;
 pub type CdpEmitter = Arc<dyn Fn(HelperExtensionEvent) + Send + Sync>;
 
 #[derive(Clone, Debug)]
+enum PendingCdpKind {
+    Automation { request_id: u64 },
+    WebLifecycle { frozen: bool },
+}
+
+#[derive(Clone, Debug)]
 struct PendingCdpCall {
     view_id: u64,
-    request_id: u64,
+    kind: PendingCdpKind,
     method: String,
 }
 
@@ -100,7 +106,7 @@ impl AutomationCdpRuntime {
             cdp_id,
             PendingCdpCall {
                 view_id,
-                request_id,
+                kind: PendingCdpKind::Automation { request_id },
                 method: method.to_owned(),
             },
         );
@@ -120,6 +126,58 @@ impl AutomationCdpRuntime {
         let _ = post_delayed_task(ThreadId::UI, Some(&mut timeout_task), CDP_CALL_TIMEOUT_MS);
     }
 
+    /// Execute Chromium CDP `Page.setWebLifecycleState` on `view_id` and emit a typed
+    /// [`HelperExtensionEvent::WebLifecycleStateApplied`] acknowledgement when Chromium replies.
+    pub fn set_web_lifecycle_state(
+        self: &Arc<Self>,
+        view_id: u64,
+        frozen: bool,
+        browser: Option<&Browser>,
+    ) {
+        let Some(host) = browser.and_then(|b| b.host()) else {
+            (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                view_id,
+                frozen,
+                ok: false,
+            });
+            return;
+        };
+        let cdp_id = self.next_cdp_id.fetch_add(1, Ordering::Relaxed);
+        let state = if frozen { "frozen" } else { "active" };
+        let envelope = json!({
+            "id": cdp_id,
+            "method": "Page.setWebLifecycleState",
+            "params": { "state": state },
+        });
+        let Ok(bytes) = serde_json::to_vec(&envelope) else {
+            (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                view_id,
+                frozen,
+                ok: false,
+            });
+            return;
+        };
+        self.pending.lock().unwrap().insert(
+            cdp_id,
+            PendingCdpCall {
+                view_id,
+                kind: PendingCdpKind::WebLifecycle { frozen },
+                method: "Page.setWebLifecycleState".to_owned(),
+            },
+        );
+        if host.send_dev_tools_message(Some(&bytes)) == 0 {
+            self.pending.lock().unwrap().remove(&cdp_id);
+            (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                view_id,
+                frozen,
+                ok: false,
+            });
+            return;
+        }
+        let mut timeout_task = CdpCallTimeoutTask::new(Arc::clone(self), cdp_id);
+        let _ = post_delayed_task(ThreadId::UI, Some(&mut timeout_task), CDP_CALL_TIMEOUT_MS);
+    }
+
     /// Fail any pending CDP calls owned by `view_id` when the view closes or crashes.
     pub fn fail_pending_for_view(&self, view_id: u64, reason: &str) {
         let removed: Vec<PendingCdpCall> = {
@@ -132,7 +190,18 @@ impl AutomationCdpRuntime {
             ids.into_iter().filter_map(|id| guard.remove(&id)).collect()
         };
         for req in removed {
-            self.emit_error(req.view_id, req.request_id, reason);
+            match req.kind {
+                PendingCdpKind::Automation { request_id } => {
+                    self.emit_error(req.view_id, request_id, reason);
+                }
+                PendingCdpKind::WebLifecycle { frozen } => {
+                    (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                        view_id: req.view_id,
+                        frozen,
+                        ok: false,
+                    });
+                }
+            }
         }
     }
 
@@ -154,41 +223,63 @@ impl AutomationCdpRuntime {
             return;
         };
 
-        let parsed: Value = raw_result
-            .filter(|b| !b.is_empty())
-            .and_then(|b| serde_json::from_slice(b).ok())
-            .unwrap_or_else(|| json!({}));
+        match req.kind {
+            PendingCdpKind::WebLifecycle { frozen } => {
+                (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                    view_id: req.view_id,
+                    frozen,
+                    ok: success,
+                });
+            }
+            PendingCdpKind::Automation { request_id } => {
+                let parsed: Value = raw_result
+                    .filter(|b| !b.is_empty())
+                    .and_then(|b| serde_json::from_slice(b).ok())
+                    .unwrap_or_else(|| json!({}));
 
-        if !success {
-            let msg = parsed
-                .get("message")
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("CDP method '{}' failed", req.method));
-            self.emit_error(req.view_id, req.request_id, &msg);
-            return;
+                if !success {
+                    let msg = parsed
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .unwrap_or_else(|| format!("CDP method '{}' failed", req.method));
+                    self.emit_error(req.view_id, request_id, &msg);
+                    return;
+                }
+
+                (self.emit)(HelperExtensionEvent::CdpResponse {
+                    view_id: req.view_id,
+                    request_id,
+                    ok: true,
+                    result: parsed,
+                    error: None,
+                });
+            }
         }
-
-        (self.emit)(HelperExtensionEvent::CdpResponse {
-            view_id: req.view_id,
-            request_id: req.request_id,
-            ok: true,
-            result: parsed,
-            error: None,
-        });
     }
 
     fn handle_timeout(&self, cdp_id: i32) {
         let pending = self.pending.lock().unwrap().remove(&cdp_id);
         if let Some(req) = pending {
-            self.emit_error(
-                req.view_id,
-                req.request_id,
-                &format!(
-                    "CDP method '{}' timed out after {} ms",
-                    req.method, CDP_CALL_TIMEOUT_MS
-                ),
-            );
+            match req.kind {
+                PendingCdpKind::Automation { request_id } => {
+                    self.emit_error(
+                        req.view_id,
+                        request_id,
+                        &format!(
+                            "CDP method '{}' timed out after {} ms",
+                            req.method, CDP_CALL_TIMEOUT_MS
+                        ),
+                    );
+                }
+                PendingCdpKind::WebLifecycle { frozen } => {
+                    (self.emit)(HelperExtensionEvent::WebLifecycleStateApplied {
+                        view_id: req.view_id,
+                        frozen,
+                        ok: false,
+                    });
+                }
+            }
         }
     }
 

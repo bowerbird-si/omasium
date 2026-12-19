@@ -420,25 +420,49 @@ pub fn apply_route_explanation(
             url,
             focus,
             workspace,
+            profile,
             ..
         }
         | RouteDecision::OpenTab {
             url,
             focus,
             workspace,
+            profile,
             ..
         } => {
+            let mut effects = Vec::new();
+            let switched_workspace = workspace.as_deref().and_then(|ws| {
+                let fx = controller.activate_workspace_by_name(ws)?;
+                effects.extend(fx);
+                Some(ws.to_owned())
+            });
+            let profile_override = (!profile.trim().is_empty()
+                && !profile.eq_ignore_ascii_case("Main"))
+            .then(|| {
+                controller
+                    .profiles()
+                    .into_iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(profile))
+                    .map(|p| p.id)
+                    .or_else(|| controller.create_profile(profile).ok())
+            })
+            .flatten();
             let activate = *focus != ExternalLinkFocus::Background;
             let page = Page::from_stored_url(url);
-            let (tab_id, effects) = controller.open_new_tab(page, None, activate)?;
+            let (tab_id, open_fx) =
+                controller.open_new_tab_in_profile(page, None, profile_override, activate)?;
+            effects.extend(open_fx);
             let toast = toast_from_cross.or_else(|| {
                 if !activate {
                     Some(format!(
                         "Opened in {}",
-                        workspace.as_deref().unwrap_or("background")
+                        switched_workspace
+                            .as_deref()
+                            .or(workspace.as_deref())
+                            .unwrap_or("background")
                     ))
                 } else {
-                    None
+                    switched_workspace.map(|ws| format!("Routed to workspace {ws}"))
                 }
             });
             Ok((
@@ -657,5 +681,48 @@ mod tests {
         let cleared = mpris.snapshot();
         assert_eq!(cleared.playback_status, MediaPlaybackStatus::Stopped);
         assert!(cleared.metadata.title.is_none());
+    }
+
+    #[test]
+    fn apply_route_explanation_switches_workspace_and_profile_when_routed() {
+        let mut cfg = OmasiumConfig::default();
+        cfg.routing.rules.push(RoutingRuleConfig {
+            host: Some("github.com".into()),
+            path: None,
+            source_app: Some("slack".into()),
+            scheme: None,
+            workspace: "Work".into(),
+            profile: Some("Engineering".into()),
+            focus: Some(ExternalLinkFocus::Activate),
+        });
+
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Start, None);
+        let _ = ctrl.create_and_activate_workspace("Work");
+        let _ = ctrl.switch_to_workspace_index(0);
+        assert_eq!(ctrl.workspace_chip_label(), "Main");
+
+        let transport = MockHyprlandTransport::new();
+        transport.push_response(
+            "j/activewindow",
+            r#"{"address":"0x1","class":"slack","title":"Slack","workspace":{"id":2,"name":"2"}}"#,
+        );
+        let hypr = HyprlandClient::new(transport);
+        let explanation = evaluate_external_url_with_hyprland(
+            "https://github.com/bowerbird-si/omasium?utm_source=slack",
+            None,
+            &cfg,
+            &[],
+            ctrl.state(),
+            &hypr,
+        )
+        .unwrap();
+        let (applied, _fx) = apply_route_explanation(&mut ctrl, &explanation).unwrap();
+        assert!(applied.tab_id.is_some());
+        assert_eq!(ctrl.workspace_chip_label(), "Work");
+        assert_eq!(ctrl.active_profile_name(), "Engineering");
+        assert_eq!(
+            ctrl.active_tab().unwrap().current_url,
+            "https://github.com/bowerbird-si/omasium"
+        );
     }
 }

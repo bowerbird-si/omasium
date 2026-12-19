@@ -949,16 +949,29 @@ pub fn render_passkey_modal(
                         ),
                 )
                 .when(show_fallback, |footer| {
-                    let fg = theme.foreground;
+                    let accent = theme.accent;
+                    let wash = theme.wash;
                     footer.child(
                         div()
                             .id("passkey-fallback-chromium")
                             .role(Role::Button)
                             .aria_label("Use Chromium dialog")
                             .cursor_pointer()
+                            .px(px(9.))
+                            .py(px(4.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .bg(rgb(theme.background))
                             .text_size(px(theme.text_meta()))
-                            .text_color(rgb(theme.muted))
-                            .hover(move |s| s.text_color(rgb(fg)).underline())
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(accent))
+                            .hover(move |s| s.bg(rgb(wash)))
+                            .tooltip(keybind_tooltip(
+                                "Native CTAP2/BlueZ is experimental — switch immediately to Chromium's WebAuthn dialog",
+                                None,
+                                theme,
+                            ))
                             .on_any_mouse_down(cx.listener(
                                 |this, event: &MouseDownEvent, window, cx| {
                                     cx.stop_propagation();

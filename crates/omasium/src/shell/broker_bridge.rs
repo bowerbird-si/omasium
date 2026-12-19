@@ -121,6 +121,7 @@ pub fn try_forward_urls_to_running_instance(socket_path: &Path, urls: &[String])
     };
     let mut forwarded = 0usize;
     for (idx, url) in urls.iter().enumerate() {
+        let use_route = url.starts_with("http://") || url.starts_with("https://");
         let req = ActionRequest::new(
             format!("cli-forward-{idx}"),
             omasium_protocol::ActionId::new("tab.open"),
@@ -128,6 +129,7 @@ pub fn try_forward_urls_to_running_instance(socket_path: &Path, urls: &[String])
         .with_args(json!({
             "url": url,
             "activate": idx + 1 == urls.len(),
+            "route": use_route,
         }));
         match client.send(&req) {
             Ok(resp) if resp.status == ActionStatus::Ok => forwarded += 1,

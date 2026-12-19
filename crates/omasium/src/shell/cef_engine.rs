@@ -170,10 +170,31 @@ pub enum EngineEffect {
         view_id: ViewId,
         frozen: bool,
     },
+    /// Answer an in-flight JavaScript `beforeunload` dialog on `view_id`.
+    RespondBeforeUnload {
+        view_id: ViewId,
+        allow: bool,
+    },
     CloseCefView {
         view_id: ViewId,
         forced: bool,
     },
+}
+
+/// Live cross-window tab payload transferred without closing or recreating the
+/// backing `omasium-cef` browser view (`Wave C`).
+#[derive(Clone, Debug)]
+pub struct DetachedTabTransfer {
+    pub url: String,
+    pub title: String,
+    pub view_id: Option<ViewId>,
+    pub document_id: Option<DocumentId>,
+    pub is_private: bool,
+    pub profile_name: String,
+    pub profile_storage_key: Option<String>,
+    pub shield: Option<ViewShieldSnapshot>,
+    pub audio: Option<ViewAudioState>,
+    pub nav: Option<ViewNavState>,
 }
 
 #[derive(Clone, Debug)]
@@ -198,6 +219,14 @@ pub struct ShellEngine {
     views: BTreeMap<ViewId, ViewEntry>,
     effects: Vec<EngineEffect>,
     events: Vec<EngineEvent>,
+    /// When `true` (live `omasium-cef` host attached), `SetWebLifecycleState` and
+    /// `CloseMode::Cooperative` wait for real helper acknowledgements instead of
+    /// committing optimistically.
+    live_ack_mode: bool,
+    /// View currently being detached live to another window (suppresses `CloseCefView`).
+    detached_view_skip_close: Option<ViewId>,
+    /// Pre-existing live CEF view being adopted by this window (suppresses `CreateCefView`).
+    adopted_view_pending: Option<(ViewId, Option<DocumentId>)>,
 }
 
 impl Default for ShellEngine {
@@ -217,6 +246,53 @@ impl ShellEngine {
             views: BTreeMap::new(),
             effects: Vec::new(),
             events: Vec::new(),
+            live_ack_mode: false,
+            detached_view_skip_close: None,
+            adopted_view_pending: None,
+        }
+    }
+
+    pub fn set_live_ack_mode(&mut self, enabled: bool) {
+        self.live_ack_mode = enabled;
+    }
+
+    pub fn ack_web_lifecycle_state(&mut self, view_id: ViewId, frozen: bool, ok: bool) {
+        let Some(entry) = self.views.get(&view_id) else {
+            return;
+        };
+        if ok {
+            self.events.push(EngineEvent::WebLifecycleStateChanged {
+                view_id,
+                document_id: entry.last_document_id,
+                state: if frozen {
+                    WebLifecycleState::Frozen
+                } else {
+                    WebLifecycleState::Active
+                },
+                revision: entry.activity_revision,
+            });
+        } else {
+            self.events.push(EngineEvent::LifecycleOpRejectedStale {
+                view_id,
+                op: TabLifecycleOp::SetWebLifecycleState {
+                    state: if frozen {
+                        WebLifecycleState::Frozen
+                    } else {
+                        WebLifecycleState::Active
+                    },
+                    expected_revision: entry.activity_revision,
+                },
+                current_revision: entry.activity_revision,
+            });
+        }
+    }
+
+    pub fn ack_view_closed(&mut self, view_id: ViewId) -> bool {
+        if self.views.remove(&view_id).is_some() {
+            self.events.push(EngineEvent::ViewClosed { view_id });
+            true
+        } else {
+            false
         }
     }
 
@@ -321,8 +397,13 @@ impl Engine for ShellEngine {
         if !self.contexts.contains_key(&spec.context_id) {
             return Err(EngineError::UnknownContext(spec.context_id));
         }
-        let view_id = ViewId::new(NEXT_GLOBAL_VIEW_ID.fetch_add(1, Ordering::Relaxed));
-        self.next_view_id = view_id.raw().saturating_add(1);
+        let adopted = self.adopted_view_pending.take();
+        let view_id = adopted
+            .map(|(vid, _)| vid)
+            .unwrap_or_else(|| ViewId::new(NEXT_GLOBAL_VIEW_ID.fetch_add(1, Ordering::Relaxed)));
+        if view_id.raw() >= self.next_view_id {
+            self.next_view_id = view_id.raw().saturating_add(1);
+        }
 
         let page = spec
             .initial_url
@@ -330,6 +411,7 @@ impl Engine for ShellEngine {
             .map(Page::from_stored_url)
             .unwrap_or(Page::Start);
         let cef_backed = page.is_web();
+        let last_document_id = adopted.and_then(|(_, doc)| doc);
 
         self.views.insert(
             view_id,
@@ -340,7 +422,7 @@ impl Engine for ShellEngine {
                 hidden: spec.initially_hidden,
                 focused: false,
                 activity_revision: 1,
-                last_document_id: None,
+                last_document_id,
             },
         );
         self.events.push(EngineEvent::ViewCreated {
@@ -350,11 +432,13 @@ impl Engine for ShellEngine {
 
         match page {
             Page::Web(route) => {
-                self.effects.push(EngineEffect::CreateCefView {
-                    view_id,
-                    route,
-                    initially_hidden: spec.initially_hidden,
-                });
+                if adopted.is_none() {
+                    self.effects.push(EngineEffect::CreateCefView {
+                        view_id,
+                        route,
+                        initially_hidden: spec.initially_hidden,
+                    });
+                }
             }
             ref native => {
                 self.emit_native_commit(view_id, native, NavigationKind::Initial);
@@ -510,19 +594,24 @@ impl Engine for ShellEngine {
                     });
                 }
                 let frozen = matches!(state, WebLifecycleState::Frozen);
-                if entry.cef_backed {
+                let cef_backed = entry.cef_backed;
+                let last_doc = entry.last_document_id;
+                let cur_rev = entry.activity_revision;
+                if cef_backed {
                     self.effects
                         .push(EngineEffect::SetWebLifecycleState { view_id, frozen });
                 }
-                self.events.push(EngineEvent::WebLifecycleStateChanged {
-                    view_id,
-                    document_id: entry.last_document_id,
-                    state: match state {
-                        WebLifecycleState::Active => WebLifecycleState::Active,
-                        WebLifecycleState::Frozen => WebLifecycleState::Frozen,
-                    },
-                    revision: entry.activity_revision,
-                });
+                if !self.live_ack_mode || !cef_backed {
+                    self.events.push(EngineEvent::WebLifecycleStateChanged {
+                        view_id,
+                        document_id: last_doc,
+                        state: match state {
+                            WebLifecycleState::Active => WebLifecycleState::Active,
+                            WebLifecycleState::Frozen => WebLifecycleState::Frozen,
+                        },
+                        revision: cur_rev,
+                    });
+                }
             }
             TabLifecycleOp::Close {
                 mode,
@@ -534,6 +623,19 @@ impl Engine for ShellEngine {
                         command_revision: expected_revision,
                         current_revision: entry.activity_revision,
                     });
+                }
+                if self.detached_view_skip_close == Some(view_id) {
+                    self.detached_view_skip_close = None;
+                    self.views.remove(&view_id);
+                    self.events.push(EngineEvent::ViewClosed { view_id });
+                    return Ok(());
+                }
+                if self.live_ack_mode && entry.cef_backed && mode == CloseMode::Cooperative {
+                    self.effects.push(EngineEffect::CloseCefView {
+                        view_id,
+                        forced: false,
+                    });
+                    return Ok(());
                 }
                 let removed = self.views.remove(&view_id).expect("checked present");
                 if removed.cef_backed {
@@ -561,10 +663,22 @@ impl Engine for ShellEngine {
     fn respond_before_unload(
         &mut self,
         view_id: ViewId,
-        _decision: BeforeUnloadDecision,
+        decision: BeforeUnloadDecision,
     ) -> Result<(), EngineError> {
-        if !self.views.contains_key(&view_id) {
+        let Some(entry) = self.views.get(&view_id) else {
             return Err(EngineError::UnknownView(view_id));
+        };
+        let allow = matches!(decision, BeforeUnloadDecision::Proceed);
+        if entry.cef_backed {
+            self.effects
+                .push(EngineEffect::RespondBeforeUnload { view_id, allow });
+        }
+        if !allow && (!self.live_ack_mode || !entry.cef_backed) {
+            let doc = entry.last_document_id;
+            self.events.push(EngineEvent::BeforeUnloadCancelled {
+                view_id,
+                document_id: doc,
+            });
         }
         Ok(())
     }
@@ -860,6 +974,278 @@ impl ShellController {
         let default_pid = ctrl.state.default_profile_id();
         ctrl.ensure_profile_persisted(default_pid);
         (ctrl, effects)
+    }
+
+    /// Create a new window controller adopting an already-live [`DetachedTabTransfer`]
+    /// directly as its sole initial tab — preserving Private/profile isolation and
+    /// keeping the live `omasium-cef` view alive with zero reload (`Wave C`).
+    pub fn new_with_detached_tab(
+        transfer: &DetachedTabTransfer,
+        store: Option<Store>,
+    ) -> (Self, Vec<EngineEffect>) {
+        let mut state = BrowserState::new();
+        let engine = ShellEngine::new();
+        let (window_id, store, persist_session) = if transfer.is_private {
+            let wid = state
+                .create_private_window()
+                .expect("creating private window cannot fail");
+            (wid, None, false)
+        } else {
+            let wid = state
+                .create_window(None)
+                .expect("creating browser window cannot fail");
+            (wid, store, true)
+        };
+        let main_workspace_icon = store
+            .as_ref()
+            .and_then(|s| s.get_preference("main_workspace_icon").ok().flatten());
+        let (ram_engine, memory_config, machine_ram_mib) = init_ram_engine(store.as_ref());
+        ram_engine.sync_policy_to_state(&mut state);
+        let mut ctrl = Self {
+            state,
+            engine,
+            window_id,
+            last_non_private_window_id: (!transfer.is_private).then_some(window_id),
+            main_workspace_icon,
+            closed_tabs: ClosedTabStack::default(),
+            store,
+            persist_session,
+            ulids: UlidGenerator::default(),
+            bookmark_library: BookmarkLibrary::new(),
+            reading_list: ReadingListManager::from_config(&ReadingListConfig::default()),
+            shield_views: BTreeMap::new(),
+            live_downloads: BTreeMap::new(),
+            last_download_completed_at: None,
+            download_pill_dismissed: false,
+            view_audio: BTreeMap::new(),
+            view_nav: BTreeMap::new(),
+            last_recorded_visit: BTreeMap::new(),
+            next_aux_view_id: 0x4000_0000_0001,
+            ram_engine,
+            memory_config,
+            machine_ram_mib,
+        };
+        if !transfer.is_private {
+            let default_pid = ctrl.state.default_profile_id();
+            ctrl.ensure_profile_persisted(default_pid);
+        }
+        let effects = match ctrl.attach_detached_tab(transfer) {
+            Ok((_, fx)) => fx,
+            Err(_) => Vec::new(),
+        };
+        (ctrl, effects)
+    }
+
+    /// Enable or disable acknowledgement-driven live CEF lifecycle transitions
+    /// (set to `true` once attached to a live `omasium-cef` helper).
+    pub fn set_live_lifecycle_ack_mode(&mut self, enabled: bool) {
+        self.engine.set_live_ack_mode(enabled);
+    }
+
+    /// Commit or reject a pending CDP `Page.setWebLifecycleState` transition once
+    /// `omasium-cef` emits [`HelperExtensionEvent::WebLifecycleStateApplied`].
+    pub fn on_web_lifecycle_state_applied(
+        &mut self,
+        view_id: ViewId,
+        frozen: bool,
+        ok: bool,
+    ) -> Vec<EngineEffect> {
+        self.engine.ack_web_lifecycle_state(view_id, frozen, ok);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.engine.drain_effects()
+    }
+
+    /// Commit a pending cooperative view close once `omasium-cef` emits
+    /// [`HelperMessage::ViewClosed`].
+    pub fn on_cef_view_closed_ack(&mut self, view_id: ViewId) -> Vec<EngineEffect> {
+        if self.engine.ack_view_closed(view_id) {
+            let _ = self.state.process_engine_events(&mut self.engine);
+        }
+        self.engine.drain_effects()
+    }
+
+    /// Abort a pending hibernation close and protect the tab as `ActiveDraft` when
+    /// `omasium-cef` reports [`HelperExtensionEvent::BeforeUnloadCancelled`].
+    pub fn on_before_unload_cancelled(&mut self, view_id: ViewId) -> Vec<EngineEffect> {
+        let doc = self
+            .state
+            .tab_by_view(view_id)
+            .and_then(|t| t.current_document_id);
+        self.engine.push_event(EngineEvent::BeforeUnloadCancelled {
+            view_id,
+            document_id: doc,
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.engine.drain_effects()
+    }
+
+    /// Handle [`HelperExtensionEvent::BeforeUnloadRequested`]. Returns `true` when
+    /// the view is undergoing cooperative RAM hibernation and MUST be cancelled
+    /// automatically without prompting the user.
+    #[must_use]
+    pub fn on_before_unload_requested(&mut self, view_id: ViewId, is_reload: bool) -> bool {
+        let tab_info = self.state.tab_by_view(view_id).map(|t| {
+            (
+                t.current_document_id,
+                matches!(
+                    t.lifecycle.pending,
+                    Some(omasium_core::PendingLifecycleOp::ClosingForHibernation { .. })
+                ),
+            )
+        });
+        let (doc, is_hibernating) = tab_info.unwrap_or((None, false));
+        self.engine.push_event(EngineEvent::BeforeUnloadRequested {
+            view_id,
+            document_id: doc,
+            is_reload,
+        });
+        let _ = self.state.process_engine_events(&mut self.engine);
+        is_hibernating
+    }
+
+    /// Dispatch a human or automatic [`BeforeUnloadDecision`] to `omasium-cef`.
+    pub fn respond_before_unload(&mut self, view_id: ViewId, allow: bool) -> Vec<EngineEffect> {
+        let decision = if allow {
+            BeforeUnloadDecision::Proceed
+        } else {
+            BeforeUnloadDecision::CancelAndProtect
+        };
+        let _ = self.engine.respond_before_unload(view_id, decision);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.engine.drain_effects()
+    }
+
+    /// Switch to the named workspace (case-insensitive) if it exists in this window.
+    pub fn activate_workspace_by_name(&mut self, name: &str) -> Option<Vec<EngineEffect>> {
+        let target = name.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let idx = self
+            .workspace_items()
+            .into_iter()
+            .find(|item| item.name.eq_ignore_ascii_case(target))
+            .map(|item| item.index)?;
+        Some(self.switch_to_workspace_index(idx))
+    }
+
+    /// Detach `tab_id` for live cross-window transfer WITHOUT closing its backing
+    /// `omasium-cef` view (zero reload, preserving DOM/scroll/forms/Private/profile).
+    pub fn detach_tab_live(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<(DetachedTabTransfer, Vec<EngineEffect>), CoreError> {
+        if self.tab_count() <= 1 {
+            return Err(CoreError::UnknownTab(tab_id));
+        }
+        let tab = self
+            .state
+            .tab(tab_id)
+            .cloned()
+            .ok_or(CoreError::UnknownTab(tab_id))?;
+        let (profile_name, profile_storage_key) = if tab.is_private {
+            ("Private".to_owned(), None)
+        } else {
+            let prof = self.state.profile(tab.profile_id);
+            let name = prof.map_or_else(|| "Main".to_owned(), |p| p.name.clone());
+            let key = prof
+                .filter(|p| !p.is_default)
+                .and_then(|p| p.storage_key.clone());
+            (name, key)
+        };
+        let shield = tab.view_id.and_then(|vid| self.shield_views.remove(&vid));
+        let audio = tab.view_id.and_then(|vid| self.view_audio.remove(&vid));
+        let nav = tab.view_id.and_then(|vid| self.view_nav.remove(&vid));
+        let transfer = DetachedTabTransfer {
+            url: tab.current_url.clone(),
+            title: tab.title.clone(),
+            view_id: tab.view_id,
+            document_id: tab.current_document_id,
+            is_private: tab.is_private,
+            profile_name,
+            profile_storage_key,
+            shield,
+            audio,
+            nav,
+        };
+        if let Some(vid) = tab.view_id {
+            self.engine.detached_view_skip_close = Some(vid);
+        }
+        let close_res = self.state.close_tab(tab_id, &mut self.engine);
+        self.engine.detached_view_skip_close = None;
+        close_res?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok((transfer, self.engine.drain_effects()))
+    }
+
+    /// Adopt a live [`DetachedTabTransfer`] into this window without emitting
+    /// `CreateCefView` (reusing its existing `ViewId`, profile, and Private isolation).
+    pub fn attach_detached_tab(
+        &mut self,
+        transfer: &DetachedTabTransfer,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        let mut effects = Vec::new();
+        if transfer.is_private && !self.is_private_workspace_active() {
+            effects.extend(self.switch_or_create_private_workspace(None));
+        }
+        let profile_override = if transfer.is_private {
+            None
+        } else if transfer.profile_name.eq_ignore_ascii_case("Main")
+            && transfer.profile_storage_key.is_none()
+        {
+            Some(self.state.default_profile_id())
+        } else {
+            let existing = self
+                .state
+                .profiles()
+                .into_iter()
+                .find(|p| {
+                    p.name.eq_ignore_ascii_case(&transfer.profile_name)
+                        || (transfer.profile_storage_key.is_some()
+                            && p.storage_key == transfer.profile_storage_key)
+                })
+                .map(|p| p.id);
+            if let Some(pid) = existing {
+                Some(pid)
+            } else {
+                self.create_profile(&transfer.profile_name).ok()
+            }
+        };
+
+        let page = Page::from_stored_url(&transfer.url);
+        if page.is_web()
+            && let Some(vid) = transfer.view_id
+        {
+            self.engine.adopted_view_pending = Some((vid, transfer.document_id));
+        }
+        let open_res = self.state.open_tab(
+            self.window_id,
+            transfer.url.clone(),
+            OpenTabOptions {
+                opener_tab_id: None,
+                profile_override,
+                activate: true,
+                title: Some(transfer.title.clone()),
+                cold: false,
+            },
+            &mut self.engine,
+        );
+        self.engine.adopted_view_pending = None;
+        let tab_id = open_res?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        if let Some(vid) = transfer.view_id {
+            if let Some(ref shield) = transfer.shield {
+                self.shield_views.insert(vid, shield.clone());
+            }
+            if let Some(audio) = transfer.audio {
+                self.view_audio.insert(vid, audio);
+            }
+            if let Some(nav) = transfer.nav {
+                self.view_nav.insert(vid, nav);
+            }
+        }
+        effects.extend(self.engine.drain_effects());
+        Ok((tab_id, effects))
     }
 
     /// Create an ephemeral Private window controller (never persists session or downloads).
@@ -2326,11 +2712,24 @@ impl ShellController {
         opener_tab_id: Option<TabId>,
         activate: bool,
     ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
+        self.open_new_tab_in_profile(page, opener_tab_id, None, activate)
+    }
+
+    /// Open a new tab targeting an explicit profile override (used by routing rules
+    /// and multi-profile launches).
+    pub fn open_new_tab_in_profile(
+        &mut self,
+        page: Page,
+        opener_tab_id: Option<TabId>,
+        profile_override: Option<ProfileId>,
+        activate: bool,
+    ) -> Result<(TabId, Vec<EngineEffect>), CoreError> {
         let tab_id = self.state.open_tab(
             self.window_id,
             page.address(),
             OpenTabOptions {
                 opener_tab_id,
+                profile_override,
                 activate,
                 title: Some(page.default_title().to_owned()),
                 ..Default::default()
@@ -4296,7 +4695,10 @@ impl ShellController {
             | HelperExtensionEvent::PdfPrintFinished { .. }
             | HelperExtensionEvent::PermissionRequested { .. }
             | HelperExtensionEvent::PermissionPromptDismissed { .. }
-            | HelperExtensionEvent::CdpResponse { .. } => {}
+            | HelperExtensionEvent::CdpResponse { .. }
+            | HelperExtensionEvent::WebLifecycleStateApplied { .. }
+            | HelperExtensionEvent::BeforeUnloadRequested { .. }
+            | HelperExtensionEvent::BeforeUnloadCancelled { .. } => {}
         }
     }
 
@@ -5444,5 +5846,107 @@ mod tests {
             view_id: bg_vid,
             frozen: false,
         }));
+    }
+
+    #[test]
+    fn live_ack_mode_defers_freeze_and_protects_beforeunload_drafts() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        ctrl.set_live_lifecycle_ack_mode(true);
+        let (bg_tab, _) = ctrl
+            .open_new_tab(Page::Web(Route::Draft), None, false)
+            .unwrap();
+        let bg_vid = ctrl.tab(bg_tab).unwrap().view_id.expect("bg view");
+
+        // Under live_ack_mode, freeze emits CDP command but does NOT mark T3Frozen until ack.
+        let (issued, freeze_effects) = ctrl.freeze_idle_tabs_now();
+        assert_eq!(issued, 1);
+        assert!(
+            freeze_effects.contains(&EngineEffect::SetWebLifecycleState {
+                view_id: bg_vid,
+                frozen: true,
+            })
+        );
+        assert_eq!(ctrl.tab(bg_tab).unwrap().tier(), TabLifecycleTier::T2Hidden);
+
+        // Once omasium-cef acknowledges Page.setWebLifecycleState("frozen"), tier commits.
+        let _ = ctrl.on_web_lifecycle_state_applied(bg_vid, true, true);
+        assert_eq!(ctrl.tab(bg_tab).unwrap().tier(), TabLifecycleTier::T3Frozen);
+
+        // Cooperative hibernation close emits CloseCefView(forced: false) without destroying the tab,
+        // and BeforeUnloadCancelled aborts hibernation and marks ActiveDraft protection.
+        let _ = ctrl.state.hibernate_tab(bg_tab, &mut ctrl.engine);
+        let _ = ctrl.state.process_engine_events(&mut ctrl.engine);
+        let close_fx = ctrl.engine.drain_effects();
+        assert!(close_fx.contains(&EngineEffect::CloseCefView {
+            view_id: bg_vid,
+            forced: false,
+        }));
+        assert!(ctrl.tab(bg_tab).unwrap().view_id.is_some());
+        assert!(ctrl.on_before_unload_requested(bg_vid, false));
+
+        let _ = ctrl.on_before_unload_cancelled(bg_vid);
+        let tab = ctrl.tab(bg_tab).unwrap();
+        assert_eq!(tab.view_id, Some(bg_vid));
+        assert!(tab.lifecycle.active_draft);
+        assert!(tab.lifecycle.before_unload_protected);
+    }
+
+    #[test]
+    fn live_cross_window_detach_and_reattach_preserves_view_id_private_and_profile_without_reload()
+    {
+        let (mut win1, _) = ShellController::new_with_initial_page(Page::Web(Route::Journal), None);
+        let work_pid = win1.create_profile("Work").unwrap();
+        let (work_tab, _) = win1
+            .open_new_tab_in_profile(Page::Web(Route::Draft), None, Some(work_pid), true)
+            .unwrap();
+        let work_vid = win1.tab(work_tab).unwrap().view_id.expect("work view");
+
+        // Detach live tab from Window 1 -> zero CloseCefView!
+        let (transfer, detach_fx) = win1.detach_tab_live(work_tab).unwrap();
+        assert_eq!(transfer.view_id, Some(work_vid));
+        assert_eq!(transfer.profile_name, "Work");
+        assert!(!transfer.is_private);
+        assert!(
+            !detach_fx
+                .iter()
+                .any(|fx| matches!(fx, EngineEffect::CloseCefView { view_id, .. } if *view_id == work_vid)),
+            "live detach must NEVER close the backing CEF view"
+        );
+        assert_eq!(win1.tab_count(), 1);
+
+        // Adopt directly into new Window 2 -> zero CreateCefView, same ViewId & profile!
+        let (win2, attach_fx) = ShellController::new_with_detached_tab(&transfer, None);
+        assert!(
+            !attach_fx
+                .iter()
+                .any(|fx| matches!(fx, EngineEffect::CreateCefView { .. })),
+            "live attach must NEVER recreate/reload the CEF view"
+        );
+        assert_eq!(win2.tab_count(), 1);
+        assert_eq!(win2.active_view_id(), Some(work_vid));
+        assert_eq!(win2.active_profile_name(), "Work");
+        assert!(win2.view_profile_storage_key(work_vid).is_some());
+
+        // Private tab live detach -> new Private window keeps is_private = true and zero reload.
+        let _ = win1.switch_or_create_private_workspace(Some(Page::Web(Route::Journal)));
+        let (priv_tab, _) = win1
+            .open_new_tab(Page::Web(Route::Controls), None, true)
+            .unwrap();
+        let priv_vid = win1.tab(priv_tab).unwrap().view_id.expect("private view");
+        let (priv_transfer, priv_detach_fx) = win1.detach_tab_live(priv_tab).unwrap();
+        assert!(priv_transfer.is_private);
+        assert_eq!(priv_transfer.view_id, Some(priv_vid));
+        assert!(!priv_detach_fx.iter().any(
+            |fx| matches!(fx, EngineEffect::CloseCefView { view_id, .. } if *view_id == priv_vid)
+        ));
+        let (priv_win2, priv_attach_fx) =
+            ShellController::new_with_detached_tab(&priv_transfer, None);
+        assert!(priv_win2.is_private_workspace_active());
+        assert_eq!(priv_win2.active_view_id(), Some(priv_vid));
+        assert!(
+            !priv_attach_fx
+                .iter()
+                .any(|fx| matches!(fx, EngineEffect::CreateCefView { .. }))
+        );
     }
 }

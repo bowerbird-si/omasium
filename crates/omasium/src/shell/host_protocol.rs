@@ -329,6 +329,8 @@ pub enum HostCommand {
     /// Freeze or thaw a background tab via CDP `Page.setWebLifecycleState("frozen"|"active")`
     /// (Phase 3 `E1`: `0` CPU ticks, `12 ms` wake, `100%` draft intact).
     SetWebLifecycleState { view_id: u64, frozen: bool },
+    /// Resolve a pending JavaScript `beforeunload` confirmation dialog on `view_id`.
+    RespondBeforeUnload { view_id: u64, allow: bool },
     /// Fill owner-approved vault credentials into the active page's login form
     /// (strictly browser-process origin-verified; credentials never logged or stored).
     FillVaultCredentials {
@@ -559,6 +561,16 @@ pub enum HelperExtensionEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
+    /// Acknowledgement emitted after Chromium executes `Page.setWebLifecycleState` on `view_id`.
+    WebLifecycleStateApplied {
+        view_id: u64,
+        frozen: bool,
+        ok: bool,
+    },
+    /// Emitted when a tab triggers a `beforeunload` confirmation dialog during navigation/close.
+    BeforeUnloadRequested { view_id: u64, is_reload: bool },
+    /// Emitted when a `beforeunload` dialog cancels close/hibernation to protect an unsaved draft.
+    BeforeUnloadCancelled { view_id: u64 },
 }
 
 impl HelperPacket {
@@ -593,7 +605,10 @@ impl HelperPacket {
                 | HelperExtensionEvent::PdfPrintFinished { view_id, .. }
                 | HelperExtensionEvent::PermissionRequested { view_id, .. }
                 | HelperExtensionEvent::PermissionPromptDismissed { view_id, .. }
-                | HelperExtensionEvent::CdpResponse { view_id, .. } => *view_id,
+                | HelperExtensionEvent::CdpResponse { view_id, .. }
+                | HelperExtensionEvent::WebLifecycleStateApplied { view_id, .. }
+                | HelperExtensionEvent::BeforeUnloadRequested { view_id, .. }
+                | HelperExtensionEvent::BeforeUnloadCancelled { view_id } => *view_id,
                 HelperExtensionEvent::ContextMenuRequested(req) => req.view_id,
                 HelperExtensionEvent::DevToolsStateChanged { target_view_id, .. } => {
                     *target_view_id

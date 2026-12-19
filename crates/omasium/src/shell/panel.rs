@@ -5425,12 +5425,17 @@ fn render_downloads_tab(
                                         }
                                     }))
                                     .when(!drag_path.is_empty(), |el| {
-                                        let payload =
-                                            DownloadDragPayload::from_path(drag_name.clone(), drag_path.clone());
+                                        let payload = DownloadDragPayload::from_path(
+                                            drag_name.clone(),
+                                            drag_path.clone(),
+                                        );
                                         el.on_drag(payload, move |p, _, _, cx| {
                                             cx.new(|_| DownloadDragGhost {
                                                 filename: p.filename.clone(),
                                             })
+                                        })
+                                        .external_drag_payload(|p: &DownloadDragPayload, _, _| {
+                                            p.to_external_drag_payload()
                                         })
                                     })
                                     .child(
