@@ -1,13 +1,16 @@
 mod a11y_view;
 mod adapter;
 mod engine;
+mod host_router;
 mod page_input;
 mod shell;
+mod shell_auth;
+mod shell_context;
+mod shell_reader;
 mod theme;
 mod web;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -16,9 +19,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{
     AnyElement, App, Bounds, ClipboardItem, Context, CursorStyle, Entity, FocusHandle, Focusable,
     FontWeight, KeyBinding, KeyDownEvent, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, ScrollDelta, ScrollEvent,
-    StyleRefinement, Task, WeakEntity, Window, WindowBounds, WindowOptions, actions, canvas, div,
-    prelude::*, px, rgb,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, Role, StyleRefinement, Task,
+    WeakEntity, Window, WindowBounds, WindowOptions, actions, canvas, div, prelude::*, px, rgb,
 };
 use gpui_base::input::{InputAccessibility, InputEvent, InputState, TextareaState};
 use omasium::diagnostics::{
@@ -28,21 +30,14 @@ use omasium::diagnostics::{
 use omasium::gpu_surface::{
     GpuSurfaceToken, create_synthetic_checkerboard_surface, to_consumer_capabilities,
 };
-use omasium::pointer::{KineticNext, KineticScroller, KineticWheelEvent, PointerButton};
+use omasium::pointer::{KineticScroller, PointerButton};
 use omasium::{Control, RenderMode, Route, frame_rate_from_interval};
 use omasium_config::{ConfigManager, PanelTab, VaultBackend};
-use omasium_core::{
-    FolderId, FolderKind, PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator,
-};
+use omasium_core::{PinId, RailEntry, SplitAxis, SplitPane, TabId, Ulid, UlidGenerator};
 use omasium_engine::ViewId;
-use omasium_extract::ExtractMode;
-use omasium_library::{SaveReadingRequest, expand_tilde};
-use omasium_notes::{NoteAccessContext, NoteScope, NotesError, NotesStore, expand_notes_dir};
-use omasium_omarchy::MprisCommand;
-use omasium_store::{
-    BookmarkRecord, NoteMetaRecord, NoteScopeKind, ReadingItemRecord, ReadingStatus, ShieldMode,
-};
-use omasium_webauthn::{CeremonyContext, TrustedFrameContext, WebAuthnRequest};
+use omasium_library::expand_tilde;
+use omasium_notes::{NoteAccessContext, NoteScope, NotesError, NotesStore};
+use omasium_store::{BookmarkRecord, NoteMetaRecord, NoteScopeKind, ReadingItemRecord, ShieldMode};
 
 use page_input::PageInput;
 use shell::agent_tab::{
@@ -50,28 +45,22 @@ use shell::agent_tab::{
     detect_omarchy_default_agent, resolve_agent_project_dir,
 };
 use shell::archive::{
-    ArchiveAction, ArchiveEntry, ArchiveScope, forget_archive_entry, query_archive_entries,
-    render_archive_page,
+    ArchiveAction, ArchiveEntry, ArchiveScope, query_archive_entries, render_archive_page,
 };
 use shell::automation_bridge::{
     LiveCdpBridge, LiveTabTarget, is_live_automation_action, spawn_live_automation_action,
 };
 use shell::broker_bridge::{
-    BrokerBridgeServer, BrokerRequestEnvelope, BrokerUiEffects,
-    dispatch_broker_action_with_private_step,
+    BrokerBridgeServer, BrokerRequestEnvelope, dispatch_broker_action_with_private_step,
 };
 use shell::cef_engine::{
     DetachedTabTransfer, Page, ShellController, open_default_store, store_to_wire_shield_mode,
 };
-use shell::context_menu::{ContextMenuAction, ContextMenuState, ContextMenuTarget};
 use shell::desktop_drag::export_download_uri_to_wayland;
 use shell::devtools::{DevToolsDock, DevToolsDrawerState, render_devtools_header};
 use shell::extensions::ExtensionsManager;
 use shell::find_bar::{FindBarState, count_text_matches, render_find_bar};
-use shell::host_protocol::{
-    ContextMenuEditAction, ContextMenuRequest, HostCommand, MAX_READER_IMAGE_BYTES, base64_decode,
-    validate_reader_image_url,
-};
+use shell::host_protocol::HostCommand;
 use shell::icons::{Icon, icon_svg, keybind_tooltip};
 use shell::layout::{
     PanelPresentation, RAIL_WIDTH, TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement,
@@ -79,31 +68,21 @@ use shell::layout::{
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
 };
-use shell::origin::{canonical_url, host_from_url, tab_display_label};
-use shell::overview::{
-    OverviewFilter, OverviewTarget, collect_overview_sections, render_overview_page,
-    step_overview_index,
-};
+use shell::origin::{host_from_url, tab_display_label};
+use shell::overview::{collect_overview_sections, render_overview_page};
 use shell::palette::{PaletteAction, PaletteItem, PaletteSources, build_palette_results};
 use shell::panel::{
     RightPanelState, RightPanelSurface, config_shield_to_store, open_note_in_external_editor,
     open_path_with_xdg, page_has_note, render_right_panel, resolve_active_note_key,
     reveal_path_in_folder, save_note_with_privacy_guard,
 };
-use shell::passkey_modal::{
-    PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
-};
+use shell::passkey_modal::{PasskeyModalSession, PasskeyPreviewStage};
 use shell::peek_pip::{WindowMode, render_peek_bar, render_pip_bar};
 use shell::permissions::{PendingPermissionPrompt, render_permission_prompt_card};
-use shell::rail::RailDragItem;
-use shell::rail::render_left_rail;
+use shell::rail::{RailDragItem, render_left_rail};
 use shell::reader_view::{
-    CachedDomSnapshot, PendingReaderNavigation, PendingSnapshotIntent, READER_LINE_SCROLL_PX,
-    ReaderImageCache, ReaderImageEntry, ReaderSnapshotManager, ReaderSource, ReaderTabState,
-    ReaderViewMode, SnapshotResolution, apply_reader_vertical_scroll_delta, collect_figure_urls,
-    decode_data_image_uri, decode_reader_image_bytes, embedded_fixture_html, format_copy_markdown,
-    html_from_a11y_tree, render_reader_viewport, resolve_local_fixture_figure_image,
-    save_article_to_reading_list_file,
+    PendingReaderNavigation, ReaderImageCache, ReaderSnapshotManager, ReaderTabState,
+    render_reader_viewport,
 };
 use shell::settings::{SettingsSection, SettingsSnapshot, render_settings_page};
 use shell::shortcuts::{
@@ -111,12 +90,8 @@ use shell::shortcuts::{
     HeldCtrlTransition, cycle_focus_region, resolve_escape_action,
 };
 use shell::sync_bridge::LiveSyncManager;
-use shell::topbar::{
-    TopbarNavState, compute_download_pill, compute_folded_audio_pill, render_top_bar,
-};
-use shell::trust_surfaces::{
-    LoanDuration, SupervisionManager, TrustModalState, render_connected_tab_banner,
-};
+use shell::topbar::{compute_download_pill, compute_folded_audio_pill, render_top_bar};
+use shell::trust_surfaces::{SupervisionManager, render_connected_tab_banner};
 use shell::vault_picker::{VaultPickerSession, vault_about_summary};
 use shell::views::{
     OverlayKind, RailFolderPrompt, ShellChromeState, render_mru_switcher, render_overlay,
@@ -218,100 +193,100 @@ struct SyntheticSurfaceState {
     error: Option<String>,
 }
 
-struct PendingReaderImageRequest {
-    view_id: ViewId,
-    is_private: bool,
-    url: String,
+pub(crate) struct PendingReaderImageRequest {
+    pub(crate) view_id: ViewId,
+    pub(crate) is_private: bool,
+    pub(crate) url: String,
 }
 
 pub(crate) struct Shell {
-    controller: ShellController,
-    config_manager: ConfigManager,
-    notes_store: NotesStore,
-    ulids: UlidGenerator,
-    render_preference: RenderPreference,
-    window_mode: WindowMode,
-    focus: FocusHandle,
-    rail_focus: FocusHandle,
-    right_panel_focus: FocusHandle,
-    agent_focus: FocusHandle,
-    dialog_close_focus: FocusHandle,
-    passkey_modal_focus: FocusHandle,
-    vault_modal_focus: FocusHandle,
-    trust_modal_focus: FocusHandle,
-    focus_region: FocusRegion,
-    address: Entity<InputState>,
-    address_editing: bool,
-    palette_input: Entity<InputState>,
-    archive_filter: Entity<InputState>,
-    overview_filter_input: Entity<InputState>,
-    read_filter: Entity<InputState>,
-    saved_filter: Entity<InputState>,
-    history_filter: Entity<InputState>,
-    downloads_filter: Entity<InputState>,
-    new_workspace_input: Entity<InputState>,
-    rail_folder_input: Entity<InputState>,
-    bookmark_folder_input: Entity<InputState>,
-    zap_selector_input: Entity<InputState>,
-    extension_path_input: Entity<InputState>,
-    find_input: Entity<InputState>,
-    note_textarea: Entity<TextareaState>,
-    note_syncing_programmatically: bool,
-    page_input: Entity<PageInput>,
-    invalid: bool,
-    engine: Option<String>,
-    chrome: ShellChromeState,
-    right_panel: RightPanelState,
-    agent_tab: AgentTabController,
-    reader_tabs: BTreeMap<TabId, ReaderTabState>,
-    reader_snapshots: ReaderSnapshotManager,
-    reader_images: ReaderImageCache,
-    next_reader_image_req_id: u64,
-    pending_reader_images: BTreeMap<u64, PendingReaderImageRequest>,
-    reader_snapshot_timeouts: BTreeMap<u64, Task<()>>,
-    reader_kinetic: KineticScroller,
-    reader_scroll_inertia_task: Option<Task<()>>,
-    reader_scroll_tab: Option<TabId>,
-    pending_reader_navigations: BTreeMap<ViewId, PendingReaderNavigation>,
-    pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
-    split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
-    devtools_drawer: Option<DevToolsDrawerState>,
-    devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
-    find_bar: FindBarState,
-    pending_permissions: Vec<PendingPermissionPrompt>,
-    pending_before_unload: Option<(ViewId, bool)>,
-    next_pdf_request_id: u64,
-    held_ctrl: HeldCtrlHints,
-    ctrl_hint_task: Option<Task<()>>,
-    switcher_delay_task: Option<Task<()>>,
-    toast_task: Option<Task<()>>,
-    download_pill_task: Option<Task<()>>,
-    mpris: MprisBridge,
-    _mpris_cmd_task: Option<Task<()>>,
-    private_step_guard: WindowPrivateStepGuard,
-    passkey_session: Option<PasskeyModalSession>,
-    passkey_poll_task: Option<Task<()>>,
-    vault_session: Option<VaultPickerSession>,
-    vault_summary_cache: (VaultBackend, String),
-    vault_probe_inflight: bool,
-    supervision: SupervisionManager,
-    extensions_manager: ExtensionsManager,
-    cdp_bridge: Arc<LiveCdpBridge>,
-    sync_manager: LiveSyncManager,
-    _ram_ticker_task: Option<Task<()>>,
-    host: Option<LiveHost>,
-    views: BTreeMap<ViewId, TabSurface>,
-    favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
-    favicons_by_host: BTreeMap<String, Arc<gpui::Image>>,
-    bound_input_view: Option<ViewId>,
-    last_synced_color_scheme: Option<(bool, u32)>,
-    last_disconnect_error: Option<String>,
-    synthetic_surface: Option<SyntheticSurfaceState>,
-    surface_registry: Option<Arc<gpui_renderer_wgpu::ExternalSurfaceRegistry>>,
-    chrome_flags_cache: std::cell::RefCell<Option<ChromeFlagsCacheEntry>>,
-    topbar_view: Entity<TopBarView>,
-    left_rail_view: Entity<LeftRailView>,
-    right_panel_view: Entity<RightPanelView>,
+    pub(crate) controller: ShellController,
+    pub(crate) config_manager: ConfigManager,
+    pub(crate) notes_store: NotesStore,
+    pub(crate) ulids: UlidGenerator,
+    pub(crate) render_preference: RenderPreference,
+    pub(crate) window_mode: WindowMode,
+    pub(crate) focus: FocusHandle,
+    pub(crate) rail_focus: FocusHandle,
+    pub(crate) right_panel_focus: FocusHandle,
+    pub(crate) agent_focus: FocusHandle,
+    pub(crate) dialog_close_focus: FocusHandle,
+    pub(crate) passkey_modal_focus: FocusHandle,
+    pub(crate) vault_modal_focus: FocusHandle,
+    pub(crate) trust_modal_focus: FocusHandle,
+    pub(crate) focus_region: FocusRegion,
+    pub(crate) address: Entity<InputState>,
+    pub(crate) address_editing: bool,
+    pub(crate) palette_input: Entity<InputState>,
+    pub(crate) archive_filter: Entity<InputState>,
+    pub(crate) overview_filter_input: Entity<InputState>,
+    pub(crate) read_filter: Entity<InputState>,
+    pub(crate) saved_filter: Entity<InputState>,
+    pub(crate) history_filter: Entity<InputState>,
+    pub(crate) downloads_filter: Entity<InputState>,
+    pub(crate) new_workspace_input: Entity<InputState>,
+    pub(crate) rail_folder_input: Entity<InputState>,
+    pub(crate) bookmark_folder_input: Entity<InputState>,
+    pub(crate) zap_selector_input: Entity<InputState>,
+    pub(crate) extension_path_input: Entity<InputState>,
+    pub(crate) find_input: Entity<InputState>,
+    pub(crate) note_textarea: Entity<TextareaState>,
+    pub(crate) note_syncing_programmatically: bool,
+    pub(crate) page_input: Entity<PageInput>,
+    pub(crate) invalid: bool,
+    pub(crate) engine: Option<String>,
+    pub(crate) chrome: ShellChromeState,
+    pub(crate) right_panel: RightPanelState,
+    pub(crate) agent_tab: AgentTabController,
+    pub(crate) reader_tabs: BTreeMap<TabId, ReaderTabState>,
+    pub(crate) reader_snapshots: ReaderSnapshotManager,
+    pub(crate) reader_images: ReaderImageCache,
+    pub(crate) next_reader_image_req_id: u64,
+    pub(crate) pending_reader_images: BTreeMap<u64, PendingReaderImageRequest>,
+    pub(crate) reader_snapshot_timeouts: BTreeMap<u64, Task<()>>,
+    pub(crate) reader_kinetic: KineticScroller,
+    pub(crate) reader_scroll_inertia_task: Option<Task<()>>,
+    pub(crate) reader_scroll_tab: Option<TabId>,
+    pub(crate) pending_reader_navigations: BTreeMap<ViewId, PendingReaderNavigation>,
+    pub(crate) pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
+    pub(crate) split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
+    pub(crate) devtools_drawer: Option<DevToolsDrawerState>,
+    pub(crate) devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
+    pub(crate) find_bar: FindBarState,
+    pub(crate) pending_permissions: Vec<PendingPermissionPrompt>,
+    pub(crate) pending_before_unload: Option<(ViewId, bool)>,
+    pub(crate) next_pdf_request_id: u64,
+    pub(crate) held_ctrl: HeldCtrlHints,
+    pub(crate) ctrl_hint_task: Option<Task<()>>,
+    pub(crate) switcher_delay_task: Option<Task<()>>,
+    pub(crate) toast_task: Option<Task<()>>,
+    pub(crate) download_pill_task: Option<Task<()>>,
+    pub(crate) mpris: MprisBridge,
+    pub(crate) _mpris_cmd_task: Option<Task<()>>,
+    pub(crate) private_step_guard: WindowPrivateStepGuard,
+    pub(crate) passkey_session: Option<PasskeyModalSession>,
+    pub(crate) passkey_poll_task: Option<Task<()>>,
+    pub(crate) vault_session: Option<VaultPickerSession>,
+    pub(crate) vault_summary_cache: (VaultBackend, String),
+    pub(crate) vault_probe_inflight: bool,
+    pub(crate) supervision: SupervisionManager,
+    pub(crate) extensions_manager: ExtensionsManager,
+    pub(crate) cdp_bridge: Arc<LiveCdpBridge>,
+    pub(crate) sync_manager: LiveSyncManager,
+    pub(crate) _ram_ticker_task: Option<Task<()>>,
+    pub(crate) host: Option<LiveHost>,
+    pub(crate) views: BTreeMap<ViewId, TabSurface>,
+    pub(crate) favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
+    pub(crate) favicons_by_host: BTreeMap<String, Arc<gpui::Image>>,
+    pub(crate) bound_input_view: Option<ViewId>,
+    pub(crate) last_synced_color_scheme: Option<(bool, u32)>,
+    pub(crate) last_disconnect_error: Option<String>,
+    pub(crate) synthetic_surface: Option<SyntheticSurfaceState>,
+    pub(crate) surface_registry: Option<Arc<gpui_renderer_wgpu::ExternalSurfaceRegistry>>,
+    pub(crate) chrome_flags_cache: std::cell::RefCell<Option<ChromeFlagsCacheEntry>>,
+    pub(crate) topbar_view: Entity<TopBarView>,
+    pub(crate) left_rail_view: Entity<LeftRailView>,
+    pub(crate) right_panel_view: Entity<RightPanelView>,
 }
 
 /// Cached GPUI entity for the Browser Top Bar (`Astra P1 #3`).
@@ -477,7 +452,7 @@ impl Shell {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn new(
+    pub(crate) fn new(
         page: Page,
         extra_pages: Vec<Page>,
         detached_transfer: Option<(DetachedTabTransfer, Option<DetachedSurfaceSnapshot>)>,
@@ -1348,7 +1323,7 @@ impl Shell {
         shell
     }
 
-    fn now_wall_ms(&self) -> u64 {
+    pub(crate) fn now_wall_ms(&self) -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
@@ -1458,13 +1433,13 @@ impl Shell {
         cx.notify();
     }
 
-    fn cancel_mru_cycle(&mut self) {
+    pub(crate) fn cancel_mru_cycle(&mut self) {
         self.switcher_delay_task = None;
         self.chrome.switcher_visible = false;
         self.controller.cancel_mru();
     }
 
-    fn sync_note_preview_cache(&mut self, cx: &App) {
+    pub(crate) fn sync_note_preview_cache(&mut self, cx: &App) {
         let content = self.note_textarea.read(cx).value().to_string();
         let url = self.committed_address().to_owned();
         let title = self
@@ -1498,7 +1473,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn show_toast_bg(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+    pub(crate) fn show_toast_bg(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
         self.chrome.toast_message = Some(message.into());
         self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1520,7 +1495,7 @@ impl Shell {
         self.chrome_flags_cache.borrow_mut().take();
     }
 
-    fn active_chrome_flags(&self) -> (bool, bool) {
+    pub(crate) fn active_chrome_flags(&self) -> (bool, bool) {
         let Some(tab) = self.controller.active_tab() else {
             return (false, false);
         };
@@ -1563,7 +1538,7 @@ impl Shell {
     // Phase 5.3 Live Broker IPC, MPRIS & Download Pill Timers
     // -------------------------------------------------------------------------
 
-    fn handle_broker_request(
+    pub(crate) fn handle_broker_request(
         &mut self,
         envelope: BrokerRequestEnvelope,
         window: &mut Window,
@@ -1753,7 +1728,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn handle_sync_broker_action(
+    pub(crate) fn handle_sync_broker_action(
         &mut self,
         caller: &omasium_broker::CallerIdentity,
         req: &omasium_protocol::ActionRequest,
@@ -1896,7 +1871,7 @@ impl Shell {
     // Wave 4 · Multi-Window, Little Omasium Peek, Floating PiP, Routing & Drag-Out
     // -------------------------------------------------------------------------
 
-    fn handle_window_broker_action(
+    pub(crate) fn handle_window_broker_action(
         &mut self,
         caller: &omasium_broker::CallerIdentity,
         req: &omasium_protocol::ActionRequest,
@@ -2338,1296 +2313,6 @@ impl Shell {
     }
 
     // -------------------------------------------------------------------------
-    // Native Omarchy-Themed GPUI Passkey Modal & Private Step (`BWB-1691`)
-    // -------------------------------------------------------------------------
-
-    #[must_use]
-    pub(crate) fn active_passkey_session(&self) -> Option<&PasskeyModalSession> {
-        self.passkey_session.as_ref()
-    }
-
-    #[must_use]
-    pub(crate) fn passkey_modal_focus(&self) -> &FocusHandle {
-        &self.passkey_modal_focus
-    }
-
-    #[must_use]
-    pub(crate) fn is_private_step_active(&self) -> bool {
-        self.passkey_session
-            .as_ref()
-            .is_some_and(PasskeyModalSession::is_private_step_active)
-            || self.chrome.overlay == Some(OverlayKind::PasskeyModal)
-            || self.supervision.is_private_step_active()
-    }
-
-    fn sync_broker_private_step(&self) {
-        self.private_step_guard
-            .set_active(self.is_private_step_active());
-    }
-
-    // -------------------------------------------------------------------------
-    // Wave 5 · External Agent Trust Surfaces, Lending, Private Hand-off & Bar Chip
-    // -------------------------------------------------------------------------
-
-    #[must_use]
-    pub(crate) fn active_trust_modal(&self) -> Option<&TrustModalState> {
-        self.supervision.active_modal.as_ref()
-    }
-
-    #[must_use]
-    pub(crate) fn trust_modal_focus(&self) -> &FocusHandle {
-        &self.trust_modal_focus
-    }
-
-    fn active_tab_loan_preview_text(&self) -> (String, String, String) {
-        let url = self.committed_address().to_owned();
-        let title = self
-            .active_view()
-            .map(|v| v.title.clone())
-            .filter(|t| !t.is_empty())
-            .or_else(|| self.controller.active_tab().map(|t| t.title.clone()))
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| tab_display_label("", &url));
-        if let Some(reader) = self.active_reader_state()
-            && !reader.loading
-        {
-            return (
-                title,
-                url,
-                reader.markdown_for_copy(omasium_config::ReaderCopyFormat::Body),
-            );
-        }
-        let source = self.build_reader_source_for_active_tab();
-        let extracted =
-            ReaderTabState::from_source(source, &self.config_manager.config().reader, false);
-        let md = extracted.markdown_for_copy(omasium_config::ReaderCopyFormat::Body);
-        (title, url, md)
-    }
-
-    pub(crate) fn open_lend_tab_modal_for_active(
-        &mut self,
-        client_label: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            self.show_toast("No active tab to lend", window, cx);
-            return;
-        };
-        if self.controller.is_private_workspace_active() {
-            self.show_toast("Private tabs cannot be lent to external agents", window, cx);
-            return;
-        }
-        let (title, url, raw_text) = self.active_tab_loan_preview_text();
-        let origin = host_from_url(&url);
-        let origin_display = if origin.is_empty() { url } else { origin };
-        self.supervision.open_lend_tab_modal(
-            tab_id,
-            client_label.unwrap_or_else(|| "External CLI / MCP Client".to_owned()),
-            title,
-            origin_display,
-            &raw_text,
-        );
-        self.chrome.open_overlay(OverlayKind::TrustModal);
-        self.suspend_page_interaction(window, cx);
-        self.trust_modal_focus.focus(window, cx);
-        self.sync_broker_private_step();
-        if let (Some(vid), Some(sender)) = (
-            self.controller.active_view_id(),
-            self.host.as_ref().map(LiveHost::sender),
-        ) {
-            let bridge = Arc::clone(&self.cdp_bridge);
-            let view_raw = vid.raw();
-            cx.spawn(async move |this, cx| {
-                let fetched = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let val = bridge
-                            .call(
-                                &sender,
-                                view_raw,
-                                "Runtime.evaluate",
-                                serde_json::json!({
-                                    "expression": "document.body ? document.body.innerText : ''",
-                                    "returnByValue": true
-                                }),
-                                None,
-                                Duration::from_secs(2),
-                            )
-                            .ok()?;
-                        val.pointer("/result/value")
-                            .and_then(serde_json::Value::as_str)
-                            .map(str::to_owned)
-                    })
-                    .await;
-                if let Some(live_text) = fetched
-                    && !live_text.trim().is_empty()
-                {
-                    let _ = this.update(cx, |shell, cx| {
-                        shell
-                            .supervision
-                            .update_lend_tab_preview(tab_id, &live_text);
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn open_pairing_consent_modal(
-        &mut self,
-        client_label: String,
-        requested_action: String,
-        reason: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> String {
-        let tab_id = self
-            .controller
-            .active_tab_id()
-            .unwrap_or_else(|| TabId::from_ulid(omasium_core::Ulid::from_u128(1)));
-        let url = self.committed_address().to_owned();
-        let host = host_from_url(&url);
-        let origin = if host.is_empty() { url } else { host };
-        let decision_id = self.supervision.request_grant_modal(
-            tab_id,
-            client_label,
-            requested_action,
-            origin,
-            reason,
-        );
-        self.chrome.open_overlay(OverlayKind::TrustModal);
-        self.suspend_page_interaction(window, cx);
-        self.trust_modal_focus.focus(window, cx);
-        self.sync_broker_private_step();
-        cx.notify();
-        decision_id
-    }
-
-    pub(crate) fn enter_private_handoff_modal(
-        &mut self,
-        tab_id: TabId,
-        origin: String,
-        reason: omasium_omarchy::WaitingReason,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> String {
-        let session_id = self
-            .supervision
-            .enter_private_handoff(tab_id, origin, reason);
-        self.chrome.toast_message = None;
-        self.chrome.open_overlay(OverlayKind::TrustModal);
-        self.suspend_page_interaction(window, cx);
-        self.trust_modal_focus.focus(window, cx);
-        self.sync_broker_private_step();
-        cx.notify();
-        session_id
-    }
-
-    pub(crate) fn set_lend_modal_duration(
-        &mut self,
-        duration: LoanDuration,
-        cx: &mut Context<Self>,
-    ) {
-        self.supervision.set_lend_duration(duration);
-        cx.notify();
-    }
-
-    pub(crate) fn approve_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let approved = self.supervision.approve_active_modal();
-        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        if let Some(sess) = approved {
-            self.show_toast(
-                format!("Approved {} · {}", sess.client_label, sess.state.summary()),
-                window,
-                cx,
-            );
-        }
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn deny_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.supervision.deny_active_modal();
-        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn take_over_agent_session(
-        &mut self,
-        session_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.supervision.take_over_session(&session_id);
-        if self.chrome.overlay == Some(OverlayKind::TrustModal)
-            && self.supervision.active_modal.is_none()
-        {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        self.show_toast("You took over control (external agent paused)", window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn hand_back_agent_session(
-        &mut self,
-        session_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.supervision.hand_back_session(&session_id);
-        self.sync_broker_private_step();
-        self.show_toast("Handed control back to connected agent", window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn disconnect_agent_session(
-        &mut self,
-        session_id: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.supervision.disconnect_session(&session_id);
-        if self.chrome.overlay == Some(OverlayKind::TrustModal)
-            && self.supervision.active_modal.is_none()
-        {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        self.show_toast("Disconnected external agent session", window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn disconnect_all_agent_sessions(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.supervision.disconnect_all();
-        if self.chrome.overlay == Some(OverlayKind::TrustModal) {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        self.show_toast("Revoked all connected external agents", window, cx);
-        cx.notify();
-    }
-
-    fn handle_supervision_broker_action(
-        &mut self,
-        caller: &omasium_broker::CallerIdentity,
-        req: &omasium_protocol::ActionRequest,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> omasium_protocol::ActionResponse {
-        match req.action.as_str() {
-            "supervision.status" => {
-                let sessions: Vec<_> = self
-                    .supervision
-                    .sessions()
-                    .into_iter()
-                    .map(|s| {
-                        serde_json::json!({
-                            "session_id": s.session_id,
-                            "client_label": s.client_label,
-                            "tab_id": s.tab_id.to_string(),
-                            "origin": s.origin,
-                            "state": s.state.state_label(),
-                            "summary": s.state.summary(),
-                        })
-                    })
-                    .collect();
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "private_step_active": self.is_private_step_active(),
-                        "bar_chip": self.supervision.bar_chip_state(),
-                        "sessions": sessions,
-                    }),
-                )
-            }
-            "supervision.request_grant" => {
-                let requested_action = req
-                    .args
-                    .get("requested_action")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("page.snapshot")
-                    .to_owned();
-                let reason = req
-                    .args
-                    .get("reason")
-                    .and_then(serde_json::Value::as_str)
-                    .unwrap_or("External client requested scoped access to this tab.")
-                    .to_owned();
-                let caller_sum = caller.summary();
-                let client_label = req
-                    .args
-                    .get("client_label")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or(caller_sum.label)
-                    .unwrap_or(caller_sum.id);
-                let decision_id = self.open_pairing_consent_modal(
-                    client_label,
-                    requested_action,
-                    reason,
-                    window,
-                    cx,
-                );
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "pending_decision": true,
-                        "decision_id": decision_id,
-                    }),
-                )
-            }
-            "supervision.request_loan" => {
-                let caller_sum = caller.summary();
-                let client_label = req
-                    .args
-                    .get("client_label")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-                    .or(caller_sum.label)
-                    .or(Some(caller_sum.id));
-                self.open_lend_tab_modal_for_active(client_label, window, cx);
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "pending_decision": true,
-                        "modal": "lend_tab",
-                    }),
-                )
-            }
-            "supervision.private_step_enter" => {
-                if !caller.is_owner() {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::Denied,
-                        "owner_only_action",
-                        "entering Private Hand-off requires owner authority",
-                    );
-                }
-                let Some(tab_id) = self.controller.active_tab_id() else {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::StaleTarget,
-                        "no_active_tab",
-                        "no active tab available for Private Hand-off",
-                    );
-                };
-                let url = self.committed_address().to_owned();
-                let host = host_from_url(&url);
-                let origin = if host.is_empty() { url } else { host };
-                let reason = match req.args.get("reason").and_then(serde_json::Value::as_str) {
-                    Some("two_factor") | Some("2fa") => omasium_omarchy::WaitingReason::TwoFactor,
-                    Some("passkey") => omasium_omarchy::WaitingReason::Passkey,
-                    Some("payment") => omasium_omarchy::WaitingReason::Payment,
-                    Some("captcha") => omasium_omarchy::WaitingReason::Captcha,
-                    _ => omasium_omarchy::WaitingReason::PrivateHandoff,
-                };
-                let sid = self.enter_private_handoff_modal(tab_id, origin, reason, window, cx);
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "session_id": sid,
-                        "private_step_active": true,
-                    }),
-                )
-            }
-            "supervision.decision_approve" | "supervision.private_step_resume" => {
-                if !caller.is_owner() {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::Denied,
-                        "human_decision_required",
-                        "external clients cannot self-approve decisions or resume from Private Hand-off",
-                    );
-                }
-                self.approve_trust_modal(window, cx);
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "resolved": "approved",
-                        "bar_chip": self.supervision.bar_chip_state(),
-                    }),
-                )
-            }
-            "supervision.decision_deny" => {
-                if !caller.is_owner() {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::Denied,
-                        "human_decision_required",
-                        "external clients cannot resolve broker trust decisions",
-                    );
-                }
-                self.deny_trust_modal(window, cx);
-                omasium_protocol::ActionResponse::ok(
-                    req,
-                    serde_json::json!({
-                        "resolved": "denied",
-                        "bar_chip": self.supervision.bar_chip_state(),
-                    }),
-                )
-            }
-            "loan.read" => {
-                if self.is_private_step_active() {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::Denied,
-                        "private_step_suspended",
-                        "loan reads are suspended during an active Private Step",
-                    );
-                }
-                let tab_id = req
-                    .target
-                    .tab_id
-                    .as_deref()
-                    .and_then(|s| s.parse::<TabId>().ok())
-                    .or_else(|| self.controller.active_tab_id());
-                let Some(tid) = tab_id else {
-                    return omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::StaleTarget,
-                        "no_active_tab",
-                        "no active tab available for loan.read",
-                    );
-                };
-                match self.supervision.consume_loan_for_tab(tid) {
-                    Some((loan_id, text, duration)) => omasium_protocol::ActionResponse::ok(
-                        req,
-                        serde_json::json!({
-                            "loan_id": loan_id,
-                            "duration": duration.label(),
-                            "ttl_secs": duration.ttl_secs(),
-                            "text": text,
-                        }),
-                    ),
-                    None => omasium_protocol::ActionResponse::err(
-                        req,
-                        omasium_protocol::ActionStatus::Denied,
-                        "no_active_loan",
-                        "no human-approved read-only loan exists for this tab",
-                    ),
-                }
-            }
-            _ => omasium_protocol::ActionResponse::err(
-                req,
-                omasium_protocol::ActionStatus::Unsupported,
-                "unknown_supervision_action",
-                "unsupported supervision action",
-            ),
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_webauthn_request(
-        &mut self,
-        view_id: ViewId,
-        request_id: String,
-        frame_url: String,
-        cross_origin: bool,
-        permissions_policy_allowed: bool,
-        request_json: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let request = match WebAuthnRequest::from_envelope_json(&request_json) {
-            Ok(req) => req,
-            Err(err) => {
-                self.send_host_command(HostCommand::WebAuthnReject {
-                    request_id,
-                    view_id: view_id.raw(),
-                    dom_error_name: err.dom_exception_name().to_owned(),
-                    message: err.to_string(),
-                });
-                return;
-            }
-        };
-
-        // W3C WebAuthn allows only one active ceremony per user agent at a time;
-        // if only a dev preview is open, replace it cleanly.
-        if let Some(existing) = self.passkey_session.as_ref() {
-            if !existing.is_preview() {
-                self.send_host_command(HostCommand::WebAuthnReject {
-                    request_id,
-                    view_id: view_id.raw(),
-                    dom_error_name: "InvalidStateError".to_owned(),
-                    message: "Another passkey ceremony is already in progress.".to_owned(),
-                });
-                return;
-            }
-            self.finish_passkey_modal(None, window, cx);
-        }
-
-        let tab = self.controller.tab_by_view(view_id);
-        let profile_name = self.controller.active_profile_name();
-        let is_private_window =
-            self.controller.view_is_private(view_id) || tab.is_some_and(|t| t.is_private);
-        let top_level_url = tab.map(|t| t.current_url.clone()).filter(|u| !u.is_empty());
-
-        let frame = if cross_origin {
-            let top = top_level_url.unwrap_or_else(|| frame_url.clone());
-            TrustedFrameContext::iframe(
-                top,
-                frame_url,
-                permissions_policy_allowed,
-                permissions_policy_allowed,
-            )
-        } else {
-            TrustedFrameContext {
-                frame_url,
-                top_level_url: None,
-                permissions_policy_create: permissions_policy_allowed,
-                permissions_policy_get: permissions_policy_allowed,
-            }
-        };
-
-        let ctx = CeremonyContext::owner_top_level(profile_name, "")
-            .with_frame(frame)
-            .with_private_window(is_private_window);
-
-        match PasskeyModalSession::start_live(request_id.clone(), view_id, ctx, request) {
-            Ok(session) => {
-                self.present_passkey_session(session, window, cx);
-            }
-            Err(err) => {
-                self.send_host_command(HostCommand::WebAuthnReject {
-                    request_id,
-                    view_id: view_id.raw(),
-                    dom_error_name: err.dom_exception_name().to_owned(),
-                    message: err.to_string(),
-                });
-            }
-        }
-    }
-
-    pub(crate) fn handle_webauthn_aborted(
-        &mut self,
-        view_id: ViewId,
-        request_id: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let matches = self
-            .passkey_session
-            .as_ref()
-            .is_some_and(|s| s.matches_request(view_id, request_id));
-        if matches {
-            if let Some(session) = self.passkey_session.as_mut() {
-                session.abort_by_page();
-            }
-            self.finish_passkey_modal(None, window, cx);
-        }
-    }
-
-    pub(crate) fn abort_passkey_for_view(
-        &mut self,
-        view_id: ViewId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let matches = self
-            .passkey_session
-            .as_ref()
-            .is_some_and(|s| s.view_id() == Some(view_id));
-        if matches {
-            if let Some(session) = self.passkey_session.as_mut() {
-                session.abort_by_page();
-            }
-            self.finish_passkey_modal(None, window, cx);
-        }
-    }
-
-    pub(crate) fn abort_live_passkey_on_disconnect(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .passkey_session
-            .as_ref()
-            .is_some_and(|s| !s.is_preview())
-        {
-            if let Some(session) = self.passkey_session.as_mut() {
-                session.abort_by_page();
-            }
-            self.finish_passkey_modal(None, window, cx);
-        }
-    }
-
-    pub(crate) fn open_passkey_preview(
-        &mut self,
-        stage: PasskeyPreviewStage,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let profile = self.controller.active_profile_name();
-        let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
-        match PasskeyModalSession::start_preview(profile, is_private, stage) {
-            Ok(session) => {
-                self.present_passkey_session(session, window, cx);
-            }
-            Err(err) => {
-                self.show_toast(format!("Passkey preview error: {err}"), window, cx);
-            }
-        }
-    }
-
-    fn present_passkey_session(
-        &mut self,
-        session: PasskeyModalSession,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cancel_held_ctrl_hints(cx);
-        self.cancel_mru_cycle();
-        self.address_editing = false;
-        self.passkey_session = Some(session);
-        self.chrome.open_overlay(OverlayKind::PasskeyModal);
-        self.sync_broker_private_step();
-        self.suspend_page_interaction(window, cx);
-        self.page_input
-            .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        self.passkey_modal_focus.focus(window, cx);
-        self.start_passkey_poll_loop(window, cx);
-        cx.notify();
-    }
-
-    fn start_passkey_poll_loop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.passkey_poll_task = Some(cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let keep_running = this.update_in(cx, |shell, window, cx| {
-                    let Some(session) = shell.passkey_session.as_mut() else {
-                        return false;
-                    };
-                    if session.is_preview() {
-                        return true;
-                    }
-                    let prev_phase = session.phase().clone();
-                    let (should_close, cmd) = session.poll();
-                    if should_close {
-                        if let Some(s) = shell.passkey_session.as_mut() {
-                            s.acknowledge_private_step_resume();
-                        }
-                        shell.finish_passkey_modal(cmd, window, cx);
-                        return false;
-                    }
-                    if let Some(s) = shell.passkey_session.as_ref()
-                        && s.phase() != &prev_phase
-                    {
-                        cx.notify();
-                    }
-                    true
-                });
-                if !matches!(keep_running, Ok(true)) {
-                    break;
-                }
-            }
-        }));
-    }
-
-    pub(crate) fn handle_passkey_modal_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let Some(phase) = self.passkey_session.as_ref().map(|s| s.phase().clone()) else {
-            return false;
-        };
-        let ks = &event.keystroke;
-        match classify_passkey_key(&phase, &ks.key, ks.key_char.as_deref(), ks.modifiers) {
-            PasskeyKeyAction::Cancel => {
-                self.cancel_passkey_modal(window, cx);
-                true
-            }
-            PasskeyKeyAction::SubmitPin => {
-                self.submit_passkey_pin(window, cx);
-                true
-            }
-            PasskeyKeyAction::PinBackspace => {
-                if let Some(session) = self.passkey_session.as_mut()
-                    && session.pop_pin_char()
-                {
-                    cx.notify();
-                }
-                true
-            }
-            PasskeyKeyAction::PinClear => {
-                if let Some(session) = self.passkey_session.as_mut() {
-                    session.clear_pin();
-                    cx.notify();
-                }
-                true
-            }
-            PasskeyKeyAction::PinAppend(text) => {
-                if let Some(session) = self.passkey_session.as_mut()
-                    && session.push_pin_text(&text)
-                {
-                    cx.notify();
-                }
-                true
-            }
-            PasskeyKeyAction::AccountPrev => {
-                if let Some(session) = self.passkey_session.as_mut()
-                    && session.step_account(true)
-                {
-                    cx.notify();
-                }
-                true
-            }
-            PasskeyKeyAction::AccountNext => {
-                if let Some(session) = self.passkey_session.as_mut()
-                    && session.step_account(false)
-                {
-                    cx.notify();
-                }
-                true
-            }
-            PasskeyKeyAction::AccountConfirm => {
-                self.confirm_passkey_account(window, cx);
-                true
-            }
-            PasskeyKeyAction::Retry => {
-                self.retry_passkey_modal(window, cx);
-                true
-            }
-            PasskeyKeyAction::Ignored => false,
-        }
-    }
-
-    pub(crate) fn submit_passkey_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.passkey_session.as_mut() else {
-            return;
-        };
-        let (should_close, cmd) = session.submit_pin();
-        if should_close {
-            session.acknowledge_private_step_resume();
-            self.finish_passkey_modal(cmd, window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn select_passkey_account(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.passkey_session.as_mut() else {
-            return;
-        };
-        let (should_close, cmd) = session.select_account_index(index);
-        if should_close {
-            session.acknowledge_private_step_resume();
-            self.finish_passkey_modal(cmd, window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_passkey_account(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.passkey_session.as_mut() else {
-            return;
-        };
-        let (should_close, cmd) = session.confirm_selected_account();
-        if should_close {
-            session.acknowledge_private_step_resume();
-            self.finish_passkey_modal(cmd, window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn retry_passkey_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(session) = self.passkey_session.as_mut() else {
-            return;
-        };
-        match session.retry() {
-            Ok(()) => {
-                self.passkey_modal_focus.focus(window, cx);
-                cx.notify();
-            }
-            Err(err) => {
-                self.show_toast(format!("Unable to retry passkey: {err}"), window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn cancel_passkey_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let cmd = self
-            .passkey_session
-            .as_mut()
-            .and_then(PasskeyModalSession::cancel_by_user);
-        self.finish_passkey_modal(cmd, window, cx);
-    }
-
-    pub(crate) fn fallback_passkey_to_chromium(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let was_preview = self
-            .passkey_session
-            .as_ref()
-            .is_some_and(PasskeyModalSession::is_preview);
-        let cmd = self
-            .passkey_session
-            .as_mut()
-            .and_then(PasskeyModalSession::request_chromium_fallback);
-        self.finish_passkey_modal(cmd, window, cx);
-        if was_preview {
-            self.show_toast("Fallback to Chromium WebAuthn dialog requested", window, cx);
-        }
-    }
-
-    fn cancel_passkey_if_active(&mut self) {
-        if self.passkey_session.is_some() {
-            let cmd = self
-                .passkey_session
-                .as_mut()
-                .and_then(PasskeyModalSession::cancel_by_user);
-            self.passkey_poll_task = None;
-            self.passkey_session = None;
-            if let Some(cmd) = cmd {
-                self.send_host_command(cmd);
-            }
-            if self.chrome.overlay == Some(OverlayKind::PasskeyModal) {
-                self.chrome.overlay = None;
-            }
-            self.sync_broker_private_step();
-        }
-    }
-
-    fn finish_passkey_modal(
-        &mut self,
-        cmd: Option<HostCommand>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.passkey_poll_task = None;
-        self.passkey_session = None;
-        if let Some(cmd) = cmd {
-            self.send_host_command(cmd);
-        }
-        if self.chrome.overlay == Some(OverlayKind::PasskeyModal) {
-            self.chrome.overlay = None;
-        }
-        self.sync_broker_private_step();
-        if self.active_view().is_some() && !self.is_active_tab_in_reader() {
-            if !self
-                .page_input
-                .update(cx, |p, cx| p.resume_from_overlay(window, cx))
-            {
-                self.focus_page(window, cx);
-            }
-        } else {
-            self.focus_page(window, cx);
-        }
-        cx.notify();
-    }
-
-    // -------------------------------------------------------------------------
-    // Wave 2 · Native GPUI Vault Autofill, Live RAM Engine & MV3 Extensions
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn active_vault_session(&self) -> Option<&VaultPickerSession> {
-        self.vault_session.as_ref()
-    }
-
-    pub(crate) fn vault_modal_focus(&self) -> &FocusHandle {
-        &self.vault_modal_focus
-    }
-
-    pub(crate) fn open_vault_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chrome.overlay == Some(OverlayKind::VaultPicker) {
-            self.close_vault_picker(window, cx);
-            return;
-        }
-        let committed_url = self.committed_address().to_owned();
-        let profile_name = self.controller.active_profile_name();
-        let is_private = self.controller.is_private_workspace_active();
-        let vault_cfg = self.config_manager.config().vault.clone();
-        let session = VaultPickerSession::evaluate_for_page(
-            &committed_url,
-            &profile_name,
-            is_private,
-            &vault_cfg,
-        );
-        self.vault_session = Some(session);
-        self.cancel_held_ctrl_hints(cx);
-        self.cancel_mru_cycle();
-        self.address_editing = false;
-        self.cancel_passkey_if_active();
-        self.chrome.open_overlay(OverlayKind::VaultPicker);
-        self.suspend_page_interaction(window, cx);
-        self.page_input
-            .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        self.vault_modal_focus.focus(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn close_vault_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.vault_session = None;
-        if self.chrome.overlay == Some(OverlayKind::VaultPicker) {
-            self.dismiss_overlay(None, window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn step_vault_picker_selection(&mut self, reverse: bool, cx: &mut Context<Self>) {
-        if let Some(session) = self.vault_session.as_mut() {
-            session.step_selection(reverse);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn confirm_vault_autofill_selected(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let idx = self.vault_session.as_ref().map_or(0, |s| s.selected);
-        self.confirm_vault_autofill_index(idx, window, cx);
-    }
-
-    pub(crate) fn confirm_vault_autofill_index(
-        &mut self,
-        idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(session) = self.vault_session.as_mut() else {
-            return;
-        };
-        session.selected = idx;
-        let Some(matched) = session.selected_credential().cloned() else {
-            return;
-        };
-        let Some(view_id) = self.controller.active_view_id() else {
-            self.close_vault_picker(window, cx);
-            return;
-        };
-        let username = matched.credential.username.clone();
-        let password = matched.credential.password.expose_secret().to_owned();
-        let title = matched.credential.title.clone();
-        self.send_host_command(HostCommand::FillVaultCredentials {
-            view_id: view_id.raw(),
-            username,
-            password,
-            submit: false,
-        });
-        self.close_vault_picker(window, cx);
-        self.show_toast(format!("Filled credentials for {title}"), window, cx);
-    }
-
-    pub(crate) fn copy_vault_totp(&mut self, item_id: &str, cx: &mut Context<Self>) {
-        let vault_cfg = self.config_manager.config().vault.clone();
-        let result = self
-            .vault_session
-            .as_ref()
-            .map(|s| s.fetch_totp_for_item(item_id, &vault_cfg));
-        match result {
-            Some(Ok(Some((code, clear_secs)))) => {
-                let expected_code = code.clone();
-                cx.write_to_clipboard(ClipboardItem::new_string(code));
-                if let Some(session) = self.vault_session.as_mut() {
-                    session.notice = Some(if clear_secs > 0 {
-                        format!("TOTP copied (auto-clears in {clear_secs}s)")
-                    } else {
-                        "TOTP copied to clipboard".to_owned()
-                    });
-                }
-                if clear_secs > 0 {
-                    cx.spawn(async move |_this, cx| {
-                        cx.background_executor()
-                            .timer(Duration::from_secs(clear_secs))
-                            .await;
-                        cx.update(|cx| {
-                            if cx
-                                .read_from_clipboard()
-                                .and_then(|item| item.text())
-                                .as_deref()
-                                == Some(expected_code.as_str())
-                            {
-                                cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-                            }
-                        });
-                    })
-                    .detach();
-                }
-                cx.notify();
-            }
-            Some(Ok(None)) => {
-                if let Some(session) = self.vault_session.as_mut() {
-                    session.notice = Some("No TOTP code configured on this item".to_owned());
-                }
-                cx.notify();
-            }
-            Some(Err(err)) => {
-                if let Some(session) = self.vault_session.as_mut() {
-                    session.notice = Some(format!("TOTP error: {err}"));
-                }
-                cx.notify();
-            }
-            None => {}
-        }
-    }
-
-    pub(crate) fn set_memory_preset(
-        &mut self,
-        preset: omasium_ram::MemoryPreset,
-        cx: &mut Context<Self>,
-    ) {
-        self.controller.set_memory_preset(preset);
-        cx.notify();
-    }
-
-    pub(crate) fn freeze_idle_tabs_now(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (count, effects) = self.controller.freeze_idle_tabs_now();
-        self.apply_engine_effects(effects, window, cx);
-        if count == 0 {
-            self.show_toast("No unprotected idle tabs to freeze", window, cx);
-        } else {
-            self.show_toast(
-                format!("Froze {count} idle tab(s) · click any to wake with zero reload"),
-                window,
-                cx,
-            );
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn tick_ram_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (effects, report) = self.controller.tick_ram_engine();
-        if !effects.is_empty() {
-            self.apply_engine_effects(effects, window, cx);
-        }
-        if let Some(rep) = report
-            && (!rep.freeze_requested.is_empty()
-                || !rep.hibernation_requested.is_empty()
-                || rep.pressure.changed)
-        {
-            cx.notify();
-        } else if self.right_panel.open
-            && self.right_panel.active_surface == RightPanelSurface::Tab(PanelTab::About)
-        {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn sync_extensions_for_active_profile(&mut self) {
-        let profile_key = self.controller.active_profile_name();
-        self.extensions_manager.switch_profile(&profile_key);
-    }
-
-    pub(crate) fn install_extension_from_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.controller.is_private_workspace_active() {
-            self.show_toast("Extensions are disabled in Private workspaces", window, cx);
-            return;
-        }
-        self.sync_extensions_for_active_profile();
-        let raw_path = self.extension_path_input.read(cx).value().to_string();
-        match self.extensions_manager.install_from_path(&raw_path) {
-            Ok(label) => {
-                self.extension_path_input.update(cx, |input, cx| {
-                    input.set_value(String::new(), window, cx);
-                });
-                self.show_toast(
-                    format!("Installed extension {label} · click Apply to load in engine"),
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.show_toast(err, window, cx);
-            }
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_extension_enabled(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.sync_extensions_for_active_profile();
-        let _ = self.extensions_manager.toggle_enabled(id);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_extension_pinned(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.sync_extensions_for_active_profile();
-        let _ = self.extensions_manager.toggle_pinned(id);
-        cx.notify();
-    }
-
-    pub(crate) fn cycle_extension_site_access(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.sync_extensions_for_active_profile();
-        let active_host = host_from_url(self.committed_address());
-        let host_opt = (!active_host.is_empty()).then_some(active_host.as_str());
-        let _ = self.extensions_manager.cycle_site_access(id, host_opt);
-        cx.notify();
-    }
-
-    pub(crate) fn remove_extension(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.sync_extensions_for_active_profile();
-        let _ = self.extensions_manager.remove(id);
-        cx.notify();
-    }
-
-    pub(crate) fn restart_engine_for_extensions(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.sync_extensions_for_active_profile();
-        self.shutdown_all_views(window, cx);
-        self.extensions_manager.clear_restart_required();
-        let page = self.controller.active_page();
-        self.navigate_to(page, window, cx);
-        self.show_toast("Engine relaunched with updated extensions", window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn activate_pinned_extension(
-        &mut self,
-        _id: &str,
-        popup_url: Option<&str>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if let Some(url) = popup_url
-            && let Some(page) = Page::resolve(url)
-        {
-            self.navigate_to(page, window, cx);
-            return;
-        }
-        self.open_right_panel_tab(PanelTab::About, window, cx);
-    }
-
-    fn apply_broker_ui_effects(
-        &mut self,
-        fx: BrokerUiEffects,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !fx.engine_effects.is_empty() {
-            self.apply_engine_effects(fx.engine_effects, window, cx);
-            self.sync_active_native_page(window, cx);
-            self.sync_note_editor_for_active_tab(window, cx);
-        }
-        for cmd in fx.host_commands {
-            self.send_host_command(cmd);
-        }
-        for vid in fx.sync_mpris_views {
-            self.sync_mpris_for_view(vid);
-        }
-        if fx.panel_changed && self.right_panel.open {
-            if self.right_panel.active_tab == PanelTab::Note {
-                self.sync_note_editor_for_active_tab(window, cx);
-            } else if self.right_panel.active_tab == PanelTab::Agent {
-                self.ensure_agent_started_if_active(window, cx);
-            }
-        }
-        if fx.save_session {
-            self.controller.save_session_snapshot();
-        }
-        if let Some(scope) = fx.open_archive_scope {
-            self.open_archive_at_scope(scope, window, cx);
-        }
-        if let Some(msg) = fx.toast {
-            self.show_toast(msg, window, cx);
-        }
-    }
-
-    fn handle_mpris_command(
-        &mut self,
-        cmd: MprisCommand,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        match cmd {
-            MprisCommand::Raise => {
-                window.activate_window();
-            }
-            MprisCommand::Quit => {
-                self.quit_window(window, cx);
-            }
-            MprisCommand::Play { tab_id } => {
-                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-                    let cmd = self.controller.set_view_muted(vid, false);
-                    self.send_host_command(cmd);
-                    self.sync_mpris_for_view(vid);
-                    cx.notify();
-                }
-            }
-            MprisCommand::Pause { tab_id } | MprisCommand::Stop { tab_id } => {
-                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-                    let cmd = self.controller.set_view_muted(vid, true);
-                    self.send_host_command(cmd);
-                    self.sync_mpris_for_view(vid);
-                    cx.notify();
-                }
-            }
-            MprisCommand::PlayPause { tab_id } => {
-                if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-                    self.toggle_view_mute(vid, cx);
-                }
-            }
-            MprisCommand::Next { tab_id } | MprisCommand::Previous { tab_id } => {
-                self.activate_tab_by_id(tab_id, window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn sync_mpris_for_view(&self, view_id: ViewId) {
-        self.mpris.sync_view(&self.controller, view_id);
-    }
-
-    pub(crate) fn remove_mpris_for_view(&self, view_id: ViewId) {
-        if let Some(tab) = self.controller.state().tab_by_view(view_id) {
-            self.mpris.remove_tab(tab.id);
-        }
-    }
-
-    pub(crate) fn clear_all_mpris(&self) {
-        self.mpris.clear_all();
-    }
-
-    pub(crate) fn schedule_download_pill_expiry(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let linger_secs = self.config_manager.config().downloads.pill_linger_secs;
-        let wait = Duration::from_secs(linger_secs) + Duration::from_millis(60);
-        self.download_pill_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |_, cx| {
-                cx.notify();
-            });
-        }));
-    }
-
-    // -------------------------------------------------------------------------
     // Focus Region Tracking & `F6` / `Shift+F6` Focus Cycling (`BWB-1515`)
     // -------------------------------------------------------------------------
 
@@ -3661,7 +2346,11 @@ impl Shell {
         cx.notify();
     }
 
-    fn focus_right_panel_surface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_right_panel_surface(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.focus_region = FocusRegion::RightPanel;
         self.suspend_page_interaction(window, cx);
         self.page_input
@@ -3699,7 +2388,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn cycle_focus(&mut self, reverse: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cycle_focus(
+        &mut self,
+        reverse: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.chrome.overlay.is_some() {
             return;
         }
@@ -3726,1521 +2420,6 @@ impl Shell {
             }
         }
         cx.notify();
-    }
-
-    // -------------------------------------------------------------------------
-    // Native GPUI Reader Mode (`Ctrl+Alt+R` / `Ctrl+Alt+M` / `Ctrl+Shift+M`)
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn is_active_tab_in_reader(&self) -> bool {
-        self.controller
-            .active_tab_id()
-            .is_some_and(|tid| self.reader_tabs.contains_key(&tid))
-    }
-
-    pub(crate) fn active_reader_state(&self) -> Option<&ReaderTabState> {
-        let tid = self.controller.active_tab_id()?;
-        self.reader_tabs.get(&tid)
-    }
-
-    fn tab_url_and_title_for_reader(
-        &self,
-        tab_id: TabId,
-        view_id: Option<ViewId>,
-    ) -> (String, String) {
-        let tab = self.controller.tab(tab_id);
-        let url = tab
-            .map(|t| t.current_url.clone())
-            .filter(|u| !u.is_empty())
-            .unwrap_or_else(|| self.committed_address().to_owned());
-        let title = view_id
-            .and_then(|vid| self.views.get(&vid))
-            .filter(|v| !v.title.is_empty())
-            .map(|v| v.title.clone())
-            .or_else(|| tab.map(|t| t.title.clone()).filter(|t| !t.is_empty()))
-            .unwrap_or_else(|| tab_display_label("", &url));
-        (url, title)
-    }
-
-    /// Emergency fallback HTML builder (used ONLY for non-`http(s)` tabs, when
-    /// `omasium-cef` is unavailable, or if a live CEF DOM snapshot errors/times out).
-    fn build_fallback_reader_source_for_tab(
-        &self,
-        tab_id: TabId,
-        view_id: Option<ViewId>,
-    ) -> ReaderSource {
-        let page = self
-            .controller
-            .tab(tab_id)
-            .map(|t| Page::from_stored_url(&t.current_url))
-            .unwrap_or_else(|| self.controller.active_page());
-        let (url, title) = self.tab_url_and_title_for_reader(tab_id, view_id);
-
-        if let Page::Web(ref route) = page
-            && embedded_fixture_html(route).is_some()
-        {
-            return ReaderSource::LocalFixture(route.clone());
-        }
-
-        let html = if let Some(a11y) = view_id
-            .and_then(|vid| self.views.get(&vid))
-            .map(TabSurface::a11y_state)
-            .or_else(|| self.active_a11y_state())
-        {
-            html_from_a11y_tree(&title, &url, a11y)
-        } else {
-            format!(
-                "<!doctype html><html><head><title>{title}</title></head><body><article><h1>{title}</h1><p>Address: {url}</p></article></body></html>"
-            )
-        };
-        ReaderSource::LiveHtml {
-            url,
-            title,
-            html,
-            selection_html: None,
-        }
-    }
-
-    fn build_reader_source_for_active_tab(&self) -> ReaderSource {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            let page = self.controller.active_page();
-            let url = self.committed_address().to_owned();
-            let title = page.default_title().to_owned();
-            return ReaderSource::LiveHtml {
-                url,
-                title,
-                html: String::new(),
-                selection_html: None,
-            };
-        };
-        let active_vid = self.controller.active_view_id();
-        self.build_fallback_reader_source_for_tab(tab_id, active_vid)
-    }
-
-    fn is_live_http_url(url: &str) -> bool {
-        url.starts_with("http://") || url.starts_with("https://")
-    }
-
-    pub(crate) fn invalidate_reader_snapshot_for_view(&mut self, view_id: ViewId) {
-        self.reader_snapshots.invalidate_view(view_id);
-        self.pending_reader_images
-            .retain(|_, req| req.view_id != view_id);
-    }
-
-    pub(crate) fn remove_reader_state_for_view(&mut self, view_id: ViewId) {
-        self.reader_snapshots.remove_view(view_id);
-        self.pending_reader_images
-            .retain(|_, req| req.view_id != view_id);
-        if !self.controller.any_private_tabs_open() {
-            self.reader_images.clear_private();
-        }
-    }
-
-    fn request_reader_figures_for_tab(&mut self, tab_id: TabId, view_id: Option<ViewId>) {
-        let Some((urls, is_private)) = self
-            .reader_tabs
-            .get(&tab_id)
-            .filter(|r| !r.loading)
-            .map(|r| (collect_figure_urls(&r.result.document), r.is_private))
-        else {
-            return;
-        };
-
-        for url in urls {
-            if matches!(
-                self.reader_images.get(is_private, &url),
-                Some(ReaderImageEntry::Ready(_) | ReaderImageEntry::Loading)
-            ) {
-                continue;
-            }
-            if let Some(local) =
-                resolve_local_fixture_figure_image(&url).or_else(|| decode_data_image_uri(&url))
-            {
-                self.reader_images.insert_ready(is_private, url, local);
-                continue;
-            }
-            if validate_reader_image_url(&url).is_err() {
-                continue;
-            }
-            let (Some(vid), Some(host)) = (view_id, self.host.as_ref()) else {
-                continue;
-            };
-            self.next_reader_image_req_id = self.next_reader_image_req_id.saturating_add(1).max(1);
-            let req_id = self.next_reader_image_req_id;
-            self.reader_images.mark_loading(is_private, url.clone());
-            self.pending_reader_images.insert(
-                req_id,
-                PendingReaderImageRequest {
-                    view_id: vid,
-                    is_private,
-                    url: url.clone(),
-                },
-            );
-            host.fetch_reader_image(vid, req_id, url);
-        }
-    }
-
-    fn enter_reader_mode_with_view(
-        &mut self,
-        target_view_mode: ReaderViewMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            return;
-        };
-        let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
-        let active_vid = self.controller.active_view_id();
-        let page = self.controller.active_page();
-        let (url, title) = self.tab_url_and_title_for_reader(tab_id, active_vid);
-
-        // 1. Local compiled `omasium://` fixture pages extract synchronously with zero IPC.
-        if let Page::Web(ref route) = page
-            && embedded_fixture_html(route).is_some()
-        {
-            let cef_hidden = active_vid.is_some();
-            if let Some(vid) = active_vid {
-                self.suspend_page_interaction(window, cx);
-                self.set_cef_view_hidden_for_reader(vid, true, window);
-            }
-            let mut reader_state = ReaderTabState::from_source(
-                ReaderSource::LocalFixture(route.clone()),
-                &self.config_manager.config().reader,
-                cef_hidden,
-            );
-            reader_state.view_mode = target_view_mode;
-            reader_state.is_private = is_private;
-            self.reader_tabs.insert(tab_id, reader_state);
-            self.request_reader_figures_for_tab(tab_id, active_vid);
-            self.focus_page(window, cx);
-            cx.notify();
-            return;
-        }
-
-        // 2. Live `http(s)` pages with an active CEF helper: check cached DOM snapshot first,
-        //    otherwise request `HostCommand::ExtractDomSnapshot` via CDP `Runtime.evaluate`.
-        if Self::is_live_http_url(&url)
-            && let Some(vid) = active_vid
-            && self.host.is_some()
-        {
-            if let Some(cached) = self.reader_snapshots.lookup_cached(vid, &url) {
-                self.suspend_page_interaction(window, cx);
-                self.set_cef_view_hidden_for_reader(vid, true, window);
-                let mut reader_state = ReaderTabState::from_source(
-                    ReaderSource::LiveHtml {
-                        url: cached.url,
-                        title: cached.title,
-                        html: cached.html,
-                        selection_html: cached.selection_html,
-                    },
-                    &self.config_manager.config().reader,
-                    true,
-                );
-                reader_state.view_mode = target_view_mode;
-                reader_state.snapshot_truncated = cached.truncated;
-                reader_state.is_private = is_private;
-                self.reader_tabs.insert(tab_id, reader_state);
-                self.request_reader_figures_for_tab(tab_id, Some(vid));
-                self.focus_page(window, cx);
-                cx.notify();
-                return;
-            }
-
-            let request_id = self.reader_snapshots.begin_request(
-                vid,
-                url.clone(),
-                PendingSnapshotIntent::EnterReader {
-                    tab_id,
-                    target_view_mode,
-                },
-            );
-            self.suspend_page_interaction(window, cx);
-            let loading_state = ReaderTabState::loading_live(
-                url,
-                title,
-                target_view_mode,
-                &self.config_manager.config().reader,
-                is_private,
-                request_id,
-            );
-            self.reader_tabs.insert(tab_id, loading_state);
-            if let Some(host) = &self.host {
-                host.extract_dom_snapshot(vid, request_id);
-            }
-            self.schedule_dom_snapshot_timeout(request_id, Some(window), cx);
-            self.focus_page(window, cx);
-            cx.notify();
-            return;
-        }
-
-        // 3. Native pages or unavailable CEF host fallback.
-        let source = self.build_reader_source_for_active_tab();
-        let cef_hidden = active_vid.is_some();
-        if let Some(vid) = active_vid {
-            self.suspend_page_interaction(window, cx);
-            self.set_cef_view_hidden_for_reader(vid, true, window);
-        }
-        let mut reader_state =
-            ReaderTabState::from_source(source, &self.config_manager.config().reader, cef_hidden);
-        reader_state.view_mode = target_view_mode;
-        reader_state.is_private = is_private;
-        self.reader_tabs.insert(tab_id, reader_state);
-        self.request_reader_figures_for_tab(tab_id, active_vid);
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    fn schedule_dom_snapshot_timeout(
-        &mut self,
-        request_id: u64,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let task = if let Some(window) = window {
-            cx.spawn_in(window, async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(3_500))
-                    .await;
-                let _ = this.update_in(cx, |shell, window, cx| {
-                    shell.handle_dom_snapshot_timeout(request_id, Some(window), cx);
-                });
-            })
-        } else {
-            cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(3_500))
-                    .await;
-                let _ = this.update(cx, |shell, cx| {
-                    shell.handle_dom_snapshot_timeout(request_id, None, cx);
-                });
-            })
-        };
-        self.reader_snapshot_timeouts.insert(request_id, task);
-    }
-
-    fn handle_dom_snapshot_timeout(
-        &mut self,
-        request_id: u64,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        self.reader_snapshot_timeouts.remove(&request_id);
-        let Some(request) = self.reader_snapshots.expire_request(request_id) else {
-            return;
-        };
-        eprintln!("omasium: live DOM snapshot timed out in GPUI; using AX fallback");
-        self.complete_snapshot_fallback(request, window, cx);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_dom_snapshot_ready(
-        &mut self,
-        view_id: ViewId,
-        request_id: u64,
-        url: String,
-        title: String,
-        html: String,
-        selection_html: Option<String>,
-        truncated: bool,
-        error: Option<String>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.reader_snapshot_timeouts.remove(&request_id);
-        let current_url = self
-            .controller
-            .tab_by_view(view_id)
-            .map(|t| t.current_url.clone());
-
-        match self.reader_snapshots.accept_response(
-            view_id,
-            request_id,
-            current_url.as_deref(),
-            url,
-            title,
-            html,
-            selection_html,
-            truncated,
-            error,
-        ) {
-            SnapshotResolution::Stale => {}
-            SnapshotResolution::Ready { request, snapshot } => {
-                self.complete_snapshot_ready(request, snapshot, Some(window), cx);
-            }
-            SnapshotResolution::Fallback { request, error } => {
-                eprintln!("omasium: live DOM snapshot failed ({error}); using AX fallback");
-                self.complete_snapshot_fallback(request, Some(window), cx);
-            }
-        }
-    }
-
-    fn complete_snapshot_ready(
-        &mut self,
-        request: shell::reader_view::PendingDomSnapshotRequest,
-        snapshot: CachedDomSnapshot,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        match request.intent {
-            PendingSnapshotIntent::EnterReader {
-                tab_id,
-                target_view_mode,
-            } => {
-                if !self.reader_tabs.contains_key(&tab_id) {
-                    return;
-                }
-                let mut cef_hidden = self.reader_tabs.get(&tab_id).is_some_and(|r| r.cef_hidden);
-                if !cef_hidden && let Some(window) = window {
-                    self.set_cef_view_hidden_for_reader(request.view_id, true, window);
-                    cef_hidden = true;
-                }
-                let reader_cfg = self.config_manager.config().reader.clone();
-                if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-                    reader.apply_live_snapshot(snapshot, &reader_cfg, cef_hidden);
-                    reader.view_mode = target_view_mode;
-                }
-                self.request_reader_figures_for_tab(tab_id, Some(request.view_id));
-                cx.notify();
-            }
-            PendingSnapshotIntent::CopyMarkdown { copy_format, .. } => {
-                let source = ReaderSource::LiveHtml {
-                    url: snapshot.url,
-                    title: snapshot.title,
-                    html: snapshot.html,
-                    selection_html: snapshot.selection_html,
-                };
-                let reader_cfg = self.config_manager.config().reader.clone();
-                let mut tmp = ReaderTabState::from_source(source, &reader_cfg, false);
-                if tmp.has_selection() {
-                    tmp.set_extract_mode(ExtractMode::Selection, &reader_cfg);
-                }
-                let markdown = format_copy_markdown(&tmp.result.document, copy_format);
-                let words = tmp.result.report.word_count;
-                cx.write_to_clipboard(ClipboardItem::new_string(markdown));
-                self.show_toast_bg(format!("Copied Markdown · {words} words"), cx);
-            }
-            PendingSnapshotIntent::SaveToReadingList {
-                explicit_private_consent,
-                ..
-            } => {
-                let source = ReaderSource::LiveHtml {
-                    url: snapshot.url,
-                    title: snapshot.title,
-                    html: snapshot.html,
-                    selection_html: snapshot.selection_html,
-                };
-                let result = ReaderTabState::from_source(
-                    source,
-                    &self.config_manager.config().reader,
-                    false,
-                )
-                .result;
-                if let Some(window) = window {
-                    self.persist_reading_list_extract_result(
-                        result,
-                        explicit_private_consent,
-                        window,
-                        cx,
-                    );
-                }
-            }
-        }
-    }
-
-    fn complete_snapshot_fallback(
-        &mut self,
-        request: shell::reader_view::PendingDomSnapshotRequest,
-        window: Option<&mut Window>,
-        cx: &mut Context<Self>,
-    ) {
-        let (tab_id, fallback_view_mode) = match request.intent {
-            PendingSnapshotIntent::EnterReader {
-                tab_id,
-                target_view_mode,
-            } => (tab_id, Some(target_view_mode)),
-            PendingSnapshotIntent::CopyMarkdown { tab_id, .. }
-            | PendingSnapshotIntent::SaveToReadingList { tab_id, .. } => (tab_id, None),
-        };
-        let source = self.build_fallback_reader_source_for_tab(tab_id, Some(request.view_id));
-        match request.intent {
-            PendingSnapshotIntent::EnterReader { tab_id, .. } => {
-                if !self.reader_tabs.contains_key(&tab_id) {
-                    return;
-                }
-                let mut cef_hidden = self.reader_tabs.get(&tab_id).is_some_and(|r| r.cef_hidden);
-                if !cef_hidden && let Some(window) = window {
-                    self.set_cef_view_hidden_for_reader(request.view_id, true, window);
-                    cef_hidden = true;
-                }
-                let reader_cfg = self.config_manager.config().reader.clone();
-                if let ReaderSource::LiveHtml {
-                    url,
-                    title,
-                    html,
-                    selection_html,
-                } = source
-                    && let Some(reader) = self.reader_tabs.get_mut(&tab_id)
-                {
-                    reader.apply_live_snapshot(
-                        CachedDomSnapshot {
-                            url,
-                            title,
-                            html,
-                            selection_html,
-                            truncated: false,
-                        },
-                        &reader_cfg,
-                        cef_hidden,
-                    );
-                    if let Some(vm) = fallback_view_mode {
-                        reader.view_mode = vm;
-                    }
-                }
-                cx.notify();
-            }
-            PendingSnapshotIntent::CopyMarkdown { copy_format, .. } => {
-                let tmp = ReaderTabState::from_source(
-                    source,
-                    &self.config_manager.config().reader,
-                    false,
-                );
-                let markdown = format_copy_markdown(&tmp.result.document, copy_format);
-                let words = tmp.result.report.word_count;
-                cx.write_to_clipboard(ClipboardItem::new_string(markdown));
-                self.show_toast_bg(format!("Copied Markdown · {words} words"), cx);
-            }
-            PendingSnapshotIntent::SaveToReadingList {
-                explicit_private_consent,
-                ..
-            } => {
-                let result = ReaderTabState::from_source(
-                    source,
-                    &self.config_manager.config().reader,
-                    false,
-                )
-                .result;
-                if let Some(window) = window {
-                    self.persist_reading_list_extract_result(
-                        result,
-                        explicit_private_consent,
-                        window,
-                        cx,
-                    );
-                }
-            }
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn handle_reader_image_ready(
-        &mut self,
-        view_id: ViewId,
-        request_id: u64,
-        url: String,
-        mime_type: String,
-        data_b64: String,
-        width: u32,
-        height: u32,
-        error: Option<String>,
-    ) -> bool {
-        let Some(pending) = self.pending_reader_images.remove(&request_id) else {
-            return false;
-        };
-        if pending.view_id != view_id {
-            return false;
-        }
-        let target_url = if pending.url.is_empty() {
-            url
-        } else {
-            pending.url
-        };
-        if let Some(err) = error {
-            self.reader_images
-                .mark_failed(pending.is_private, target_url, err);
-            return self.is_active_tab_in_reader();
-        }
-        if let Some(bytes) = base64_decode(&data_b64, MAX_READER_IMAGE_BYTES)
-            && let Some(decoded) = decode_reader_image_bytes(
-                &mime_type,
-                &bytes,
-                (width > 0 && height > 0).then_some((width, height)),
-            )
-        {
-            self.reader_images
-                .insert_ready(pending.is_private, target_url, decoded);
-        } else {
-            self.reader_images.mark_failed(
-                pending.is_private,
-                target_url,
-                "failed to decode figure image".into(),
-            );
-        }
-        self.is_active_tab_in_reader()
-    }
-
-    pub(crate) fn toggle_reader_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.cancel_held_ctrl_hints(cx);
-        if self.is_active_tab_in_reader() {
-            self.exit_reader_mode(window, cx);
-            return;
-        }
-        self.enter_reader_mode_with_view(ReaderViewMode::Rendered, window, cx);
-    }
-
-    pub(crate) fn exit_reader_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            return;
-        };
-        self.cancel_reader_scroll_inertia();
-        self.reader_snapshots.cancel_reader_for_tab(tab_id);
-        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.remove(&vid);
-            self.pending_reader_nav_timeouts.remove(&vid);
-        }
-        if let Some(removed) = self.reader_tabs.remove(&tab_id) {
-            if let Some(req_id) = removed.pending_request_id {
-                self.reader_snapshot_timeouts.remove(&req_id);
-            }
-            if removed.cef_hidden
-                && let Some(vid) = self.controller.active_view_id()
-            {
-                self.set_cef_view_hidden_for_reader(vid, false, window);
-            }
-            self.focus_page(window, cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn cancel_reader_scroll_inertia(&mut self) {
-        self.reader_scroll_inertia_task = None;
-        self.reader_kinetic.reset();
-    }
-
-    fn apply_reader_kinetic_events(
-        &mut self,
-        tab_id: TabId,
-        events: Vec<KineticWheelEvent>,
-        is_coasting: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let mut any_moved = false;
-        let mut hit_wall = false;
-        if let Some(reader) = self.reader_tabs.get(&tab_id) {
-            for ev in events {
-                if ev.wheel.dy != 0.0 {
-                    let (moved, boundary) =
-                        apply_reader_vertical_scroll_delta(&reader.scroll_handle, ev.wheel.dy);
-                    any_moved |= moved;
-                    if boundary && is_coasting {
-                        hit_wall = true;
-                    }
-                }
-            }
-        }
-        if hit_wall {
-            self.cancel_reader_scroll_inertia();
-        }
-        if any_moved {
-            cx.notify();
-        }
-        hit_wall
-    }
-
-    fn step_reader_scroll_inertia(
-        &mut self,
-        tab_id: TabId,
-        now: Instant,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> KineticNext {
-        if !self.reader_tabs.contains_key(&tab_id) || self.reader_scroll_tab != Some(tab_id) {
-            self.cancel_reader_scroll_inertia();
-            return KineticNext::Idle;
-        }
-        let frame_interval = window
-            .refresh_interval(cx)
-            .unwrap_or(Duration::from_micros(16_667));
-        let (events, next) = self.reader_kinetic.tick(now, frame_interval);
-        let hit_wall =
-            self.apply_reader_kinetic_events(tab_id, events, self.reader_kinetic.is_coasting(), cx);
-        if hit_wall || next == KineticNext::Idle {
-            self.reader_scroll_inertia_task = None;
-            return KineticNext::Idle;
-        }
-        next
-    }
-
-    fn ensure_reader_scroll_inertia_task(
-        &mut self,
-        tab_id: TabId,
-        initial_wait: Duration,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.reader_scroll_inertia_task.is_some()
-            && self.reader_scroll_tab == Some(tab_id)
-            && !initial_wait.is_zero()
-        {
-            return;
-        }
-        self.reader_scroll_tab = Some(tab_id);
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let mut next_deadline = Instant::now() + initial_wait;
-            loop {
-                let wait = next_deadline.saturating_duration_since(Instant::now());
-                if !wait.is_zero() {
-                    cx.background_executor().timer(wait).await;
-                }
-                let now = Instant::now();
-                let next = this
-                    .update_in(cx, |shell, window, cx| {
-                        shell.step_reader_scroll_inertia(tab_id, now, window, cx)
-                    })
-                    .unwrap_or(KineticNext::Idle);
-                match next {
-                    KineticNext::Idle => break,
-                    KineticNext::Wait(delay) => {
-                        next_deadline = (next_deadline + delay).max(Instant::now());
-                    }
-                }
-            }
-        });
-        self.reader_scroll_inertia_task = Some(task);
-    }
-
-    pub(crate) fn handle_reader_scroll(
-        &mut self,
-        tab_id: TabId,
-        event: &ScrollEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.reader_tabs.contains_key(&tab_id) {
-            return;
-        }
-        if self.reader_scroll_tab != Some(tab_id) {
-            self.cancel_reader_scroll_inertia();
-            self.reader_scroll_tab = Some(tab_id);
-        }
-        let window_x = f32::from(event.position.x);
-        let window_y = f32::from(event.position.y);
-        let mods = web::flags(event.modifiers);
-        match event.delta {
-            ScrollDelta::Pixels(delta) => {
-                let dx = f32::from(delta.x);
-                let dy = f32::from(delta.y);
-                let (events, next) = self.reader_kinetic.on_pixel_scroll(
-                    Instant::now(),
-                    window_x,
-                    window_y,
-                    dx,
-                    dy,
-                    web::touch_phase(event.touch_phase),
-                    mods,
-                );
-                let hit_wall = self.apply_reader_kinetic_events(tab_id, events, false, cx);
-                if hit_wall {
-                    return;
-                }
-                match next {
-                    KineticNext::Idle => {
-                        self.reader_scroll_inertia_task = None;
-                    }
-                    KineticNext::Wait(delay) => {
-                        self.ensure_reader_scroll_inertia_task(tab_id, delay, window, cx);
-                    }
-                }
-            }
-            ScrollDelta::Lines(delta) => {
-                self.cancel_reader_scroll_inertia();
-                let dy = delta.y * READER_LINE_SCROLL_PX;
-                if let Some(reader) = self.reader_tabs.get(&tab_id) {
-                    let (moved, _) = apply_reader_vertical_scroll_delta(&reader.scroll_handle, dy);
-                    if moved {
-                        cx.notify();
-                    }
-                }
-            }
-        }
-    }
-
-    fn dispatch_live_reader_snapshot_for_tab(
-        &mut self,
-        tab_id: TabId,
-        view_id: ViewId,
-        target_view_mode: ReaderViewMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.reader_tabs.contains_key(&tab_id) {
-            return;
-        }
-        let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
-        let (url, title) = self.tab_url_and_title_for_reader(tab_id, Some(view_id));
-
-        if let Some(Page::Web(route)) = self
-            .controller
-            .tab(tab_id)
-            .map(|t| Page::from_stored_url(&t.current_url))
-            && embedded_fixture_html(&route).is_some()
-        {
-            self.set_cef_view_hidden_for_reader(view_id, true, window);
-            let mut reader_state = ReaderTabState::from_source(
-                ReaderSource::LocalFixture(route),
-                &self.config_manager.config().reader,
-                true,
-            );
-            reader_state.view_mode = target_view_mode;
-            reader_state.is_private = is_private;
-            self.reader_tabs.insert(tab_id, reader_state);
-            self.request_reader_figures_for_tab(tab_id, Some(view_id));
-            cx.notify();
-            return;
-        }
-
-        if Self::is_live_http_url(&url) && self.host.is_some() {
-            if let Some(cached) = self.reader_snapshots.lookup_cached(view_id, &url) {
-                self.set_cef_view_hidden_for_reader(view_id, true, window);
-                let reader_cfg = self.config_manager.config().reader.clone();
-                if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-                    reader.apply_live_snapshot(cached, &reader_cfg, true);
-                    reader.view_mode = target_view_mode;
-                }
-                self.request_reader_figures_for_tab(tab_id, Some(view_id));
-                cx.notify();
-                return;
-            }
-            let request_id = self.reader_snapshots.begin_request(
-                view_id,
-                url.clone(),
-                PendingSnapshotIntent::EnterReader {
-                    tab_id,
-                    target_view_mode,
-                },
-            );
-            if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-                reader.loading = true;
-                reader.pending_request_id = Some(request_id);
-                reader.update_loading_target(url, title);
-            }
-            if let Some(host) = &self.host {
-                host.extract_dom_snapshot(view_id, request_id);
-            }
-            self.schedule_dom_snapshot_timeout(request_id, Some(window), cx);
-            cx.notify();
-            return;
-        }
-
-        // Non-http(s) fallback (e.g., native Start/About page).
-        self.reader_tabs.remove(&tab_id);
-        self.set_cef_view_hidden_for_reader(view_id, false, window);
-        cx.notify();
-    }
-
-    /// Navigate `tab_id` to `page` while keeping Reader Mode open and immersive so clicking a
-    /// link inside an article transitions directly into Reader Mode for the target page.
-    pub(crate) fn navigate_in_reader(
-        &mut self,
-        tab_id: TabId,
-        page: Page,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cancel_held_ctrl_hints(cx);
-        self.cancel_reader_scroll_inertia();
-        self.cancel_passkey_if_active();
-        self.chrome.overlay = None;
-        self.address_editing = false;
-        self.chrome.fullscreen_bar_revealed = false;
-
-        let target_view_mode = self
-            .reader_tabs
-            .get(&tab_id)
-            .map(|r| r.view_mode)
-            .unwrap_or(ReaderViewMode::Rendered);
-        let is_private = self.controller.tab(tab_id).is_some_and(|t| t.is_private);
-        let target_url = page.address().to_owned();
-        let target_title = tab_display_label(page.default_title(), &target_url);
-
-        self.reader_snapshots.cancel_reader_for_tab(tab_id);
-        if let Some(old_req) = self
-            .reader_tabs
-            .get(&tab_id)
-            .and_then(|r| r.pending_request_id)
-        {
-            self.reader_snapshot_timeouts.remove(&old_req);
-        }
-
-        // 1. Local `omasium://` fixture page: navigate and swap Reader immediately with zero flash.
-        if let Page::Web(ref route) = page
-            && embedded_fixture_html(route).is_some()
-        {
-            if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-                self.invalidate_reader_snapshot_for_view(vid);
-                self.pending_reader_navigations.remove(&vid);
-                self.pending_reader_nav_timeouts.remove(&vid);
-            }
-            if let Ok(effects) = self.controller.navigate_tab(tab_id, page.clone()) {
-                self.apply_engine_effects(effects, window, cx);
-            }
-            let vid = self.controller.tab(tab_id).and_then(|t| t.view_id);
-            let cef_hidden = vid.is_some();
-            if let Some(v) = vid {
-                self.set_cef_view_hidden_for_reader(v, true, window);
-            }
-            let mut reader_state = ReaderTabState::from_source(
-                ReaderSource::LocalFixture(route.clone()),
-                &self.config_manager.config().reader,
-                cef_hidden,
-            );
-            reader_state.view_mode = target_view_mode;
-            reader_state.is_private = is_private;
-            self.reader_tabs.insert(tab_id, reader_state);
-            self.request_reader_figures_for_tab(tab_id, vid);
-            self.sync_note_editor_for_active_tab(window, cx);
-            self.controller.save_session_snapshot();
-            self.restore_address(window, cx);
-            self.focus_page(window, cx);
-            cx.notify();
-            return;
-        }
-
-        // 2. Non-web built-in pages (Start / About / SurfaceTest): navigate normally out of Reader.
-        if !matches!(page, Page::Web(_)) {
-            self.navigate_to(page, window, cx);
-            return;
-        }
-
-        // 3. Live `http(s)` web page: immediately render the calm GPUI Reader loading screen
-        //    (zero flash of raw HTML), unhide CEF briefly underneath so JS/CSS hydration runs
-        //    at full foreground speed, and auto-extract as soon as CEF finishes loading!
-        let old_vid = self.controller.tab(tab_id).and_then(|t| t.view_id);
-        let prior_document = old_vid
-            .and_then(|v| self.views.get(&v))
-            .map_or(0, |v| v.document_id());
-        if let Some(v) = old_vid {
-            self.invalidate_reader_snapshot_for_view(v);
-            self.set_cef_view_hidden_for_reader(v, false, window);
-        }
-        let loading_state = ReaderTabState::loading_live(
-            target_url,
-            target_title,
-            target_view_mode,
-            &self.config_manager.config().reader,
-            is_private,
-            0,
-        );
-        self.reader_tabs.insert(tab_id, loading_state);
-
-        if let Ok(effects) = self.controller.navigate_tab(tab_id, page) {
-            self.apply_engine_effects(effects, window, cx);
-        }
-        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            self.pending_reader_navigations.insert(
-                vid,
-                PendingReaderNavigation {
-                    tab_id,
-                    target_view_mode,
-                    prior_document,
-                    committed: false,
-                    is_private,
-                },
-            );
-            self.pending_reader_nav_timeouts.remove(&vid);
-        }
-        self.sync_note_editor_for_active_tab(window, cx);
-        self.controller.save_session_snapshot();
-        self.restore_address(window, cx);
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn arm_sticky_reader_for_active_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab_id) = self.controller.active_tab_id() else {
-            return;
-        };
-        let (target_view_mode, is_private, old_req) = {
-            let Some(reader) = self.reader_tabs.get(&tab_id) else {
-                return;
-            };
-            (
-                reader.view_mode,
-                reader.is_private,
-                reader.pending_request_id,
-            )
-        };
-        self.cancel_reader_scroll_inertia();
-        self.reader_snapshots.cancel_reader_for_tab(tab_id);
-        if let Some(old_req) = old_req {
-            self.reader_snapshot_timeouts.remove(&old_req);
-        }
-        if let Some(vid) = self.controller.tab(tab_id).and_then(|t| t.view_id) {
-            let prior_document = self.views.get(&vid).map_or(0, |v| v.document_id());
-            self.set_cef_view_hidden_for_reader(vid, false, window);
-            if let Some(reader_mut) = self.reader_tabs.get_mut(&tab_id) {
-                reader_mut.loading = true;
-                reader_mut.cef_hidden = false;
-                reader_mut.pending_request_id = None;
-            }
-            self.pending_reader_navigations.insert(
-                vid,
-                PendingReaderNavigation {
-                    tab_id,
-                    target_view_mode,
-                    prior_document,
-                    committed: false,
-                    is_private,
-                },
-            );
-            self.pending_reader_nav_timeouts.remove(&vid);
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn on_reader_nav_committed(
-        &mut self,
-        view_id: ViewId,
-        document: u64,
-        committed_url: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.pending_reader_navigations.get_mut(&view_id) else {
-            return;
-        };
-        let tab_id = pending.tab_id;
-        pending.committed = true;
-        pending.prior_document = document;
-        if let Some(reader) = self.reader_tabs.get_mut(&tab_id) {
-            reader.update_loading_target(
-                committed_url.to_owned(),
-                tab_display_label("", committed_url),
-            );
-        }
-        // Post-commit safety net: if a slow tracker keeps `Loading { busy: true }` open for
-        // more than 2.5 s after commit, extract the already-hydrated DOM anyway.
-        let task = cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2_500))
-                .await;
-            let _ = this.update_in(cx, |shell, window, cx| {
-                if let Some(pending) = shell.pending_reader_navigations.remove(&view_id) {
-                    shell.pending_reader_nav_timeouts.remove(&view_id);
-                    shell.dispatch_live_reader_snapshot_for_tab(
-                        pending.tab_id,
-                        view_id,
-                        pending.target_view_mode,
-                        window,
-                        cx,
-                    );
-                }
-            });
-        });
-        self.pending_reader_nav_timeouts.insert(view_id, task);
-        cx.notify();
-    }
-
-    pub(crate) fn on_reader_nav_load_finished(
-        &mut self,
-        view_id: ViewId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pending) = self.pending_reader_navigations.remove(&view_id) else {
-            return;
-        };
-        self.pending_reader_nav_timeouts.remove(&view_id);
-        self.dispatch_live_reader_snapshot_for_tab(
-            pending.tab_id,
-            view_id,
-            pending.target_view_mode,
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn on_reader_nav_failed(
-        &mut self,
-        view_id: ViewId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.pending_reader_nav_timeouts.remove(&view_id);
-        if let Some(pending) = self.pending_reader_navigations.remove(&view_id) {
-            self.reader_snapshots.cancel_reader_for_tab(pending.tab_id);
-            if let Some(removed) = self.reader_tabs.remove(&pending.tab_id)
-                && let Some(req_id) = removed.pending_request_id
-            {
-                self.reader_snapshot_timeouts.remove(&req_id);
-            }
-            self.set_cef_view_hidden_for_reader(view_id, false, window);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn set_reader_view_mode(&mut self, mode: ReaderViewMode, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.view_mode = mode;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_reader_view_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.is_active_tab_in_reader() {
-            self.enter_reader_mode_with_view(ReaderViewMode::RawMarkdown, window, cx);
-            return;
-        }
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.toggle_view_mode();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn set_reader_extract_mode(&mut self, mode: ExtractMode, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id() {
-            if let Some(reader) = self.reader_tabs.get_mut(&tid) {
-                reader.set_extract_mode(mode, &self.config_manager.config().reader);
-            }
-            let active_vid = self.controller.active_view_id();
-            self.request_reader_figures_for_tab(tid, active_vid);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn adjust_reader_font_size(&mut self, delta: f32, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.adjust_font_size(delta);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn toggle_reader_font_family(&mut self, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.toggle_font_family();
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn select_reader_heading(&mut self, heading_idx: usize, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.select_heading(heading_idx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn select_reader_footnote(&mut self, footnote_id: String, cx: &mut Context<Self>) {
-        if let Some(tid) = self.controller.active_tab_id()
-            && let Some(reader) = self.reader_tabs.get_mut(&tid)
-        {
-            reader.select_footnote(footnote_id);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn copy_reader_code_block(&mut self, code: String, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem::new_string(code));
-        self.show_toast_bg("Copied code block", cx);
-    }
-
-    pub(crate) fn copy_active_markdown(&mut self, cx: &mut Context<Self>) {
-        let copy_fmt = self.config_manager.config().reader.copy_format;
-        if let Some(reader) = self.active_reader_state()
-            && !reader.loading
-        {
-            let markdown = reader.markdown_for_copy(copy_fmt);
-            let words = reader.result.report.word_count;
-            cx.write_to_clipboard(ClipboardItem::new_string(markdown));
-            self.show_toast_bg(format!("Copied Markdown · {words} words"), cx);
-            return;
-        }
-
-        if let Some(tab_id) = self.controller.active_tab_id()
-            && let Some(vid) = self.controller.active_view_id()
-            && self.host.is_some()
-        {
-            let url = self.committed_address().to_owned();
-            if Self::is_live_http_url(&url) {
-                let request_id = self.reader_snapshots.begin_request(
-                    vid,
-                    url,
-                    PendingSnapshotIntent::CopyMarkdown {
-                        tab_id,
-                        copy_format: copy_fmt,
-                    },
-                );
-                if let Some(host) = &self.host {
-                    host.extract_dom_snapshot(vid, request_id);
-                }
-                self.schedule_dom_snapshot_timeout(request_id, None, cx);
-                return;
-            }
-        }
-
-        let source = self.build_reader_source_for_active_tab();
-        let tmp = ReaderTabState::from_source(source, &self.config_manager.config().reader, false);
-        let markdown = format_copy_markdown(&tmp.result.document, copy_fmt);
-        let words = tmp.result.report.word_count;
-        cx.write_to_clipboard(ClipboardItem::new_string(markdown));
-        self.show_toast_bg(format!("Copied Markdown · {words} words"), cx);
-    }
-
-    pub(crate) fn copy_active_address(&mut self, cx: &mut Context<Self>) {
-        let addr = self.committed_address().to_owned();
-        if addr.is_empty() {
-            return;
-        }
-        cx.write_to_clipboard(ClipboardItem::new_string(addr));
-        self.show_toast_bg("Copied address", cx);
-    }
-
-    // -------------------------------------------------------------------------
-    // Reading List (`Read` tab & Offline Native Reader Mode)
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn save_active_to_reading_list(
-        &mut self,
-        explicit_private_consent: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
-        if is_private && !explicit_private_consent {
-            self.open_overlay(OverlayKind::PrivateReadingConsent, window, cx);
-            return;
-        }
-
-        if let Some(reader) = self.active_reader_state()
-            && !reader.loading
-        {
-            let result = reader.result.clone();
-            self.persist_reading_list_extract_result(result, explicit_private_consent, window, cx);
-            return;
-        }
-
-        if let Some(tab_id) = self.controller.active_tab_id()
-            && let Some(vid) = self.controller.active_view_id()
-            && self.host.is_some()
-        {
-            let url = self.committed_address().to_owned();
-            if Self::is_live_http_url(&url) {
-                if let Some(cached) = self.reader_snapshots.lookup_cached(vid, &url) {
-                    let result = ReaderTabState::from_source(
-                        ReaderSource::LiveHtml {
-                            url: cached.url,
-                            title: cached.title,
-                            html: cached.html,
-                            selection_html: cached.selection_html,
-                        },
-                        &self.config_manager.config().reader,
-                        false,
-                    )
-                    .result;
-                    self.persist_reading_list_extract_result(
-                        result,
-                        explicit_private_consent,
-                        window,
-                        cx,
-                    );
-                    return;
-                }
-                let request_id = self.reader_snapshots.begin_request(
-                    vid,
-                    url,
-                    PendingSnapshotIntent::SaveToReadingList {
-                        tab_id,
-                        explicit_private_consent,
-                    },
-                );
-                if let Some(host) = &self.host {
-                    host.extract_dom_snapshot(vid, request_id);
-                }
-                self.schedule_dom_snapshot_timeout(request_id, Some(window), cx);
-                return;
-            }
-        }
-
-        let source = self.build_reader_source_for_active_tab();
-        let result =
-            ReaderTabState::from_source(source, &self.config_manager.config().reader, false).result;
-        self.persist_reading_list_extract_result(result, explicit_private_consent, window, cx);
-    }
-
-    fn persist_reading_list_extract_result(
-        &mut self,
-        result: omasium_extract::ExtractResult,
-        explicit_private_consent: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
-
-        let now_ms = self.now_wall_ms();
-        let url = result
-            .document
-            .metadata
-            .url
-            .clone()
-            .unwrap_or_else(|| self.committed_address().to_owned());
-
-        // Use `omasium-library::ReadingListManager` for all http(s) web pages, writing
-        // a real plain-text `.md` file with YAML frontmatter + SQLite FTS5 indexing!
-        if url.starts_with("http://") || url.starts_with("https://") {
-            let mut req = if is_private {
-                SaveReadingRequest::private_window(
-                    url.clone(),
-                    now_ms as i64,
-                    explicit_private_consent,
-                )
-            } else {
-                SaveReadingRequest::new(url.clone(), now_ms as i64)
-            };
-            if !is_private {
-                req.workspace_name = Some(self.controller.workspace_chip_label());
-                req.profile_name = Some(self.controller.active_profile_name());
-            }
-            match self.controller.save_to_reading_list(&result, req) {
-                Ok(entry) => {
-                    self.show_toast(
-                        format!(
-                            "Saved to Reading List · {} ({} words)",
-                            entry.file_name, entry.word_count
-                        ),
-                        window,
-                        cx,
-                    );
-                }
-                Err(err) => {
-                    self.show_toast(format!("Reading List save failed: {err}"), window, cx);
-                }
-            }
-            return;
-        }
-
-        // Local `omasium://` fixture pages fallback (still writes clean `.md` + indexes in SQLite).
-        let reading_dir = expand_notes_dir(&self.config_manager.config().reading_list.dir);
-        let date_tag = format_date_prefix(now_ms);
-        let saved = save_article_to_reading_list_file(&result, &reading_dir, &date_tag);
-
-        match saved {
-            Ok((path, markdown)) => {
-                let title = result
-                    .document
-                    .metadata
-                    .title
-                    .clone()
-                    .unwrap_or_else(|| tab_display_label("", &url));
-                let site = result
-                    .document
-                    .metadata
-                    .site
-                    .clone()
-                    .unwrap_or_else(|| host_from_url(&url));
-                let rec_id = self.ulids.generate(now_ms);
-                if let Some(store) = self.controller.store_mut() {
-                    let rec = ReadingItemRecord {
-                        id: rec_id,
-                        url: url.clone(),
-                        canonical_url: canonical_url(&url),
-                        title: title.clone(),
-                        site,
-                        author: result.document.metadata.author.clone(),
-                        file_path: path.display().to_string(),
-                        content_sha256: format!("{:016x}", markdown.len()),
-                        status: ReadingStatus::Unread,
-                        scroll_pct: 0.0,
-                        word_count: result.report.word_count as u32,
-                        tags: Vec::new(),
-                        saved_at_ms: now_ms as i64,
-                        hlc_ts: store.next_hlc(now_ms),
-                        deleted_at: None,
-                    };
-                    let _ = store.upsert_reading_item(&rec, &markdown);
-                }
-                self.show_toast(
-                    format!("Saved to Reading List · {} words", result.report.word_count),
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.show_toast(format!("Reading List save failed: {err}"), window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn open_reading_list_item(
-        &mut self,
-        id: Ulid,
-        url: String,
-        title: String,
-        file_path: String,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let loaded = if let Ok(doc) = self.controller.read_reading_document(id) {
-            Some((doc.entry.file_path, doc.raw_markdown))
-        } else {
-            let direct = PathBuf::from(&file_path);
-            let candidate = if direct.is_absolute() {
-                direct
-            } else {
-                self.controller
-                    .reading_list_manager()
-                    .dir()
-                    .join(&file_path)
-            };
-            candidate
-                .is_file()
-                .then(|| {
-                    fs::read_to_string(&candidate)
-                        .ok()
-                        .map(|raw| (candidate, raw))
-                })
-                .flatten()
-        };
-
-        if let Some((path, raw_markdown)) = loaded {
-            // Open saved local `.md` offline directly in Native GPUI Reader Mode (0 Chromium renderers!).
-            let Some(tab_id) = self.controller.active_tab_id() else {
-                return;
-            };
-            let active_vid = self.controller.active_view_id();
-            let cef_hidden = active_vid.is_some();
-            if let Some(vid) = active_vid {
-                self.suspend_page_interaction(window, cx);
-                self.set_cef_view_hidden_for_reader(vid, true, window);
-            }
-            let source = ReaderSource::OfflineReadingFile {
-                path,
-                url: url.clone(),
-                raw_markdown,
-            };
-            let is_private = self.controller.active_tab().is_some_and(|t| t.is_private);
-            let mut reader_state = ReaderTabState::from_source(
-                source,
-                &self.config_manager.config().reader,
-                cef_hidden,
-            );
-            reader_state.is_private = is_private;
-            self.reader_tabs.insert(tab_id, reader_state);
-            self.request_reader_figures_for_tab(tab_id, None);
-            if self.right_panel.maximized {
-                self.right_panel.restore_from_maximize();
-            }
-            self.focus_page(window, cx);
-            self.show_toast(
-                format!("Opened \"{title}\" offline in Reader Mode"),
-                window,
-                cx,
-            );
-            return;
-        }
-        // Fallback: navigate to original URL and activate Reader Mode.
-        self.navigate_to(Page::from_stored_url(&url), window, cx);
-        self.toggle_reader_mode(window, cx);
-    }
-
-    pub(crate) fn set_read_status_filter(
-        &mut self,
-        filter: Option<ReadingStatus>,
-        cx: &mut Context<Self>,
-    ) {
-        self.right_panel.read_status_filter = filter;
-        cx.notify();
-    }
-
-    pub(crate) fn set_reading_item_status(
-        &mut self,
-        id: Ulid,
-        status: ReadingStatus,
-        cx: &mut Context<Self>,
-    ) {
-        let _ = self.controller.set_reading_item_status(id, status);
-        cx.notify();
-    }
-
-    pub(crate) fn delete_reading_item(&mut self, id: Ulid, cx: &mut Context<Self>) {
-        let now_ms = self.now_wall_ms();
-        if self.controller.delete_reading_item(id).is_err()
-            && let Some(store) = self.controller.store_mut()
-        {
-            let _ = store.soft_delete_reading_item(id, now_ms);
-        }
-        self.sync_manager
-            .record_reading_item_delete(&id.to_string(), now_ms);
-        cx.notify();
-    }
-
-    fn default_bookmarks_html_path(&self) -> PathBuf {
-        if let Some(custom) = std::env::var_os("OMASIUM_BOOKMARKS_HTML")
-            && !custom.is_empty()
-        {
-            return PathBuf::from(custom);
-        }
-        expand_tilde(&self.config_manager.config().downloads.dir).join("omasium-bookmarks.html")
-    }
-
-    pub(crate) fn import_bookmarks_html_default(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let path = self.default_bookmarks_html_path();
-        match self.controller.import_bookmarks_html_from_path(&path) {
-            Ok(outcome) => {
-                self.show_toast(
-                    format!(
-                        "Imported {} bookmarks ({} updated) from {}",
-                        outcome.inserted_count,
-                        outcome.updated_count,
-                        path.display()
-                    ),
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.show_toast(
-                    format!("Import HTML failed ({}): {err}", path.display()),
-                    window,
-                    cx,
-                );
-            }
-        }
-    }
-
-    pub(crate) fn export_bookmarks_html_default(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let path = self.default_bookmarks_html_path();
-        match self.controller.export_bookmarks_html_to_path(&path) {
-            Ok(bytes) => {
-                self.show_toast(
-                    format!("Exported bookmarks ({bytes} B) to {}", path.display()),
-                    window,
-                    cx,
-                );
-            }
-            Err(err) => {
-                self.show_toast(format!("Export HTML failed: {err}"), window, cx);
-            }
-        }
     }
 
     // -------------------------------------------------------------------------
@@ -5362,7 +2541,7 @@ impl Shell {
 
     /// `Ctrl+Alt+N`: Open Right Panel directly to `Note` and focus editor; press again
     /// while inside the Note editor to close (`docs/right-panel.md` §6).
-    fn open_or_toggle_note_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_or_toggle_note_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.right_panel.open
             && self.right_panel.active_surface == RightPanelSurface::Tab(PanelTab::Note)
             && self.note_textarea.focus_handle(cx).is_focused(window)
@@ -5933,7 +3112,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn index_note_in_store(&mut self, doc: &omasium_notes::NoteDocument) {
+    pub(crate) fn index_note_in_store(&mut self, doc: &omasium_notes::NoteDocument) {
         let now_ms = self.now_wall_ms();
         let path_str = doc.path.display().to_string();
         let workspace_id_for_ws = self
@@ -5998,7 +3177,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn reload_active_note_if_changed_on_disk(
+    pub(crate) fn reload_active_note_if_changed_on_disk(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -6057,7 +3236,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn append_selection_to_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn append_selection_to_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(clip_text) = cx
             .read_from_clipboard()
             .and_then(|item| item.text())
@@ -6125,7 +3304,7 @@ impl Shell {
     // Embedded Omarchy Default Agent Tab (`Ctrl+Alt+A`, lazy-spawned)
     // -------------------------------------------------------------------------
 
-    fn build_agent_launch_context(&self, cx: &App) -> AgentLaunchContext {
+    pub(crate) fn build_agent_launch_context(&self, cx: &App) -> AgentLaunchContext {
         let tab = self.controller.active_tab();
         let tab_id = tab.map(|t| t.id.to_string()).unwrap_or_default();
         let is_private = tab.is_some_and(|t| t.is_private);
@@ -6169,7 +3348,11 @@ impl Shell {
         }
     }
 
-    fn ensure_agent_started_if_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn ensure_agent_started_if_active(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.right_panel.open || self.right_panel.active_tab != PanelTab::Agent {
             return;
         }
@@ -6330,7 +3513,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn open_page_in_new_tab(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn open_page_in_new_tab(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_passkey_if_active();
         self.chrome.overlay = None;
@@ -6412,7 +3600,7 @@ impl Shell {
         }
     }
 
-    fn execute_palette_command(
+    pub(crate) fn execute_palette_command(
         &mut self,
         cmd_id: &str,
         window: &mut Window,
@@ -6574,7 +3762,11 @@ impl Shell {
         }
     }
 
-    fn apply_live_config_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn apply_live_config_effects(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let cfg = self.config_manager.config().clone();
         self.right_panel.apply_config(&cfg.panel);
         self.notes_store = NotesStore::from_config(&cfg.notes);
@@ -6679,7 +3871,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn apply_settings_ui_override(
+    pub(crate) fn apply_settings_ui_override(
         &mut self,
         field: &str,
         value: serde_json::Value,
@@ -6925,1126 +4117,10 @@ impl Shell {
     }
 
     // -------------------------------------------------------------------------
-    // Full-Viewport Tab Overview (`Ctrl+Shift+A`) & Workspaces (`Alt 1–9`)
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn set_overview_filter(&mut self, filter: OverviewFilter, cx: &mut Context<Self>) {
-        self.chrome.overview_filter = filter;
-        self.chrome.overview_selected = 0;
-        cx.notify();
-    }
-
-    pub(crate) fn step_overview_selection(&mut self, key: &str, cx: &mut Context<Self>) {
-        let query = self.overview_filter_input.read(cx).value().to_string();
-        let sections =
-            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
-        let total = sections.total_len();
-        let cols = self.chrome.overview_cols.get();
-        self.chrome.overview_selected =
-            step_overview_index(self.chrome.overview_selected, total, cols, key);
-        cx.notify();
-    }
-
-    pub(crate) fn activate_overview_target(
-        &mut self,
-        target: OverviewTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.overlay = None;
-        match target {
-            OverviewTarget::Tab(tid) => self.activate_tab_by_id(tid, window, cx),
-            OverviewTarget::Pin(pid) => self.activate_pin(pid, window, cx),
-        }
-    }
-
-    pub(crate) fn activate_selected_overview_card(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let query = self.overview_filter_input.read(cx).value().to_string();
-        let sections =
-            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
-        if let Some(card) = sections.get_flat(self.chrome.overview_selected) {
-            let target = card.target;
-            self.activate_overview_target(target, window, cx);
-        }
-    }
-
-    pub(crate) fn close_selected_overview_tab(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let query = self.overview_filter_input.read(cx).value().to_string();
-        let sections =
-            collect_overview_sections(self, &self.controller, &query, self.chrome.overview_filter);
-        if let Some(card) = sections.get_flat(self.chrome.overview_selected)
-            && let OverviewTarget::Tab(tid) = card.target
-        {
-            self.close_tab_by_id(tid, window, cx);
-        }
-    }
-
-    pub(crate) fn switch_workspace(
-        &mut self,
-        index: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cancel_held_ctrl_hints(cx);
-        self.cancel_mru_cycle();
-        if self.find_bar.open {
-            self.close_find_in_page(window, cx);
-            return;
-        }
-        if let Some(dt) = &mut self.devtools_drawer
-            && dt.inspect_picker_active
-        {
-            let target_vid = dt.target_view_id;
-            dt.inspect_picker_active = false;
-            if let Some(host) = &self.host {
-                host.send_command(&shell::host_protocol::HostCommand::SetInspectPicker {
-                    target_view_id: target_vid.raw(),
-                    active: false,
-                });
-            }
-            cx.notify();
-            return;
-        }
-        if self.chrome.overlay == Some(OverlayKind::WorkspaceDropdown) {
-            self.chrome.overlay = None;
-        }
-        self.chrome.workspace_dropdown_hovered = None;
-        self.suspend_page_interaction(window, cx);
-        let prev_label = self.controller.workspace_chip_label();
-        let effects = self.controller.switch_to_workspace_index(index);
-        let next_label = self.controller.workspace_chip_label();
-        if !effects.is_empty() || next_label != prev_label {
-            self.apply_engine_effects(effects, window, cx);
-            self.sync_active_native_page(window, cx);
-            self.sync_note_editor_for_active_tab(window, cx);
-            self.restore_address(window, cx);
-            self.controller.save_session_snapshot();
-            self.focus_page(window, cx);
-            self.show_toast(format!("Switched to {next_label}"), window, cx);
-        } else {
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn set_workspace_dropdown_hovered(
-        &mut self,
-        hovered: Option<usize>,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chrome.workspace_dropdown_hovered != hovered {
-            self.chrome.workspace_dropdown_hovered = hovered;
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn begin_new_workspace_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.creating_workspace = true;
-        self.chrome.editing_workspace_icon_idx = None;
-        self.chrome.new_workspace_icon = Some("layers".into());
-        self.chrome.new_workspace_error = None;
-        self.new_workspace_input.update(cx, |input, cx| {
-            input.set_value(String::new(), window, cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn select_new_workspace_icon(&mut self, slug: String, cx: &mut Context<Self>) {
-        self.chrome.new_workspace_icon = Some(slug);
-        cx.notify();
-    }
-
-    pub(crate) fn toggle_workspace_icon_picker(&mut self, idx: usize, cx: &mut Context<Self>) {
-        if self.chrome.editing_workspace_icon_idx == Some(idx) {
-            self.chrome.editing_workspace_icon_idx = None;
-        } else {
-            self.chrome.editing_workspace_icon_idx = Some(idx);
-            self.chrome.creating_workspace = false;
-        }
-        cx.notify();
-    }
-
-    pub(crate) fn set_workspace_icon(
-        &mut self,
-        idx: usize,
-        icon: Option<String>,
-        cx: &mut Context<Self>,
-    ) {
-        if self
-            .controller
-            .set_workspace_icon_by_index(idx, icon)
-            .is_ok()
-        {
-            self.chrome.editing_workspace_icon_idx = None;
-            self.show_toast_bg("Updated workspace icon", cx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn open_workspace_icon_picker_for_active(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.controller.is_private_workspace_active() {
-            return;
-        }
-        let active_idx = self
-            .controller
-            .workspace_items()
-            .iter()
-            .find(|w| w.is_active)
-            .map_or(0, |w| w.index);
-        if self.chrome.overlay != Some(OverlayKind::WorkspaceDropdown) {
-            self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx);
-        }
-        self.chrome.creating_workspace = false;
-        self.chrome.editing_workspace_icon_idx = Some(active_idx);
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_new_workspace_input(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.creating_workspace = false;
-        self.chrome.new_workspace_icon = None;
-        self.chrome.new_workspace_error = None;
-        self.new_workspace_input
-            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn open_new_workspace_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.chrome.overlay != Some(OverlayKind::WorkspaceDropdown) {
-            self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx);
-        }
-        self.begin_new_workspace_input(window, cx);
-    }
-
-    pub(crate) fn submit_new_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = self.new_workspace_input.read(cx).value().trim().to_owned();
-        if name.is_empty() {
-            self.chrome.new_workspace_error = Some("Enter a workspace name".into());
-            cx.notify();
-            return;
-        }
-        let chosen_icon = self.chrome.new_workspace_icon.clone();
-        match self
-            .controller
-            .create_and_activate_workspace_with_icon(&name, chosen_icon)
-        {
-            Ok((_, created_name, effects)) => {
-                self.chrome.creating_workspace = false;
-                self.chrome.new_workspace_icon = None;
-                self.chrome.new_workspace_error = None;
-                self.chrome.overlay = None;
-                self.chrome.workspace_dropdown_hovered = None;
-                self.new_workspace_input
-                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-                self.suspend_page_interaction(window, cx);
-                self.apply_engine_effects(effects, window, cx);
-                self.sync_active_native_page(window, cx);
-                self.sync_note_editor_for_active_tab(window, cx);
-                self.restore_address(window, cx);
-                self.focus_page(window, cx);
-                self.show_toast(format!("Created workspace \"{created_name}\""), window, cx);
-            }
-            Err(err) => {
-                self.chrome.new_workspace_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    // -------------------------------------------------------------------------
-    // Rail Tab & Pinned Folders (`omasium-core::Folder`)
-    // -------------------------------------------------------------------------
-
-    pub(crate) fn begin_rail_folder_prompt(
-        &mut self,
-        prompt: RailFolderPrompt,
-        initial_text: &str,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.controller.is_private_workspace_active() {
-            self.show_toast(
-                "Folders are not persisted in Private workspaces",
-                window,
-                cx,
-            );
-            return;
-        }
-        if self.controller.rail_folded() {
-            let _ = self.controller.toggle_rail_folded();
-        }
-        self.chrome.rail_folder_prompt = Some(prompt);
-        self.chrome.rail_folder_error = None;
-        let initial = initial_text.to_owned();
-        self.rail_folder_input.update(cx, |input, cx| {
-            input.set_value(initial, window, cx);
-            input.focus(window, cx);
-        });
-        cx.notify();
-    }
-
-    pub(crate) fn cancel_rail_folder_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.chrome.rail_folder_prompt = None;
-        self.chrome.rail_folder_error = None;
-        self.rail_folder_input
-            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-        self.focus_page(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn submit_rail_folder_prompt(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(prompt) = self.chrome.rail_folder_prompt.clone() else {
-            return;
-        };
-        let title = self.rail_folder_input.read(cx).value().trim().to_owned();
-        if title.is_empty() {
-            self.chrome.rail_folder_error = Some("Enter a folder name".into());
-            cx.notify();
-            return;
-        }
-        let result = match prompt {
-            RailFolderPrompt::Create {
-                parent,
-                pinned,
-                attach_tab: Some(tab_id),
-            } => {
-                if parent.is_none() {
-                    self.controller
-                        .create_folder_with_tab(&title, tab_id, pinned)
-                        .map(|_| format!("Grouped tab in \"{title}\""))
-                } else {
-                    self.controller
-                        .create_folder_in_active_scope(&title, parent, pinned)
-                        .and_then(|fid| self.controller.move_tab_to_folder(tab_id, Some(fid)))
-                        .map(|()| format!("Grouped tab in \"{title}\""))
-                }
-            }
-            RailFolderPrompt::Create {
-                parent,
-                pinned,
-                attach_tab: None,
-            } => self
-                .controller
-                .create_folder_in_active_scope(&title, parent, pinned)
-                .map(|_| {
-                    if pinned {
-                        format!("Created pinned folder \"{title}\"")
-                    } else {
-                        format!("Created folder \"{title}\"")
-                    }
-                }),
-            RailFolderPrompt::Rename { folder_id } => self
-                .controller
-                .rename_folder(folder_id, &title)
-                .map(|()| format!("Renamed folder to \"{title}\"")),
-        };
-        match result {
-            Ok(msg) => {
-                self.chrome.rail_folder_prompt = None;
-                self.chrome.rail_folder_error = None;
-                self.rail_folder_input
-                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
-                self.focus_page(window, cx);
-                self.show_toast(msg, window, cx);
-            }
-            Err(err) => {
-                self.chrome.rail_folder_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    pub(crate) fn set_folder_pinned(
-        &mut self,
-        folder_id: FolderId,
-        pinned: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let title = self
-            .controller
-            .folder(folder_id)
-            .map(|f| f.title.clone())
-            .unwrap_or_else(|| "Folder".into());
-        if self.controller.set_folder_pinned(folder_id, pinned).is_ok() {
-            self.show_toast_bg(
-                &if pinned {
-                    format!("Pinned folder \"{title}\"")
-                } else {
-                    format!("Unpinned folder \"{title}\"")
-                },
-                cx,
-            );
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn open_folder_context_menu(
-        &mut self,
-        folder_id: FolderId,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(folder) = self.controller.folder(folder_id) else {
-            return;
-        };
-        let title = folder.title.clone();
-        let is_pinned = folder.kind == FolderKind::Pinned;
-        let collapsed = folder.collapsed;
-        let depth = self.controller.state().folder_depth(folder_id).unwrap_or(1);
-        let item_count = folder.pins.len() + folder.tabs.len();
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::FolderRow {
-                folder_id,
-                title,
-                is_pinned,
-                collapsed,
-                depth,
-                item_count,
-            },
-            window,
-            cx,
-        );
-    }
-
-    // -------------------------------------------------------------------------
-    // Native Omarchy-Themed GPUI Context Menu (Web Pages + Browser Chrome)
-    // -------------------------------------------------------------------------
-
-    fn open_context_menu_with_target(
-        &mut self,
-        anchor_x: f32,
-        anchor_y: f32,
-        target: ContextMenuTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.cancel_held_ctrl_hints(cx);
-        self.cancel_mru_cycle();
-        self.address_editing = false;
-        self.cancel_passkey_if_active();
-        let menu = ContextMenuState::new(anchor_x, anchor_y, target);
-        self.chrome.open_overlay(OverlayKind::ContextMenu);
-        self.chrome.context_menu = Some(menu);
-        self.suspend_page_interaction(window, cx);
-        self.page_input
-            .update(cx, |p, cx| p.suspend_for_overlay(cx));
-        self.focus.focus(window, cx);
-        cx.notify();
-    }
-
-    pub(crate) fn open_web_context_menu(
-        &mut self,
-        request: ContextMenuRequest,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let nav = self.active_topbar_nav_state();
-        let reader_active = self.is_active_tab_in_reader();
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::WebPage {
-                request,
-                can_go_back: nav.can_go_back,
-                can_go_forward: nav.can_go_forward,
-                is_loading: nav.is_loading,
-                reader_active,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_tab_context_menu(
-        &mut self,
-        tab_id: TabId,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(tab) = self.controller.tab(tab_id) else {
-            return;
-        };
-        let view_id = tab.view_id;
-        let url = tab.current_url.clone();
-        let is_pinned = tab.is_pinned();
-        let is_private = tab.is_private;
-        let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
-        let is_in_split = self
-            .controller
-            .active_split()
-            .is_some_and(|s| s.primary == tab_id || s.secondary == tab_id);
-        let has_other_tabs = self.controller.tab_count() > 1;
-        let current_win_id = window.window_handle().window_id();
-        let has_other_window = cx.try_global::<OpenBrowserWindows>().is_some_and(|reg| {
-            reg.entries.iter().any(|(win_handle, shell_weak)| {
-                win_handle.window_id() != current_win_id
-                    && shell_weak.upgrade().is_some_and(|s| {
-                        let read = s.read(cx);
-                        read.window_mode == WindowMode::Browser
-                            && read.controller.is_private_workspace_active() == is_private
-                    })
-            })
-        });
-        let other_unpinned_count = self.controller.other_unpinned_tab_count(tab_id);
-        let current_folder_id = tab.folder_id;
-        let available_folders = if is_private {
-            Vec::new()
-        } else {
-            self.controller
-                .folders_in_active_scope()
-                .into_iter()
-                .map(|f| (f.id, f.title, f.kind == FolderKind::Pinned))
-                .collect()
-        };
-        let other_workspaces = if is_private {
-            Vec::new()
-        } else {
-            self.controller
-                .workspace_items()
-                .into_iter()
-                .filter(|w| !w.is_active)
-                .map(|w| (w.index, w.name, w.icon))
-                .collect()
-        };
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::TabRow {
-                tab_id,
-                view_id,
-                url,
-                is_pinned,
-                is_muted,
-                is_in_split,
-                is_private,
-                has_other_tabs,
-                has_other_window,
-                other_unpinned_count,
-                current_folder_id,
-                available_folders,
-                other_workspaces,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_pin_context_menu(
-        &mut self,
-        pin_id: PinId,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(pin) = self.controller.pin(pin_id) else {
-            return;
-        };
-        let tab_id = pin.tab_id;
-        let url = pin.current_url.clone();
-        let view_id = tab_id
-            .and_then(|tid| self.controller.tab(tid))
-            .and_then(|t| t.view_id);
-        let is_private = tab_id
-            .and_then(|tid| self.controller.tab(tid))
-            .is_some_and(|t| t.is_private);
-        let is_muted = view_id.is_some_and(|vid| self.controller.view_audio_state(vid).muted);
-        let is_in_split = tab_id.is_some_and(|tid| {
-            self.controller
-                .active_split()
-                .is_some_and(|s| s.primary == tid || s.secondary == tid)
-        });
-        let has_other_tabs = self.controller.tab_count() > 1;
-        let other_unpinned_count = tab_id
-            .map(|tid| self.controller.other_unpinned_tab_count(tid))
-            .unwrap_or(0);
-        let current_folder_id = pin.folder_id;
-        let pinned_folders = if is_private {
-            Vec::new()
-        } else {
-            self.controller
-                .folders_in_active_scope()
-                .into_iter()
-                .filter(|f| f.kind == FolderKind::Pinned)
-                .map(|f| (f.id, f.title))
-                .collect()
-        };
-        let other_workspaces = if is_private {
-            Vec::new()
-        } else {
-            self.controller
-                .workspace_items()
-                .into_iter()
-                .filter(|w| !w.is_active)
-                .map(|w| (w.index, w.name, w.icon))
-                .collect()
-        };
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::PinnedTab {
-                pin_id,
-                tab_id,
-                view_id,
-                url,
-                is_muted,
-                is_in_split,
-                is_private,
-                has_other_tabs,
-                other_unpinned_count,
-                current_folder_id,
-                pinned_folders,
-                other_workspaces,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_tab_bar_context_menu(
-        &mut self,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let can_reopen_closed = self.controller.has_closed_tabs_to_reopen();
-        let is_split = self.controller.active_split().is_some();
-        let is_private = self.controller.is_private_workspace_active();
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::TabBar {
-                can_reopen_closed,
-                is_split,
-                is_private,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_workspace_context_menu(
-        &mut self,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let is_private = self.controller.is_private_workspace_active();
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::WorkspacePill { is_private },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn open_origin_context_menu(
-        &mut self,
-        anchor_x: f32,
-        anchor_y: f32,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let url = self.committed_address().to_owned();
-        let reader_active = self.is_active_tab_in_reader();
-        let has_clipboard_text = cx
-            .read_from_clipboard()
-            .and_then(|item| item.text())
-            .is_some_and(|t| !t.trim().is_empty());
-        self.open_context_menu_with_target(
-            anchor_x,
-            anchor_y,
-            ContextMenuTarget::OriginPill {
-                url,
-                reader_active,
-                has_clipboard_text,
-            },
-            window,
-            cx,
-        );
-    }
-
-    pub(crate) fn set_context_menu_hovered(&mut self, idx: Option<usize>, cx: &mut Context<Self>) {
-        if let Some(ref mut menu) = self.chrome.context_menu
-            && menu.selected != idx
-        {
-            menu.set_hovered(idx);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn step_context_menu(&mut self, reverse: bool, cx: &mut Context<Self>) {
-        if let Some(ref mut menu) = self.chrome.context_menu {
-            menu.step_selection(reverse);
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn activate_context_menu_index(
-        &mut self,
-        idx: usize,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let action = self
-            .chrome
-            .context_menu
-            .as_mut()
-            .and_then(|menu| menu.activate_index(idx));
-        if let Some(action) = action {
-            self.execute_context_menu_action(action, window, cx);
-        } else {
-            // Destructive action was armed for 2nd-click confirmation — keep menu open & repaint.
-            cx.notify();
-        }
-    }
-
-    pub(crate) fn activate_selected_context_menu_item(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(idx) = self.chrome.context_menu.as_ref().and_then(|m| m.selected) else {
-            return;
-        };
-        self.activate_context_menu_index(idx, window, cx);
-    }
-
-    pub(crate) fn execute_context_menu_action(
-        &mut self,
-        action: ContextMenuAction,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.dismiss_overlay(None, window, cx);
-        match action {
-            ContextMenuAction::OpenUrlNewTab(url) => {
-                self.open_page_in_new_tab(Page::from_stored_url(&url), window, cx);
-            }
-            ContextMenuAction::OpenUrlSplitView(url) => {
-                if let Ok((_, effects)) = self.controller.open_url_in_split_view(&url) {
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.sync_note_editor_for_active_tab(window, cx);
-                    self.controller.save_session_snapshot();
-                    self.focus_page(window, cx);
-                    cx.notify();
-                }
-            }
-            ContextMenuAction::OpenUrlPrivate(url) => {
-                self.open_private_workspace(Some(Page::from_stored_url(&url)), window, cx);
-            }
-            ContextMenuAction::CopyText { text, toast } => {
-                self.copy_text_with_toast(text, toast, window, cx);
-            }
-            ContextMenuAction::SearchWeb(query) => {
-                if let Some(page) = Page::resolve(&query) {
-                    self.open_page_in_new_tab(page, window, cx);
-                }
-            }
-            ContextMenuAction::CefEdit {
-                view_id,
-                action,
-                fallback_copy_text,
-            } => {
-                if matches!(
-                    action,
-                    ContextMenuEditAction::Copy | ContextMenuEditAction::Cut
-                ) && let Some(text) = fallback_copy_text
-                    && !text.is_empty()
-                {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                }
-                if let Some(host) = &self.host {
-                    host.context_menu_action(ViewId::new(view_id), action);
-                }
-            }
-            ContextMenuAction::Back => self.navigate_back(window, cx),
-            ContextMenuAction::Forward => self.navigate_forward(window, cx),
-            ContextMenuAction::Reload => self.reload_active_tab(window, cx),
-            ContextMenuAction::StopLoad => self.stop_active_tab(window, cx),
-            ContextMenuAction::ToggleReaderMode => self.toggle_reader_mode(window, cx),
-            ContextMenuAction::SaveToReadingList => {
-                self.save_active_to_reading_list(false, window, cx);
-            }
-            ContextMenuAction::OpenPageDetails => {
-                self.open_right_panel_tab(PanelTab::About, window, cx);
-            }
-            ContextMenuAction::InspectElement { view_id, x, y } => {
-                self.inspect_element_at(ViewId::new(view_id), x, y, window, cx);
-            }
-            ContextMenuAction::FindInPage => {
-                self.open_find_in_page(window, cx);
-            }
-            ContextMenuAction::ViewPageSource(url) => {
-                self.open_view_source_url(&url, window, cx);
-            }
-            ContextMenuAction::PrintPagePdf => {
-                self.print_active_page_to_pdf(window, cx);
-            }
-            ContextMenuAction::TogglePinTab(tab_id) => {
-                let _ = self.controller.toggle_pin_tab(tab_id);
-                self.controller.save_session_snapshot();
-                cx.notify();
-            }
-            ContextMenuAction::UnpinById(pin_id) => {
-                let _ = self.controller.unpin_by_id(pin_id);
-                self.controller.save_session_snapshot();
-                cx.notify();
-            }
-            ContextMenuAction::OpenTabInSplitView(tab_id) => {
-                if let Ok(effects) = self.controller.open_tab_in_split_view(tab_id) {
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.sync_note_editor_for_active_tab(window, cx);
-                    self.controller.save_session_snapshot();
-                    self.focus_page(window, cx);
-                    cx.notify();
-                }
-            }
-            ContextMenuAction::CloseSplitView => {
-                self.unsplit_active_view(window, cx);
-            }
-            ContextMenuAction::DuplicateTab(tab_id) => {
-                if let Ok((_, effects)) = self.controller.duplicate_tab(tab_id) {
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.sync_note_editor_for_active_tab(window, cx);
-                    self.controller.save_session_snapshot();
-                    self.focus_page(window, cx);
-                    cx.notify();
-                }
-            }
-            ContextMenuAction::DetachTabToWindow(tab_id) => {
-                self.detach_tab_to_new_window(tab_id, window, cx);
-            }
-            ContextMenuAction::MoveTabToOtherWindow(tab_id) => {
-                self.move_tab_to_other_window(tab_id, window, cx);
-            }
-            ContextMenuAction::OpenInPeek(url) => {
-                self.open_peek_window(Some(url), cx);
-            }
-            ContextMenuAction::MoveTabToWorkspace {
-                tab_id,
-                workspace_index,
-            } => {
-                self.move_tab_to_workspace(tab_id, workspace_index, window, cx);
-            }
-            ContextMenuAction::CreateTabFolder {
-                pinned,
-                parent,
-                attach_tab,
-            } => {
-                self.begin_rail_folder_prompt(
-                    RailFolderPrompt::Create {
-                        parent,
-                        pinned,
-                        attach_tab,
-                    },
-                    "",
-                    window,
-                    cx,
-                );
-            }
-            ContextMenuAction::MoveTabToFolder { tab_id, folder_id } => {
-                let target_title = folder_id
-                    .and_then(|fid| self.controller.folder(fid))
-                    .map(|f| f.title.clone());
-                if self
-                    .controller
-                    .move_tab_to_folder(tab_id, folder_id)
-                    .is_ok()
-                {
-                    let msg = match target_title {
-                        Some(title) => format!("Moved tab to \"{title}\""),
-                        None => "Removed tab from folder".into(),
-                    };
-                    self.show_toast(msg, window, cx);
-                }
-            }
-            ContextMenuAction::MovePinToFolder { pin_id, folder_id } => {
-                let target_title = folder_id
-                    .and_then(|fid| self.controller.folder(fid))
-                    .map(|f| f.title.clone());
-                if self
-                    .controller
-                    .move_pin_to_folder(pin_id, folder_id)
-                    .is_ok()
-                {
-                    let msg = match target_title {
-                        Some(title) => format!("Moved pin to \"{title}\""),
-                        None => "Moved pin out of folder".into(),
-                    };
-                    self.show_toast(msg, window, cx);
-                }
-            }
-            ContextMenuAction::ToggleFolderPinned { folder_id, pinned } => {
-                self.set_folder_pinned(folder_id, pinned, cx);
-            }
-            ContextMenuAction::OpenNewTabInFolder(folder_id) => {
-                if let Ok((_, effects)) = self.controller.open_tab_in_folder(folder_id, Page::Start)
-                {
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.sync_note_editor_for_active_tab(window, cx);
-                    self.restore_address(window, cx);
-                    self.focus_page(window, cx);
-                    cx.notify();
-                }
-            }
-            ContextMenuAction::RenameFolder(folder_id) => {
-                let current = self
-                    .controller
-                    .folder(folder_id)
-                    .map(|f| f.title.clone())
-                    .unwrap_or_default();
-                self.begin_rail_folder_prompt(
-                    RailFolderPrompt::Rename { folder_id },
-                    &current,
-                    window,
-                    cx,
-                );
-            }
-            ContextMenuAction::ToggleFolderCollapsed(folder_id) => {
-                self.toggle_folder_collapsed(folder_id, cx);
-            }
-            ContextMenuAction::ResetFolderPins(folder_id) => {
-                if let Ok((count, effects)) = self.controller.reset_folder_pins(folder_id) {
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.show_toast(
-                        format!(
-                            "Reset {count} {} to home URL",
-                            if count == 1 { "pin" } else { "pins" }
-                        ),
-                        window,
-                        cx,
-                    );
-                }
-            }
-            ContextMenuAction::UngroupFolder(folder_id) => {
-                let title = self
-                    .controller
-                    .folder(folder_id)
-                    .map(|f| f.title.clone())
-                    .unwrap_or_else(|| "Folder".into());
-                if self.controller.ungroup_folder(folder_id).is_ok() {
-                    self.show_toast(format!("Ungrouped \"{title}\""), window, cx);
-                }
-            }
-            ContextMenuAction::DeleteFolder { folder_id, .. } => {
-                let title = self
-                    .controller
-                    .folder(folder_id)
-                    .map(|f| f.title.clone())
-                    .unwrap_or_else(|| "Folder".into());
-                if self.controller.delete_folder(folder_id).is_ok() {
-                    self.show_toast(format!("Removed folder \"{title}\""), window, cx);
-                }
-            }
-            ContextMenuAction::ChangeWorkspaceIcon => {
-                self.open_workspace_icon_picker_for_active(window, cx);
-            }
-            ContextMenuAction::ToggleMuteView(view_id) => {
-                if view_id.raw() > 0 {
-                    self.toggle_view_mute(view_id, cx);
-                }
-            }
-            ContextMenuAction::CloseTab(tab_id) => {
-                self.close_tab_by_id(tab_id, window, cx);
-            }
-            ContextMenuAction::CloseOtherTabs { keep_tab_id, .. } => {
-                let mut closed_vids = Vec::new();
-                if let Some(win) = self.controller.state().window(self.controller.window_id()) {
-                    for &tid in &win.tabs {
-                        if tid != keep_tab_id
-                            && let Some(tab) = self.controller.tab(tid)
-                            && !tab.is_pinned()
-                            && let Some(vid) = tab.view_id
-                        {
-                            closed_vids.push(vid);
-                        }
-                    }
-                }
-                if let Ok((closed_ids, effects)) =
-                    self.controller.close_other_tabs_with_ids(keep_tab_id)
-                {
-                    for tid in &closed_ids {
-                        self.reader_snapshots.cancel_reader_for_tab(*tid);
-                        if let Some(removed) = self.reader_tabs.remove(tid)
-                            && let Some(req_id) = removed.pending_request_id
-                        {
-                            self.reader_snapshot_timeouts.remove(&req_id);
-                        }
-                        self.mpris.remove_tab(*tid);
-                    }
-                    for vid in closed_vids {
-                        self.pending_reader_navigations.remove(&vid);
-                        self.pending_reader_nav_timeouts.remove(&vid);
-                        self.remove_reader_state_for_view(vid);
-                    }
-                    self.apply_engine_effects(effects, window, cx);
-                    self.sync_active_native_page(window, cx);
-                    self.sync_note_editor_for_active_tab(window, cx);
-                    self.controller.save_session_snapshot();
-                    self.focus_page(window, cx);
-                    let count = closed_ids.len();
-                    if count > 0 {
-                        let suffix = if self.controller.is_private_workspace_active() {
-                            String::new()
-                        } else {
-                            " · Ctrl+Shift+T to reopen".into()
-                        };
-                        self.show_toast(
-                            format!(
-                                "Closed {count} {}{suffix}",
-                                if count == 1 { "tab" } else { "tabs" }
-                            ),
-                            window,
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                }
-            }
-            ContextMenuAction::OpenNewTab => {
-                self.open_command_palette(true, window, cx);
-            }
-            ContextMenuAction::ReopenClosedTab => {
-                self.reopen_closed_tab(window, cx);
-            }
-            ContextMenuAction::NewWorkspace => {
-                self.open_new_workspace_prompt(window, cx);
-            }
-            ContextMenuAction::OpenPrivateWorkspace => {
-                self.open_private_workspace(None, window, cx);
-            }
-            ContextMenuAction::EndPrivateWorkspace => {
-                self.end_private_workspace(window, cx);
-            }
-            ContextMenuAction::OpenArchive => {
-                self.open_archive_at_scope(ArchiveScope::Visited, window, cx);
-            }
-            ContextMenuAction::OpenTabOverview => {
-                self.open_overlay(OverlayKind::TabOverview, window, cx);
-            }
-            ContextMenuAction::ToggleRail => {
-                self.toggle_rail(window, cx);
-            }
-            ContextMenuAction::PasteAndGo => {
-                if let Some(raw) = cx.read_from_clipboard().and_then(|item| item.text())
-                    && let Some(page) = Page::resolve(raw.trim())
-                {
-                    self.navigate_to(page, window, cx);
-                }
-            }
-            ContextMenuAction::OpenShieldSettings => {
-                self.open_right_panel_tab(PanelTab::About, window, cx);
-            }
-        }
-    }
-
-    pub(crate) fn active_topbar_nav_state(&self) -> TopbarNavState {
-        let ctrl_nav = TopbarNavState::from_controller(&self.controller);
-        if let Some(view) = self.active_view() {
-            TopbarNavState {
-                can_go_back: ctrl_nav.can_go_back || view.back_state(),
-                can_go_forward: ctrl_nav.can_go_forward || view.forward_state(),
-                is_loading: ctrl_nav.is_loading || view.busy_state(),
-            }
-        } else {
-            ctrl_nav
-        }
-    }
-
-    pub(crate) fn toggle_folder_collapsed(&mut self, folder_id: FolderId, cx: &mut Context<Self>) {
-        let _ = self.controller.activate_rail_entry(RailEntry::Folder {
-            folder_id,
-            collapsed: false,
-            contains_active: false,
-            item_count: 0,
-        });
-        self.controller.save_session_snapshot();
-        cx.notify();
-    }
-
-    pub(crate) fn forget_archive_item(&mut self, entry: ArchiveEntry, cx: &mut Context<Self>) {
-        let now_ms = self.now_wall_ms();
-        let mut removed = false;
-        if let Some(dl_id) = entry.live_download_id {
-            removed |= self.controller.remove_live_download(dl_id).is_some();
-        }
-        if entry.scope == ArchiveScope::Downloads
-            && let Some(store_id) = entry.id
-        {
-            removed |= self.controller.remove_download_record(store_id);
-        } else if entry.scope == ArchiveScope::ReadingList
-            && let Some(id) = entry.id
-            && self.controller.delete_reading_item(id).unwrap_or(false)
-        {
-            removed = true;
-        } else {
-            removed |= forget_archive_entry(
-                &entry,
-                self.controller.store_mut(),
-                &self.notes_store,
-                now_ms,
-            );
-        }
-        if removed {
-            self.show_toast_bg(format!("Removed \"{}\"", entry.title), cx);
-        }
-        cx.notify();
-    }
-
-    // -------------------------------------------------------------------------
     // Core Shell Navigation, Tabs, Modifiers & 8-Tier Escape Stack
     // -------------------------------------------------------------------------
 
-    fn load_details(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn load_details(&mut self, cx: &mut Context<Self>) {
         if self.controller.active_page() != Page::About || self.engine.is_some() {
             return;
         }
@@ -8059,7 +4135,7 @@ impl Shell {
         .detach();
     }
 
-    fn clear_synthetic_surface(&mut self, window: &mut Window) {
+    pub(crate) fn clear_synthetic_surface(&mut self, window: &mut Window) {
         if let Some(mut state) = self.synthetic_surface.take()
             && let Some(token) = state.token.take()
         {
@@ -8067,7 +4143,7 @@ impl Shell {
         }
     }
 
-    fn sync_active_native_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn sync_active_native_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let active_page = self.controller.active_page();
         if active_page != Page::SurfaceTest {
             self.clear_synthetic_surface(window);
@@ -8118,18 +4194,23 @@ impl Shell {
         cx.notify();
     }
 
-    fn focus_address(&mut self, _: &FocusAddress, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn focus_address(
+        &mut self,
+        _: &FocusAddress,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.begin_address_edit(window, cx);
     }
 
-    fn cancel_held_ctrl_hints(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn cancel_held_ctrl_hints(&mut self, cx: &mut Context<Self>) {
         self.ctrl_hint_task = None;
         if self.held_ctrl.cancel_or_hide() {
             cx.notify();
         }
     }
 
-    fn handle_modifiers_changed(
+    pub(crate) fn handle_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
         window: &mut Window,
@@ -8187,7 +4268,7 @@ impl Shell {
     }
 
     /// Explicit 8-tier Escape Stack (`BWB-1515`, `docs/right-panel.md` §5).
-    fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn cancel(&mut self, _: &Cancel, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         if self.find_bar.open {
             self.close_find_in_page(window, cx);
@@ -8370,7 +4451,7 @@ impl Shell {
         }
     }
 
-    fn quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn quit_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.controller.save_session_snapshot();
         self.agent_tab.shutdown();
         self.private_step_guard.set_active(false);
@@ -8547,7 +4628,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn activate_rail_slot(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn activate_rail_slot(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
         if self
@@ -8568,7 +4654,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn step_rail_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_rail_tab(
+        &mut self,
+        forward: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
         if self
@@ -8589,7 +4680,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn step_mru(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn step_mru(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         let was_active = self.controller.mru_cycle().is_some();
         if self.controller.begin_or_step_mru(forward).is_some() {
@@ -8667,7 +4758,7 @@ impl Shell {
         }
     }
 
-    fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn close_active_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(active_id) = self.controller.active_tab_id() {
             self.close_tab_by_id(active_id, window, cx);
         } else {
@@ -8675,7 +4766,7 @@ impl Shell {
         }
     }
 
-    fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn reopen_closed_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_passkey_if_active();
         self.chrome.overlay = None;
@@ -8869,7 +4960,7 @@ impl Shell {
         }
     }
 
-    fn render_tab_viewport(
+    pub(crate) fn render_tab_viewport(
         &mut self,
         tab_id: TabId,
         is_focused_pane: bool,
@@ -8905,7 +4996,7 @@ impl Shell {
         }
     }
 
-    fn render_split_pane_chrome(
+    pub(crate) fn render_split_pane_chrome(
         &self,
         tab_id: TabId,
         pane: SplitPane,
@@ -9063,7 +5154,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_split_viewport(
+    pub(crate) fn render_split_viewport(
         &mut self,
         split: shell::cef_engine::ActiveSplitInfo,
         page_bounds: omasium::geometry::PageBounds,
@@ -9225,7 +5316,7 @@ impl Shell {
         self.open_devtools_for_view(target_vid, Some((x, y)), window, cx);
     }
 
-    fn open_devtools_for_view(
+    pub(crate) fn open_devtools_for_view(
         &mut self,
         target_vid: ViewId,
         inspect_at: Option<(i32, i32)>,
@@ -9405,7 +5496,7 @@ impl Shell {
         }
     }
 
-    fn render_with_devtools_drawer(
+    pub(crate) fn render_with_devtools_drawer(
         &mut self,
         page_content: AnyElement,
         dt: DevToolsDrawerState,
@@ -10014,7 +6105,7 @@ impl Shell {
         cx.notify();
     }
 
-    fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_fullscreen(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_held_ctrl_hints(cx);
         self.chrome.fullscreen = !self.chrome.fullscreen;
         self.chrome.fullscreen_bar_revealed = false;
@@ -10025,7 +6116,12 @@ impl Shell {
         cx.notify();
     }
 
-    fn details(&self, theme: &Theme, window: &Window, cx: &App) -> impl IntoElement + use<> {
+    pub(crate) fn details(
+        &self,
+        theme: &Theme,
+        window: &Window,
+        cx: &App,
+    ) -> impl IntoElement + use<> {
         let viewport = window.viewport_size();
         let renderer = window.gpu_specs().map_or_else(
             || "Unavailable".to_string(),
@@ -10114,7 +6210,7 @@ impl Shell {
             }))
     }
 
-    fn render_surface_test_viewport(
+    pub(crate) fn render_surface_test_viewport(
         &mut self,
         theme: &Theme,
         window: &mut Window,
@@ -10290,7 +6386,7 @@ impl Shell {
             .into_any_element()
     }
 
-    fn render_native_start_or_about(
+    pub(crate) fn render_native_start_or_about(
         &self,
         page: &Page,
         theme: &Theme,
@@ -11241,7 +7337,7 @@ impl Render for Shell {
     }
 }
 
-fn format_date_prefix(wall_ms: u64) -> String {
+pub(crate) fn format_date_prefix(wall_ms: u64) -> String {
     // Simple UTC YYYY-MM-DD derived from epoch days (zero chrono dependency).
     let days = (wall_ms / 86_400_000) as i64;
     let z = days + 719_468;
@@ -11718,7 +7814,7 @@ struct WindowPrivateStepGuard {
 }
 
 impl WindowPrivateStepGuard {
-    fn new(cx: &App) -> Self {
+    pub(crate) fn new(cx: &App) -> Self {
         let id = NEXT_WINDOW_PRIVATE_STEP_ID.fetch_add(1, Ordering::Relaxed);
         let sync = cx.try_global::<AppBroker>().and_then(|broker| {
             broker
@@ -11729,7 +7825,7 @@ impl WindowPrivateStepGuard {
         Self { id, sync }
     }
 
-    fn set_active(&self, active: bool) {
+    pub(crate) fn set_active(&self, active: bool) {
         if let Some((ref windows, ref flag)) = self.sync
             && let Ok(mut guard) = windows.lock()
         {
@@ -11856,8 +7952,8 @@ fn dispatch_broker_envelope_to_open_window(envelope: BrokerRequestEnvelope, cx: 
 /// window handles so same-process Peek promotion and cross-window coordination resolve
 /// live Browser windows directly without downcasting `Root` to `Shell`.
 #[derive(Default)]
-struct OpenBrowserWindows {
-    entries: Vec<(gpui::WindowHandle<gpui_base::Root>, WeakEntity<Shell>)>,
+pub(crate) struct OpenBrowserWindows {
+    pub(crate) entries: Vec<(gpui::WindowHandle<gpui_base::Root>, WeakEntity<Shell>)>,
 }
 
 impl gpui::Global for OpenBrowserWindows {}
@@ -11931,7 +8027,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn addresses_resolve_local_pages_web_urls_and_search_while_blocking_unsafe_schemes() {
+    pub(crate) fn addresses_resolve_local_pages_web_urls_and_search_while_blocking_unsafe_schemes()
+    {
         for page in [
             Page::Start,
             Page::About,
@@ -11971,7 +8068,7 @@ mod tests {
     }
 
     #[test]
-    fn format_date_prefix_formats_utc_epoch_days_accurately() {
+    pub(crate) fn format_date_prefix_formats_utc_epoch_days_accurately() {
         // 2026-12-17 00:00:00 UTC -> 20804 days * 86_400_000 ms
         assert_eq!(format_date_prefix(0), "1970-01-01");
         assert_eq!(format_date_prefix(1_797_465_600_000), "2026-12-17");
