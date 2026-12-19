@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::ffi::CStr;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, IntoRawFd, OwnedFd};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use ash::{ext, khr, vk};
@@ -916,7 +916,7 @@ pub struct GpuFrameProducer {
     live_owned_slot_images: usize,
     live_retired_slot_images: usize,
     // Keep `ctx` last so it drops after explicit cleanup in `Drop`.
-    ctx: VulkanContext,
+    ctx: Arc<VulkanContext>,
 }
 
 impl GpuFrameProducer {
@@ -933,7 +933,7 @@ impl GpuFrameProducer {
                 "slot_capacity must be at least 1".into(),
             ));
         }
-        let ctx = VulkanContext::new_hardware(expected_device_uuid)?;
+        let ctx = Arc::new(VulkanContext::new_hardware(expected_device_uuid)?);
         if let Some(expected_uuid) = expected_device_uuid
             && ctx.identity().device_uuid != expected_uuid
         {
@@ -941,6 +941,23 @@ impl GpuFrameProducer {
                 expected_uuid,
                 actual_uuid: ctx.identity().device_uuid,
             });
+        }
+        Self::new_with_shared_context(slot_capacity, ctx)
+    }
+
+    /// Creates a per-view GPU frame producer that reuses a shared, long-lived
+    /// [`VulkanContext`] (logical device, queue, and cached modifier/format
+    /// queries) while keeping its own slot pool, command pool, fences, and
+    /// semaphores so hiding a tab frees all per-tab VRAM immediately without
+    /// recreating the Vulkan device.
+    pub fn new_with_shared_context(
+        slot_capacity: usize,
+        ctx: Arc<VulkanContext>,
+    ) -> Result<Self, GpuError> {
+        if slot_capacity == 0 {
+            return Err(GpuError::InvalidLayout(
+                "slot_capacity must be at least 1".into(),
+            ));
         }
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(ctx.queue_family_index)
@@ -1135,12 +1152,12 @@ impl GpuFrameProducer {
         height: u32,
         preferred_modifier: u64,
     ) -> Result<(), GpuError> {
-        // High-DPI full-screen surfaces (e.g. 3452×2146 @ 2× ≈ 29 MiB/slot)
-        // need at most 3 slots with immediate completion polling, keeping GPU
-        // shmem usage bounded on 16 GiB unified-memory machines.
-        let high_res = u64::from(width) * u64::from(height) > 4_000_000;
+        // High-DPI / Retina surfaces (>= 3.5M physical pixels, e.g. 3452×2146 @ 2× ≈ 28.3 MiB/slot)
+        // cap pools at 2 slots so unified-memory Vulkan drivers (e.g. Asahi honeykrisp) avoid OOM
+        // both at initial creation and after resizing from a small window to fullscreen.
+        let high_res = u64::from(width).saturating_mul(u64::from(height)) >= 3_500_000;
         let target_slots = if high_res {
-            self.slot_capacity.min(3)
+            self.slot_capacity.min(2)
         } else {
             self.slot_capacity
         };

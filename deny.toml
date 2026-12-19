@@ -41,10 +41,9 @@ allow = [
     "CDLA-Permissive-2.0",
 ]
 
-# Workspace crates have `publish = false`; ignore their missing SPDX field
-# until the repository root LICENSE is finalized.
+# Workspace crates carry `license = "MIT"` and `publish = false`.
 [licenses.private]
-ignore = true
+ignore = false
 
 [bans]
 multiple-versions = "warn"

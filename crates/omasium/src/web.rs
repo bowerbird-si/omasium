@@ -5,15 +5,16 @@
 //! handles or raw descriptors.
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use gpui::accesskit::Action as A11yActionKind;
 use gpui::{
-    AnyElement, Bounds, ContentMask, Context, CursorStyle, DispatchPhase, HitboxBehavior,
+    AnyElement, Bounds, ContentMask, Context, CursorStyle, DispatchPhase, Entity, HitboxBehavior,
     KeyDownEvent, KeyUpEvent, Modifiers, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
     MouseUpEvent, PinchEvent, Pixels, RenderImage, Role, ScrollDelta, ScrollEvent, Task,
-    TouchPhase, Window, canvas, div, point, prelude::*, px, rgb, size,
+    TouchPhase, WeakEntity, Window, canvas, div, point, prelude::*, px, rgb, size,
 };
 use omasium::accessibility::{A11yAction, A11yDocumentState, A11yNodeKey};
 use omasium::frame_protocol::{
@@ -252,9 +253,145 @@ fn producer_message_session(msg: &ProducerMessage) -> SessionId {
     }
 }
 
-/// Shared single `omasium-cef` helper process hosting all live web tabs in the window.
+/// Process-wide registry of live shared `omasium-cef` helpers (`Astra P1 #11`).
+///
+/// Storing `Weak<SharedHost>` means every Browser, Peek, and PiP window in the
+/// process attaches to the same persistent Chromium helper (sharing logins,
+/// cookies, caches, and GPU context), while the helper still shuts down and
+/// reaps automatically the instant the final window closes.
+#[derive(Default)]
+struct AppCefHost {
+    accelerated: Option<Weak<SharedHost>>,
+    software: Option<Weak<SharedHost>>,
+}
+
+impl AppCefHost {
+    fn slot(&self, mode: RenderMode) -> Option<&Weak<SharedHost>> {
+        match mode {
+            RenderMode::Accelerated => self.accelerated.as_ref(),
+            RenderMode::Software => self.software.as_ref(),
+        }
+    }
+
+    fn set_slot(&mut self, mode: RenderMode, host: Weak<SharedHost>) {
+        match mode {
+            RenderMode::Accelerated => self.accelerated = Some(host),
+            RenderMode::Software => self.software = Some(host),
+        }
+    }
+}
+
+impl gpui::Global for AppCefHost {}
+
+static NEXT_SHARED_HOST_CLIENT_ID: AtomicU64 = AtomicU64::new(1);
+
+struct WindowHostEndpoint {
+    control_tx: async_channel::Sender<Vec<engine::HostMessage>>,
+    frame_tx: Option<async_channel::Sender<ProducerMessage>>,
+    views: BTreeSet<u64>,
+}
+
+#[derive(Default)]
+struct HostRouter {
+    clients: BTreeMap<u64, WindowHostEndpoint>,
+    view_owner: BTreeMap<u64, u64>,
+}
+
+impl HostRouter {
+    fn register_client(
+        &mut self,
+        control_tx: async_channel::Sender<Vec<engine::HostMessage>>,
+        frame_tx: Option<async_channel::Sender<ProducerMessage>>,
+    ) -> u64 {
+        let id = NEXT_SHARED_HOST_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+        self.clients.insert(
+            id,
+            WindowHostEndpoint {
+                control_tx,
+                frame_tx,
+                views: BTreeSet::new(),
+            },
+        );
+        id
+    }
+
+    fn unregister_client(&mut self, client_id: u64) -> Vec<u64> {
+        let Some(endpoint) = self.clients.remove(&client_id) else {
+            return Vec::new();
+        };
+        let owned: Vec<u64> = endpoint.views.into_iter().collect();
+        for vid in &owned {
+            if self.view_owner.get(vid) == Some(&client_id) {
+                self.view_owner.remove(vid);
+            }
+        }
+        owned
+    }
+
+    fn bind_view(&mut self, view_id: u64, client_id: u64) {
+        if let Some(prev) = self.view_owner.insert(view_id, client_id)
+            && prev != client_id
+            && let Some(prev_ep) = self.clients.get_mut(&prev)
+        {
+            prev_ep.views.remove(&view_id);
+        }
+        if let Some(ep) = self.clients.get_mut(&client_id) {
+            ep.views.insert(view_id);
+        }
+    }
+
+    fn unbind_view(&mut self, view_id: u64, client_id: u64) {
+        if self.view_owner.get(&view_id) == Some(&client_id) {
+            self.view_owner.remove(&view_id);
+        }
+        if let Some(ep) = self.clients.get_mut(&client_id) {
+            ep.views.remove(&view_id);
+        }
+    }
+}
+
+struct SharedHost {
+    mode: RenderMode,
+    session: Arc<engine::HostSession>,
+    accelerated_unavailable: Option<(String, Vec<String>)>,
+    projected_native_hosts: usize,
+    router: Arc<Mutex<HostRouter>>,
+    closed: Arc<AtomicBool>,
+}
+
+impl SharedHost {
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    fn attach(
+        self: &Arc<Self>,
+    ) -> (
+        u64,
+        async_channel::Receiver<Vec<engine::HostMessage>>,
+        Option<async_channel::Receiver<ProducerMessage>>,
+    ) {
+        let (control_tx, control_rx) = async_channel::unbounded();
+        let (frame_tx, frame_rx) = if self.mode == RenderMode::Accelerated {
+            let (tx, rx) = async_channel::unbounded();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let client_id = self
+            .router
+            .lock()
+            .unwrap()
+            .register_client(control_tx, frame_tx);
+        (client_id, control_rx, frame_rx)
+    }
+}
+
+/// Per-window attachment to the shared app-level `omasium-cef` helper process.
 pub(super) struct LiveHost {
-    session: engine::HostSession,
+    shared: Arc<SharedHost>,
+    client_id: u64,
+    session: Arc<engine::HostSession>,
     // Dropping these tasks disconnects stale control and frame notifications
     // before a replacement helper can start numbering views/documents anew.
     _listener: Task<()>,
@@ -267,12 +404,49 @@ pub(super) struct LiveHost {
     synced_shield_hosts: BTreeSet<String>,
 }
 
+impl Drop for LiveHost {
+    fn drop(&mut self) {
+        let owned_views = self
+            .shared
+            .router
+            .lock()
+            .unwrap()
+            .unregister_client(self.client_id);
+        // Close only this window's views inside the shared helper; the helper itself
+        // stays alive for sibling windows until the final `Arc<SharedHost>` drops.
+        if !self.shared.is_closed() {
+            for view_id in owned_views {
+                self.session.send(&HostCommand::CloseView {
+                    view_id,
+                    forced: true,
+                });
+            }
+        }
+    }
+}
+
 /// Typed alias for the live `omasium-cef` helper host bridge.
 #[allow(dead_code)]
 pub(super) type WebHost = LiveHost;
 
 #[allow(dead_code)]
 impl LiveHost {
+    pub(super) fn bind_view(&self, view_id: ViewId) {
+        self.shared
+            .router
+            .lock()
+            .unwrap()
+            .bind_view(view_id.raw(), self.client_id);
+    }
+
+    pub(super) fn unbind_view(&self, view_id: ViewId) {
+        self.shared
+            .router
+            .lock()
+            .unwrap()
+            .unbind_view(view_id.raw(), self.client_id);
+    }
+
     pub(super) fn send_command(&self, command: &HostCommand) {
         self.session.send(command);
     }
@@ -431,11 +605,174 @@ impl LiveHost {
     }
 }
 
+/// Dedicated GPUI view entity for a single web surface's painted canvas (`Astra P1 #3`).
+///
+/// Steady-state 120 Hz web frames, popup repaints, and cursor changes notify only
+/// this entity rather than the parent `Shell`, allowing cached chrome entities
+/// (`TopBarView`, `LeftRailView`, `RightPanelView`) to reuse prepaint/paint work.
+pub(super) struct WebCanvasView {
+    shell: WeakEntity<Shell>,
+    view_id: ViewId,
+    focused_flag: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl Render for WebCanvasView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(shell_entity) = self.shell.upgrade() else {
+            return div().size_full().into_any_element();
+        };
+        let vid = self.view_id;
+        let is_focused_pane = self.focused_flag.get();
+        let (page_input, popup_image, popup_tracker, cursor, geometry_cell, bindings_cell) = {
+            let shell = shell_entity.read(cx);
+            let Some(view) = shell.views.get(&vid) else {
+                return div().size_full().into_any_element();
+            };
+            (
+                shell.page_input.clone(),
+                view.popup_surface_image(),
+                view.popup,
+                gpui_cursor(view.cursor),
+                view.a11y.geometry_cell(),
+                view.a11y.bindings_cell(),
+            )
+        };
+        let shell = self.shell.clone();
+        let a11y_shell = shell.clone();
+        let move_shell = shell.clone();
+        let up_shell = shell.clone();
+        let exit_shell = shell.clone();
+
+        canvas(
+            move |bounds, window, cx| {
+                let measured = page_bounds_from_gpui(bounds);
+                let scale = window.scale_factor();
+                PageA11yBridge::record_measured_bounds(&geometry_cell, bounds, scale);
+                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                let snapshot = shell
+                    .update(cx, |shell, cx| {
+                        let frame = shell.measure_view(vid, measured, scale, window, cx)?;
+                        let view = shell.views.get(&vid)?;
+                        Some((frame, view.geometry(), view.surface.is_geometry_synced()))
+                    })
+                    .ok()
+                    .flatten();
+                (hitbox, snapshot)
+            },
+            move |bounds, (hitbox, snapshot), window, cx| {
+                if is_focused_pane && window.is_a11y_active() {
+                    let entity = a11y_shell.clone();
+                    PageA11yBridge::register_frame_actions(
+                        &bindings_cell,
+                        window,
+                        move |key, action, window, cx| {
+                            let _ = entity.update(cx, |shell, cx| {
+                                shell.dispatch_a11y_action(key, action, window, cx);
+                            });
+                        },
+                    );
+                }
+                let Some((snapshot, geom_snapshot, synced)) = snapshot else {
+                    return;
+                };
+                let slot = Bounds {
+                    origin: point(px(snapshot.slot.x), px(snapshot.slot.y)),
+                    size: size(px(snapshot.slot.width), px(snapshot.slot.height)),
+                };
+                if is_focused_pane {
+                    page_input::register_input_handler(
+                        &page_input,
+                        slot,
+                        snapshot.frame.meta.layout_revision,
+                        window,
+                        cx,
+                    );
+                }
+                let (img_w, img_h) = PageLayout::image_logical_size(
+                    snapshot.frame.meta.width,
+                    snapshot.frame.meta.height,
+                    snapshot.frame.meta.scale,
+                    snapshot.frame.meta.scale_mode,
+                );
+                let image_bounds = Bounds {
+                    origin: slot.origin,
+                    size: size(px(img_w), px(img_h)),
+                };
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let _ = window.paint_image(
+                        slot,
+                        image_bounds,
+                        Default::default(),
+                        snapshot.frame.image,
+                        0,
+                        false,
+                    );
+                    if synced
+                        && let (Some(popup_image), Some(placed)) =
+                            (popup_image, popup_tracker.placement(&geom_snapshot))
+                    {
+                        let drawn = gpui_bounds(placed.window_drawn_bounds(geom_snapshot.snapped));
+                        let clipped = gpui_bounds(placed.window_clip_bounds(geom_snapshot.snapped))
+                            .intersect(&bounds);
+                        let _ = window.paint_image(
+                            clipped,
+                            drawn,
+                            Default::default(),
+                            popup_image,
+                            0,
+                            false,
+                        );
+                    }
+                });
+
+                window.set_cursor_style(cursor, &hitbox);
+
+                let move_hitbox = hitbox.clone();
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let hovered = move_hitbox.is_hovered(window);
+                    let _ = move_shell.update(cx, |this, cx| {
+                        this.handle_window_mouse_move_for_view(vid, event, hovered, cx);
+                    });
+                });
+                window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let consumed = up_shell
+                        .update(cx, |this, cx| {
+                            this.handle_window_mouse_up_for_view(vid, event, window, cx)
+                        })
+                        .unwrap_or(false);
+                    if consumed {
+                        cx.stop_propagation();
+                    }
+                });
+                window.on_mouse_event(move |event: &MouseExitEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Bubble {
+                        return;
+                    }
+                    let _ = exit_shell.update(cx, |this, cx| {
+                        this.handle_window_mouse_exit_for_view(vid, event, cx);
+                    });
+                });
+            },
+        )
+        .size_full()
+        .into_any_element()
+    }
+}
+
 /// Per-tab web surface and input/a11y runtime state keyed by [`ViewId`].
 pub(super) struct TabSurface {
     mode: RenderMode,
     hidden: bool,
     surface: SurfaceState,
+    canvas_view: Entity<WebCanvasView>,
+    focused_flag: std::rc::Rc<std::cell::Cell<bool>>,
     image: Option<Arc<RenderImage>>,
     gpu_consumer: Option<OwnedFrameConsumer>,
     gpu_token: Option<GpuSurfaceToken>,
@@ -469,14 +806,25 @@ impl TabSurface {
         self.surface.document
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new(
         view_id: ViewId,
         layout: PageLayout,
         mode: RenderMode,
         initially_hidden: bool,
+        surface_registry: Option<&Arc<gpui_renderer_wgpu::ExternalSurfaceRegistry>>,
         release_wake_tx: Option<&async_channel::Sender<()>>,
         host_unavailable: Option<(String, Vec<String>)>,
+        cx: &mut Context<Shell>,
     ) -> Self {
+        let focused_flag = std::rc::Rc::new(std::cell::Cell::new(!initially_hidden));
+        let shell_weak = cx.entity().downgrade();
+        let canvas_flag = std::rc::Rc::clone(&focused_flag);
+        let canvas_view = cx.new(move |_| WebCanvasView {
+            shell: shell_weak,
+            view_id,
+            focused_flag: canvas_flag,
+        });
         let session_id = SessionId(view_id.raw());
         let geometry_rev = GeometryRevision(layout.revision);
         let mut gpu_consumer = None;
@@ -484,15 +832,15 @@ impl TabSurface {
         let mut accelerated_unavailable = host_unavailable;
 
         if mode == RenderMode::Accelerated {
-            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+            if let Some(registry) = surface_registry {
                 let mut consumer = OwnedFrameConsumer::new(
-                    Arc::clone(&registry),
+                    Arc::clone(registry),
                     session_id,
                     SurfaceKind::MainPage,
                     geometry_rev,
                 );
                 let mut popup_consumer = OwnedFrameConsumer::new(
-                    registry,
+                    Arc::clone(registry),
                     session_id,
                     SurfaceKind::Popup,
                     GeometryRevision(0),
@@ -533,6 +881,8 @@ impl TabSurface {
             mode,
             hidden: initially_hidden,
             surface: SurfaceState::new(layout),
+            canvas_view,
+            focused_flag,
             image: None,
             gpu_consumer,
             gpu_token: None,
@@ -1196,6 +1546,7 @@ impl Shell {
     ) -> Result<(), String> {
         if let Some(host) = &self.host
             && host.mode == mode
+            && !host.shared.is_closed()
         {
             return Ok(());
         }
@@ -1252,7 +1603,7 @@ impl Shell {
         let mut release_wake_rx = None;
 
         if mode == RenderMode::Accelerated {
-            if let Some(registry) = gpui_renderer_wgpu::active_surface_registry() {
+            if let Some(registry) = self.surface_registry.as_ref() {
                 let caps = omasium::gpu_surface::to_consumer_capabilities(&registry.capabilities());
                 if let Some(reason) = caps.unavailable_reason() {
                     let missing = caps.missing_guarantees.clone();
@@ -1276,32 +1627,189 @@ impl Shell {
         let theme = cx.global::<Theme>();
         let initial_dark = theme.is_dark();
         let initial_bg_rgb = theme.background & 0x00FF_FFFF;
-        let is_private_launch = self.controller.is_private_workspace_active();
-        let ext_plan = self
-            .extensions_manager
-            .build_cef_launch_plan(is_private_launch);
-        let read_chromium_native_hosts = self
-            .config_manager
-            .config()
-            .extensions
-            .read_chromium_native_hosts;
-        let (session, channels, projected_native_hosts) = engine::HostSession::start(
-            mode,
-            target_fps,
-            initial_dark,
-            initial_bg_rgb,
-            capabilities,
-            Some(&ext_plan),
-            read_chromium_native_hosts,
-        )
-        .map_err(|err| err.to_string())?;
+
+        let existing_shared = cx
+            .try_global::<AppCefHost>()
+            .and_then(|g| g.slot(mode))
+            .and_then(Weak::upgrade)
+            .filter(|s| !s.is_closed());
+
+        let (shared, is_fresh_host) = if let Some(shared) = existing_shared {
+            (shared, false)
+        } else {
+            let is_private_launch = self.controller.is_private_workspace_active();
+            let ext_plan = self
+                .extensions_manager
+                .build_cef_launch_plan(is_private_launch);
+            let read_chromium_native_hosts = self
+                .config_manager
+                .config()
+                .extensions
+                .read_chromium_native_hosts;
+            let (session, channels, projected_native_hosts) = engine::HostSession::start(
+                mode,
+                target_fps,
+                initial_dark,
+                initial_bg_rgb,
+                capabilities,
+                Some(&ext_plan),
+                read_chromium_native_hosts,
+            )
+            .map_err(|err| err.to_string())?;
+            let session = Arc::new(session);
+            let router = Arc::new(Mutex::new(HostRouter::default()));
+            let closed = Arc::new(AtomicBool::new(false));
+
+            // Control pump: routes each `HostMessage` by `view_id` to its owning GPUI window.
+            let control_rx = channels.control;
+            let control_router = Arc::clone(&router);
+            let control_closed = Arc::clone(&closed);
+            cx.background_executor()
+                .spawn(async move {
+                    while let Some(batch) = control_rx.recv_batch().await {
+                        let mut per_client: BTreeMap<
+                            u64,
+                            (
+                                async_channel::Sender<Vec<engine::HostMessage>>,
+                                Vec<engine::HostMessage>,
+                            ),
+                        > = BTreeMap::new();
+                        {
+                            let guard = control_router.lock().unwrap();
+                            for msg in batch {
+                                let vid = msg.packet.route_view_id();
+                                if let Some(&cid) = guard.view_owner.get(&vid)
+                                    && let Some(ep) = guard.clients.get(&cid)
+                                {
+                                    per_client
+                                        .entry(cid)
+                                        .or_insert_with(|| (ep.control_tx.clone(), Vec::new()))
+                                        .1
+                                        .push(msg);
+                                }
+                            }
+                        }
+                        for (_, (tx, msgs)) in per_client {
+                            let _ = tx.send(msgs).await;
+                        }
+                    }
+                    control_closed.store(true, Ordering::Release);
+                    let mut guard = control_router.lock().unwrap();
+                    guard.clients.clear();
+                    guard.view_owner.clear();
+                })
+                .detach();
+
+            // GPU frame pump: routes `ProducerMessage`s by `session` (`view_id`) to the
+            // owning window's `WgpuAtlas` consumer, releasing frames for closed windows
+            // immediately and surfacing unexpected channel EOF (`Astra P1 #16`).
+            if let Some(frame_rx) = channels.frames {
+                let frame_router = Arc::clone(&router);
+                let frame_closed = Arc::clone(&closed);
+                let frame_session = Arc::downgrade(&session);
+                cx.background_executor()
+                    .spawn(async move {
+                        while let Ok(msg) = frame_rx.recv().await {
+                            let session_id = producer_message_session(&msg);
+                            if session_id.0 == 0 {
+                                if let ProducerMessage::AcceleratedUnavailable {
+                                    reason,
+                                    missing_guarantees,
+                                    ..
+                                } = msg
+                                {
+                                    let targets: Vec<_> = {
+                                        let guard = frame_router.lock().unwrap();
+                                        guard
+                                            .clients
+                                            .values()
+                                            .filter_map(|ep| ep.frame_tx.clone())
+                                            .collect()
+                                    };
+                                    for tx in targets {
+                                        let _ = tx
+                                            .send(ProducerMessage::AcceleratedUnavailable {
+                                                session: SessionId(0),
+                                                reason: reason.clone(),
+                                                missing_guarantees: missing_guarantees.clone(),
+                                            })
+                                            .await;
+                                    }
+                                }
+                                continue;
+                            }
+                            let target = {
+                                let guard = frame_router.lock().unwrap();
+                                guard
+                                    .view_owner
+                                    .get(&session_id.0)
+                                    .and_then(|cid| guard.clients.get(cid))
+                                    .and_then(|ep| ep.frame_tx.clone())
+                            };
+                            if let Some(tx) = target {
+                                if tx.send(msg).await.is_err() {
+                                    // Window receiver dropped while in flight.
+                                }
+                            } else if let ProducerMessage::FrameReady(frame) = msg
+                                && let Some(sess) = frame_session.upgrade()
+                            {
+                                sess.send_frame_control(&ConsumerMessage::SlotReleased {
+                                    session: frame.session,
+                                    pool: frame.pool,
+                                    slot: frame.slot,
+                                    sequence: frame.sequence,
+                                });
+                            }
+                        }
+                        if !frame_closed.load(Ordering::Acquire) {
+                            let targets: Vec<_> = {
+                                let guard = frame_router.lock().unwrap();
+                                guard
+                                    .clients
+                                    .values()
+                                    .filter_map(|ep| ep.frame_tx.clone())
+                                    .collect()
+                            };
+                            for tx in targets {
+                                let _ = tx
+                                    .send(ProducerMessage::AcceleratedUnavailable {
+                                        session: SessionId(0),
+                                        reason: "GPU frame channel closed unexpectedly".into(),
+                                        missing_guarantees: vec![
+                                            "SCM_RIGHTS frame channel disconnected".into(),
+                                        ],
+                                    })
+                                    .await;
+                            }
+                        }
+                    })
+                    .detach();
+            }
+
+            let shared = Arc::new(SharedHost {
+                mode,
+                session,
+                accelerated_unavailable: accelerated_unavailable.clone(),
+                projected_native_hosts,
+                router,
+                closed,
+            });
+            if cx.try_global::<AppCefHost>().is_none() {
+                cx.set_global(AppCefHost::default());
+            }
+            cx.update_global::<AppCefHost, _>(|global, _| {
+                global.set_slot(mode, Arc::downgrade(&shared));
+            });
+            (shared, true)
+        };
+
         self.extensions_manager
-            .set_native_hosts_projected(projected_native_hosts);
+            .set_native_hosts_projected(shared.projected_native_hosts);
         self.extensions_manager.clear_restart_required();
 
-        let rx = channels.control;
+        let (client_id, rx, frame_rx) = shared.attach();
         let listener = cx.spawn_in(window, async move |this, cx| {
-            while let Some(batch) = rx.recv_batch().await {
+            while let Ok(batch) = rx.recv().await {
                 if this
                     .update_in(cx, |shell, window, cx| {
                         shell.update_host_batch(batch, window, cx)
@@ -1316,7 +1824,7 @@ impl Shell {
             });
         });
 
-        let frame_listener = channels.frames.map(|frame_rx| {
+        let frame_listener = frame_rx.map(|frame_rx| {
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(first) = frame_rx.recv().await {
                     let mut batch = vec![first];
@@ -1348,7 +1856,12 @@ impl Shell {
             })
         });
 
+        let effective_unavail =
+            accelerated_unavailable.or_else(|| shared.accelerated_unavailable.clone());
+        let session = Arc::clone(&shared.session);
         self.host = Some(LiveHost {
+            shared,
+            client_id,
             session,
             _listener: listener,
             _frame_listener: frame_listener,
@@ -1356,10 +1869,12 @@ impl Shell {
             release_wake_tx,
             mode,
             target_fps,
-            accelerated_unavailable,
+            accelerated_unavailable: effective_unavail,
             synced_shield_hosts: BTreeSet::new(),
         });
-        self.replay_host_startup_state(initial_dark, initial_bg_rgb);
+        if is_fresh_host {
+            self.replay_host_startup_state(initial_dark, initial_bg_rgb);
+        }
         if !surviving_views.is_empty() {
             let (wake_tx, host_unavail, host_fps) = {
                 let host = self.host.as_ref().expect("host ensured");
@@ -1376,8 +1891,10 @@ impl Shell {
                     sv.layout,
                     mode,
                     sv.hidden,
+                    self.surface_registry.as_ref(),
                     wake_tx.as_ref(),
                     host_unavail.clone(),
+                    cx,
                 );
                 surface.surface.zoom_level = sv.zoom_level;
                 let _ = surface.a11y.sync_active(a11y_enabled);
@@ -1386,6 +1903,7 @@ impl Shell {
                 let is_private = self.controller.view_is_private(sv.view_id);
                 let profile_storage_key = self.controller.view_profile_storage_key(sv.view_id);
                 if let Some(host) = &self.host {
+                    host.bind_view(sv.view_id);
                     host.session.send(&HostCommand::CreateView {
                         view_id: sv.view_id.raw(),
                         route: sv.route,
@@ -1596,8 +2114,10 @@ impl Shell {
                                 layout,
                                 mode,
                                 initially_hidden,
+                                self.surface_registry.as_ref(),
                                 wake_tx.as_ref(),
                                 host_unavail,
+                                cx,
                             );
                             let _ = surface.a11y.sync_active(a11y_enabled);
                             let route_host = host_from_url(route.url());
@@ -1606,6 +2126,7 @@ impl Shell {
                             let profile_storage_key =
                                 self.controller.view_profile_storage_key(view_id);
                             if let Some(host) = &self.host {
+                                host.bind_view(view_id);
                                 host.session.send(&HostCommand::CreateView {
                                     view_id: view_id.raw(),
                                     route,
@@ -1629,8 +2150,10 @@ impl Shell {
                                 layout,
                                 mode,
                                 initially_hidden,
+                                self.surface_registry.as_ref(),
                                 None,
                                 None,
+                                cx,
                             );
                             surface.fail(tab_num, error, None, window);
                             self.views.insert(view_id, surface);
@@ -1747,6 +2270,7 @@ impl Shell {
                             view_id: view_id.raw(),
                             forced,
                         });
+                        host.unbind_view(view_id);
                     }
                     if self.bound_input_view == Some(view_id) {
                         self.page_input.update(cx, |p, _| p.detach_sink());
@@ -1801,11 +2325,16 @@ impl Shell {
         self.render_preference = RenderPreference::Software;
         self.abort_live_passkey_on_disconnect(window, cx);
         self.cdp_bridge
-            .fail_all_pending("CEF helper host disconnected");
-        let affected: Vec<ViewId> = self.views.keys().copied().collect();
-        self.shutdown_all_views(window, cx);
-        self.controller.on_cef_host_disconnected(affected);
-        self.reload_active_tab(window, cx);
+            .fail_all_pending("Switching browser engine to Software mode");
+        // Use the single rehydration transaction in `ensure_host` so every surviving
+        // tab AND visible split sibling recreates seamlessly in Software mode (`Astra P1 #14`).
+        if let Err(err) = self.ensure_host(RenderMode::Software, window, cx) {
+            let affected: Vec<ViewId> = self.views.keys().copied().collect();
+            self.shutdown_all_views(window, cx);
+            self.controller.on_cef_host_disconnected(affected);
+            self.last_disconnect_error = Some(err);
+        }
+        cx.notify();
     }
 
     fn dispatch_a11y_action(
@@ -2071,7 +2600,7 @@ impl Shell {
                 changed |= self.apply_main_gpu_messages(view_id, main_batch, window, cx);
             }
             if !popup_batch.is_empty() {
-                changed |= self.apply_popup_gpu_messages(view_id, popup_batch, window);
+                self.apply_popup_gpu_messages(view_id, popup_batch, window, cx);
             }
             let host_ref = self.host.as_ref();
             if let Some(view) = self.views.get_mut(&view_id) {
@@ -2136,6 +2665,7 @@ impl Shell {
             }
         }
         let mut changed = false;
+        let mut notify_canvas: Option<Entity<WebCanvasView>> = None;
         if let Some((reason, missing)) = failure {
             eprintln!("omasium: accelerated surface unavailable · {reason}");
             view.accelerated_unavailable = Some((reason, missing));
@@ -2143,6 +2673,7 @@ impl Shell {
             became_unavailable = true;
             changed = true;
         } else if let Some((token, previous)) = consumer.acquire_next_token() {
+            let had_frame_before = view.surface.presented.is_some();
             let doc = view.surface.document;
             let rev = view.surface.layout.revision;
             if view.logged_revision != rev {
@@ -2162,10 +2693,20 @@ impl Shell {
             view.gpu_token = Some(token);
             view.set_retained_gpu_token(None, window);
             became_ready = true;
-            changed = is_visible;
+            if is_visible {
+                if had_frame_before {
+                    notify_canvas = Some(view.canvas_view.clone());
+                } else {
+                    // First frame transitions off the loading placeholder in `Shell`.
+                    changed = true;
+                }
+            }
             if let Some(old) = previous {
                 let _ = window.drop_image(old.image());
             }
+        }
+        if let Some(canvas_view) = notify_canvas {
+            canvas_view.update(cx, |_, cx| cx.notify());
         }
         if is_active {
             if became_ready {
@@ -2182,12 +2723,14 @@ impl Shell {
         view_id: ViewId,
         messages: Vec<ProducerMessage>,
         window: &mut Window,
-    ) -> bool {
+        cx: &mut Context<Self>,
+    ) {
+        let is_visible = self.controller.is_view_visible(view_id);
         let Some(view) = self.views.get_mut(&view_id) else {
-            return false;
+            return;
         };
         let Some(consumer) = &mut view.popup_gpu_consumer else {
-            return false;
+            return;
         };
         if let Some(old) = consumer.sync_device_generation() {
             let _ = window.drop_image(old.image());
@@ -2208,9 +2751,11 @@ impl Shell {
             if let Some(old) = previous {
                 let _ = window.drop_image(old.image());
             }
-            return self.controller.active_view_id() == Some(view_id);
+            if is_visible {
+                let canvas_view = view.canvas_view.clone();
+                canvas_view.update(cx, |_, cx| cx.notify());
+            }
         }
-        false
     }
 
     fn update_host_batch(
@@ -2519,8 +3064,15 @@ impl Shell {
                 if event.document != view.surface.document || view.surface.error.is_some() {
                     return false;
                 }
+                if view.cursor == cursor {
+                    return false;
+                }
                 view.cursor = cursor;
-                return is_visible;
+                if is_visible {
+                    let canvas_view = view.canvas_view.clone();
+                    canvas_view.update(cx, |_, cx| cx.notify());
+                }
+                return false;
             }
             Update::Fullscreen(fullscreen) => {
                 if !is_active {
@@ -2629,7 +3181,11 @@ impl Shell {
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
                     window,
                 );
-                return is_active;
+                if is_visible {
+                    let canvas_view = view.canvas_view.clone();
+                    canvas_view.update(cx, |_, cx| cx.notify());
+                }
+                return false;
             }
             Update::Paint {
                 layout_revision,
@@ -2643,6 +3199,7 @@ impl Shell {
                 if view.mode != RenderMode::Software || view.hidden {
                     return false;
                 }
+                let had_frame_before = view.surface.presented.is_some();
                 let meta = FrameMeta {
                     document: event.document,
                     layout_revision,
@@ -2680,10 +3237,18 @@ impl Shell {
                     Some(Arc::new(RenderImage::new([image::Frame::new(image)]))),
                     window,
                 );
+                let canvas_view = view.canvas_view.clone();
                 if is_active {
                     self.page_input.update(cx, |p, _| p.set_ready(true));
                 }
-                return is_visible;
+                if is_visible {
+                    if had_frame_before {
+                        canvas_view.update(cx, |_, cx| cx.notify());
+                        return false;
+                    }
+                    return true;
+                }
+                return false;
             }
             Update::Selection(snapshot) => {
                 if is_active {
@@ -3053,14 +3618,17 @@ impl Shell {
             ),
             None => (None, None, omasium::DEFAULT_FRAME_RATE),
         };
+        let surface_registry = self.surface_registry.clone();
         self.views.entry(devtools_vid).or_insert_with(|| {
             TabSurface::new(
                 devtools_vid,
                 layout,
                 mode,
                 false,
+                surface_registry.as_ref(),
                 wake_tx.as_ref(),
                 host_unavail,
+                cx,
             )
         });
         target_fps
@@ -3605,22 +4173,14 @@ impl Shell {
         let page_input = self.page_input.clone();
         let page_focus = page_input.read(cx).focus_handle();
         let view = &self.views[&vid];
-        let popup_image = view.popup_surface_image();
-        let popup_tracker = view.popup;
-        let cursor = gpui_cursor(view.cursor);
-        let geometry_cell = view.a11y.geometry_cell();
-        let bindings_cell = view.a11y.bindings_cell();
+        view.focused_flag.set(is_focused_pane);
+        let canvas_view = view.canvas_view.clone();
         let has_a11y_nodes = view.a11y.document_state().node_count() > 0;
         let a11y_label = if view.title.is_empty() {
             "Web page".to_owned()
         } else {
             view.title.clone()
         };
-        let shell = cx.entity().downgrade();
-        let a11y_shell = shell.clone();
-        let move_shell = shell.clone();
-        let up_shell = shell.clone();
-        let exit_shell = shell.clone();
 
         div()
             .id(("web-view", vid.raw()))
@@ -3718,129 +4278,7 @@ impl Shell {
             .on_pinch(cx.listener(move |this, event: &PinchEvent, _, _| {
                 this.handle_pinch_for_view(vid, event);
             }))
-            .child(
-                canvas(
-                    move |bounds, window, cx| {
-                        let measured = page_bounds_from_gpui(bounds);
-                        let scale = window.scale_factor();
-                        PageA11yBridge::record_measured_bounds(&geometry_cell, bounds, scale);
-                        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-                        let snapshot = shell
-                            .update(cx, |shell, cx| {
-                                let frame = shell.measure_view(vid, measured, scale, window, cx)?;
-                                let view = shell.views.get(&vid)?;
-                                Some((frame, view.geometry(), view.surface.is_geometry_synced()))
-                            })
-                            .ok()
-                            .flatten();
-                        (hitbox, snapshot)
-                    },
-                    move |bounds, (hitbox, snapshot), window, cx| {
-                        if is_focused_pane && window.is_a11y_active() {
-                            let entity = a11y_shell.clone();
-                            PageA11yBridge::register_frame_actions(
-                                &bindings_cell,
-                                window,
-                                move |key, action, window, cx| {
-                                    let _ = entity.update(cx, |shell, cx| {
-                                        shell.dispatch_a11y_action(key, action, window, cx);
-                                    });
-                                },
-                            );
-                        }
-                        let Some((snapshot, geom_snapshot, synced)) = snapshot else {
-                            return;
-                        };
-                        let slot = Bounds {
-                            origin: point(px(snapshot.slot.x), px(snapshot.slot.y)),
-                            size: size(px(snapshot.slot.width), px(snapshot.slot.height)),
-                        };
-                        if is_focused_pane {
-                            page_input::register_input_handler(
-                                &page_input,
-                                slot,
-                                snapshot.frame.meta.layout_revision,
-                                window,
-                                cx,
-                            );
-                        }
-                        let (img_w, img_h) = PageLayout::image_logical_size(
-                            snapshot.frame.meta.width,
-                            snapshot.frame.meta.height,
-                            snapshot.frame.meta.scale,
-                            snapshot.frame.meta.scale_mode,
-                        );
-                        let image_bounds = Bounds {
-                            origin: slot.origin,
-                            size: size(px(img_w), px(img_h)),
-                        };
-
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            let _ = window.paint_image(
-                                slot,
-                                image_bounds,
-                                Default::default(),
-                                snapshot.frame.image,
-                                0,
-                                false,
-                            );
-                            if synced
-                                && let (Some(popup_image), Some(placed)) =
-                                    (popup_image, popup_tracker.placement(&geom_snapshot))
-                            {
-                                let drawn =
-                                    gpui_bounds(placed.window_drawn_bounds(geom_snapshot.snapped));
-                                let clipped =
-                                    gpui_bounds(placed.window_clip_bounds(geom_snapshot.snapped))
-                                        .intersect(&bounds);
-                                let _ = window.paint_image(
-                                    clipped,
-                                    drawn,
-                                    Default::default(),
-                                    popup_image,
-                                    0,
-                                    false,
-                                );
-                            }
-                        });
-
-                        window.set_cursor_style(cursor, &hitbox);
-
-                        let move_hitbox = hitbox.clone();
-                        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Bubble {
-                                return;
-                            }
-                            let hovered = move_hitbox.is_hovered(window);
-                            let _ = move_shell.update(cx, |this, cx| {
-                                this.handle_window_mouse_move_for_view(vid, event, hovered, cx);
-                            });
-                        });
-                        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-                            if phase != DispatchPhase::Capture {
-                                return;
-                            }
-                            let consumed = up_shell
-                                .update(cx, |this, cx| {
-                                    this.handle_window_mouse_up_for_view(vid, event, window, cx)
-                                })
-                                .unwrap_or(false);
-                            if consumed {
-                                cx.stop_propagation();
-                            }
-                        });
-                        window.on_mouse_event(move |event: &MouseExitEvent, phase, _, cx| {
-                            if phase != DispatchPhase::Bubble {
-                                return;
-                            }
-                            let _ = exit_shell.update(cx, |this, cx| {
-                                this.handle_window_mouse_exit_for_view(vid, event, cx);
-                            });
-                        });
-                    },
-                )
-                .size_full(),
-            )
+            .child(canvas_view)
     }
 
     pub(super) fn render_web_viewport_for_tab(
@@ -4276,5 +4714,32 @@ mod tests {
         state.fail("Page renderer exited (9)".into());
         assert!(!state.can_display_retained());
         assert!(!state.is_geometry_synced());
+    }
+
+    #[test]
+    fn host_router_isolates_multi_window_views_and_teardown() {
+        let mut router = HostRouter::default();
+        let (tx1, _rx1) = async_channel::unbounded();
+        let (tx2, _rx2) = async_channel::unbounded();
+        let c1 = router.register_client(tx1, None);
+        let c2 = router.register_client(tx2, None);
+
+        router.bind_view(101, c1);
+        router.bind_view(102, c1);
+        router.bind_view(201, c2);
+        assert_eq!(router.view_owner.get(&101), Some(&c1));
+        assert_eq!(router.view_owner.get(&201), Some(&c2));
+
+        // Closing Window 2 unregisters only Window 2's views while Window 1 stays intact.
+        let closed_c2 = router.unregister_client(c2);
+        assert_eq!(closed_c2, vec![201]);
+        assert!(!router.view_owner.contains_key(&201));
+        assert_eq!(router.view_owner.get(&101), Some(&c1));
+        assert_eq!(router.view_owner.get(&102), Some(&c1));
+
+        // Unbinding one view from Window 1 leaves its sibling bound.
+        router.unbind_view(101, c1);
+        assert!(!router.view_owner.contains_key(&101));
+        assert_eq!(router.view_owner.get(&102), Some(&c1));
     }
 }

@@ -14,6 +14,7 @@
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/Rust-1.100.1%20%C2%B7%20Edition%202024-88c0d0?style=flat-square&logo=rust&logoColor=e5e9f0&labelColor=111317" alt="Rust 1.100.1, Edition 2024" /></a>
   <a href="docs/phase-2-4-results.md"><img src="https://img.shields.io/badge/Engine-CEF%20158%20%C2%B7%20Wayland%20DMA--BUF-88c0d0?style=flat-square&labelColor=111317" alt="Engine: CEF 158, Wayland DMA-BUF" /></a>
   <a href="#install--build"><img src="https://img.shields.io/badge/Targets-Linux%20x86__64%20%C2%B7%20Asahi%20ARM64-88c0d0?style=flat-square&logo=linux&logoColor=e5e9f0&labelColor=111317" alt="Targets: Linux x86_64, Asahi ARM64" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-88c0d0?style=flat-square&labelColor=111317" alt="License: MIT" /></a>
   <a href="https://github.com/bowerbird-si/omasium/stargazers"><img src="https://img.shields.io/github/stars/bowerbird-si/omasium?style=flat-square&color=88c0d0&labelColor=111317" alt="GitHub stars" /></a>
 </p>
 
@@ -37,7 +38,7 @@
 Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust on [GPUI](https://www.gpui.rs/). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
 
 > [!NOTE]
-> **Pre-1.0 and moving fast.** The workspace is at `0.1.0` and no release or root `LICENSE` has been tagged yet, so today you [build from source](#install--build). Every one of the 21 workspace crates is now linked live into the shipped binaries; see the [crate map](#crate-map).
+> **Pre-1.0 and moving fast.** Omasium is open source under the [MIT License](LICENSE), shipping Linux `x86_64` and `aarch64` prereleases on [GitHub Releases](https://github.com/bowerbird-si/omasium/releases) alongside [building from source](#install--build). Every one of the 21 workspace crates is linked live into the shipped binaries; see the [crate map](#crate-map).
 
 ## Features
 
@@ -376,6 +377,10 @@ Found something? Please do not open a public issue. Use [private vulnerability r
 ## Contributing
 
 Read [CONTRIBUTING.md](CONTRIBUTING.md) before you start: it covers the toolchain, the CEF cache, and the rule that any change to the chrome ships with live Wayland screenshots. The [Code of Conduct](CODE_OF_CONDUCT.md) applies everywhere in the project.
+
+## License
+
+Omasium is open-source software licensed under the [MIT License](LICENSE). Third-party Chromium/CEF notices ship alongside release bundles in `CHROMIUM_CREDITS.html`.
 
 <br />
 

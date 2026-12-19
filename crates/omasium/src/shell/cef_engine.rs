@@ -11,6 +11,10 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static NEXT_GLOBAL_VIEW_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_GLOBAL_AUX_VIEW_ID: AtomicU64 = AtomicU64::new(1 << 40);
 use std::time::{Duration, Instant};
 
 use omasium::Route;
@@ -317,8 +321,8 @@ impl Engine for ShellEngine {
         if !self.contexts.contains_key(&spec.context_id) {
             return Err(EngineError::UnknownContext(spec.context_id));
         }
-        let view_id = ViewId::new(self.next_view_id);
-        self.next_view_id = self.next_view_id.saturating_add(1);
+        let view_id = ViewId::new(NEXT_GLOBAL_VIEW_ID.fetch_add(1, Ordering::Relaxed));
+        self.next_view_id = view_id.raw().saturating_add(1);
 
         let page = spec
             .initial_url
@@ -1903,10 +1907,10 @@ impl ShellController {
             .unwrap_or_else(|| "Main".into())
     }
 
-    /// Allocate a non-colliding auxiliary `ViewId` (used for offscreen DevTools views).
+    /// Allocate a process-wide non-colliding auxiliary `ViewId` (used for offscreen DevTools views).
     pub fn allocate_auxiliary_view_id(&mut self) -> ViewId {
-        let id = ViewId::new(self.next_aux_view_id);
-        self.next_aux_view_id = self.next_aux_view_id.saturating_add(1);
+        let id = ViewId::new(NEXT_GLOBAL_AUX_VIEW_ID.fetch_add(1, Ordering::Relaxed));
+        self.next_aux_view_id = id.raw().saturating_add(1);
         id
     }
 

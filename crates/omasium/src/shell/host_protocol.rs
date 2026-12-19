@@ -558,6 +558,48 @@ pub enum HelperExtensionEvent {
     },
 }
 
+impl HelperPacket {
+    /// Returns the owning `view_id` for routing helper packets across multiple
+    /// GPUI windows sharing one app-level `omasium-cef` helper (`Astra P1 #11`).
+    #[allow(dead_code)]
+    #[must_use]
+    pub fn route_view_id(&self) -> u64 {
+        match self {
+            Self::Core(
+                HelperMessage::ViewCreated { view_id }
+                | HelperMessage::ViewClosed { view_id }
+                | HelperMessage::ViewCreateFailed { view_id, .. }
+                | HelperMessage::ViewEvent { view_id, .. },
+            ) => *view_id,
+            Self::Extended(ext) => match ext {
+                HelperExtensionEvent::ShieldBlocked { view_id, .. }
+                | HelperExtensionEvent::ShieldStatsUpdated { view_id, .. }
+                | HelperExtensionEvent::ShieldLogSnapshot { view_id, .. }
+                | HelperExtensionEvent::ShieldCustomRuleApplied { view_id, .. }
+                | HelperExtensionEvent::DownloadStarted { view_id, .. }
+                | HelperExtensionEvent::DownloadProgress { view_id, .. }
+                | HelperExtensionEvent::DownloadCompleted { view_id, .. }
+                | HelperExtensionEvent::DownloadCancelled { view_id, .. }
+                | HelperExtensionEvent::AudioStateChanged { view_id, .. }
+                | HelperExtensionEvent::FaviconUpdated { view_id, .. }
+                | HelperExtensionEvent::WebAuthnRequest { view_id, .. }
+                | HelperExtensionEvent::WebAuthnAborted { view_id, .. }
+                | HelperExtensionEvent::DomSnapshotReady { view_id, .. }
+                | HelperExtensionEvent::ReaderImageReady { view_id, .. }
+                | HelperExtensionEvent::FindResultUpdated { view_id, .. }
+                | HelperExtensionEvent::PdfPrintFinished { view_id, .. }
+                | HelperExtensionEvent::PermissionRequested { view_id, .. }
+                | HelperExtensionEvent::PermissionPromptDismissed { view_id, .. }
+                | HelperExtensionEvent::CdpResponse { view_id, .. } => *view_id,
+                HelperExtensionEvent::ContextMenuRequested(req) => req.view_id,
+                HelperExtensionEvent::DevToolsStateChanged { target_view_id, .. } => {
+                    *target_view_id
+                }
+            },
+        }
+    }
+}
+
 /// Validate a remote Reader Mode figure image URL against scheme and SSRF rules:
 /// allows `https://` public hosts and `http(s)://localhost` / loopback only,
 /// rejecting `file://`, dangerous schemes, and RFC1918/link-local/CGNAT private targets.

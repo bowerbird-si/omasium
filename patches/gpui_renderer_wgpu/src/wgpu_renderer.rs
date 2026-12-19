@@ -349,6 +349,8 @@ impl WgpuRenderer {
         };
 
         let atlas = Arc::new(WgpuAtlas::from_context(context));
+        let window_surface_key =
+            crate::external_surface::WindowSurfaceKey::from_raw(window_handle.as_raw());
 
         Self::new_internal(
             Some(Rc::clone(&gpu_context)),
@@ -358,6 +360,7 @@ impl WgpuRenderer {
             surface_configured,
             compositor_gpu,
             atlas,
+            window_surface_key,
         )
     }
 
@@ -382,7 +385,7 @@ impl WgpuRenderer {
         config: WgpuSurfaceConfig,
     ) -> anyhow::Result<Self> {
         let atlas = Arc::new(WgpuAtlas::from_context(context));
-        Self::new_internal(None, context, surface, config, false, None, atlas)
+        Self::new_internal(None, context, surface, config, false, None, atlas, None)
     }
 
     /// Returns the surface configuration for `config`, along with the transparent and
@@ -485,6 +488,7 @@ impl WgpuRenderer {
         Ok((surface_config, transparent_alpha_mode, opaque_alpha_mode))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn new_internal(
         gpu_context: Option<GpuContext>,
         context: &WgpuContext,
@@ -493,6 +497,7 @@ impl WgpuRenderer {
         surface_configured: bool,
         compositor_gpu: Option<CompositorGpuHint>,
         atlas: Arc<WgpuAtlas>,
+        window_surface_key: Option<crate::external_surface::WindowSurfaceKey>,
     ) -> anyhow::Result<Self> {
         if context.prefer_fifo() {
             config.preferred_present_mode = None;
@@ -508,6 +513,9 @@ impl WgpuRenderer {
         let surface_format = surface_config.format;
         let alpha_mode = surface_config.alpha_mode;
         let max_texture_size = context.device.limits().max_texture_dimension_2d;
+        if let Some(key) = window_surface_key {
+            crate::external_surface::register_window_surface_registry(key, atlas.external_surfaces());
+        }
         crate::external_surface::register_active_surface_registry(Arc::clone(
             atlas.external_surfaces(),
         ));
@@ -2299,6 +2307,8 @@ impl WgpuRenderer {
         self.atlas.handle_device_lost(context);
 
         let is_bgr = self.is_bgr;
+        let window_surface_key =
+            crate::external_surface::WindowSurfaceKey::from_raw(window_handle.as_raw());
         *self = Self::new_internal(
             Some(gpu_context.clone()),
             context,
@@ -2307,6 +2317,7 @@ impl WgpuRenderer {
             needs_new_context,
             self.compositor_gpu,
             self.atlas.clone(),
+            window_surface_key,
         )?;
         self.set_subpixel_layout(is_bgr);
 
