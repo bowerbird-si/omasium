@@ -682,3 +682,33 @@ fn hacker_news_lists_preserve_rank_and_discussion_links() {
         assert_absent(&result.markdown, &["vote", "login"]);
     }
 }
+
+#[test]
+fn news_article_ignores_longer_sibling_feed_and_keeps_figures() {
+    let prose = "De onderzoekers vergelijken de jaarlijkse cijfers met de vorige meting. De resultaten staan in het verslag. ";
+    let html = format!(
+        r#"<main><article><h1>De cijfers</h1><p>{}</p>
+        <figure><img src="/chart.png" alt="Resultaten"><figcaption>Bronnen</figcaption></figure>
+        <p>Het volledige overzicht volgt in september. {}</p></article>
+        <section><h2>Andere berichten</h2>{}</section></main>"#,
+        prose.repeat(4),
+        prose.repeat(3),
+        "<p>Ander nieuws uit de regio met een zeer lange beschrijving van alle gebeurtenissen.</p>"
+            .repeat(40)
+    );
+    for url in [
+        "https://www.tijd.be/ondernemen/energie/cijfers/10512345.html",
+        "https://www.lecho.be/economie/entreprises/chiffres/10512345.html",
+        VRT_URL,
+    ] {
+        let r = extract(&html, url, ExtractMode::Article);
+        assert!(r.markdown.contains("De onderzoekers"), "{url}");
+        assert!(r.markdown.contains("chart.png"));
+        assert!(!r.markdown.contains("Ander nieuws"));
+        assert!(
+            extract(&html, url, ExtractMode::Full)
+                .markdown
+                .contains("Ander nieuws")
+        );
+    }
+}

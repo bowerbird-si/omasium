@@ -163,6 +163,8 @@ pub enum PageAdapter {
     Generic,
     Wikipedia,
     HackerNews,
+    NewsArticle,
+    NewsFront,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

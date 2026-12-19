@@ -69,7 +69,11 @@ Use `Ctrl+Alt+R` for native Reader and the palette icon beside it for Styler. St
 
 Click the typeface name in the Reader toolbar or beside the active Styler icon to cycle **Sans → Serif → Mono**. The command palette offers **Cycle typeface** too. Choose separate defaults under **Settings → Reader**. Code and raw Markdown stay monospace.
 
-Both start in manual mode. In **Settings → Reader**, enable either feature automatically for Wikipedia articles and Hacker News lists and discussions. In the **About** panel, cycle each site preference through **Use global**, **Always** and **Never**. Reader checks suitability on navigation. A manual toggle lasts for the current document. Private site choices expire with the session.
+Both start in manual mode. In **Settings → Reader**, enable either feature automatically for Wikipedia articles, Hacker News lists and discussions, and supported news pages.
+
+News coverage includes VRT NWS, De Tijd, L’Echo, De Morgen, HLN, NOS, NU.nl, Tweakers, BBC News and The Guardian. Styler recognizes front pages and article URLs. Automatic Reader leaves front pages live and checks for sustained article text. It uses the current rendered document and does not sign in or dismiss consent or subscription prompts.
+
+In the **About** panel, cycle each site preference through **Use global**, **Always** and **Never**. Reader checks suitability on navigation. A manual toggle lasts for the current document. Private site choices expire with the session.
 
 Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with dedicated Wikipedia and Hacker News adapters and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
 

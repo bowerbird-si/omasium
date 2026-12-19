@@ -15,6 +15,7 @@ pub mod dom;
 pub mod emit;
 mod hackernews;
 pub mod metadata;
+pub mod news;
 pub mod prune;
 mod sites;
 pub mod snapshot;

@@ -1,8 +1,3 @@
-:root {
-  --omasium-line: color-mix(in srgb, var(--omasium-fg) 16%, var(--omasium-bg));
-  --omasium-hover: color-mix(in srgb, var(--omasium-link) 10%, var(--omasium-bg));
-  --omasium-inline: color-mix(in srgb, var(--omasium-link) 74%, var(--omasium-fg));
-}
 html, body, main, article, dialog, table, tbody, td {
   background-color: var(--omasium-bg) !important;
   color: var(--omasium-fg) !important;

@@ -627,14 +627,14 @@ fn render_reader_section(
         vec![
             setting_row(
                 "Automatic Reader",
-                "Open readable Wikipedia and Hacker News pages in Reader. Off keeps Reader manual.",
+                "Open readable articles and Hacker News discussions on supported sites. Off keeps Reader manual.",
                 snap.source_of("reader.auto_tuned"),
                 toggle_pill("auto-reader", r.auto_tuned, "reader.auto_tuned", theme, cx),
                 theme,
             ),
             setting_row(
                 "Automatic Styler",
-                "Theme live Wikipedia and Hacker News pages. Off keeps Styler manual.",
+                "Theme supported news sites, Wikipedia and Hacker News. Off keeps Styler manual.",
                 snap.source_of("styler.auto_tuned"),
                 toggle_pill(
                     "auto-styler",

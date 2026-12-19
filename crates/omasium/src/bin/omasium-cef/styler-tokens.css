@@ -1,0 +1,5 @@
+:root {
+  --omasium-line: color-mix(in srgb, var(--omasium-fg) 16%, var(--omasium-bg));
+  --omasium-hover: color-mix(in srgb, var(--omasium-link) 10%, var(--omasium-bg));
+  --omasium-inline: color-mix(in srgb, var(--omasium-link) 74%, var(--omasium-fg));
+}

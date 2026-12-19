@@ -1,0 +1,71 @@
+/* Keep photo overlays, mastheads, controls, media and consent widgets in their own palette. */
+:is(main, #main-content, #content, .articleColumn, .articleContent, #article-content,
+    .article-body, .article__body, .article-body-viewer-selector, [itemprop="articleBody"],
+    .text-block, [data-component="text-block"], [data-component="headline-block"],
+    [data-gu-name="headline"], .blocks-container-article, .headingContent) {
+  color: var(--omasium-fg) !important;
+  background-color: var(--omasium-bg) !important;
+  border-color: var(--omasium-line) !important;
+}
+:is(main, article, .articleColumn, .articleContent, [itemprop="articleBody"]) {
+  & :is(h1,h2,h3,p,blockquote,.prose-article-body-r,.text-styles-on-page,[data-test-id="header-intro"],[data-cy="articleTitle"])
+    :is(strong,em,b,i) { color: inherit !important; }
+  & :is(h1,h2,h3,p,blockquote,.prose-article-body-r,.text-styles-on-page,[data-test-id="header-intro"],[data-cy="articleTitle"]):not(:where(figure *,button *,nav *,[role=dialog] *,[aria-modal=true] *,a *)) {
+    font-family: var(--omasium-prose) !important;
+    color: var(--omasium-fg) !important;
+    overflow-wrap: anywhere;
+  }
+  & :is(h1,h2,h3) { text-wrap: balance; }
+  & :is(time,figcaption,[data-cy="articleMeta"],[data-test-id="article-author"],[data-component="byline-block"]) {
+    color: var(--omasium-muted) !important;
+    font-family: var(--omasium-sans) !important;
+  }
+  & :is(h1,h2,h3) a:link, & a:link :is(h2,h3) { color: var(--omasium-fg) !important; }
+  & a:hover :is(h2,h3), & :is(h1,h2,h3) a:hover { color: var(--omasium-link) !important; }
+}
+:is(article,.articleColumn,#content) :is(p,.prose-article-body-r,.text-styles-on-page):not(:where(figure *,button *,nav *,[role=dialog] *,a *)) {
+  line-height: 1.65 !important;
+  text-wrap: pretty;
+}
+:is(article,.articleColumn,#content) p a:link {
+  color: var(--omasium-inline) !important;
+  text-decoration: underline !important;
+}
+:is(article,.articleColumn) blockquote { border-inline-start-color: var(--omasium-link) !important; }
+
+/* De Tijd / L'Echo. Leave market direction indicators and the masthead intact. */
+:is(.site-navigation__submenu,.site-navigation__submenu .ds-scroll-area,.site-navigation__submenu .ds-scroll-area__content,.c-recentnews,.mfn-tabs__menu,.mfn-tabs__content,.mfn-tabs__tab-panel,.c-recentnews__newslist,.c-articlelistitem,.c-recentnews__footer) {
+  background-color: var(--omasium-surface) !important;
+  color: var(--omasium-fg) !important;
+  border-color: var(--omasium-line) !important;
+}
+:is(.site-navigation__submenu,.c-recentnews) a:link,
+.c-articleteaser__title .c-articleteaser__link:link, .c-articleteaser__title,
+.c-articlelistitem a:link, .mfn-tabs__tab-button {
+  color: var(--omasium-fg) !important;
+}
+:is(.site-navigation__submenu,.c-recentnews,.c-articleteaser__title) a:hover,
+.mfn-tabs__tab-button[aria-selected="true"] { color: var(--omasium-link) !important; }
+.c-articleteaser__title, .c-articleteaser__link, .c-articleteaser__text,
+.c-articlelistitem a, .c-article__body, .c-article__intro {
+  font-family: var(--omasium-prose) !important;
+}
+.c-articleteaser__text, .c-articleteaser__text p, .c-articleteaser__category, .c-articlelistitem time {
+  color: var(--omasium-muted) !important;
+}
+.site-navigation__submenu .ds-scroll-area__content a,
+.c-recentnews__footer .btn, .site-navigation__submenu .ds-scroll-area__scrollbutton {
+  background: var(--omasium-surface) !important;
+  color: var(--omasium-fg) !important;
+}
+.c-recentnews__footer::before, .site-navigation__submenu .ds-scroll-area::after {
+  background: none !important;
+}
+.c-primary-article__link, .c-recentnews a, .c-recentnews a .ell__child {
+  font-family: var(--omasium-prose) !important;
+  color: var(--omasium-fg) !important;
+}
+.c-primary-article__description__txt, .c-articleteaser__text .ell__child {
+  color: var(--omasium-muted) !important;
+  font-family: var(--omasium-prose) !important;
+}

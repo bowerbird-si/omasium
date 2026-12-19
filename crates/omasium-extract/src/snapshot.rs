@@ -173,7 +173,10 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
       });
     const wiki = /\.wikipedia\.org$/.test(doc.location?.hostname || "");
     const missingArticle = wiki && !doc.querySelector('#mw-content-text, .mw-parser-output');
-    if (editing || missingArticle || doc.querySelector('[role="application"], [contenteditable="true"][role="textbox"]') ||
+    const gated = Array.from(doc.querySelectorAll?.(
+      'dialog[open], [aria-modal="true"], [id="paywall" i], [class~="paywall" i], [data-testid*="paywall" i], [data-test-id*="paywall" i], iframe[src*="consent" i]'
+    ) ?? []).some(el => el.getClientRects().length && el.checkVisibility?.({visibilityProperty:true, opacityProperty:true}) !== false);
+    if (editing || gated || missingArticle || doc.querySelector('[role="application"], [contenteditable="true"][role="textbox"]') ||
         (doc.querySelector("video,audio") && !doc.querySelector("article,main p"))) {
       cloneRoot.setAttribute("data-omasium-skip-auto-reader", "1");
     }

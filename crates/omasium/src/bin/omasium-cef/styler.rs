@@ -17,6 +17,7 @@ pub(super) fn script(style: Option<&PageStyle>) -> String {
     let css = style.map(|p| {
         let adapter = match p.adapter {
             PageAdapter::Generic => "",
+            PageAdapter::NewsArticle | PageAdapter::NewsFront => include_str!("styler-news.css"),
             PageAdapter::Wikipedia => include_str!("styler-wikipedia.css"),
             PageAdapter::HackerNews => include_str!("styler-hn.css"),
         };
@@ -58,7 +59,14 @@ pub(super) fn script(style: Option<&PageStyle>) -> String {
             u8::from(p.dark)
         ));
         css.push('}');
+        css.push_str(include_str!("styler-tokens.css"));
+        let news = matches!(p.adapter, PageAdapter::NewsArticle | PageAdapter::NewsFront);
+        if news {
+            // Keep the publisher's branding, login and payment surfaces outside the article theme.
+            css.push_str("html,body{background-color:var(--omasium-bg)!important} @scope (main,article,.articleColumn,.articleContent,[itemprop=articleBody]) to (dialog,[role=dialog],[aria-modal=true],[class*=paywall i],[class*=modal i],[class*=overlay i],#didomi-host) {");
+        }
         css.push_str(include_str!("styler.css"));
+        if news { css.push('}'); }
         css.push_str(adapter);
         css.push('}');
         css
@@ -82,6 +90,8 @@ mod tests {
     fn only_the_requested_site_rules_are_included() {
         for adapter in [
             PageAdapter::Generic,
+            PageAdapter::NewsArticle,
+            PageAdapter::NewsFront,
             PageAdapter::Wikipedia,
             PageAdapter::HackerNews,
         ] {
@@ -111,6 +121,10 @@ mod tests {
                 adapter == PageAdapter::Wikipedia
             );
             assert_eq!(js.contains("#hnmain"), adapter == PageAdapter::HackerNews);
+            assert_eq!(
+                js.contains(".articleColumn"),
+                matches!(adapter, PageAdapter::NewsArticle | PageAdapter::NewsFront)
+            );
             assert!(!js.contains("__CSS__"));
         }
         assert!(script(None).contains("const css = null;"));

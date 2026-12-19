@@ -94,7 +94,7 @@ return {
     agents = { idle_freeze_sec = 120, idle_suspend_sec = 900 },
   },
 
-  -- Opt in with reader.auto_tuned or styler.auto_tuned on Wikipedia and Hacker News.
+  -- Opt in with reader.auto_tuned or styler.auto_tuned on Wikipedia, Hacker News and supported news sites.
   styler = {}, -- font_family = "sans" | "serif" | "mono"
   reader = {
     measure = "68ch",              -- "56ch".."84ch"

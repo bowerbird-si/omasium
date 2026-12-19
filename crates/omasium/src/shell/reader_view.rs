@@ -2344,6 +2344,11 @@ fn format_reader_eyebrow(meta: &DocumentMetadata, report: &ExtractionReport) -> 
             .split_once('T')
             .filter(|(ymd, _)| ymd.len() == 10 && ymd.as_bytes()[4] == b'-')
             .map_or(published, |(ymd, _)| ymd);
+        // Some publishers emit JavaScript Date.toString() rather than ISO 8601.
+        let date = date
+            .split_once(" GMT")
+            .and_then(|(stamp, _)| stamp.rsplit_once(' '))
+            .map_or(date, |(day, _)| day);
         parts.push(date.to_owned());
     }
     parts.push(format!("{} min read", report.reading_time_min.max(1)));

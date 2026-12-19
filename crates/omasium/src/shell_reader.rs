@@ -552,7 +552,7 @@ impl Shell {
         };
         let source = self.build_fallback_reader_source_for_tab(tab_id, Some(request.view_id));
         match request.intent {
-            PendingSnapshotIntent::Automatic { .. } => return,
+            PendingSnapshotIntent::Automatic { .. } => (),
             PendingSnapshotIntent::EnterReader { .. } => {
                 if let ReaderSource::LiveHtml {
                     url,

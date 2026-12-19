@@ -34,6 +34,12 @@ fn adapter(url: &Url) -> PageAdapter {
     {
         return Generic;
     }
+    if let Some(page) = omasium_extract::news::news_page(url) {
+        return match page {
+            omasium_extract::news::NewsPage::Article => NewsArticle,
+            omasium_extract::news::NewsPage::Front => NewsFront,
+        };
+    }
     let host = url.host_str().unwrap_or_default();
     if let Some(lang) = host.strip_suffix(".wikipedia.org") {
         let lang = lang.strip_suffix(".m").unwrap_or(lang);
@@ -83,6 +89,19 @@ pub(crate) fn suitable(url: &str, result: &ExtractResult) -> bool {
     match Url::parse(url).ok().as_ref().map(adapter) {
         Some(PageAdapter::Wikipedia) => report.adapter == AdapterKind::Wikipedia,
         Some(PageAdapter::HackerNews) => report.adapter == AdapterKind::HackerNews,
+        Some(PageAdapter::NewsFront) => false,
+        Some(PageAdapter::NewsArticle) => {
+            report.adapter == AdapterKind::Article
+                && report.word_count >= 80
+                && result
+                    .document
+                    .blocks
+                    .iter()
+                    .filter(|b| matches!(b, omasium_extract::Block::Paragraph(_)))
+                    .take(2)
+                    .count()
+                    == 2
+        }
         Some(PageAdapter::Generic) => report.word_count >= 40,
         None => false,
     }
@@ -168,7 +187,7 @@ impl Shell {
         let cfg = self.config_manager.config();
         Some((
             a,
-            reader.unwrap_or(tuned && cfg.reader.auto_tuned),
+            a != PageAdapter::NewsFront && reader.unwrap_or(tuned && cfg.reader.auto_tuned),
             styler.unwrap_or(tuned && cfg.styler.auto_tuned),
         ))
     }
@@ -373,6 +392,64 @@ impl Shell {
 mod tests {
     use super::*;
     use omasium_extract::{ExtractOptions, extract_html};
+
+    #[test]
+    fn news_routes_distinguish_articles_from_fronts_and_interactive_pages() {
+        for raw in [
+            "www.vrt.be/vrtnws/nl/2026/12/17/nieuws/?utm_source=test",
+            "tijd.be/ondernemen/energie/verhaal/10512345.html",
+            "www.lecho.be/economie/entreprises/rapport/10512345.html",
+            "www.hln.be/binnenland/bericht~aa11bb22/",
+            "demorgen.be/nieuws/bericht~bb0f3f8d/",
+            "nos.nl/artikel/2644694-titel",
+            "www.nu.nl/buitenland/6420175/bericht.html",
+            "tweakers.net/nieuws/255834/artikel.html",
+            "www.theguardian.com/world/2026/dec/19/story",
+            "www.bbc.com/news/articles/ck1wrwzzd1vxo",
+        ] {
+            let url = Url::parse(&format!("https://{raw}")).unwrap();
+            assert_eq!(adapter(&url), PageAdapter::NewsArticle, "{raw}");
+        }
+        for raw in [
+            "https://www.vrt.be/vrtnws/nl/",
+            "https://www.tijd.be/",
+            "https://www.bbc.co.uk/news",
+        ] {
+            assert_eq!(adapter(&Url::parse(raw).unwrap()), PageAdapter::NewsFront);
+        }
+        for raw in [
+            "https://www.vrt.be/vrtnws/nl/kijk/2026/12/19/video/",
+            "https://www.tijd.be/login",
+            "https://tijd.be.evil.example/a/b/10512345.html",
+            "https://www.hln.be/sport/live-match~aa11bb22/",
+            "https://www.theguardian.com/world/live/2026/dec/19/story",
+            "https://nos.nl/liveblog/2644694-titel",
+        ] {
+            assert_eq!(adapter(&Url::parse(raw).unwrap()), PageAdapter::Generic);
+        }
+    }
+
+    #[test]
+    fn news_reader_requires_sustained_prose() {
+        let url = "https://www.vrt.be/vrtnws/nl/2026/12/17/nieuws/";
+        let options = ExtractOptions {
+            base_url: Some(url.into()),
+            ..Default::default()
+        };
+        let result = extract_html(
+            include_str!("../../omasium-extract/tests/fixtures/vrt_nws_article.html"),
+            &options,
+        )
+        .unwrap();
+        assert!(suitable(url, &result));
+        assert!(!suitable("https://www.vrt.be/vrtnws/nl/", &result));
+        let teaser = extract_html(
+            "<article><h1>Voor abonnees</h1><p>Lees verder met een abonnement.</p></article>",
+            &options,
+        )
+        .unwrap();
+        assert!(!suitable(url, &teaser));
+    }
 
     #[test]
     fn only_tuned_read_routes_opt_in() {
