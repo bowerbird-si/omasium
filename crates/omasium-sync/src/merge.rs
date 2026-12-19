@@ -10,7 +10,8 @@ use crate::oplog::{
     SyncCategory, SyncFolder, SyncHistoryVisit, SyncNote, SyncOp, SyncPayload, SyncPin,
     SyncProfile, SyncReadingItem, SyncRoutingRule, SyncShieldOverride, SyncWorkspace, sha256_hex,
 };
-use omasium_core::Ulid;
+use omasium_core::{FolderKind, Ulid};
+use omasium_store::snapshot::SavedScope;
 use omasium_store::{
     BookmarkRecord, HlcTimestamp, NoteMetaRecord, ReadingItemRecord, ShieldOverrideRecord, Store,
     VisitedHistoryRecord,
@@ -325,6 +326,12 @@ pub struct StoreSyncReport {
     pub notes_written: usize,
     pub shield_overrides_written: usize,
     pub history_written: usize,
+    #[serde(default)]
+    pub workspaces_written: usize,
+    #[serde(default)]
+    pub folders_written: usize,
+    #[serde(default)]
+    pub pins_written: usize,
 }
 
 /// Complete converged multi-device CRDT state.
@@ -430,6 +437,13 @@ impl SyncState {
             SyncPayload::UpsertReadingItem(item) => {
                 if let Some(fields) = op.payload.to_field_map()? {
                     for (name, value) in fields {
+                        // Never allow an empty or null `body_markdown` field in a metadata-only
+                        // update to overwrite a non-empty Markdown body (commutative & idempotent).
+                        if name == "body_markdown"
+                            && (value.is_null() || value.as_str().is_some_and(str::is_empty))
+                        {
+                            continue;
+                        }
                         entity.merge_field(
                             name,
                             LwwField {
@@ -439,7 +453,9 @@ impl SyncState {
                         );
                     }
                 }
-                if let Some(ref body) = item.body_markdown {
+                if let Some(ref body) = item.body_markdown
+                    && !body.is_empty()
+                {
                     let sha = if item.content_sha256.is_empty() {
                         sha256_hex(body.as_bytes())
                     } else {
@@ -862,7 +878,7 @@ impl SyncState {
                 continue;
             };
             if let Ok(prof) = serde_json::from_value::<SyncProfile>(entity.to_json_object())
-                && let Ok(id) = Ulid::from_str_checked(&entity.entity_id)
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
             {
                 let deleted_at = entity
                     .tombstone
@@ -889,6 +905,17 @@ impl SyncState {
                         ],
                     )
                     .map_err(omasium_store::StoreError::from)?;
+            } else if let Some(tomb) = &entity.tombstone
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
+            {
+                let del = tomb.deleted_at.to_canonical_string();
+                store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE profiles SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2",
+                        rusqlite::params![del, id.to_string()],
+                    )
+                    .map_err(omasium_store::StoreError::from)?;
             }
         }
 
@@ -904,7 +931,7 @@ impl SyncState {
                 continue;
             };
             if let Ok(ws) = serde_json::from_value::<SyncWorkspace>(entity.to_json_object())
-                && let Ok(id) = Ulid::from_str_checked(&entity.entity_id)
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
             {
                 if let Some(pid) = ws.assigned_profile_id {
                     ensure_profile_fk_row(store, pid.as_ulid(), &hlc)?;
@@ -922,13 +949,14 @@ impl SyncState {
                     .connection_mut()
                     .execute(
                         "INSERT INTO workspaces (
-                            id, name, assigned_profile_id,
+                            id, name, icon, assigned_profile_id,
                             project_git_repo, project_t3_project, project_dev_machine,
                             desktop_display, desktop_slot, cleanup_policy_json,
                             sort_key, hlc_ts, deleted_at
-                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, NULL, ?7, ?8, ?9, ?10)
+                         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL, ?8, ?9, ?10, ?11)
                          ON CONFLICT(id) DO UPDATE SET
                             name = excluded.name,
+                            icon = excluded.icon,
                             assigned_profile_id = excluded.assigned_profile_id,
                             project_git_repo = excluded.project_git_repo,
                             project_t3_project = excluded.project_t3_project,
@@ -940,6 +968,7 @@ impl SyncState {
                         rusqlite::params![
                             id.to_string(),
                             ws.name,
+                            ws.icon,
                             ws.assigned_profile_id.map(|p| p.as_ulid().to_string()),
                             ws.project_link.as_ref().and_then(|l| l.git_repo.clone()),
                             ws.project_link.as_ref().and_then(|l| l.t3_project.clone()),
@@ -951,10 +980,220 @@ impl SyncState {
                         ],
                     )
                     .map_err(omasium_store::StoreError::from)?;
+                report.workspaces_written += 1;
+            } else if let Some(tomb) = &entity.tombstone
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
+            {
+                let del = tomb.deleted_at.to_canonical_string();
+                let changed = store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE workspaces SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2",
+                        rusqlite::params![del, id.to_string()],
+                    )
+                    .map_err(omasium_store::StoreError::from)?;
+                if changed > 0 {
+                    report.workspaces_written += 1;
+                }
             }
         }
 
-        // Pass 3: Persist domain records (bookmarks, reading list, notes, Shield, history).
+        // Pass 3: Persist synced folders (depth-1 parents before depth-2 children so
+        // `parent_folder_id` foreign-key constraints resolve cleanly).
+        let mut parsed_folders: Vec<(Ulid, SyncFolder, HlcTimestamp, Option<String>)> = Vec::new();
+        for entity in self.entities.values() {
+            if entity.category != SyncCategory::PinsAndFolders
+                || entity.field("__entity_kind").and_then(|v| v.as_str()) != Some("folder")
+            {
+                continue;
+            }
+            let Some(hlc) = entity.latest_hlc() else {
+                continue;
+            };
+            if let Ok(folder) = serde_json::from_value::<SyncFolder>(entity.to_json_object())
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
+            {
+                let deleted_at = entity
+                    .tombstone
+                    .as_ref()
+                    .map(|t| t.deleted_at.to_canonical_string());
+                parsed_folders.push((id, folder, hlc, deleted_at));
+            }
+        }
+        parsed_folders.sort_by_key(|(id, f, _, _)| (f.parent_folder_id.is_some(), *id));
+        for (id, folder, hlc, deleted_at) in parsed_folders {
+            let (scope_kind, scope_id) = encode_saved_scope(folder.scope);
+            if let Some(parent_id) = folder.parent_folder_id {
+                ensure_folder_fk_row(store, parent_id.as_ulid(), scope_kind, &scope_id, &hlc)?;
+            }
+            store
+                .connection_mut()
+                .execute(
+                    "INSERT INTO folders (
+                        id, scope_kind, scope_id, parent_folder_id, title, kind, collapsed,
+                        sort_key, hlc_ts, deleted_at
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET
+                        scope_kind = excluded.scope_kind,
+                        scope_id = excluded.scope_id,
+                        parent_folder_id = excluded.parent_folder_id,
+                        title = excluded.title,
+                        kind = excluded.kind,
+                        collapsed = excluded.collapsed,
+                        sort_key = excluded.sort_key,
+                        hlc_ts = excluded.hlc_ts,
+                        deleted_at = excluded.deleted_at",
+                    rusqlite::params![
+                        id.to_string(),
+                        scope_kind,
+                        scope_id,
+                        folder.parent_folder_id.map(|p| p.as_ulid().to_string()),
+                        folder.title,
+                        encode_folder_kind(folder.kind),
+                        i64::from(folder.collapsed),
+                        folder.sort_key,
+                        hlc.to_canonical_string(),
+                        deleted_at,
+                    ],
+                )
+                .map_err(omasium_store::StoreError::from)?;
+            report.folders_written += 1;
+        }
+
+        // Pass 4: Persist synced pins, global pins, and tombstone-only `PinsAndFolders`
+        // deletions (preserving any device-local `tab_id` on live pins).
+        for entity in self.entities.values() {
+            if entity.category != SyncCategory::PinsAndFolders
+                || entity.field("__entity_kind").and_then(|v| v.as_str()) == Some("folder")
+            {
+                continue;
+            }
+            let Some(hlc) = entity.latest_hlc() else {
+                continue;
+            };
+            if let Ok(pin) = serde_json::from_value::<SyncPin>(entity.to_json_object())
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
+            {
+                ensure_profile_fk_row(store, pin.profile_id.as_ulid(), &hlc)?;
+                let deleted_at = entity
+                    .tombstone
+                    .as_ref()
+                    .map(|t| t.deleted_at.to_canonical_string());
+                if pin.is_global {
+                    store
+                        .connection_mut()
+                        .execute(
+                            "INSERT INTO global_pins (
+                                id, profile_id, title, home_url, current_url, tab_id,
+                                sort_key, hlc_ts, deleted_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8)
+                             ON CONFLICT(id) DO UPDATE SET
+                                profile_id = excluded.profile_id,
+                                title = excluded.title,
+                                home_url = excluded.home_url,
+                                current_url = excluded.current_url,
+                                tab_id = CASE
+                                    WHEN excluded.deleted_at IS NOT NULL THEN NULL
+                                    ELSE global_pins.tab_id
+                                END,
+                                sort_key = excluded.sort_key,
+                                hlc_ts = excluded.hlc_ts,
+                                deleted_at = excluded.deleted_at",
+                            rusqlite::params![
+                                id.to_string(),
+                                pin.profile_id.as_ulid().to_string(),
+                                pin.title,
+                                pin.home_url,
+                                pin.current_url,
+                                pin.sort_key,
+                                hlc.to_canonical_string(),
+                                deleted_at,
+                            ],
+                        )
+                        .map_err(omasium_store::StoreError::from)?;
+                    report.pins_written += 1;
+                } else if let Some(scope) = pin.scope {
+                    let (scope_kind, scope_id) = encode_saved_scope(scope);
+                    if let Some(folder_id) = pin.folder_id {
+                        ensure_folder_fk_row(
+                            store,
+                            folder_id.as_ulid(),
+                            scope_kind,
+                            &scope_id,
+                            &hlc,
+                        )?;
+                    }
+                    store
+                        .connection_mut()
+                        .execute(
+                            "INSERT INTO pins (
+                                id, scope_kind, scope_id, folder_id, profile_id, title,
+                                home_url, current_url, tab_id, sort_key, hlc_ts, deleted_at
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?10, ?11)
+                             ON CONFLICT(id) DO UPDATE SET
+                                scope_kind = excluded.scope_kind,
+                                scope_id = excluded.scope_id,
+                                folder_id = excluded.folder_id,
+                                profile_id = excluded.profile_id,
+                                title = excluded.title,
+                                home_url = excluded.home_url,
+                                current_url = excluded.current_url,
+                                tab_id = CASE
+                                    WHEN excluded.deleted_at IS NOT NULL THEN NULL
+                                    ELSE pins.tab_id
+                                END,
+                                sort_key = excluded.sort_key,
+                                hlc_ts = excluded.hlc_ts,
+                                deleted_at = excluded.deleted_at",
+                            rusqlite::params![
+                                id.to_string(),
+                                scope_kind,
+                                scope_id,
+                                pin.folder_id.map(|f| f.as_ulid().to_string()),
+                                pin.profile_id.as_ulid().to_string(),
+                                pin.title,
+                                pin.home_url,
+                                pin.current_url,
+                                pin.sort_key,
+                                hlc.to_canonical_string(),
+                                deleted_at,
+                            ],
+                        )
+                        .map_err(omasium_store::StoreError::from)?;
+                    report.pins_written += 1;
+                }
+            } else if let Some(tomb) = &entity.tombstone
+                && let Some(id) = parse_entity_ulid(&entity.entity_id)
+            {
+                let del = tomb.deleted_at.to_canonical_string();
+                let id_str = id.to_string();
+                let p = store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE pins SET deleted_at = ?1, hlc_ts = ?1, tab_id = NULL WHERE id = ?2",
+                        rusqlite::params![del, id_str],
+                    )
+                    .map_err(omasium_store::StoreError::from)?;
+                let gp = store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE global_pins SET deleted_at = ?1, hlc_ts = ?1, tab_id = NULL WHERE id = ?2",
+                        rusqlite::params![del, id_str],
+                    )
+                    .map_err(omasium_store::StoreError::from)?;
+                let f = store
+                    .connection_mut()
+                    .execute(
+                        "UPDATE folders SET deleted_at = ?1, hlc_ts = ?1 WHERE id = ?2",
+                        rusqlite::params![del, id_str],
+                    )
+                    .map_err(omasium_store::StoreError::from)?;
+                report.pins_written += p + gp;
+                report.folders_written += f;
+            }
+        }
+
+        // Pass 5: Persist domain records (bookmarks, reading list, notes, Shield, history).
         for entity in self.entities.values() {
             let deleted_at = entity.tombstone.as_ref().map(|t| t.deleted_at.clone());
             let Some(hlc) = entity.latest_hlc() else {
@@ -981,10 +1220,18 @@ impl SyncState {
                         serde_json::from_value::<SyncReadingItem>(entity.to_json_object())
                         && let Ok(id) = Ulid::from_str_checked(&entity.entity_id)
                     {
-                        let body = entity
+                        let synced_body = entity
                             .primary_body()
                             .map(|r| r.body_markdown.as_str())
                             .or(item.body_markdown.as_deref())
+                            .filter(|b| !b.is_empty());
+                        let existing_local_body = if synced_body.is_none() && deleted_at.is_none() {
+                            store.get_reading_item_body(id)?
+                        } else {
+                            None
+                        };
+                        let body = synced_body
+                            .or_else(|| existing_local_body.as_deref().filter(|b| !b.is_empty()))
                             .unwrap_or("");
                         let mut rec = item.to_record(id, hlc, deleted_at);
                         if let Some(rev) = entity.primary_body() {
@@ -1094,4 +1341,53 @@ fn ensure_workspace_fk_row(
         )
         .map_err(omasium_store::StoreError::from)?;
     Ok(())
+}
+
+fn ensure_folder_fk_row(
+    store: &mut Store,
+    folder_ulid: Ulid,
+    scope_kind: &str,
+    scope_id: &str,
+    hlc: &HlcTimestamp,
+) -> Result<(), SyncError> {
+    store
+        .connection_mut()
+        .execute(
+            "INSERT OR IGNORE INTO folders (
+                id, scope_kind, scope_id, parent_folder_id, title, kind, collapsed,
+                sort_key, hlc_ts, deleted_at
+             ) VALUES (?1, ?2, ?3, NULL, 'Synced Folder', 'pinned', 0, 'zzzzzz', ?4, NULL)",
+            rusqlite::params![
+                folder_ulid.to_string(),
+                scope_kind,
+                scope_id,
+                hlc.to_canonical_string(),
+            ],
+        )
+        .map_err(omasium_store::StoreError::from)?;
+    Ok(())
+}
+
+fn encode_saved_scope(scope: SavedScope) -> (&'static str, String) {
+    match scope {
+        SavedScope::Workspace(ws_id) => ("workspace", ws_id.as_ulid().to_string()),
+        SavedScope::Window(win_id) => ("window", win_id.as_ulid().to_string()),
+    }
+}
+
+fn parse_entity_ulid(entity_id: &str) -> Option<Ulid> {
+    if let Ok(ulid) = Ulid::from_str_checked(entity_id) {
+        return Some(ulid);
+    }
+    entity_id
+        .rsplit_once('_')
+        .and_then(|(_, suffix)| Ulid::from_str_checked(suffix).ok())
+}
+
+fn encode_folder_kind(kind: FolderKind) -> &'static str {
+    match kind {
+        FolderKind::Pinned => "pinned",
+        FolderKind::Stashed => "stashed",
+        FolderKind::Dynamic => "dynamic",
+    }
 }

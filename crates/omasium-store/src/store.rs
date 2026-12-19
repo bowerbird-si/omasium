@@ -1698,6 +1698,17 @@ impl Store {
         Ok(out)
     }
 
+    /// Retrieve the indexed Markdown body for a reading-list item from `reading_fts`, if present.
+    pub fn get_reading_item_body(&self, id: Ulid) -> Result<Option<String>, StoreError> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT body FROM reading_fts WHERE item_id = ?1 LIMIT 1")?;
+        let body = stmt
+            .query_row(params![id.to_string()], |row| row.get::<_, String>(0))
+            .optional()?;
+        Ok(body)
+    }
+
     pub fn search_reading_list(
         &self,
         query: &str,

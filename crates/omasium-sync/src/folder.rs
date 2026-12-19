@@ -175,6 +175,71 @@ impl FolderTransport {
     /// `<sync_dir>/devices/*.jsonl` (plus optional `<sync_dir>/ops/*.jsonl`
     /// shards for compatibility with `docs/sync.md` §4).
     pub fn read_all_shard_ops(&self) -> Result<(Vec<SyncOp>, usize), SyncError> {
+        self.read_shard_ops_filtered(false)
+    }
+
+    /// Read and validate operations strictly from **remote** peer shards in
+    /// `<sync_dir>/devices/*.jsonl` (and optional `ops/*.jsonl`), skipping this
+    /// device's own shard so local ops are never re-applied as remote operations.
+    ///
+    /// Returns `(remote_ops, total_shards_scanned)`.
+    pub fn read_remote_shard_ops(&self) -> Result<(Vec<SyncOp>, usize), SyncError> {
+        self.read_shard_ops_filtered(true)
+    }
+
+    /// Return the highest persisted sequence number in this device's own shard(s).
+    pub fn local_shard_max_seq(&self) -> Result<u64, SyncError> {
+        let mut max_seq = 0u64;
+        for dir_name in ["devices", "ops"] {
+            let shard = self
+                .root_dir
+                .join(dir_name)
+                .join(format!("{}.jsonl", self.local_device_id));
+            max_seq = max_seq.max(Self::read_shard_max_seq_at(&shard)?);
+        }
+        Ok(max_seq)
+    }
+
+    /// Read and validate only this device's own persisted local shard ops,
+    /// deduplicated and sorted by ascending sequence number.
+    pub fn read_local_shard_ops(&self) -> Result<Vec<SyncOp>, SyncError> {
+        let (ops, _) = Self::read_device_shard_ops_readonly(&self.root_dir, &self.local_device_id)?;
+        Ok(ops)
+    }
+
+    /// Read and validate `device_id`'s own persisted shard(s) under `root_dir`
+    /// without creating any directories on disk.
+    ///
+    /// Returns `(ops_sorted_by_seq, max_seq)`.
+    pub fn read_device_shard_ops_readonly(
+        root_dir: &Path,
+        device_id: &DeviceId,
+    ) -> Result<(Vec<SyncOp>, u64), SyncError> {
+        let mut by_seq = BTreeMap::new();
+        let mut max_seq = 0u64;
+        for dir_name in ["devices", "ops"] {
+            let shard = root_dir.join(dir_name).join(format!("{device_id}.jsonl"));
+            if !shard.is_file() {
+                continue;
+            }
+            for op in Self::read_single_shard(&shard, device_id.as_str())? {
+                if op.device_id != *device_id {
+                    return Err(SyncError::ForeignShardWrite {
+                        local: device_id.to_string(),
+                        target: op.device_id.to_string(),
+                    });
+                }
+                max_seq = max_seq.max(op.seq);
+                by_seq.entry(op.seq).or_insert(op);
+            }
+        }
+        Ok((by_seq.into_values().collect(), max_seq))
+    }
+
+    fn read_shard_ops_filtered(
+        &self,
+        skip_local_device: bool,
+    ) -> Result<(Vec<SyncOp>, usize), SyncError> {
         let mut shard_files = Vec::new();
         for dir_name in ["devices", "ops"] {
             let dir = self.root_dir.join(dir_name);
@@ -198,32 +263,46 @@ impl FolderTransport {
                 .and_then(|s| s.to_str())
                 .unwrap_or_default()
                 .to_owned();
-            let file = fs::File::open(path)?;
-            let reader = BufReader::new(file);
-            for (line_idx, line_res) in reader.lines().enumerate() {
-                let line = line_res?;
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
+            if skip_local_device && shard_stem == self.local_device_id.as_str() {
+                continue;
+            }
+            for op in Self::read_single_shard(path, &shard_stem)? {
+                if skip_local_device && op.device_id == self.local_device_id {
                     continue;
                 }
-                let op: SyncOp = serde_json::from_str(trimmed).map_err(|err| {
-                    SyncError::InvalidOp(format!(
-                        "malformed JSONL in {} line {}: {err}",
-                        path.display(),
-                        line_idx + 1
-                    ))
-                })?;
-                if !shard_stem.is_empty() && op.device_id.as_str() != shard_stem {
-                    return Err(SyncError::ForeignShardWrite {
-                        local: shard_stem,
-                        target: op.device_id.to_string(),
-                    });
-                }
-                op.validate()?;
                 ops.push(op);
             }
         }
         Ok((ops, shard_files.len()))
+    }
+
+    fn read_single_shard(path: &Path, expected_stem: &str) -> Result<Vec<SyncOp>, SyncError> {
+        let file = fs::File::open(path)?;
+        let reader = BufReader::new(file);
+        let mut ops = Vec::new();
+        for (line_idx, line_res) in reader.lines().enumerate() {
+            let line = line_res?;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let op: SyncOp = serde_json::from_str(trimmed).map_err(|err| {
+                SyncError::InvalidOp(format!(
+                    "malformed JSONL in {} line {}: {err}",
+                    path.display(),
+                    line_idx + 1
+                ))
+            })?;
+            if !expected_stem.is_empty() && op.device_id.as_str() != expected_stem {
+                return Err(SyncError::ForeignShardWrite {
+                    local: expected_stem.to_owned(),
+                    target: op.device_id.to_string(),
+                });
+            }
+            op.validate()?;
+            ops.push(op);
+        }
+        Ok(ops)
     }
 
     /// Atomically publish this device's own open-tab snapshot to
@@ -357,6 +436,10 @@ impl FolderTransport {
     }
 
     fn read_shard_max_seq(&self, shard_path: &Path) -> Result<u64, SyncError> {
+        Self::read_shard_max_seq_at(shard_path)
+    }
+
+    fn read_shard_max_seq_at(shard_path: &Path) -> Result<u64, SyncError> {
         if !shard_path.exists() {
             return Ok(0);
         }

@@ -1,7 +1,9 @@
 //! Live Multi-Device CRDT Sync Manager (`crates/omasium-sync` wired into `Shell` & `omasium-store`).
 //!
 //! Coordinates:
-//! - Persistent per-device `DeviceId` stored in `<sync_dir>/device_id`
+//! - Persistent machine-local `DeviceId` + monotonic `last_local_seq` stored in
+//!   `<local_state_dir>/sync-device.json` (e.g. `$XDG_DATA_HOME/omasium/sync-device.json`),
+//!   NEVER inside the shared sync folder
 //! - Append-only Tier-A HLC CRDT op-log authoring (`omasium_sync::SyncEngine`) on live
 //!   bookmark, workspace, pin, folder, reading-list, and shield-override mutations
 //! - Strictly enforced Tier-A/B/C Trust Boundary Firewall (never syncs cookies,
@@ -11,18 +13,36 @@
 //! - Live [`LiveSyncSnapshot`] surfaced in `Right Panel → About → System → Sync` and
 //!   over `omasium-broker` (`sync.status`, `sync.now`, `sync.export`, `sync.import`).
 
+use std::collections::hash_map::RandomState;
 use std::fs;
+use std::hash::{BuildHasher, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use omasium_config::{SyncConfig, SyncMode};
 use omasium_store::{
     BookmarkRecord, ReadingItemRecord, SavedFolder, SavedGlobalPin, SavedPin, SavedWorkspace, Store,
 };
 use omasium_sync::{
-    DeviceId, EntityKey, FolderSyncReport, FolderTransport, SyncBookmark, SyncCategory, SyncEngine,
-    SyncError, SyncFolder, SyncPin, SyncReadingItem, SyncWorkspace, export_bundle, import_bundle,
+    DeviceId, EntityKey, FolderSyncReport, FolderTransport, SYNC_SCHEMA_VERSION, SyncBookmark,
+    SyncCategory, SyncEngine, SyncError, SyncFolder, SyncPin, SyncReadingItem, SyncWorkspace,
+    export_bundle, import_bundle,
 };
 use serde::{Deserialize, Serialize};
+
+const LOCAL_DEVICE_STATE_FILENAME: &str = "sync-device.json";
+static DEVICE_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+static STATE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Machine-local sync writer identity and monotonic sequence floor persisted outside
+/// the shared sync folder (`<local_state_dir>/sync-device.json`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LocalSyncDeviceState {
+    schema_version: u32,
+    device_id: DeviceId,
+    last_local_seq: u64,
+}
 
 /// Live UI & IPC snapshot of Omasium's local-first multi-device sync engine.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,20 +66,48 @@ pub struct LiveSyncSnapshot {
 pub struct LiveSyncManager {
     engine: SyncEngine,
     folder_dir: PathBuf,
+    local_state_dir: Option<PathBuf>,
+    persisted_seq: u64,
     last_synced_ms: Option<u64>,
     last_summary: Option<String>,
     last_error: Option<String>,
 }
 
 impl LiveSyncManager {
-    /// Initialize from validated [`SyncConfig`] and data directory (e.g. `~/.local/share/omasium`).
+    /// Initialize from validated [`SyncConfig`] and local app-data directory
+    /// (e.g. `$XDG_DATA_HOME/omasium`).
     pub fn open(config: SyncConfig, data_dir: &Path) -> Result<Self, SyncError> {
-        let folder_dir = resolve_sync_folder(&config, data_dir);
-        let device_id = load_or_create_device_id(&folder_dir)?;
-        let engine = SyncEngine::new(device_id, config)?;
+        Self::open_with_local_state_dir(config, data_dir.to_path_buf())
+    }
+
+    /// Initialize from validated [`SyncConfig`] using an explicit machine-local
+    /// state directory for `<local_state_dir>/sync-device.json` (useful for
+    /// deterministic multi-device tests sharing a single sync folder).
+    pub fn open_with_local_state_dir(
+        config: SyncConfig,
+        local_state_dir: PathBuf,
+    ) -> Result<Self, SyncError> {
+        let folder_dir = resolve_sync_folder(&config, &local_state_dir);
+        let (mut state, existed) = load_or_create_local_device_state(&local_state_dir)?;
+        let (local_ops, folder_max_seq) =
+            FolderTransport::read_device_shard_ops_readonly(&folder_dir, &state.device_id)?;
+        let initial_seq = state.last_local_seq.max(folder_max_seq);
+        let mut engine =
+            SyncEngine::with_initial_sequence(state.device_id.clone(), config, initial_seq)?;
+        if !local_ops.is_empty() {
+            let _ = engine.restore_local_ops(&local_ops)?;
+        }
+        let effective_seq = engine.local_seq().max(initial_seq);
+        engine.advance_local_sequence_to(effective_seq);
+        if !existed || effective_seq > state.last_local_seq {
+            state.last_local_seq = effective_seq;
+            save_local_device_state_atomic(&local_state_dir, &state)?;
+        }
         Ok(Self {
             engine,
             folder_dir,
+            local_state_dir: Some(local_state_dir),
+            persisted_seq: state.last_local_seq,
             last_synced_ms: None,
             last_summary: None,
             last_error: None,
@@ -74,23 +122,58 @@ impl LiveSyncManager {
         Self {
             engine,
             folder_dir,
+            local_state_dir: None,
+            persisted_seq: 0,
             last_synced_ms: None,
             last_summary: None,
             last_error: None,
         }
     }
 
-    /// Refresh configuration on hot-reload of `config.lua` without losing local op-log sequence.
+    /// Return the path to `<local_state_dir>/sync-device.json` when backed by disk.
+    #[cfg(test)]
+    #[must_use]
+    pub fn local_state_file_path(&self) -> Option<PathBuf> {
+        self.local_state_dir
+            .as_ref()
+            .map(|dir| dir.join(LOCAL_DEVICE_STATE_FILENAME))
+    }
+
+    /// Refresh configuration on hot-reload of `config.lua` without losing local
+    /// op-log sequence or replaying local operations as remote operations.
     pub fn reload_config(&mut self, config: SyncConfig, data_dir: &Path) {
         self.folder_dir = resolve_sync_folder(&config, data_dir);
-        let device_id = self.engine.device_id().clone();
-        if let Ok(mut next) = SyncEngine::new(device_id, config) {
-            let existing = self.engine.local_ops().to_vec();
-            for op in &existing {
-                let _ = next.apply_remote_op(op, 0);
+        self.engine.update_config(config);
+        if let Ok((local_ops, folder_max_seq)) = FolderTransport::read_device_shard_ops_readonly(
+            &self.folder_dir,
+            self.engine.device_id(),
+        ) {
+            if !local_ops.is_empty() {
+                let _ = self.engine.restore_local_ops(&local_ops);
             }
-            self.engine = next;
+            self.engine.advance_local_sequence_to(folder_max_seq);
         }
+        let _ = self.persist_local_device_state();
+    }
+
+    fn persist_local_device_state(&mut self) -> Result<(), SyncError> {
+        let Some(ref state_dir) = self.local_state_dir else {
+            return Ok(());
+        };
+        let current_seq = self.engine.local_seq();
+        if current_seq <= self.persisted_seq
+            && state_dir.join(LOCAL_DEVICE_STATE_FILENAME).is_file()
+        {
+            return Ok(());
+        }
+        let state = LocalSyncDeviceState {
+            schema_version: SYNC_SCHEMA_VERSION,
+            device_id: self.engine.device_id().clone(),
+            last_local_seq: current_seq.max(self.persisted_seq),
+        };
+        save_local_device_state_atomic(state_dir, &state)?;
+        self.persisted_seq = state.last_local_seq;
+        Ok(())
     }
 
     #[must_use]
@@ -131,52 +214,136 @@ impl LiveSyncManager {
     // -------------------------------------------------------------------------
 
     pub fn record_bookmark_upsert(&mut self, rec: &BookmarkRecord, now_wall_ms: u64) {
-        let _ = self.engine.upsert_bookmark(
-            rec.id.to_string(),
-            SyncBookmark::from_record(rec),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_bookmark(
+                rec.id.to_string(),
+                SyncBookmark::from_record(rec),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_bookmark_delete(&mut self, entity_id: &str, now_wall_ms: u64) {
-        let _ = self.engine.delete_entity(
-            SyncCategory::Bookmarks,
-            entity_id,
-            Some("user_deleted".to_owned()),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .delete_entity(
+                SyncCategory::Bookmarks,
+                entity_id,
+                Some("user_deleted".to_owned()),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_workspace_upsert(&mut self, ws: &SavedWorkspace, now_wall_ms: u64) {
-        let _ = self.engine.upsert_workspace(
-            ws.id.to_string(),
-            SyncWorkspace::from_saved_workspace(ws),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_workspace(
+                ws.id.as_ulid().to_string(),
+                SyncWorkspace::from_saved_workspace(ws),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_workspace_delete(&mut self, entity_id: &str, now_wall_ms: u64) {
+        if self
+            .engine
+            .delete_entity(
+                SyncCategory::Workspaces,
+                canonical_entity_id(entity_id),
+                Some("user_deleted".to_owned()),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_pin_upsert(&mut self, pin: &SavedPin, now_wall_ms: u64) {
-        let _ = self.engine.upsert_pin(
-            pin.id.to_string(),
-            SyncPin::from_saved_pin(pin),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_pin(
+                pin.id.as_ulid().to_string(),
+                SyncPin::from_saved_pin(pin),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_global_pin_upsert(&mut self, pin: &SavedGlobalPin, now_wall_ms: u64) {
-        let _ = self.engine.upsert_pin(
-            pin.id.to_string(),
-            SyncPin::from_saved_global_pin(pin),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_pin(
+                pin.id.as_ulid().to_string(),
+                SyncPin::from_saved_global_pin(pin),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_pin_delete(&mut self, entity_id: &str, now_wall_ms: u64) {
+        if self
+            .engine
+            .delete_entity(
+                SyncCategory::PinsAndFolders,
+                canonical_entity_id(entity_id),
+                Some("user_deleted".to_owned()),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_folder_upsert(&mut self, folder: &SavedFolder, now_wall_ms: u64) {
-        let _ = self.engine.upsert_folder(
-            folder.id.to_string(),
-            SyncFolder::from_saved_folder(folder),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_folder(
+                folder.id.as_ulid().to_string(),
+                SyncFolder::from_saved_folder(folder),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn record_folder_delete(&mut self, entity_id: &str, now_wall_ms: u64) {
+        if self
+            .engine
+            .delete_entity(
+                SyncCategory::PinsAndFolders,
+                canonical_entity_id(entity_id),
+                Some("user_deleted".to_owned()),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_reading_item_upsert(
@@ -185,24 +352,37 @@ impl LiveSyncManager {
         body_markdown: Option<String>,
         now_wall_ms: u64,
     ) {
-        let _ = self.engine.upsert_reading_item(
-            rec.id.to_string(),
-            SyncReadingItem::from_record(rec, body_markdown, None),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .upsert_reading_item(
+                rec.id.to_string(),
+                SyncReadingItem::from_record(rec, body_markdown, None),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     pub fn record_reading_item_delete(&mut self, entity_id: &str, now_wall_ms: u64) {
-        let _ = self.engine.delete_entity(
-            SyncCategory::ReadingList,
-            entity_id,
-            Some("user_deleted".to_owned()),
-            now_wall_ms,
-        );
+        if self
+            .engine
+            .delete_entity(
+                SyncCategory::ReadingList,
+                entity_id,
+                Some("user_deleted".to_owned()),
+                now_wall_ms,
+            )
+            .is_ok()
+        {
+            let _ = self.persist_local_device_state();
+        }
     }
 
     /// Seed any live Tier-A records from SQLite `Store` that are not yet tracked in the
-    /// CRDT state (avoiding duplicate ops on repeated sync cycles).
+    /// CRDT state (avoiding duplicate ops on repeated sync cycles and preserving
+    /// Reading List Markdown body content from `reading_fts` / mirrored files).
     fn seed_missing_from_store(&mut self, store: &Store, now_wall_ms: u64) {
         if let Ok(bookmarks) = store.list_bookmarks() {
             for bm in &bookmarks {
@@ -216,31 +396,42 @@ impl LiveSyncManager {
             for item in &reading {
                 let key = EntityKey::new(SyncCategory::ReadingList, item.id.to_string());
                 if !self.engine.state().entities.contains_key(&key) {
-                    self.record_reading_item_upsert(item, None, now_wall_ms);
+                    let body = store
+                        .get_reading_item_body(item.id)
+                        .ok()
+                        .flatten()
+                        .filter(|b| !b.is_empty())
+                        .or_else(|| self.read_fallback_reading_body(&item.file_path));
+                    self.record_reading_item_upsert(item, body, now_wall_ms);
                 }
             }
         }
         if let Ok(snap) = store.load_session_snapshot() {
             for ws in &snap.workspaces {
-                let key = EntityKey::new(SyncCategory::Workspaces, ws.id.to_string());
+                let key = EntityKey::new(SyncCategory::Workspaces, ws.id.as_ulid().to_string());
                 if !self.engine.state().entities.contains_key(&key) {
                     self.record_workspace_upsert(ws, now_wall_ms);
                 }
             }
             for folder in &snap.folders {
-                let key = EntityKey::new(SyncCategory::PinsAndFolders, folder.id.to_string());
+                let key = EntityKey::new(
+                    SyncCategory::PinsAndFolders,
+                    folder.id.as_ulid().to_string(),
+                );
                 if !self.engine.state().entities.contains_key(&key) {
                     self.record_folder_upsert(folder, now_wall_ms);
                 }
             }
             for pin in &snap.pins {
-                let key = EntityKey::new(SyncCategory::PinsAndFolders, pin.id.to_string());
+                let key =
+                    EntityKey::new(SyncCategory::PinsAndFolders, pin.id.as_ulid().to_string());
                 if !self.engine.state().entities.contains_key(&key) {
                     self.record_pin_upsert(pin, now_wall_ms);
                 }
             }
             for gpin in &snap.global_pins {
-                let key = EntityKey::new(SyncCategory::PinsAndFolders, gpin.id.to_string());
+                let key =
+                    EntityKey::new(SyncCategory::PinsAndFolders, gpin.id.as_ulid().to_string());
                 if !self.engine.state().entities.contains_key(&key) {
                     self.record_global_pin_upsert(gpin, now_wall_ms);
                 }
@@ -248,8 +439,29 @@ impl LiveSyncManager {
         }
     }
 
-    /// Execute an immediate local-folder CRDT sync cycle (push local shard + pull peers +
-    /// deterministic HLC merge + persist converged Tier-A records into SQLite [`Store`]).
+    fn read_fallback_reading_body(&self, file_path: &str) -> Option<String> {
+        let p = Path::new(file_path);
+        if p.is_absolute()
+            && p.is_file()
+            && let Ok(text) = fs::read_to_string(p)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+        let file_name = p.file_name().and_then(|n| n.to_str())?;
+        let mirrored = self.folder_dir.join("reading-list").join(file_name);
+        if mirrored.is_file()
+            && let Ok(text) = fs::read_to_string(&mirrored)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+        None
+    }
+
+    /// Execute an immediate local-folder CRDT sync cycle (pull remote peers -> seed any
+    /// genuinely untracked local Tier-A rows -> push local shard -> deterministic HLC merge ->
+    /// persist converged Tier-A records into SQLite [`Store`]).
     ///
     /// When `sync.mode == Off`, performs a manual local folder flush only when `allow_when_off`
     /// is true (explicit user "Sync now" click); automatic ticks stay strictly silent when `Off`.
@@ -263,28 +475,50 @@ impl LiveSyncManager {
         if was_off && !allow_when_off {
             return Ok(FolderSyncReport::default());
         }
+
+        let transport = FolderTransport::open(&self.folder_dir, self.engine.device_id().clone())?;
+        let disk_max = transport.local_shard_max_seq()?;
+        self.engine.advance_local_sequence_to(disk_max);
+
+        // Pull remote peer shards BEFORE seeding from SQLite so restarted devices
+        // never overwrite newer remote edits or deletions with stale local store rows.
+        let mut pre_applied = 0usize;
         if let Some(st) = store.as_deref() {
+            let (remote_ops, _) = transport.read_remote_shard_ops()?;
+            let pre_summary = self.engine.apply_remote_ops(&remote_ops, now_wall_ms)?;
+            pre_applied = pre_summary.applied;
             self.seed_missing_from_store(st, now_wall_ms);
         }
 
-        let transport = FolderTransport::open(&self.folder_dir, self.engine.device_id().clone())?;
-        let report = if was_off {
+        let mut report = if was_off {
             // Explicit user-triggered sync while config.sync.mode == Off: append local shard
-            // and scan peer shards safely without enabling automatic background polling.
+            // and scan remote peer shards safely without enabling automatic background polling.
             let ops_appended = transport.append_local_ops(self.engine.local_ops())?;
-            let (all_ops, shards_scanned) = transport.read_all_shard_ops()?;
-            let summary = self.engine.apply_remote_ops(&all_ops, now_wall_ms)?;
+            let (remote_ops, shards_scanned) = transport.read_remote_shard_ops()?;
+            let summary = self.engine.apply_remote_ops(&remote_ops, now_wall_ms)?;
+            let reading_list_files_written = if self
+                .engine
+                .filter()
+                .allows_category(SyncCategory::ReadingList)
+            {
+                transport.mirror_reading_list(self.engine.state())?
+            } else {
+                0
+            };
             let _ = transport
                 .write_local_cursor(&self.engine.state().device_watermarks, now_wall_ms)?;
             FolderSyncReport {
                 ops_appended,
                 ops_read: summary.applied,
                 shards_scanned,
-                reading_list_files_written: 0,
+                reading_list_files_written,
             }
         } else {
             self.engine.sync_folder(&transport, now_wall_ms)?
         };
+        report.ops_read += pre_applied;
+
+        self.persist_local_device_state()?;
 
         if let Some(store) = store
             && let Err(err) = self.engine.persist_to_store(store)
@@ -339,6 +573,15 @@ impl LiveSyncManager {
     }
 }
 
+fn canonical_entity_id(entity_id: &str) -> &str {
+    if let Some((_, suffix)) = entity_id.rsplit_once('_')
+        && omasium_core::Ulid::from_str_checked(suffix).is_ok()
+    {
+        return suffix;
+    }
+    entity_id
+}
+
 fn resolve_sync_folder(config: &SyncConfig, data_dir: &Path) -> PathBuf {
     let raw = config.folder.path.trim();
     if !raw.is_empty() {
@@ -352,15 +595,46 @@ fn resolve_sync_folder(config: &SyncConfig, data_dir: &Path) -> PathBuf {
     data_dir.join("sync")
 }
 
-fn load_or_create_device_id(sync_dir: &Path) -> Result<DeviceId, SyncError> {
-    let id_file = sync_dir.join("device_id");
-    if let Ok(existing) = fs::read_to_string(&id_file) {
-        let trimmed = existing.trim();
-        if let Ok(id) = DeviceId::new(trimmed) {
-            return Ok(id);
-        }
+fn load_or_create_local_device_state(
+    local_state_dir: &Path,
+) -> Result<(LocalSyncDeviceState, bool), SyncError> {
+    let state_path = local_state_dir.join(LOCAL_DEVICE_STATE_FILENAME);
+    if let Ok(bytes) = fs::read(&state_path)
+        && let Ok(parsed) = serde_json::from_slice::<LocalSyncDeviceState>(&bytes)
+    {
+        return Ok((parsed, true));
     }
-    fs::create_dir_all(sync_dir)?;
+
+    fs::create_dir_all(local_state_dir)?;
+    let device_id = generate_unique_device_id()?;
+    let state = LocalSyncDeviceState {
+        schema_version: SYNC_SCHEMA_VERSION,
+        device_id,
+        last_local_seq: 0,
+    };
+    save_local_device_state_atomic(local_state_dir, &state)?;
+    Ok((state, false))
+}
+
+fn save_local_device_state_atomic(
+    local_state_dir: &Path,
+    state: &LocalSyncDeviceState,
+) -> Result<(), SyncError> {
+    fs::create_dir_all(local_state_dir)?;
+    let target = local_state_dir.join(LOCAL_DEVICE_STATE_FILENAME);
+    let bytes = serde_json::to_vec_pretty(state)?;
+    let pid = std::process::id();
+    let seq = STATE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = local_state_dir.join(format!(".{LOCAL_DEVICE_STATE_FILENAME}.tmp.{pid}.{seq}"));
+    let mut file = fs::File::create(&tmp_path)?;
+    file.write_all(&bytes)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&tmp_path, &target)?;
+    Ok(())
+}
+
+fn generate_unique_device_id() -> Result<DeviceId, SyncError> {
     let host = fs::read_to_string("/etc/hostname")
         .ok()
         .map(|s| s.trim().to_ascii_lowercase())
@@ -371,31 +645,35 @@ fn load_or_create_device_id(sync_dir: &Path) -> Result<DeviceId, SyncError> {
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
         .take(20)
         .collect();
-    let suffix = format!(
-        "{:016x}",
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64)
-    );
+    let now_nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    let seq = DEVICE_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u64(now_nanos);
+    hasher.write_u32(std::process::id());
+    hasher.write_u64(seq);
+    let entropy = hasher.finish();
     let raw = format!(
-        "{}-{}",
+        "{}-{:016x}",
         if clean_host.is_empty() {
             "omarchy"
         } else {
             &clean_host
         },
-        &suffix[suffix.len().saturating_sub(8)..]
+        entropy
     );
-    let device_id = DeviceId::new(raw)?;
-    let _ = fs::write(&id_file, format!("{device_id}\n"));
-    Ok(device_id)
+    DeviceId::new(raw)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omasium_core::{ProfileId, Ulid};
-    use omasium_store::HlcTimestamp;
+    use omasium_core::{
+        DesktopMapping, FolderId, FolderKind, PinId, ProfileId, ProjectLink, Ulid, WorkspaceId,
+    };
+    use omasium_store::snapshot::SavedScope;
+    use omasium_store::{HlcTimestamp, ReadingStatus};
 
     #[test]
     fn live_sync_manager_pushes_merges_and_persists_two_devices_over_folder_transport() {
@@ -410,9 +688,21 @@ mod tests {
             ..SyncConfig::default()
         };
 
-        let mut dev_a = LiveSyncManager::open(cfg.clone(), tmp.path().join("a").as_path()).unwrap();
-        // Force distinct device id for device B in a sibling folder, pointing at same shared sync folder.
-        let mut dev_b = LiveSyncManager::ephemeral(cfg.clone(), sync_dir.clone());
+        let mut dev_a =
+            LiveSyncManager::open_with_local_state_dir(cfg.clone(), tmp.path().join("state-a"))
+                .unwrap();
+        let mut dev_b =
+            LiveSyncManager::open_with_local_state_dir(cfg.clone(), tmp.path().join("state-b"))
+                .unwrap();
+        assert_ne!(
+            dev_a.snapshot().device_id,
+            dev_b.snapshot().device_id,
+            "two devices sharing a sync folder must have distinct machine-local device IDs"
+        );
+        assert!(
+            !sync_dir.join("device_id").exists() && !sync_dir.join("sync-device.json").exists(),
+            "device identity must never be persisted inside the shared sync folder"
+        );
 
         let bm = BookmarkRecord {
             id: Ulid::from_u128(101),
@@ -453,5 +743,565 @@ mod tests {
             .unwrap();
         assert_eq!(imported, 1);
         assert_eq!(dev_c.snapshot().live_entities, 1);
+    }
+
+    #[test]
+    fn two_device_restart_edit_delete_restart_converges_identically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shared_sync = tmp.path().join("shared-sync");
+        let state_a = tmp.path().join("machine-a-xdg-data");
+        let state_b = tmp.path().join("machine-b-xdg-data");
+        let db_a_path = tmp.path().join("store-a.sqlite");
+        let db_b_path = tmp.path().join("store-b.sqlite");
+
+        let cfg_a = SyncConfig {
+            mode: SyncMode::Folder,
+            device_name: Some("laptop-a".to_owned()),
+            folder: omasium_config::SyncFolderConfig {
+                path: shared_sync.display().to_string(),
+                encrypt: false,
+            },
+            ..SyncConfig::default()
+        };
+        let cfg_b = SyncConfig {
+            mode: SyncMode::Folder,
+            device_name: Some("desktop-b".to_owned()),
+            folder: omasium_config::SyncFolderConfig {
+                path: shared_sync.display().to_string(),
+                encrypt: false,
+            },
+            ..SyncConfig::default()
+        };
+
+        let profile_id = ProfileId::from_ulid(Ulid::from_u128(10));
+        let ws1_id = WorkspaceId::from_ulid(Ulid::from_u128(20));
+        let ws2_id = WorkspaceId::from_ulid(Ulid::from_u128(21));
+        let folder1_id = FolderId::from_ulid(Ulid::from_u128(30));
+        let folder2_id = FolderId::from_ulid(Ulid::from_u128(31));
+        let pin1_id = PinId::from_ulid(Ulid::from_u128(40));
+        let pin2_id = PinId::from_ulid(Ulid::from_u128(41));
+        let pin3_id = PinId::from_ulid(Ulid::from_u128(42));
+        let gpin1_id = PinId::from_ulid(Ulid::from_u128(50));
+        let gpin2_id = PinId::from_ulid(Ulid::from_u128(51));
+        let bm1_id = Ulid::from_u128(101);
+        let bm2_id = Ulid::from_u128(102);
+        let bm3_id = Ulid::from_u128(103);
+        let rl1_id = Ulid::from_u128(201);
+        let rl2_id = Ulid::from_u128(202);
+
+        let rl1_body = "# CRDT Convergence Deep Dive\n\nThis article proves quantum_crdt_durability survives restarts and metadata-only sync updates.\n";
+        let rl2_body = "# Ephemeral Reading Item\n\nScheduled for deletion after restart.\n";
+
+        let dev_a_id: String;
+        let dev_b_id: String;
+        let seq_a_before_restart: u64;
+
+        // ---------------------------------------------------------------------
+        // Phase 1: Initial creation on Device A (including direct SQLite seeding
+        // of reading-list items with FTS5 Markdown bodies) -> Sync A -> Sync B.
+        // ---------------------------------------------------------------------
+        {
+            let mut dev_a =
+                LiveSyncManager::open_with_local_state_dir(cfg_a.clone(), state_a.clone()).unwrap();
+            let mut dev_b =
+                LiveSyncManager::open_with_local_state_dir(cfg_b.clone(), state_b.clone()).unwrap();
+
+            dev_a_id = dev_a.snapshot().device_id;
+            dev_b_id = dev_b.snapshot().device_id;
+            assert_ne!(
+                dev_a_id, dev_b_id,
+                "Device A and Device B MUST have distinct writer device_ids"
+            );
+            assert_eq!(
+                dev_a.local_state_file_path(),
+                Some(state_a.join(LOCAL_DEVICE_STATE_FILENAME))
+            );
+            assert_eq!(
+                dev_b.local_state_file_path(),
+                Some(state_b.join(LOCAL_DEVICE_STATE_FILENAME))
+            );
+            assert!(
+                state_a.join(LOCAL_DEVICE_STATE_FILENAME).is_file(),
+                "Device A identity must be stored in machine-local state dir"
+            );
+            assert!(
+                state_b.join(LOCAL_DEVICE_STATE_FILENAME).is_file(),
+                "Device B identity must be stored in machine-local state dir"
+            );
+            assert!(
+                !shared_sync.join("device_id").exists()
+                    && !shared_sync.join(LOCAL_DEVICE_STATE_FILENAME).exists(),
+                "shared sync folder must NEVER store device_id or sync-device.json"
+            );
+
+            let mut store_a = Store::open(&db_a_path, &dev_a_id).unwrap();
+            let mut store_b = Store::open(&db_b_path, &dev_b_id).unwrap();
+
+            // Seed reading-list items directly into store_a WITH Markdown bodies to prove
+            // `seed_missing_from_store` carries Markdown bodies into sync ops!
+            let rl1_rec = ReadingItemRecord {
+                id: rl1_id,
+                url: "https://omarchy.org/crdt".to_owned(),
+                canonical_url: "https://omarchy.org/crdt".to_owned(),
+                title: "CRDT Convergence".to_owned(),
+                site: "omarchy.org".to_owned(),
+                author: Some("Astra".to_owned()),
+                file_path: "crdt-convergence.md".to_owned(),
+                content_sha256: omasium_sync::sha256_hex(rl1_body.as_bytes()),
+                status: ReadingStatus::Unread,
+                scroll_pct: 0.0,
+                word_count: 16,
+                tags: vec!["sync".to_owned(), "crdt".to_owned()],
+                saved_at_ms: 1_700_000_000_010,
+                hlc_ts: HlcTimestamp::new(1_700_000_000_010, 0, &dev_a_id).unwrap(),
+                deleted_at: None,
+            };
+            let rl2_rec = ReadingItemRecord {
+                id: rl2_id,
+                url: "https://omarchy.org/temp".to_owned(),
+                canonical_url: "https://omarchy.org/temp".to_owned(),
+                title: "Temporary Note".to_owned(),
+                site: "omarchy.org".to_owned(),
+                author: None,
+                file_path: "temp-note.md".to_owned(),
+                content_sha256: omasium_sync::sha256_hex(rl2_body.as_bytes()),
+                status: ReadingStatus::Unread,
+                scroll_pct: 0.0,
+                word_count: 10,
+                tags: vec!["temp".to_owned()],
+                saved_at_ms: 1_700_000_000_020,
+                hlc_ts: HlcTimestamp::new(1_700_000_000_020, 0, &dev_a_id).unwrap(),
+                deleted_at: None,
+            };
+            store_a.upsert_reading_item(&rl1_rec, rl1_body).unwrap();
+            store_a.upsert_reading_item(&rl2_rec, rl2_body).unwrap();
+
+            // Record bookmarks, workspaces, nested folders, workspace pins, and global pin on A.
+            let bm1 = BookmarkRecord {
+                id: bm1_id,
+                profile_id,
+                url: "https://omarchy.org/".to_owned(),
+                canonical_url: "https://omarchy.org/".to_owned(),
+                title: "Omarchy Home".to_owned(),
+                path_tags: "os/linux".to_owned(),
+                sort_key: "000001".to_owned(),
+                created_at_ms: 1_700_000_000_030,
+                hlc_ts: HlcTimestamp::new(1_700_000_000_030, 0, &dev_a_id).unwrap(),
+                deleted_at: None,
+            };
+            let bm2 = BookmarkRecord {
+                id: bm2_id,
+                profile_id,
+                url: "https://obsolete.example/".to_owned(),
+                canonical_url: "https://obsolete.example/".to_owned(),
+                title: "Obsolete Link".to_owned(),
+                path_tags: "temp".to_owned(),
+                sort_key: "000002".to_owned(),
+                created_at_ms: 1_700_000_000_040,
+                hlc_ts: HlcTimestamp::new(1_700_000_000_040, 0, &dev_a_id).unwrap(),
+                deleted_at: None,
+            };
+            dev_a.record_bookmark_upsert(&bm1, 1_700_000_000_030);
+            dev_a.record_bookmark_upsert(&bm2, 1_700_000_000_040);
+
+            let ws1 = SavedWorkspace {
+                id: ws1_id,
+                name: "Engineering".to_owned(),
+                icon: Some("code".to_owned()),
+                assigned_profile_id: Some(profile_id),
+                project_link: Some(ProjectLink {
+                    git_repo: Some("https://github.com/omacom/omasium".to_owned()),
+                    t3_project: None,
+                    dev_machine: Some("devbox".to_owned()),
+                }),
+                desktop_mapping: Some(DesktopMapping {
+                    display: Some("eDP-1".to_owned()),
+                    slot: Some(2),
+                }),
+                cleanup_override: None,
+                sort_key: "000001".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_050, 0, &dev_a_id).unwrap(),
+            };
+            let ws2 = SavedWorkspace {
+                id: ws2_id,
+                name: "Scratchpad".to_owned(),
+                icon: None,
+                assigned_profile_id: Some(profile_id),
+                project_link: None,
+                desktop_mapping: None,
+                cleanup_override: None,
+                sort_key: "000002".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_060, 0, &dev_a_id).unwrap(),
+            };
+            dev_a.record_workspace_upsert(&ws1, 1_700_000_000_050);
+            dev_a.record_workspace_upsert(&ws2, 1_700_000_000_060);
+
+            let folder1 = SavedFolder {
+                id: folder1_id,
+                scope: SavedScope::Workspace(ws1_id),
+                parent_folder_id: None,
+                title: "References".to_owned(),
+                kind: FolderKind::Pinned,
+                collapsed: false,
+                sort_key: "000001".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_070, 0, &dev_a_id).unwrap(),
+            };
+            let folder2 = SavedFolder {
+                id: folder2_id,
+                scope: SavedScope::Workspace(ws1_id),
+                parent_folder_id: Some(folder1_id),
+                title: "Nested Guides".to_owned(),
+                kind: FolderKind::Pinned,
+                collapsed: true,
+                sort_key: "000002".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_080, 0, &dev_a_id).unwrap(),
+            };
+            dev_a.record_folder_upsert(&folder1, 1_700_000_000_070);
+            dev_a.record_folder_upsert(&folder2, 1_700_000_000_080);
+
+            let pin1 = SavedPin {
+                id: pin1_id,
+                scope: SavedScope::Workspace(ws1_id),
+                folder_id: Some(folder2_id),
+                profile_id,
+                title: "Rust Docs".to_owned(),
+                home_url: "https://doc.rust-lang.org/".to_owned(),
+                current_url: "https://doc.rust-lang.org/std/".to_owned(),
+                tab_id: None,
+                sort_key: "000001".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_090, 0, &dev_a_id).unwrap(),
+            };
+            let pin2 = SavedPin {
+                id: pin2_id,
+                scope: SavedScope::Workspace(ws1_id),
+                folder_id: None,
+                profile_id,
+                title: "Temp Pin".to_owned(),
+                home_url: "https://temp.example/".to_owned(),
+                current_url: "https://temp.example/".to_owned(),
+                tab_id: None,
+                sort_key: "000002".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_095, 0, &dev_a_id).unwrap(),
+            };
+            let gpin1 = SavedGlobalPin {
+                id: gpin1_id,
+                profile_id,
+                title: "Calendar".to_owned(),
+                home_url: "https://calendar.example/".to_owned(),
+                current_url: "https://calendar.example/week".to_owned(),
+                tab_id: None,
+                sort_key: "000001".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_000_100, 0, &dev_a_id).unwrap(),
+            };
+            dev_a.record_pin_upsert(&pin1, 1_700_000_000_090);
+            dev_a.record_pin_upsert(&pin2, 1_700_000_000_095);
+            dev_a.record_global_pin_upsert(&gpin1, 1_700_000_000_100);
+
+            let rep_a = dev_a
+                .sync_now(Some(&mut store_a), 1_700_000_000_200, false)
+                .unwrap();
+            assert_eq!(rep_a.ops_appended, 11);
+            assert_eq!(
+                rep_a.ops_read, 0,
+                "local ops must not be re-applied as remote"
+            );
+            seq_a_before_restart = dev_a.snapshot().local_seq;
+            assert_eq!(seq_a_before_restart, 11);
+
+            let rep_b = dev_b
+                .sync_now(Some(&mut store_b), 1_700_000_000_300, false)
+                .unwrap();
+            assert_eq!(rep_b.ops_read, 11);
+            assert_eq!(rep_b.ops_appended, 0);
+
+            // Verify Device B materialized EVERYTHING into SQLite, including FTS5 Markdown body!
+            assert_eq!(store_b.list_bookmarks().unwrap().len(), 2);
+            assert_eq!(store_b.list_reading_items().unwrap().len(), 2);
+            assert_eq!(
+                store_b
+                    .search_reading_list("quantum_crdt_durability", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            let snap_b = store_b.load_session_snapshot().unwrap();
+            assert_eq!(snap_b.workspaces.len(), 2);
+            assert_eq!(snap_b.folders.len(), 2);
+            assert_eq!(snap_b.pins.len(), 2);
+            assert_eq!(snap_b.global_pins.len(), 1);
+            // Device-local Hyprland desktop_mapping from A must NOT leak onto B!
+            let ws1_on_b = snap_b.workspaces.iter().find(|w| w.id == ws1_id).unwrap();
+            assert_eq!(ws1_on_b.desktop_mapping, None);
+            assert_eq!(ws1_on_b.icon.as_deref(), Some("code"));
+        }
+
+        // ---------------------------------------------------------------------
+        // Phase 2: FULL RESTART of BOTH devices -> config reload -> concurrent
+        // post-restart edits & deletes on BOTH devices -> sync convergence!
+        // ---------------------------------------------------------------------
+        let seq_a_after_restart_edits: u64;
+        let seq_b_after_restart_edits: u64;
+        {
+            let mut dev_a =
+                LiveSyncManager::open_with_local_state_dir(cfg_a.clone(), state_a.clone()).unwrap();
+            let mut dev_b =
+                LiveSyncManager::open_with_local_state_dir(cfg_b.clone(), state_b.clone()).unwrap();
+
+            assert_eq!(dev_a.snapshot().device_id, dev_a_id);
+            assert_eq!(dev_b.snapshot().device_id, dev_b_id);
+            assert_eq!(
+                dev_a.snapshot().local_seq,
+                seq_a_before_restart,
+                "Device A must restore its monotonic local_seq across full restart"
+            );
+
+            // Config hot-reload must preserve local_seq and never replay local ops as remote.
+            let mut reloaded_cfg_a = cfg_a.clone();
+            reloaded_cfg_a.device_name = Some("laptop-a-reloaded".to_owned());
+            dev_a.reload_config(reloaded_cfg_a, &state_a);
+            assert_eq!(dev_a.snapshot().local_seq, seq_a_before_restart);
+            assert_eq!(dev_a.snapshot().device_name, "laptop-a-reloaded");
+
+            let mut store_a = Store::open(&db_a_path, &dev_a_id).unwrap();
+            let mut store_b = Store::open(&db_b_path, &dev_b_id).unwrap();
+
+            // Post-restart mutations on Device A (edit bookmark 1 + delete bm2, ws2, pin2, rl2).
+            let bm1_edited = BookmarkRecord {
+                id: bm1_id,
+                profile_id,
+                url: "https://omarchy.org/".to_owned(),
+                canonical_url: "https://omarchy.org/".to_owned(),
+                title: "Omarchy Home (Edited Post-Restart)".to_owned(),
+                path_tags: "os/linux/arch".to_owned(),
+                sort_key: "000001".to_owned(),
+                created_at_ms: 1_700_000_000_030,
+                hlc_ts: HlcTimestamp::new(1_700_000_001_000, 0, &dev_a_id).unwrap(),
+                deleted_at: None,
+            };
+            dev_a.record_bookmark_upsert(&bm1_edited, 1_700_000_001_000);
+            dev_a.record_bookmark_delete(&bm2_id.to_string(), 1_700_000_001_010);
+            dev_a.record_workspace_delete(&ws2_id.to_string(), 1_700_000_001_020);
+            dev_a.record_pin_delete(&pin2_id.to_string(), 1_700_000_001_030);
+            dev_a.record_reading_item_delete(&rl2_id.to_string(), 1_700_000_001_040);
+
+            seq_a_after_restart_edits = dev_a.snapshot().local_seq;
+            assert_eq!(
+                seq_a_after_restart_edits,
+                seq_a_before_restart + 5,
+                "post-restart edits on Device A must strictly advance sequence numbers"
+            );
+
+            // Post-restart mutations on Device B:
+            // - create bm3, pin3, gpin2
+            // - rename folder1 & delete folder2
+            // - update rl1 metadata with empty body (must NOT wipe FTS5 Markdown body!)
+            let bm3 = BookmarkRecord {
+                id: bm3_id,
+                profile_id,
+                url: "https://rust-lang.org/".to_owned(),
+                canonical_url: "https://rust-lang.org/".to_owned(),
+                title: "Rust From Device B".to_owned(),
+                path_tags: "lang/rust".to_owned(),
+                sort_key: "000003".to_owned(),
+                created_at_ms: 1_700_000_001_100,
+                hlc_ts: HlcTimestamp::new(1_700_000_001_100, 0, &dev_b_id).unwrap(),
+                deleted_at: None,
+            };
+            dev_b.record_bookmark_upsert(&bm3, 1_700_000_001_100);
+
+            let folder1_renamed = SavedFolder {
+                id: folder1_id,
+                scope: SavedScope::Workspace(ws1_id),
+                parent_folder_id: None,
+                title: "Core References (Renamed B)".to_owned(),
+                kind: FolderKind::Pinned,
+                collapsed: true,
+                sort_key: "000001".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_001_110, 0, &dev_b_id).unwrap(),
+            };
+            dev_b.record_folder_upsert(&folder1_renamed, 1_700_000_001_110);
+            dev_b.record_folder_delete(&folder2_id.to_string(), 1_700_000_001_120);
+
+            let pin3 = SavedPin {
+                id: pin3_id,
+                scope: SavedScope::Workspace(ws1_id),
+                folder_id: Some(folder1_id),
+                profile_id,
+                title: "Crates.io".to_owned(),
+                home_url: "https://crates.io/".to_owned(),
+                current_url: "https://crates.io/".to_owned(),
+                tab_id: None,
+                sort_key: "000003".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_001_130, 0, &dev_b_id).unwrap(),
+            };
+            let gpin2 = SavedGlobalPin {
+                id: gpin2_id,
+                profile_id,
+                title: "GitHub".to_owned(),
+                home_url: "https://github.com/".to_owned(),
+                current_url: "https://github.com/notifications".to_owned(),
+                tab_id: None,
+                sort_key: "000002".to_owned(),
+                hlc_ts: HlcTimestamp::new(1_700_000_001_140, 0, &dev_b_id).unwrap(),
+            };
+            dev_b.record_pin_upsert(&pin3, 1_700_000_001_130);
+            dev_b.record_global_pin_upsert(&gpin2, 1_700_000_001_140);
+
+            let rl1_meta_update = ReadingItemRecord {
+                id: rl1_id,
+                url: "https://omarchy.org/crdt".to_owned(),
+                canonical_url: "https://omarchy.org/crdt".to_owned(),
+                title: "CRDT Convergence".to_owned(),
+                site: "omarchy.org".to_owned(),
+                author: Some("Astra".to_owned()),
+                file_path: "crdt-convergence.md".to_owned(),
+                content_sha256: omasium_sync::sha256_hex(rl1_body.as_bytes()),
+                status: ReadingStatus::Reading,
+                scroll_pct: 0.65,
+                word_count: 16,
+                tags: vec!["sync".to_owned(), "crdt".to_owned(), "reading".to_owned()],
+                saved_at_ms: 1_700_000_000_010,
+                hlc_ts: HlcTimestamp::new(1_700_000_001_150, 0, &dev_b_id).unwrap(),
+                deleted_at: None,
+            };
+            dev_b.record_reading_item_upsert(
+                &rl1_meta_update,
+                Some(String::new()),
+                1_700_000_001_150,
+            );
+
+            seq_b_after_restart_edits = dev_b.snapshot().local_seq;
+            assert_eq!(seq_b_after_restart_edits, 6);
+
+            // Converge both devices through the single shared sync folder.
+            let rep_a2 = dev_a
+                .sync_now(Some(&mut store_a), 1_700_000_001_200, false)
+                .unwrap();
+            assert_eq!(
+                rep_a2.ops_appended, 5,
+                "all 5 post-restart Device A ops must be appended (zero dropped ops)"
+            );
+            let rep_b2 = dev_b
+                .sync_now(Some(&mut store_b), 1_700_000_001_300, false)
+                .unwrap();
+            assert_eq!(
+                rep_b2.ops_appended, 6,
+                "all 6 post-restart Device B ops must be appended"
+            );
+            assert_eq!(rep_b2.ops_read, 16, "Device B pulls all 16 ops from A");
+
+            let rep_a3 = dev_a
+                .sync_now(Some(&mut store_a), 1_700_000_001_400, false)
+                .unwrap();
+            assert_eq!(rep_a3.ops_appended, 0);
+            assert_eq!(rep_a3.ops_read, 6, "Device A pulls all 6 ops from B");
+        }
+
+        // ---------------------------------------------------------------------
+        // Phase 3: SECOND FULL RESTART of BOTH devices -> no-op sync -> verify
+        // bit-for-bit logical convergence across BOTH real SQLite stores!
+        // ---------------------------------------------------------------------
+        {
+            let mut dev_a = LiveSyncManager::open_with_local_state_dir(cfg_a, state_a).unwrap();
+            let mut dev_b = LiveSyncManager::open_with_local_state_dir(cfg_b, state_b).unwrap();
+
+            assert_eq!(dev_a.snapshot().device_id, dev_a_id);
+            assert_eq!(dev_b.snapshot().device_id, dev_b_id);
+            assert_eq!(dev_a.snapshot().local_seq, seq_a_after_restart_edits);
+            assert_eq!(dev_b.snapshot().local_seq, seq_b_after_restart_edits);
+
+            let mut store_a = Store::open(&db_a_path, &dev_a_id).unwrap();
+            let mut store_b = Store::open(&db_b_path, &dev_b_id).unwrap();
+
+            let rep_a_final = dev_a
+                .sync_now(Some(&mut store_a), 1_700_000_002_000, false)
+                .unwrap();
+            let rep_b_final = dev_b
+                .sync_now(Some(&mut store_b), 1_700_000_002_100, false)
+                .unwrap();
+            assert_eq!(
+                rep_a_final.ops_appended, 0,
+                "second restart must not spuriously re-emit already-synced records"
+            );
+            assert_eq!(
+                rep_b_final.ops_appended, 0,
+                "second restart must not spuriously re-emit already-synced records"
+            );
+
+            // Bookmarks converged identically!
+            let bms_a = store_a.list_bookmarks().unwrap();
+            let bms_b = store_b.list_bookmarks().unwrap();
+            assert_eq!(bms_a.len(), 2);
+            assert_eq!(bms_a, bms_b);
+            assert!(
+                bms_a
+                    .iter()
+                    .any(|b| b.id == bm1_id && b.title.contains("Edited Post-Restart"))
+            );
+            assert!(
+                bms_a
+                    .iter()
+                    .any(|b| b.id == bm3_id && b.title == "Rust From Device B")
+            );
+            assert!(!bms_a.iter().any(|b| b.id == bm2_id));
+
+            // Reading list converged identically AND FTS5 Markdown body survived on BOTH!
+            let rls_a = store_a.list_reading_items().unwrap();
+            let rls_b = store_b.list_reading_items().unwrap();
+            assert_eq!(rls_a.len(), 1);
+            assert_eq!(rls_a, rls_b);
+            assert_eq!(rls_a[0].id, rl1_id);
+            assert_eq!(rls_a[0].status, ReadingStatus::Reading);
+            assert_eq!(
+                store_a.get_reading_item_body(rl1_id).unwrap().as_deref(),
+                Some(rl1_body)
+            );
+            assert_eq!(
+                store_b.get_reading_item_body(rl1_id).unwrap().as_deref(),
+                Some(rl1_body)
+            );
+            assert_eq!(
+                store_a
+                    .search_reading_list("quantum_crdt_durability", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                store_b
+                    .search_reading_list("quantum_crdt_durability", 10)
+                    .unwrap()
+                    .len(),
+                1
+            );
+
+            // Workspaces, folders, pins, and global pins converged identically!
+            let snap_a = store_a.load_session_snapshot().unwrap();
+            let snap_b = store_b.load_session_snapshot().unwrap();
+            assert_eq!(snap_a.workspaces, snap_b.workspaces);
+            assert_eq!(snap_a.workspaces.len(), 1);
+            assert_eq!(snap_a.workspaces[0].id, ws1_id);
+            assert_eq!(snap_a.workspaces[0].name, "Engineering");
+            assert_eq!(snap_a.workspaces[0].icon.as_deref(), Some("code"));
+
+            assert_eq!(snap_a.folders, snap_b.folders);
+            assert_eq!(snap_a.folders.len(), 1);
+            assert_eq!(snap_a.folders[0].id, folder1_id);
+            assert_eq!(snap_a.folders[0].title, "Core References (Renamed B)");
+
+            assert_eq!(snap_a.pins, snap_b.pins);
+            assert_eq!(snap_a.pins.len(), 2);
+            assert!(snap_a.pins.iter().any(|p| p.id == pin1_id));
+            assert!(snap_a.pins.iter().any(|p| p.id == pin3_id));
+            assert!(!snap_a.pins.iter().any(|p| p.id == pin2_id));
+
+            assert_eq!(snap_a.global_pins, snap_b.global_pins);
+            assert_eq!(snap_a.global_pins.len(), 2);
+            assert!(snap_a.global_pins.iter().any(|p| p.id == gpin1_id));
+            assert!(snap_a.global_pins.iter().any(|p| p.id == gpin2_id));
+
+            store_a.check_integrity().unwrap();
+            store_b.check_integrity().unwrap();
+        }
     }
 }
