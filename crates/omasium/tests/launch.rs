@@ -3,6 +3,7 @@ use std::process::Command;
 fn without_display() -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omasium"));
     command
+        .env("OMASIUM_DISABLE_BROKER", "1")
         .env_remove("WAYLAND_DISPLAY")
         .env_remove("WAYLAND_SOCKET")
         .env_remove("DISPLAY");
@@ -34,6 +35,15 @@ fn help_and_argument_validation_do_not_require_a_display() {
         let output = without_display().args(args).output().unwrap();
         assert_eq!(output.status.code(), Some(2));
     }
+
+    // Desktop `%U` multi-URL arguments are accepted and proceed past CLI parsing
+    // (exiting with code 1 only because no Wayland display is attached).
+    let multi_url = without_display()
+        .args(["https://example.com", "omasium://about"])
+        .output()
+        .unwrap();
+    assert_eq!(multi_url.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&multi_url.stderr).contains("Wayland"));
 }
 
 #[test]

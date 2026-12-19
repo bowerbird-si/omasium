@@ -310,12 +310,23 @@ Exports committed `HEAD` to a temporary directory, builds from an empty target a
 
 ### Verify signed releases
 
-Release archives will ship with `SHA256SUMS.txt`, SPDX SBOMs and Sigstore/SLSA build provenance. Once a release is published, verify a download before you run it:
+Release archives ship with `SHA256SUMS.txt`, SPDX SBOMs and Sigstore/SLSA build provenance. Verify a download before you run it:
 
 ```sh
 sha256sum -c SHA256SUMS.txt
 gh attestation verify omasium-*.tar.zst --repo bowerbird-si/omasium
 ```
+
+## Compatibility & Support Boundaries
+
+Omasium ships stock open-source CEF/Chromium 158 binaries on Linux Wayland (`x86_64` and `aarch64`). Know these platform boundaries upfront before switching daily workflows:
+
+| Area | Current Support | Details |
+| --- | --- | --- |
+| Web video & audio | Open codecs (`VP8`, `VP9`, `AV1`, `Opus`, `Vorbis`) out of the box | Stock CEF omits proprietary `H.264` / `AAC` / `HEVC` codecs and Google Widevine CDM (`DRM` streaming). See [Compatibility matrix](docs/phase-3-compat-matrix.md). |
+| Passkeys & WebAuthn | Native GPUI QR + USB/NFC modal with one-click Chromium dialog fallback | `hidraw` CTAP2 and BlueZ caBLE v2 protocol engines are wired; physical hardware validation is ongoing, and `"Use Chromium dialog…"` is always available. See [Auth & extensions](docs/phase-3-auth-extensions.md). |
+| Extensions (MV3) | Local unpacked & CRX3-verified extensions + native messaging host projection | Chrome Web Store sync and MV2 background pages are intentionally unsupported; extensions never load in Private workspaces. |
+| Compositor & GPU | Zero-copy Vulkan DMA-BUF on Wayland (`wl_drm` / `zwp_linux_dmabuf_v1`) | Automatically falls back to 60 Hz software rendering when DMA-BUF import is unavailable (override with `--software` / `--accelerated`). |
 
 ## Automation
 

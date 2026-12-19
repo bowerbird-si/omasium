@@ -335,6 +335,31 @@ impl ShieldRuntime {
 
     /// Live command: `SetHostShieldMode { host, mode }` — updates the shared `Arc<Shield>`
     /// and returns `(view_id, current_url)` pairs that should be reloaded immediately.
+    /// Live command: `SetDefaultShieldMode { mode }` (Settings Control Centre / `config.lua`).
+    pub fn set_default_mode(
+        &self,
+        mode: WireShieldMode,
+        lookup_host: impl Fn(u64) -> Option<BrowserHost>,
+    ) {
+        let mut cfg = self.shield.config();
+        cfg.mode = from_wire_mode(mode);
+        self.shield.set_config(cfg);
+
+        let views: Vec<(u64, String)> = self
+            .view_urls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(&vid, url)| (vid, url.clone()))
+            .collect();
+        for (vid, url) in views {
+            if let Some(browser_host) = lookup_host(vid) {
+                self.install_document_start_for_url(vid, &browser_host, &url);
+            }
+            self.emit_stats(vid);
+        }
+    }
+
     pub fn set_host_mode(
         &self,
         host: &str,

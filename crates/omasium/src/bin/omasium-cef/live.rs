@@ -4070,6 +4070,13 @@ wrap_task! {
                         .downloads_media
                         .set_view_private(*view_id, *is_private);
                 }
+                HostCommand::SetDefaultShieldMode { mode } => {
+                    let registry = &self.ctx.registry;
+                    self.ctx.shield.set_default_mode(*mode, |vid| {
+                        let bid = registry.lock().unwrap().views.get(&vid).map(|e| e.browser_id)?;
+                        browser_host_get_browser_by_identifier(bid).and_then(|b| b.host())
+                    });
+                }
                 HostCommand::SetHostShieldMode { host, mode } => {
                     let registry = &self.ctx.registry;
                     let to_reload = self.ctx.shield.set_host_mode(host, *mode, |vid| {
