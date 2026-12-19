@@ -221,22 +221,29 @@ fn main() -> Result<()> {
     let persistent_root = env::var_os("OMASIUM_CEF_ROOT_CACHE")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from);
-    let root_cache_dir = if let Some(ref persistent) = persistent_root {
-        fs::create_dir_all(persistent).with_context(|| {
-            format!(
-                "failed to create persistent CEF root cache {}",
-                persistent.display()
-            )
-        })?;
-        persistent.as_path()
-    } else {
-        temp.path()
-    };
+    let (root_cache_dir, main_cache_path, persist_session_cookies) =
+        if let Some(ref persistent) = persistent_root {
+            let main_dir = persistent.join("main");
+            fs::create_dir_all(&main_dir).with_context(|| {
+                format!(
+                    "failed to create persistent CEF Main profile cache {}",
+                    main_dir.display()
+                )
+            })?;
+            (persistent.as_path(), Some(main_dir), 1)
+        } else {
+            (temp.path(), None, 0)
+        };
     let settings = cef::Settings {
         browser_subprocess_path: exe.to_string_lossy().as_ref().into(),
         resources_dir_path: dir.to_string_lossy().as_ref().into(),
         locales_dir_path: dir.join("locales").to_string_lossy().as_ref().into(),
         root_cache_path: root_cache_dir.to_string_lossy().as_ref().into(),
+        cache_path: main_cache_path
+            .as_ref()
+            .map(|p| p.to_string_lossy().as_ref().into())
+            .unwrap_or_default(),
+        persist_session_cookies,
         log_file: root_cache_dir
             .join("cef.log")
             .to_string_lossy()
