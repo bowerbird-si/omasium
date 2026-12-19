@@ -656,6 +656,59 @@ impl ConfigManager {
         Ok(())
     }
 
+    /// Removes one UI preference override and persists the updated `ui-preferences.toml`.
+    pub fn clear_ui_override(&mut self, field: &str) -> Result<bool, ConfigError> {
+        let removed = self.ui_overrides.remove(field).is_some();
+        if removed {
+            let _ = self.recompute_with_current_lua();
+            self.save_ui_overrides()?;
+        }
+        Ok(removed)
+    }
+
+    /// Resets all UI preference overrides cleanly back to built-in defaults / `config.lua`.
+    pub fn clear_all_ui_overrides(&mut self) -> Result<usize, ConfigError> {
+        let count = self.ui_overrides.len();
+        if count > 0 {
+            self.ui_overrides.clear();
+            let _ = self.recompute_with_current_lua();
+            self.save_ui_overrides()?;
+        }
+        Ok(count)
+    }
+
+    /// Snapshot of currently persisted UI preference overrides (sorted by dotted field key).
+    #[must_use]
+    pub fn ui_overrides(&self) -> &BTreeMap<String, serde_json::Value> {
+        &self.ui_overrides
+    }
+
+    /// Path to `ui-preferences.toml`.
+    #[must_use]
+    pub fn ui_prefs_path(&self) -> &Path {
+        &self.ui_prefs_path
+    }
+
+    /// Ensures `$XDG_CONFIG_HOME/omasium/config.lua` exists (writing the starter template if absent)
+    /// and returns its path for opening in the user's editor.
+    pub fn ensure_starter_config_lua(&self) -> Result<PathBuf, ConfigError> {
+        if !self.config_path.exists() {
+            if let Some(parent) = self.config_path.parent() {
+                std::fs::create_dir_all(parent).map_err(|source| ConfigError::Io {
+                    path: parent.to_path_buf(),
+                    source,
+                })?;
+            }
+            std::fs::write(&self.config_path, default_config_template()).map_err(|source| {
+                ConfigError::Io {
+                    path: self.config_path.clone(),
+                    source,
+                }
+            })?;
+        }
+        Ok(self.config_path.clone())
+    }
+
     /// Explains where one setting came from (`omasium config get <field>`).
     #[must_use]
     pub fn get_value(&self, field_path: &str) -> Option<ExplainedValue> {

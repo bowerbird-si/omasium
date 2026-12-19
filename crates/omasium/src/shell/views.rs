@@ -30,6 +30,7 @@ use crate::{Shell, Theme};
 
 pub use super::archive::ArchiveScope;
 pub use super::overview::OverviewFilter;
+pub use super::settings::SettingsSection;
 pub use super::switcher::render_mru_switcher;
 
 use super::cef_engine::ShellController;
@@ -74,6 +75,7 @@ pub enum OverlayKind {
     TrustModal,
     Archive,
     TabOverview,
+    Settings,
     ShortcutGuide,
     WorkspaceDropdown,
     DownloadPopover,
@@ -100,7 +102,7 @@ impl OverlayKind {
     /// box and zero scrim, leaving the 30 px top bar and left rail intact.
     #[must_use]
     pub const fn is_full_viewport_page(self) -> bool {
-        matches!(self, Self::Archive | Self::TabOverview)
+        matches!(self, Self::Archive | Self::TabOverview | Self::Settings)
     }
 }
 
@@ -130,6 +132,8 @@ pub struct ShellChromeState {
     pub overview_filter: OverviewFilter,
     pub overview_selected: usize,
     pub overview_cols: Cell<usize>,
+    pub settings_section: SettingsSection,
+    pub settings_scroll: ScrollHandle,
     pub workspace_selected: usize,
     pub workspace_dropdown_hovered: Option<usize>,
     pub creating_workspace: bool,
@@ -165,6 +169,8 @@ impl Default for ShellChromeState {
             overview_filter: OverviewFilter::All,
             overview_selected: 0,
             overview_cols: Cell::new(3),
+            settings_section: SettingsSection::General,
+            settings_scroll: ScrollHandle::new(),
             workspace_selected: 0,
             workspace_dropdown_hovered: None,
             creating_workspace: false,
@@ -200,6 +206,7 @@ impl PartialEq for ShellChromeState {
             && self.archive_delete_confirm_id == other.archive_delete_confirm_id
             && self.overview_filter == other.overview_filter
             && self.overview_selected == other.overview_selected
+            && self.settings_section == other.settings_section
             && self.workspace_selected == other.workspace_selected
             && self.workspace_dropdown_hovered == other.workspace_dropdown_hovered
             && self.creating_workspace == other.creating_workspace
@@ -399,6 +406,7 @@ pub fn render_overlay(
         }
         OverlayKind::Archive
         | OverlayKind::TabOverview
+        | OverlayKind::Settings
         | OverlayKind::WorkspaceDropdown
         | OverlayKind::DownloadPopover
         | OverlayKind::MediaPopover

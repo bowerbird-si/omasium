@@ -144,6 +144,22 @@ impl LiveCdpBridge {
             });
         }
     }
+
+    /// Immediately fail every in-flight CDP request across all views (e.g. helper host disconnect).
+    pub fn fail_all_pending(&self, reason: &str) {
+        let drained: Vec<(u64, mpsc::SyncSender<CdpCallReply>)> = {
+            let mut guard = self.pending.lock().unwrap();
+            guard.drain().map(|(_, entry)| entry).collect()
+        };
+        for (view_id, tx) in drained {
+            let _ = tx.try_send(CdpCallReply {
+                view_id,
+                ok: false,
+                result: Value::Null,
+                error: Some(reason.to_owned()),
+            });
+        }
+    }
 }
 
 /// Metadata snapshot of a live target tab captured on the GPUI thread before spawning an automation worker.
@@ -495,6 +511,27 @@ impl LiveCdpPageBackend {
     }
 }
 
+fn is_labelable_control_node(n: &RawDomNode) -> bool {
+    matches!(
+        n.role.as_str(),
+        "textbox"
+            | "searchbox"
+            | "combobox"
+            | "checkbox"
+            | "radio"
+            | "switch"
+            | "spinbutton"
+            | "slider"
+            | "listbox"
+            | "button"
+            | "menuitem"
+            | "option"
+    ) || matches!(
+        n.tag.as_str(),
+        "input" | "textarea" | "select" | "button" | "meter" | "output" | "progress"
+    )
+}
+
 fn raw_node_to_probe(
     n: &RawDomNode,
     frame_url: &str,
@@ -608,11 +645,26 @@ fn match_segment_against_nodes(
             .filter(|n| text_matches(&n.text, text, *exact) || text_matches(&n.name, text, *exact))
             .map(|n| raw_node_to_probe(n, frame_url, document_revision, None))
             .collect(),
-        SelectorAtom::Label { text, exact } => nodes
-            .iter()
-            .filter(|n| text_matches(&n.name, text, *exact))
-            .map(|n| raw_node_to_probe(n, frame_url, document_revision, None))
-            .collect(),
+        SelectorAtom::Label { text, exact } => {
+            let matching_all: Vec<&RawDomNode> = nodes
+                .iter()
+                .filter(|n| text_matches(&n.name, text, *exact))
+                .collect();
+            let controls: Vec<&RawDomNode> = matching_all
+                .iter()
+                .copied()
+                .filter(|n| is_labelable_control_node(n))
+                .collect();
+            let chosen = if controls.is_empty() {
+                matching_all
+            } else {
+                controls
+            };
+            chosen
+                .into_iter()
+                .map(|n| raw_node_to_probe(n, frame_url, document_revision, None))
+                .collect()
+        }
         SelectorAtom::Placeholder { text, exact } => nodes
             .iter()
             .filter(|n| {
@@ -1779,5 +1831,54 @@ mod tests {
             "Example App"
         );
         assert_eq!(lua_resp.result.as_ref().unwrap()["value"]["nodes"], 2);
+    }
+
+    #[test]
+    fn get_by_label_prefers_labeled_control_over_label_element_itself() {
+        let nodes = vec![
+            RawDomNode {
+                node_id: "n1".into(),
+                role: "label".into(),
+                name: "Pilot Callsign".into(),
+                tag: "label".into(),
+                text: "Pilot Callsign".into(),
+                value: None,
+                placeholder: None,
+                test_id: None,
+                in_shadow_dom: false,
+                depth: 0,
+                attached: true,
+                disabled: false,
+                checked: None,
+                bbox: Some(BoundingBox::new(10.0, 10.0, 120.0, 20.0)),
+                visibility: ComputedVisibility::default(),
+            },
+            RawDomNode {
+                node_id: "n2".into(),
+                role: "textbox".into(),
+                name: "Pilot Callsign".into(),
+                tag: "input".into(),
+                text: String::new(),
+                value: Some(String::new()),
+                placeholder: Some("Callsign".into()),
+                test_id: None,
+                in_shadow_dom: false,
+                depth: 0,
+                attached: true,
+                disabled: false,
+                checked: None,
+                bbox: Some(BoundingBox::new(10.0, 34.0, 220.0, 32.0)),
+                visibility: ComputedVisibility::default(),
+            },
+        ];
+        let seg = LocatorSegment::new(SelectorAtom::Label {
+            text: "Pilot Callsign".into(),
+            exact: false,
+        });
+        let matched =
+            match_segment_against_nodes(&seg, &nodes, "http://127.0.0.1/stage", 1, None).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].node_id, "n2");
+        assert_eq!(matched[0].role, "textbox");
     }
 }

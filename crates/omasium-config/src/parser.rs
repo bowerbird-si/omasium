@@ -380,6 +380,30 @@ fn apply_ui_overrides(
                 ctx.config.appearance.rail.visible = b;
                 ctx.config.rail.visible = b;
             }),
+            "rail.numbers" => val.as_str().and_then(|s| match s {
+                "hold_ctrl" => {
+                    ctx.config.rail.numbers = RailNumbersMode::HoldCtrl;
+                    ctx.config.appearance.rail.numbers = RailNumbersMode::HoldCtrl;
+                    Some(())
+                }
+                "always" => {
+                    ctx.config.rail.numbers = RailNumbersMode::Always;
+                    ctx.config.appearance.rail.numbers = RailNumbersMode::Always;
+                    Some(())
+                }
+                "never" => {
+                    ctx.config.rail.numbers = RailNumbersMode::Never;
+                    ctx.config.appearance.rail.numbers = RailNumbersMode::Never;
+                    Some(())
+                }
+                _ => None,
+            }),
+            "rail.show_cold_dim" => val.as_bool().map(|b| {
+                ctx.config.rail.show_cold_dim = b;
+            }),
+            "rail.hover_preview" => val.as_bool().map(|b| {
+                ctx.config.rail.hover_preview = b;
+            }),
             "chrome.topbar" => val.as_str().and_then(|s| match s {
                 "always" => {
                     ctx.config.chrome.topbar = TopbarMode::Always;
@@ -419,6 +443,17 @@ fn apply_ui_overrides(
             "browsing.search_url" => val.as_str().map(|s| {
                 ctx.config.browsing.search_url = s.to_owned();
             }),
+            "reader.default_mode" => val.as_str().and_then(|s| match s {
+                "article" => {
+                    ctx.config.reader.default_mode = ReaderDefaultMode::Article;
+                    Some(())
+                }
+                "full" => {
+                    ctx.config.reader.default_mode = ReaderDefaultMode::Full;
+                    Some(())
+                }
+                _ => None,
+            }),
             "reader.font_size" => val.as_u64().and_then(|n| {
                 if (10..=48).contains(&n) {
                     ctx.config.reader.font_size = n as u32;
@@ -443,6 +478,21 @@ fn apply_ui_overrides(
                 }
                 _ => None,
             }),
+            "reader.copy_format" => val.as_str().and_then(|s| match s {
+                "source_header" => {
+                    ctx.config.reader.copy_format = ReaderCopyFormat::SourceHeader;
+                    Some(())
+                }
+                "frontmatter" => {
+                    ctx.config.reader.copy_format = ReaderCopyFormat::Frontmatter;
+                    Some(())
+                }
+                "body" => {
+                    ctx.config.reader.copy_format = ReaderCopyFormat::Body;
+                    Some(())
+                }
+                _ => None,
+            }),
             "shield.mode" => val.as_str().and_then(|s| match s {
                 "off" => {
                     ctx.config.shield.mode = ShieldMode::Off;
@@ -458,11 +508,98 @@ fn apply_ui_overrides(
                 }
                 _ => None,
             }),
+            "vault.backend" => val.as_str().and_then(|s| match s {
+                "off" => {
+                    ctx.config.vault.backend = VaultBackend::Off;
+                    Some(())
+                }
+                "1password" => {
+                    ctx.config.vault.backend = VaultBackend::OnePassword;
+                    Some(())
+                }
+                "bitwarden" => {
+                    ctx.config.vault.backend = VaultBackend::Bitwarden;
+                    Some(())
+                }
+                "keepassxc" => {
+                    ctx.config.vault.backend = VaultBackend::KeePassXc;
+                    Some(())
+                }
+                "pass" => {
+                    ctx.config.vault.backend = VaultBackend::Pass;
+                    Some(())
+                }
+                "gopass" => {
+                    ctx.config.vault.backend = VaultBackend::Gopass;
+                    Some(())
+                }
+                _ => None,
+            }),
+            "media.mpris" => val.as_bool().map(|b| {
+                ctx.config.media.mpris = b;
+            }),
+            "media.autoplay" => val.as_str().and_then(|s| match s {
+                "allow" => {
+                    ctx.config.media.autoplay = AutoplayPolicy::Allow;
+                    Some(())
+                }
+                "block_audible" => {
+                    ctx.config.media.autoplay = AutoplayPolicy::BlockAudible;
+                    Some(())
+                }
+                "block_all" => {
+                    ctx.config.media.autoplay = AutoplayPolicy::BlockAll;
+                    Some(())
+                }
+                _ => None,
+            }),
+            "memory.lazy_session_restore" => val.as_bool().map(|b| {
+                ctx.config.memory.lazy_session_restore = b;
+            }),
+            "memory.psi_reclaim" => val.as_bool().map(|b| {
+                ctx.config.memory.psi_reclaim = b;
+            }),
+            "memory.zram_proactive_reclaim" => val.as_bool().map(|b| {
+                ctx.config.memory.zram_proactive_reclaim = b;
+            }),
+            "memory.max_live_tabs" => val.as_u64().and_then(|n| {
+                if (2..=64).contains(&n) {
+                    ctx.config.memory.max_live_tabs = n as usize;
+                    Some(())
+                } else {
+                    None
+                }
+            }),
+            "sync.mode" => val.as_str().and_then(|s| match s {
+                "off" => {
+                    ctx.config.sync.mode = SyncMode::Off;
+                    Some(())
+                }
+                "folder" => {
+                    ctx.config.sync.mode = SyncMode::Folder;
+                    Some(())
+                }
+                _ => None,
+            }),
+            "automation.default_access" => val.as_str().and_then(|s| match s {
+                "ask" => {
+                    ctx.config.automation.default_access = AutomationDefaultAccess::Ask;
+                    Some(())
+                }
+                "deny" => {
+                    ctx.config.automation.default_access = AutomationDefaultAccess::Deny;
+                    Some(())
+                }
+                _ => None,
+            }),
             "downloads.dir" => val.as_str().map(|s| {
                 ctx.config.downloads.dir = s.to_owned();
             }),
             "downloads.ask_where" => val.as_bool().map(|b| {
                 ctx.config.downloads.ask_where = b;
+            }),
+            "downloads.write_origin_xattr" => val.as_bool().map(|b| {
+                ctx.config.downloads.write_origin_xattr = b;
             }),
             "history.days" => val.as_u64().and_then(|d| {
                 u32::try_from(d).ok().map(|days| {

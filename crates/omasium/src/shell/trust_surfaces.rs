@@ -77,6 +77,7 @@ pub enum TrustModalState {
         title: String,
         origin: String,
         redacted_preview: String,
+        redacted_full: String,
         redacted_categories: Vec<String>,
         duration: LoanDuration,
     },
@@ -213,7 +214,7 @@ impl SupervisionManager {
         id
     }
 
-    /// Open the **Lend this tab** modal with automatic credential/secret redaction preview.
+    /// Open the **Lend this tab** modal with automatic full-document credential/secret redaction.
     pub fn open_lend_tab_modal(
         &mut self,
         tab_id: TabId,
@@ -222,14 +223,15 @@ impl SupervisionManager {
         origin: impl Into<String>,
         raw_text: &str,
     ) {
-        let (redacted_preview, redacted_categories) = redact_loan_preview(raw_text);
+        let redacted = redact_loan_text(raw_text);
         self.active_modal = Some(TrustModalState::LendTab {
             tab_id,
             client_label: client_label.into(),
             title: title.into(),
             origin: origin.into(),
-            redacted_preview,
-            redacted_categories,
+            redacted_preview: redacted.modal_preview,
+            redacted_full: redacted.full_text,
+            redacted_categories: redacted.categories,
             duration: LoanDuration::OneShot,
         });
     }
@@ -239,14 +241,16 @@ impl SupervisionManager {
         if let Some(TrustModalState::LendTab {
             tab_id: active_tid,
             redacted_preview,
+            redacted_full,
             redacted_categories,
             ..
         }) = &mut self.active_modal
             && *active_tid == tab_id
         {
-            let (preview, cats) = redact_loan_preview(raw_text);
-            *redacted_preview = preview;
-            *redacted_categories = cats;
+            let redacted = redact_loan_text(raw_text);
+            *redacted_preview = redacted.modal_preview;
+            *redacted_full = redacted.full_text;
+            *redacted_categories = redacted.categories;
         }
     }
 
@@ -296,7 +300,7 @@ impl SupervisionManager {
                 tab_id,
                 client_label,
                 origin,
-                redacted_preview,
+                redacted_full,
                 duration,
                 ..
             } => {
@@ -310,7 +314,7 @@ impl SupervisionManager {
                     state: SessionActivityState::Working {
                         summary: format!("Read-only loan ({})", duration.label()),
                     },
-                    loan_preview: Some(redacted_preview),
+                    loan_preview: Some(redacted_full),
                     loan_duration: Some(duration),
                 };
                 self.upsert_session(sess.clone());
@@ -545,49 +549,118 @@ impl Default for SupervisionManager {
     }
 }
 
-/// Automatically redact sensitive tokens, passwords, and cookie strings before lending text
-/// to an external agent (`docs/cli.md` "Lend this tab").
+/// Structured result of scanning and redacting a full page's visible text before lending.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedactedLoanText {
+    /// Bounded full redacted payload (up to 8 KiB) returned by `loan.read`.
+    pub full_text: String,
+    /// Concise modal preview snippet (up to 480 chars) shown in the **Lend this tab** dialog.
+    pub modal_preview: String,
+    /// Categories of data stripped across the entire scanned page.
+    pub categories: Vec<String>,
+    /// Number of lines containing inline secrets/tokens redacted across the full page.
+    pub redacted_line_count: usize,
+}
+
+fn line_contains_sensitive_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("bearer ")
+        || lower.contains("omap_")
+        || lower.contains("omag_")
+        || lower.contains("omal_")
+        || lower.contains("sk-")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("cookie:")
+        || lower.contains("set-cookie:")
+        || lower.contains("authorization:")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("secret=")
+}
+
+fn truncate_utf8_with_ellipsis(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let mut cut = max_bytes;
+    while cut > 0 && !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut out = text[..cut].to_owned();
+    out.push('…');
+    out
+}
+
+/// Automatically scan the full page text (bounded at 2,000 lines / 64 KiB) and redact sensitive
+/// tokens, passwords, and cookie strings before lending text to an external agent (`docs/cli.md`).
 #[must_use]
-pub fn redact_loan_preview(raw: &str) -> (String, Vec<String>) {
-    let mut redacted_cats = vec![
+pub fn redact_loan_text(raw: &str) -> RedactedLoanText {
+    const MAX_SCAN_LINES: usize = 2_000;
+    const MAX_SCAN_BYTES: usize = 65_536;
+    const MAX_FULL_LOAN_BYTES: usize = 8_192;
+    const MAX_MODAL_PREVIEW_BYTES: usize = 480;
+
+    let mut categories = vec![
         "Cookies & session storage".to_owned(),
         "Password & hidden inputs".to_owned(),
     ];
     let mut out_lines = Vec::new();
-    let mut stripped_tokens = false;
+    let mut redacted_line_count = 0usize;
+    let mut scanned_bytes = 0usize;
 
-    for line in raw.lines().take(24) {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("bearer ")
-            || lower.contains("omap_")
-            || lower.contains("omag_")
-            || lower.contains("sk-")
-            || lower.contains("ghp_")
-            || lower.contains("password=")
-            || lower.contains("cookie:")
-        {
-            stripped_tokens = true;
+    for line in raw.lines().take(MAX_SCAN_LINES) {
+        scanned_bytes = scanned_bytes.saturating_add(line.len().saturating_add(1));
+        if scanned_bytes > MAX_SCAN_BYTES {
+            break;
+        }
+        if line_contains_sensitive_secret(line) {
+            redacted_line_count += 1;
             out_lines.push("[REDACTED CREDENTIAL / TOKEN LINE]".to_owned());
         } else {
             out_lines.push(line.to_owned());
         }
     }
-    if stripped_tokens {
-        redacted_cats.push("Detected inline bearer/API tokens".to_owned());
+    if redacted_line_count > 0 {
+        categories.push(format!(
+            "Detected inline bearer/API tokens ({redacted_line_count})"
+        ));
     }
-    let mut joined = out_lines.join("\n").trim().to_owned();
+    let joined = out_lines.join("\n").trim().to_owned();
     if joined.is_empty() {
-        joined =
+        let placeholder =
             "(Visible article text & headings only — form fields & cookies excluded)".to_owned();
-    } else if joined.len() > 420 {
-        let mut cut = 420;
-        while !joined.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        joined.truncate(cut);
-        joined.push('…');
+        return RedactedLoanText {
+            full_text: placeholder.clone(),
+            modal_preview: placeholder,
+            categories,
+            redacted_line_count,
+        };
     }
-    (joined, redacted_cats)
+
+    let full_text = truncate_utf8_with_ellipsis(&joined, MAX_FULL_LOAN_BYTES);
+    let mut modal_preview = truncate_utf8_with_ellipsis(&joined, MAX_MODAL_PREVIEW_BYTES);
+    if redacted_line_count > 0 && !modal_preview.contains("[REDACTED CREDENTIAL / TOKEN LINE]") {
+        modal_preview.push_str(&format!(
+            "\n… [{redacted_line_count} credential/token line(s) redacted across page]"
+        ));
+    }
+
+    RedactedLoanText {
+        full_text,
+        modal_preview,
+        categories,
+        redacted_line_count,
+    }
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn redact_loan_preview(raw: &str) -> (String, Vec<String>) {
+    let r = redact_loan_text(raw);
+    (r.modal_preview, r.categories)
 }
 
 /// Compact `30 px` Omarchy-themed Connected Tab Supervision Banner (`Watch / Take Over / Hand Back / Private Step / Disconnect`).
@@ -1280,5 +1353,22 @@ mod tests {
         assert!(!preview.contains("omap_abc123"));
         assert!(preview.contains("Visible paragraph"));
         assert!(cats.iter().any(|c| c.contains("bearer/API")));
+    }
+
+    #[test]
+    fn lend_tab_redacts_secrets_deep_past_line_24_and_480_bytes() {
+        let mut raw = String::new();
+        for i in 1..=35 {
+            raw.push_str(&format!(
+                "Paragraph line {i}: ordinary visible article prose on the page.\n"
+            ));
+        }
+        raw.push_str("Authorization: Bearer deep_secret_token_9001\n");
+        let r = redact_loan_text(&raw);
+        assert_eq!(r.redacted_line_count, 1);
+        assert!(!r.full_text.contains("deep_secret_token_9001"));
+        assert!(r.full_text.contains("[REDACTED CREDENTIAL / TOKEN LINE]"));
+        assert!(r.modal_preview.contains("redacted across page"));
+        assert!(r.categories.iter().any(|c| c.contains("(1)")));
     }
 }

@@ -1289,6 +1289,7 @@ pub fn render_left_rail(
 
     let archive_active = active_overlay == Some(OverlayKind::Archive);
     let overview_active = active_overlay == Some(OverlayKind::TabOverview);
+    let settings_active = active_overlay == Some(OverlayKind::Settings);
     let shortcuts_active = active_overlay == Some(OverlayKind::ShortcutGuide);
     let workspace_dropdown_open = active_overlay == Some(OverlayKind::WorkspaceDropdown);
 
@@ -1373,6 +1374,35 @@ pub fn render_left_rail(
                     },
                 ))
                 .child("Overview"),
+        )
+        .child(
+            div()
+                .id("footer-settings")
+                .role(Role::Button)
+                .aria_label("Settings & Control Centre")
+                .flex_none()
+                .w(px(26.))
+                .h(px(26.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .when(settings_active, |b| b.bg(rgb(theme.selection)))
+                .hover(move |s| s.bg(rgb(hover_bg)))
+                .tooltip(keybind_tooltip("Settings", Some("Ctrl ,"), theme))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.toggle_overlay(OverlayKind::Settings, window, cx);
+                }))
+                .child(icon_svg(
+                    Icon::Settings,
+                    15.,
+                    if settings_active {
+                        theme.accent
+                    } else {
+                        theme.muted
+                    },
+                )),
         )
         .child(
             div()

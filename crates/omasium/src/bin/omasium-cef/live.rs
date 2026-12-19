@@ -1107,8 +1107,10 @@ impl ViewAccelState {
     /// owned Vulkan slot images/memory, and drops `GpuFrameProducer`.
     fn retire_pool_immediately(&mut self, channel: &FrameChannel, channel_closed: bool) {
         self.clear_popup_pool(channel, channel_closed);
+        let base_before = self.pool_gen_base;
+        let mut next_base = base_before;
         if let Some(wire_gen) = self.exported_pool_generation.take() {
-            self.pool_gen_base = self.pool_gen_base.max(wire_gen);
+            next_base = next_base.max(wire_gen);
             if !channel_closed {
                 let _ = channel.send_producer_nonblocking(ProducerMessage::PoolDestroy {
                     session: self.session,
@@ -1119,9 +1121,11 @@ impl ViewAccelState {
         self.exported_pool_geometry = None;
         self.force_pool_rebuild = true;
         if let Some(mut prod) = self.producer.take() {
+            next_base = next_base.max(base_before.saturating_add(prod.pool_generation()));
             prod.release_all_slots();
             drop(prod);
         }
+        self.pool_gen_base = next_base;
     }
 }
 
@@ -1344,7 +1348,11 @@ impl MultiTabAccel {
             v.force_pool_rebuild = true;
             v.oom.on_recovery_trigger();
             if let Some(wire_gen) = v.exported_pool_generation.take() {
-                v.pool_gen_base = v.pool_gen_base.max(wire_gen);
+                // Keep `pool_gen_base` stable while `v.producer` survives so late
+                // `SlotReleased` messages for the just-retired generation still pass
+                // `pool.0 > v.pool_gen_base` and free their 28+ MiB Vulkan images.
+                // (`pool_gen_base` advances only in `retire_pool_immediately` when the
+                // producer itself is dropped and replaced.)
                 if !channel_closed {
                     let _ = self
                         .channel
@@ -1468,14 +1476,29 @@ impl MultiTabAccel {
         Some(delay_ms)
     }
 
-    fn ensure_view_producer(&mut self, view_id: u64) -> std::result::Result<(), GpuError> {
+    fn ensure_view_producer(
+        &mut self,
+        view_id: u64,
+        coded_width: u32,
+        coded_height: u32,
+    ) -> std::result::Result<(), GpuError> {
         let default_slots = self.slot_count;
         let expected_uuid = self.expected_uuid;
         let common_mods = self.common_mods.clone();
         let Some(v) = self.views.get_mut(&view_id) else {
             return Err(GpuError::InvalidLayout("unknown view".into()));
         };
-        let target_slots = v.oom.effective_slot_count(default_slots);
+        let target_slots = {
+            let base = v.oom.effective_slot_count(default_slots);
+            let pixels = u64::from(coded_width).saturating_mul(u64::from(coded_height));
+            // On 2x Retina / 4K+ surfaces (>= 3.5M physical pixels), cap initial Vulkan DMA-BUF
+            // pools at 2 slots so memory-tight Vulkan drivers (e.g. Asahi honeykrisp) avoid OOM.
+            if pixels >= 3_500_000 {
+                base.min(2)
+            } else {
+                base
+            }
+        };
         if v.producer.is_none() {
             let mut prod = GpuFrameProducer::new_for_device(target_slots, expected_uuid)?;
             prod.set_allowed_modifiers(common_mods);
@@ -1577,7 +1600,7 @@ impl MultiTabAccel {
             },
         };
 
-        if let Err(err) = self.ensure_view_producer(view_id) {
+        if let Err(err) = self.ensure_view_producer(view_id, coded_width, coded_height) {
             if let GpuError::Vulkan { code, .. } = err
                 && (code == -2 || code == -1)
             {

@@ -858,21 +858,49 @@ impl Shell {
             ),
             None => "Native GPUI".into(),
         };
-        let read_query = self.read_filter.read(cx).value().to_string();
-        let history_query = self.history_filter.read(cx).value().to_string();
-        let downloads_query = self.downloads_filter.read(cx).value().to_string();
+        let active_surface = self.right_panel.active_surface;
+        let is_about = active_surface
+            == super::shell::panel::RightPanelSurface::Tab(omasium_config::PanelTab::About);
+        let is_note = active_surface
+            == super::shell::panel::RightPanelSurface::Tab(omasium_config::PanelTab::Note);
+        let is_read = active_surface
+            == super::shell::panel::RightPanelSurface::Tab(omasium_config::PanelTab::Read);
+        let is_saved = active_surface
+            == super::shell::panel::RightPanelSurface::Tab(omasium_config::PanelTab::Saved);
+        let is_history = active_surface == super::shell::panel::RightPanelSurface::History;
+        let is_downloads = active_surface == super::shell::panel::RightPanelSurface::Downloads;
+
+        let read_query = if is_read {
+            self.read_filter.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let history_query = if is_history {
+            self.history_filter.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
+        let downloads_query = if is_downloads {
+            self.downloads_filter.read(cx).value().to_string()
+        } else {
+            String::new()
+        };
         let now_wall_ms = self.now_wall_ms() as i64;
-        let fallback_visits = self.controller.recent_visits(60);
-        let persisted_downloads = self.controller.downloads();
         let live_downloads: Vec<_> = self
             .controller
             .live_downloads()
             .into_iter()
             .cloned()
             .collect();
-        let visited_entries = if tab.is_some_and(|t| t.is_private) {
+        let persisted_downloads = if is_downloads {
+            self.controller.downloads()
+        } else {
+            Vec::new()
+        };
+        let visited_entries = if !is_history || tab.is_some_and(|t| t.is_private) {
             Vec::new()
         } else {
+            let fallback_visits = self.controller.recent_visits(60);
             query_archive_entries(
                 ArchiveScope::Visited,
                 &history_query,
@@ -883,25 +911,27 @@ impl Shell {
                 &live_downloads,
             )
         };
-        let site_routing_rule =
-            if !host.is_empty() && (url.starts_with("http://") || url.starts_with("https://")) {
-                let store = omasium_routing::RoutingTomlStore::new(
-                    self.config_manager.config_dir().join("routing.toml"),
-                );
-                store
-                    .load_rules()
-                    .ok()
-                    .and_then(|rules| {
-                        rules.into_iter().find(|r| {
-                            r.host
-                                .as_deref()
-                                .is_some_and(|h| h.eq_ignore_ascii_case(&host))
-                        })
+        let site_routing_rule = if is_about
+            && !host.is_empty()
+            && (url.starts_with("http://") || url.starts_with("https://"))
+        {
+            let store = omasium_routing::RoutingTomlStore::new(
+                self.config_manager.config_dir().join("routing.toml"),
+            );
+            store
+                .load_rules()
+                .ok()
+                .and_then(|rules| {
+                    rules.into_iter().find(|r| {
+                        r.host
+                            .as_deref()
+                            .is_some_and(|h| h.eq_ignore_ascii_case(&host))
                     })
-                    .map(|r| format!("Always → {}", r.workspace))
-            } else {
-                None
-            };
+                })
+                .map(|r| format!("Always → {}", r.workspace))
+        } else {
+            None
+        };
         RightPanelInfo {
             title: view
                 .filter(|v| !v.title.is_empty())
@@ -913,7 +943,7 @@ impl Shell {
             workspace: self.controller.workspace_chip_label(),
             is_private: tab.is_some_and(|t| t.is_private),
             is_pinned: tab.is_some_and(|t| t.is_pinned()),
-            is_bookmarked: self.is_active_bookmarked_live(),
+            is_bookmarked: (is_about || is_saved) && self.is_active_bookmarked_live(),
             has_note: self.active_has_note(),
             can_go_back: view.is_some_and(|v| v.back),
             can_go_forward: view.is_some_and(|v| v.forward),
@@ -931,13 +961,37 @@ impl Shell {
             site_passthrough_summary,
             site_routing_rule,
             reader_outline,
-            reading_items: self.list_reading_items_live(),
-            bookmarks: self.list_bookmarks_live(),
-            bookmark_folders: self.controller.bookmark_folders(),
-            active_bookmark: self.controller.active_bookmark_record(),
-            note_text: self.note_textarea.read(cx).value().to_string(),
+            reading_items: if is_read {
+                self.list_reading_items_live()
+            } else {
+                Vec::new()
+            },
+            bookmarks: if is_saved {
+                self.list_bookmarks_live()
+            } else {
+                Vec::new()
+            },
+            bookmark_folders: if is_saved {
+                self.controller.bookmark_folders()
+            } else {
+                Vec::new()
+            },
+            active_bookmark: if is_about || is_saved {
+                self.controller.active_bookmark_record()
+            } else {
+                None
+            },
+            note_text: if is_note {
+                self.note_textarea.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
             read_query,
-            saved_query: self.saved_filter.read(cx).value().to_string(),
+            saved_query: if is_saved {
+                self.saved_filter.read(cx).value().to_string()
+            } else {
+                String::new()
+            },
             history_query,
             downloads_query,
             now_wall_ms,
@@ -947,12 +1001,24 @@ impl Shell {
             devtools_open: self
                 .devtools_drawer
                 .is_some_and(|d| self.controller.active_view_id() == Some(d.target_view_id)),
-            profiles: self.controller.profiles(),
+            profiles: if is_about {
+                self.controller.profiles()
+            } else {
+                Vec::new()
+            },
             workspace_assigned_profile_id: self.controller.active_workspace_assigned_profile_id(),
             active_workspace_is_named: self.controller.active_workspace_id().is_some(),
-            site_permissions: self.controller.site_permissions_for_active_origin().2,
+            site_permissions: if is_about {
+                self.controller.site_permissions_for_active_origin().2
+            } else {
+                Vec::new()
+            },
             memory_status: self.controller.memory_status(),
-            active_tab_memory: self.controller.active_tab_memory_explanation(),
+            active_tab_memory: if is_about {
+                self.controller.active_tab_memory_explanation()
+            } else {
+                None
+            },
             extensions: self
                 .extensions_manager
                 .snapshot(tab.is_some_and(|t| t.is_private)),
@@ -996,8 +1062,13 @@ impl Shell {
     }
 
     pub(super) fn sync_display_frame_rate(&mut self, window: &Window, cx: &gpui::App) {
-        let fps = frame_rate_from_interval(window.refresh_interval(cx));
+        let raw_fps = frame_rate_from_interval(window.refresh_interval(cx));
         let Some(host) = &mut self.host else { return };
+        let fps = if host.mode == RenderMode::Software {
+            raw_fps.min(60)
+        } else {
+            raw_fps
+        };
         if host.target_fps != fps {
             host.target_fps = fps;
             let sender = host.session.sender();
@@ -1128,7 +1199,53 @@ impl Shell {
         {
             return Ok(());
         }
-        let target_fps = frame_rate_from_interval(window.refresh_interval(cx));
+        // If we are switching render mode (e.g. Vulkan -> GL Software fallback on Asahi M1)
+        // or replacing an existing helper, snapshot every surviving web view first so we
+        // can rehydrate them seamlessly into the newly spawned `omasium-cef` helper.
+        struct SurvivingView {
+            view_id: ViewId,
+            route: omasium::Route,
+            layout: PageLayout,
+            hidden: bool,
+            zoom_level: f64,
+        }
+        let mut surviving_views: Vec<SurvivingView> = Vec::new();
+        if self.host.is_some() || !self.views.is_empty() {
+            let old_host_ref = self.host.as_ref();
+            self.page_input.update(cx, |p, _| p.detach_sink());
+            self.bound_input_view = None;
+            let devtools_vid = self.devtools_drawer.map(|d| d.devtools_view_id);
+            for (vid, mut old_view) in std::mem::take(&mut self.views) {
+                old_view.a11y.clear();
+                old_view.clear_popup(window);
+                old_view.clear_surface(old_host_ref, window);
+                if Some(vid) == devtools_vid {
+                    continue;
+                }
+                if let Some(route) = self.controller.view_current_route(vid) {
+                    surviving_views.push(SurvivingView {
+                        view_id: vid,
+                        route,
+                        layout: PageLayout::new(
+                            1,
+                            old_view.surface.layout.measured,
+                            old_view.surface.layout.scale,
+                        ),
+                        hidden: old_view.hidden,
+                        zoom_level: old_view.surface.zoom_level,
+                    });
+                }
+            }
+            self.host.take();
+        }
+        let raw_fps = frame_rate_from_interval(window.refresh_interval(cx));
+        // Keep full 120 Hz on zero-copy GPU DMA-BUF; cap software CPU-copy fallback at 60 FPS
+        // so 2x Retina displays never saturate CPU copying multi-megabyte frames 120 times/sec.
+        let target_fps = if mode == RenderMode::Software {
+            raw_fps.min(60)
+        } else {
+            raw_fps
+        };
         let mut capabilities: Option<ConsumerCapabilities> = None;
         let mut accelerated_unavailable = None;
         let mut release_wake_tx = None;
@@ -1243,6 +1360,55 @@ impl Shell {
             synced_shield_hosts: BTreeSet::new(),
         });
         self.replay_host_startup_state(initial_dark, initial_bg_rgb);
+        if !surviving_views.is_empty() {
+            let (wake_tx, host_unavail, host_fps) = {
+                let host = self.host.as_ref().expect("host ensured");
+                (
+                    host.release_wake_tx.clone(),
+                    host.accelerated_unavailable.clone(),
+                    host.target_fps,
+                )
+            };
+            let a11y_enabled = window.is_a11y_active();
+            for sv in surviving_views {
+                let mut surface = TabSurface::new(
+                    sv.view_id,
+                    sv.layout,
+                    mode,
+                    sv.hidden,
+                    wake_tx.as_ref(),
+                    host_unavail.clone(),
+                );
+                surface.surface.zoom_level = sv.zoom_level;
+                let _ = surface.a11y.sync_active(a11y_enabled);
+                let route_host = host_from_url(sv.route.url());
+                self.ensure_shield_override_synced_for_host(&route_host);
+                let is_private = self.controller.view_is_private(sv.view_id);
+                let profile_storage_key = self.controller.view_profile_storage_key(sv.view_id);
+                if let Some(host) = &self.host {
+                    host.session.send(&HostCommand::CreateView {
+                        view_id: sv.view_id.raw(),
+                        route: sv.route,
+                        layout: sv.layout,
+                        target_fps: host_fps,
+                        initially_hidden: sv.hidden,
+                        a11y_enabled,
+                        is_private,
+                        profile_storage_key,
+                    });
+                    if is_private {
+                        host.set_view_privacy(sv.view_id, true);
+                    }
+                    if sv.zoom_level.abs() > f64::EPSILON {
+                        host.session
+                            .sender()
+                            .send_view(sv.view_id.raw(), Control::SetZoom(sv.zoom_level));
+                    }
+                }
+                self.views.insert(sv.view_id, surface);
+            }
+            self.bind_page_input_for_active_view(window, cx);
+        }
         Ok(())
     }
 
@@ -1614,6 +1780,8 @@ impl Shell {
         self.last_disconnect_error = Some("Browser engine disconnected".into());
 
         self.abort_live_passkey_on_disconnect(window, cx);
+        self.cdp_bridge
+            .fail_all_pending("CEF helper host disconnected");
         let affected: Vec<ViewId> = self.views.keys().copied().collect();
         self.clear_all_mpris();
         for (vid, mut view) in std::mem::take(&mut self.views) {
@@ -1632,6 +1800,8 @@ impl Shell {
     fn reload_all_in_software_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.render_preference = RenderPreference::Software;
         self.abort_live_passkey_on_disconnect(window, cx);
+        self.cdp_bridge
+            .fail_all_pending("CEF helper host disconnected");
         let affected: Vec<ViewId> = self.views.keys().copied().collect();
         self.shutdown_all_views(window, cx);
         self.controller.on_cef_host_disconnected(affected);
@@ -1744,6 +1914,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<PaintSnapshot> {
+        let effective = self.effective_render_mode();
+        if self.host.as_ref().is_some_and(|h| h.mode != effective) {
+            let _ = self.ensure_host(effective, window, cx);
+        }
         if self.right_panel.resize_drag.is_some() {
             if let Some(quantized) =
                 self.right_panel
@@ -2045,8 +2219,24 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Coalesce queued software `Update::Paint` frames per view so stale frames in a burst
+        // are dropped without allocating or uploading redundant multi-megabyte `RenderImage`s.
+        let mut last_paint_idx: BTreeMap<u64, usize> = BTreeMap::new();
+        for (idx, msg) in batch.iter().enumerate() {
+            if let HelperPacket::Core(HelperMessage::ViewEvent { view_id, event }) = &msg.packet
+                && matches!(event.kind, Update::Paint { .. })
+            {
+                last_paint_idx.insert(*view_id, idx);
+            }
+        }
         let mut notify = false;
-        for message in batch {
+        for (idx, message) in batch.into_iter().enumerate() {
+            if let HelperPacket::Core(HelperMessage::ViewEvent { view_id, event }) = &message.packet
+                && matches!(event.kind, Update::Paint { .. })
+                && last_paint_idx.get(view_id) != Some(&idx)
+            {
+                continue;
+            }
             notify |= self.update_host_message(message, window, cx);
         }
         if notify {
@@ -2263,6 +2453,8 @@ impl Shell {
                 }
             }
             Update::RendererExited(code) => {
+                self.cdp_bridge
+                    .fail_view(view_id.raw(), &format!("renderer exited ({code})"));
                 self.invalidate_reader_snapshot_for_view(view_id);
                 self.on_reader_nav_failed(view_id, window, cx);
                 let host_ref = self.host.as_ref();
@@ -2934,6 +3126,9 @@ impl Shell {
                 self.step_palette_selection(reverse, cx);
             } else if kind == OverlayKind::Archive {
                 self.step_archive_scope(reverse, cx);
+            } else if kind == OverlayKind::Settings {
+                let next = self.chrome.settings_section.step(reverse);
+                self.select_settings_section(next, cx);
             }
             return;
         }
@@ -3104,9 +3299,6 @@ impl Shell {
         for out in outputs {
             self.dispatch_pointer_out_for_view(vid, out);
         }
-        if self.right_panel.open {
-            cx.notify();
-        }
     }
 
     fn handle_window_mouse_up_for_view(
@@ -3251,7 +3443,9 @@ impl Shell {
             .views
             .get(&vid)
             .is_some_and(|view| view.scroll_inertia_task.is_some());
-        if already_running {
+        // If `initial_wait` is zero (explicit Wayland `AxisStop`), replace the sleeping
+        // finger-lift timer immediately so kinetic momentum begins without a 26 ms stall.
+        if already_running && !initial_wait.is_zero() {
             return;
         }
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -3805,11 +3999,127 @@ impl Shell {
         }
 
         if let Some(vid) = view_id
-            && self.views.contains_key(&vid)
+            && let Some(view) = self.views.get(&vid)
         {
+            let has_frame = view.presented_frame().is_some();
+            let is_loading =
+                view.busy_state() || self.controller.tab(tab_id).is_some_and(|t| t.is_loading);
+            let target_url = self
+                .controller
+                .tab(tab_id)
+                .map(|t| t.current_url.clone())
+                .unwrap_or_default();
             let dt_focused = self.devtools_drawer.is_some_and(|d| d.focused);
-            return self
-                .page_surface_for_view(vid, Some(tab_id), is_focused_pane && !dt_focused, cx)
+            let surface =
+                self.page_surface_for_view(vid, Some(tab_id), is_focused_pane && !dt_focused, cx);
+            if !is_loading && has_frame {
+                return surface.into_any_element();
+            }
+            let host_label = host_from_url(&target_url);
+            let display_target = if !host_label.is_empty() {
+                host_label
+            } else if !target_url.is_empty() {
+                target_url.clone()
+            } else {
+                "page".to_owned()
+            };
+            let loading_icon = if target_url.starts_with("https://") {
+                crate::shell::icons::Icon::Lock
+            } else if target_url.starts_with("omasium://") {
+                crate::shell::icons::Icon::InternalPage
+            } else {
+                crate::shell::icons::Icon::Globe
+            };
+            return div()
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .flex()
+                .flex_col()
+                .child(surface)
+                .child(
+                    div()
+                        .id(("loading-progress-bar", tab_key))
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(2.))
+                        .bg(rgb(theme.hairline))
+                        .child(
+                            div()
+                                .h_full()
+                                .w(if has_frame { px(260.) } else { px(160.) })
+                                .bg(rgb(theme.accent)),
+                        ),
+                )
+                .when(!has_frame, |wrap| {
+                    wrap.child(
+                        div()
+                            .id(("loading-viewport-placeholder", tab_key))
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(10.))
+                            .bg(rgb(theme.background))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(crate::shell::icons::icon_svg(
+                                        loading_icon,
+                                        16.,
+                                        theme.accent,
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_size(px(theme.text_ui()))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .child(format!("Loading {display_target}…")),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(180.))
+                                    .h(px(3.))
+                                    .rounded(px(2.))
+                                    .bg(rgb(theme.hairline))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .w(px(72.))
+                                            .h_full()
+                                            .rounded(px(2.))
+                                            .bg(rgb(theme.accent)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.))
+                                    .max_w(px(480.))
+                                    .text_size(px(theme.text_meta()))
+                                    .text_color(rgb(theme.muted))
+                                    .child(div().min_w_0().truncate().child(
+                                        if target_url.is_empty() {
+                                            "Connecting…".to_owned()
+                                        } else {
+                                            target_url
+                                        },
+                                    ))
+                                    .child(div().flex_shrink_0().child("· Esc to stop")),
+                            ),
+                    )
+                })
                 .into_any_element();
         }
 

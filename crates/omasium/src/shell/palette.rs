@@ -701,6 +701,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+?"),
     },
     ShellCommandDef {
+        id: "settings.open",
+        title: "Settings & Control Centre",
+        subtitle: "Configure browsing, appearance, reader, shield, vault, RAM, sync, and config.lua",
+        shortcut: Some("Ctrl+,"),
+    },
+    ShellCommandDef {
         id: "config.reload",
         title: "Reload configuration",
         subtitle: "Reload config.lua settings",
