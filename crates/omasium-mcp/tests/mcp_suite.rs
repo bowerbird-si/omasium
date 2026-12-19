@@ -1937,3 +1937,306 @@ fn token_resolution_defaults_external_and_never_leaks_secrets() {
     assert!(!err.to_string().contains(mystery_secret));
     assert!(!format!("{err:?}").contains(mystery_secret));
 }
+
+// ---------------------------------------------------------------------------
+// 7. Page Automation & Workflow Contract Parity (`page.*` and `workflow.run`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn page_and_workflow_automation_actions_mcp_catalog_and_invocation_parity() {
+    use omasium_mcp::build_action_request_from_tool_call;
+    use omasium_protocol::AuthorityRequirement;
+
+    let catalog = ActionCatalog::standard();
+    let automation_specs: Vec<_> = catalog
+        .list()
+        .into_iter()
+        .filter(|spec| spec.id.as_str().starts_with("page.") || spec.id.as_str() == "workflow.run")
+        .collect();
+
+    let expected_shipped = [
+        "page.snapshot",
+        "page.click",
+        "page.fill",
+        "page.press",
+        "page.wait",
+        "page.eval",
+        "page.extract_markdown",
+        "workflow.run",
+    ];
+    for id in expected_shipped {
+        assert!(
+            automation_specs.iter().any(|s| s.id.as_str() == id),
+            "expected '{id}' in ActionCatalog"
+        );
+    }
+
+    // 1. Offline `--print-tools` exposes every `page.*` and `workflow.run` tool with full JSON Schema parity.
+    let bin = env!("CARGO_BIN_EXE_omasium-mcp");
+    let print_tools = Command::new(bin)
+        .arg("--print-tools")
+        .output()
+        .expect("run --print-tools");
+    assert!(print_tools.status.success());
+    let parsed: Value = serde_json::from_slice(&print_tools.stdout).expect("valid JSON");
+    let tools_by_name: std::collections::BTreeMap<&str, &Value> = parsed["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    for spec in &automation_specs {
+        let tool = tools_by_name
+            .get(spec.id.as_str())
+            .unwrap_or_else(|| panic!("--print-tools missing automation tool '{}'", spec.id));
+        let schema = tool["inputSchema"].as_object().unwrap();
+        assert_eq!(schema["type"], json!("object"));
+        let props = schema["properties"].as_object().unwrap();
+
+        // All `page.*` and `workflow.run` actions target tabs and must advertise `tab_id`.
+        assert!(
+            props.contains_key("tab_id"),
+            "MCP tool '{}' must expose 'tab_id' target property",
+            spec.id
+        );
+
+        let required: BTreeSet<&str> = schema
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        for param in &spec.params {
+            let p_schema = props
+                .get(&param.name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "MCP tool '{}' missing catalog param '{}'",
+                        spec.id, param.name
+                    )
+                })
+                .as_object()
+                .unwrap();
+            let expected_type = match param.param_type {
+                ParamType::String => "string",
+                ParamType::Integer => "integer",
+                ParamType::Float => "number",
+                ParamType::Boolean => "boolean",
+                ParamType::StringList | ParamType::Array => "array",
+                ParamType::Object => "object",
+            };
+            assert_eq!(
+                p_schema["type"],
+                json!(expected_type),
+                "schema type mismatch for '{}.{}'",
+                spec.id,
+                param.name
+            );
+            assert_eq!(
+                required.contains(param.name.as_str()),
+                param.required,
+                "required flag mismatch for '{}.{}'",
+                spec.id,
+                param.name
+            );
+        }
+
+        // Read-only annotations for snapshot & markdown extraction.
+        if matches!(spec.id.as_str(), "page.snapshot" | "page.extract_markdown") {
+            assert_eq!(
+                tool["annotations"]["readOnlyHint"],
+                json!(true),
+                "'{}' should be annotated readOnlyHint=true",
+                spec.id
+            );
+        }
+    }
+
+    // 2. `build_action_request_from_tool_call` maps targets, action args, and `timeout_ms` cleanly.
+    let cases: &[(&str, Value, bool)] = &[
+        (
+            "page.snapshot",
+            json!({ "tab_id": "tab_1", "timeout_ms": 4000 }),
+            false,
+        ),
+        (
+            "page.click",
+            json!({ "tab_id": "tab_1", "role": "button", "name": "Submit", "force": true, "timeout_ms": 7500 }),
+            true,
+        ),
+        (
+            "page.fill",
+            json!({ "tab_id": "tab_1", "selector": "#q", "value": "omasium", "timeout_ms": 6000 }),
+            true,
+        ),
+        (
+            "page.press",
+            json!({ "tab_id": "tab_1", "key": "Enter", "ref": "@e2" }),
+            false,
+        ),
+        (
+            "page.wait",
+            json!({ "tab_id": "tab_1", "url": "https://omasium.dev/", "timeout_ms": 9000 }),
+            true,
+        ),
+        (
+            "page.eval",
+            json!({ "use_focused": true, "expression": "document.title" }),
+            false,
+        ),
+        (
+            "page.extract_markdown",
+            json!({ "tab_id": "tab_1", "mode": "article" }),
+            false,
+        ),
+        (
+            "workflow.run",
+            json!({ "tab_id": "tab_1", "script": "return 1", "timeout_ms": 12000 }),
+            true,
+        ),
+    ];
+
+    for (action_name, args, expects_timeout_in_args) in cases {
+        let req = build_action_request_from_tool_call(
+            action_name,
+            Some(args.clone()),
+            format!("req-{action_name}"),
+            catalog,
+        )
+        .unwrap_or_else(|e| panic!("tool call mapping failed for '{action_name}': {e}"));
+        assert_eq!(req.action.as_str(), *action_name);
+        if let Some(tid) = args.get("tab_id").and_then(Value::as_str) {
+            assert_eq!(req.target.tab_id.as_deref(), Some(tid));
+        }
+        if args.get("use_focused").and_then(Value::as_bool) == Some(true) {
+            assert!(req.target.use_focused);
+        }
+        if let Some(ms) = args.get("timeout_ms").and_then(Value::as_u64) {
+            assert_eq!(req.timeout_ms, Some(ms));
+            if *expects_timeout_in_args {
+                assert_eq!(
+                    req.args.get("timeout_ms").and_then(Value::as_u64),
+                    Some(ms),
+                    "declared timeout_ms param must be preserved in req.args for '{action_name}'"
+                );
+            } else {
+                assert!(
+                    req.args.get("timeout_ms").is_none(),
+                    "envelope-only timeout_ms should be stripped from req.args for '{action_name}'"
+                );
+            }
+        }
+    }
+
+    // 3. Live MCP session visibility & authority boundaries for Owner vs ExternalClient.
+    let TestBrokerFixture {
+        tmp: _tmp,
+        server: broker_server,
+        shared: _shared,
+        pairing_id: _pairing_id,
+        owner_token,
+    } = start_test_broker();
+
+    // Owner sees every `page.*` and `workflow.run` tool as `granted`.
+    let owner_transport = UnixBrokerTransport::connect(
+        broker_server.socket_path(),
+        ClientHandshake::Owner { token: owner_token },
+    )
+    .expect("connect owner");
+    let owner_mcp = McpServer::new(owner_transport);
+    let (owner_resps, _, _) = run_batch(
+        &owner_mcp,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+        ],
+    );
+    let owner_tools: std::collections::BTreeMap<&str, &Value> = owner_resps[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+    for spec in &automation_specs {
+        let tool = owner_tools.get(spec.id.as_str()).unwrap_or_else(|| {
+            panic!("owner tools/list missing '{}'", spec.id);
+        });
+        assert_eq!(tool["_meta"]["omasium"]["access"], json!("granted"));
+    }
+
+    // ExternalClient hides OwnerOnly automation tools (`page.eval`, `workflow.run`, `page.copy_markdown`)
+    // and marks grant-eligible `page.*` tools as `approval_required` without `use_focused`.
+    let ext_transport = UnixBrokerTransport::connect(
+        broker_server.socket_path(),
+        ClientHandshake::External {
+            client_id: "parity-external".into(),
+        },
+    )
+    .expect("connect external");
+    let ext_mcp = McpServer::new(ext_transport);
+    let (ext_resps, _, _) = run_batch(
+        &ext_mcp,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-06-18" } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "page.eval", "arguments": { "expression": "1+1" } }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "workflow.run", "arguments": { "script": "return 1" } }
+            }),
+        ],
+    );
+    let ext_tools: std::collections::BTreeMap<&str, &Value> = ext_resps[1]["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["name"].as_str().unwrap(), t))
+        .collect();
+
+    for spec in &automation_specs {
+        if spec.authority == AuthorityRequirement::OwnerOnly {
+            assert!(
+                !ext_tools.contains_key(spec.id.as_str()),
+                "owner-only automation tool '{}' must NOT be visible to external client",
+                spec.id
+            );
+        } else {
+            let tool = ext_tools.get(spec.id.as_str()).unwrap_or_else(|| {
+                panic!(
+                    "grant-eligible automation tool '{}' should appear for external client",
+                    spec.id
+                );
+            });
+            assert_eq!(
+                tool["_meta"]["omasium"]["access"],
+                json!("approval_required")
+            );
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .get("use_focused")
+                    .is_none(),
+                "external tool '{}' must not advertise use_focused",
+                spec.id
+            );
+        }
+    }
+
+    // Direct external calls to `page.eval` and `workflow.run` fail closed with EXIT_DENIED.
+    for resp in [&ext_resps[2], &ext_resps[3]] {
+        assert_eq!(resp["result"]["isError"], json!(true));
+        assert_eq!(
+            resp["result"]["structuredContent"]["exit_code"],
+            json!(EXIT_DENIED)
+        );
+    }
+}

@@ -36,6 +36,18 @@ use crate::engine::HostSender;
 
 use super::host_protocol::HostCommand;
 
+/// Abstraction over sending [`HostCommand`] frames so [`LiveCdpBridge`] and
+/// [`LiveCdpPageBackend`] can be unit-tested in memory without a live CEF process.
+pub trait HostCommandSender: Send + Sync {
+    fn send_host_command(&self, command: &HostCommand);
+}
+
+impl HostCommandSender for HostSender {
+    fn send_host_command(&self, command: &HostCommand) {
+        self.send(command);
+    }
+}
+
 /// Reply payload delivered from `omasium-cef` (`HelperExtensionEvent::CdpResponse`) to a waiting worker.
 #[derive(Clone, Debug)]
 pub struct CdpCallReply {
@@ -67,9 +79,9 @@ impl LiveCdpBridge {
     }
 
     /// Execute a single internal CEF CDP method against `view_id` and wait up to `timeout`.
-    pub fn call(
+    pub fn call<S: HostCommandSender + ?Sized>(
         &self,
-        sender: &HostSender,
+        sender: &S,
         view_id: u64,
         method: &str,
         params: Value,
@@ -83,7 +95,7 @@ impl LiveCdpBridge {
             .unwrap()
             .insert(request_id, (view_id, tx));
 
-        sender.send(&HostCommand::ExecuteCdp {
+        sender.send_host_command(&HostCommand::ExecuteCdp {
             view_id,
             request_id,
             method: method.to_owned(),
@@ -351,27 +363,80 @@ struct RawDomProbePayload {
     nodes: Vec<RawDomNode>,
 }
 
-/// Live `omasium_automation::PageBackend` executing against a real visible CEF tab
-/// via in-process `HostCommand::ExecuteCdp` → `HelperExtensionEvent::CdpResponse`.
-pub struct LiveCdpPageBackend {
-    bridge: Arc<LiveCdpBridge>,
-    sender: HostSender,
-    target: LiveTabTarget,
-    last_snapshot: Option<AriaSnapshot>,
-    next_sub_id: u64,
-    next_route_id: u64,
+/// JavaScript probe executed over internal CEF CDP `Runtime.evaluate` after
+/// `Page.navigate` to read the real committed URL, title, readyState, and HTTP status.
+const NAV_COMMIT_PROBE_JS: &str = r#"(function() {
+  const nav = (typeof performance !== 'undefined' && performance.getEntriesByType)
+    ? performance.getEntriesByType('navigation')[0]
+    : null;
+  const status = nav && typeof nav.responseStatus === 'number' && Number.isFinite(nav.responseStatus)
+    ? Math.trunc(nav.responseStatus)
+    : 0;
+  return JSON.stringify({
+    readyState: document.readyState || '',
+    href: location.href || '',
+    title: document.title || '',
+    responseStatus: status
+  });
+})()"#;
+
+const NAV_COMMIT_TIMEOUT: Duration = Duration::from_secs(5);
+const NAV_COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NavCommitProbe {
+    #[serde(default)]
+    ready_state: String,
+    #[serde(default)]
+    href: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    response_status: Value,
 }
 
-impl LiveCdpPageBackend {
+fn parse_http_status(val: &Value) -> u16 {
+    let raw = val.as_u64().or_else(|| {
+        val.as_f64()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .map(|f| f as u64)
+    });
+    raw.and_then(|n| u16::try_from(n).ok()).unwrap_or(0)
+}
+
+fn urls_equivalent_for_nav(a: &str, b: &str) -> bool {
+    a.trim_end_matches('/') == b.trim_end_matches('/')
+}
+
+/// Live `omasium_automation::PageBackend` executing against a real visible CEF tab
+/// via in-process `HostCommand::ExecuteCdp` → `HelperExtensionEvent::CdpResponse`.
+pub struct LiveCdpPageBackend<S: HostCommandSender = HostSender> {
+    bridge: Arc<LiveCdpBridge>,
+    sender: S,
+    target: LiveTabTarget,
+    last_snapshot: Option<AriaSnapshot>,
+}
+
+impl LiveCdpPageBackend<HostSender> {
     pub fn new(bridge: Arc<LiveCdpBridge>, sender: HostSender, target: LiveTabTarget) -> Self {
+        Self::with_sender(bridge, sender, target)
+    }
+}
+
+impl<S: HostCommandSender> LiveCdpPageBackend<S> {
+    pub fn with_sender(bridge: Arc<LiveCdpBridge>, sender: S, target: LiveTabTarget) -> Self {
         Self {
             bridge,
             sender,
             target,
             last_snapshot: None,
-            next_sub_id: 1,
-            next_route_id: 1,
         }
+    }
+
+    #[cfg(test)]
+    fn target(&self) -> &LiveTabTarget {
+        &self.target
     }
 
     fn check_tab(&self, tab_id: &str) -> Result<(), AutomationError> {
@@ -423,11 +488,17 @@ impl LiveCdpPageBackend {
             .map_err(|e| AutomationError::Io(format!("DOM probe JSON parse failed: {e}")))
     }
 
-    fn probe_css_selector(&self, selector: &str) -> Result<Vec<ElementProbe>, AutomationError> {
+    fn probe_css_selector(
+        &self,
+        selector: &str,
+        id_prefix: &str,
+    ) -> Result<Vec<ElementProbe>, AutomationError> {
         let sel_json = serde_json::to_string(selector)
             .map_err(|e| AutomationError::InvalidLocator(e.to_string()))?;
+        let prefix_json = serde_json::to_string(id_prefix)
+            .map_err(|e| AutomationError::InvalidLocator(e.to_string()))?;
         let js = format!(
-            r#"(function(sel) {{
+            r#"(function(sel, prefix) {{
               function queryAllDeep(root, sel, inShadow, out) {{
                 try {{
                   const matched = root.querySelectorAll(sel);
@@ -448,7 +519,7 @@ impl LiveCdpPageBackend {
                 seq += 1;
                 let nodeId = el.getAttribute('data-omasium-node');
                 if (!nodeId) {{
-                  nodeId = 'css' + seq;
+                  nodeId = prefix + seq;
                   el.setAttribute('data-omasium-node', nodeId);
                 }}
                 const cs = window.getComputedStyle(el);
@@ -477,7 +548,7 @@ impl LiveCdpPageBackend {
                 }});
               }}
               return JSON.stringify({{ url: location.href, title: document.title || '', nodes: out }});
-            }})({sel_json})"#
+            }})({sel_json}, {prefix_json})"#
         );
         let val = self.cdp_eval_value(&js)?;
         let raw = val
@@ -490,6 +561,216 @@ impl LiveCdpPageBackend {
             .into_iter()
             .map(|n| raw_node_to_probe(&n, &payload.url, self.target.document_revision, None))
             .collect())
+    }
+
+    fn goto_with_deadline(
+        &mut self,
+        tab_id: &str,
+        url: &str,
+        commit_timeout: Duration,
+        poll_interval: Duration,
+    ) -> Result<NavigationResult, AutomationError> {
+        self.check_tab(tab_id)?;
+        let nav_reply = self
+            .bridge
+            .call(
+                &self.sender,
+                self.target.view_id,
+                "Page.navigate",
+                json!({ "url": url }),
+                None,
+                Duration::from_secs(5),
+            )
+            .map_err(AutomationError::Io)?;
+
+        if let Some(error_text) = nav_reply
+            .get("errorText")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(AutomationError::Io(format!(
+                "navigation failed: {error_text}"
+            )));
+        }
+
+        let start = Instant::now();
+        let deadline = start + commit_timeout;
+        let prev_url = self.target.url.clone();
+        let expected_same_url = urls_equivalent_for_nav(&prev_url, url);
+        let mut last_ready_sample: Option<NavCommitProbe> = None;
+        let mut last_reason;
+
+        loop {
+            match self.cdp_eval_value(NAV_COMMIT_PROBE_JS) {
+                Ok(Value::String(raw)) => match serde_json::from_str::<NavCommitProbe>(&raw) {
+                    Ok(probe) => {
+                        let is_ready =
+                            matches!(probe.ready_state.as_str(), "interactive" | "complete");
+                        if is_ready && !probe.href.is_empty() {
+                            let href_changed = probe.href != prev_url;
+                            let matches_requested = urls_equivalent_for_nav(&probe.href, url);
+                            if expected_same_url || href_changed || matches_requested {
+                                return Ok(self.commit_navigation(probe));
+                            }
+                            last_reason = format!(
+                                "waiting for navigation away from previous URL '{}'",
+                                probe.href
+                            );
+                            last_ready_sample = Some(probe);
+                        } else {
+                            last_reason = format!(
+                                "readyState='{}', href='{}'",
+                                probe.ready_state, probe.href
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        last_reason = format!("navigation probe JSON parse failed: {e}");
+                    }
+                },
+                Ok(_) => {
+                    last_reason = "navigation probe did not return JSON string".to_owned();
+                }
+                Err(err) => {
+                    last_reason = err.to_string();
+                }
+            }
+
+            if Instant::now() >= deadline {
+                if let Some(probe) = last_ready_sample {
+                    return Ok(self.commit_navigation(probe));
+                }
+                return Err(AutomationError::Timeout {
+                    operation: format!("page.goto({url})"),
+                    failing_check: None,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    last_reason,
+                });
+            }
+            std::thread::sleep(poll_interval);
+        }
+    }
+
+    fn commit_navigation(&mut self, probe: NavCommitProbe) -> NavigationResult {
+        let http_status = parse_http_status(&probe.response_status);
+        self.target.url = probe.href;
+        self.target.title = probe.title;
+        self.target.document_revision = self.target.document_revision.saturating_add(1);
+        self.last_snapshot = None;
+        NavigationResult {
+            tab_id: self.target.tab_id.clone(),
+            url: self.target.url.clone(),
+            title: self.target.title.clone(),
+            document_revision: self.target.document_revision,
+            http_status,
+        }
+    }
+
+    fn resolve_segments_scoped(
+        &mut self,
+        tab_id: &str,
+        segments: &[LocatorSegment],
+        initial_parents: Option<&[String]>,
+        dom_cache: &mut Option<RawDomProbePayload>,
+    ) -> Result<Vec<ElementProbe>, AutomationError> {
+        let mut current_parents: Option<Vec<String>> = initial_parents.map(|p| p.to_vec());
+        let mut current_probes: Vec<ElementProbe> = Vec::new();
+
+        for (seg_idx, seg) in segments.iter().enumerate() {
+            if let Some(parents) = &current_parents
+                && parents.is_empty()
+            {
+                return Ok(Vec::new());
+            }
+
+            let mut candidates = match &seg.atom {
+                SelectorAtom::Css { selector } => {
+                    self.probe_css_selector(selector, &format!("css{seg_idx}_"))?
+                }
+                _ => {
+                    if dom_cache.is_none() {
+                        *dom_cache = Some(self.probe_dom()?);
+                    }
+                    let payload = dom_cache.as_ref().expect("dom_cache populated");
+                    match_segment_atom_against_nodes(
+                        seg,
+                        &payload.nodes,
+                        &payload.url,
+                        self.target.document_revision,
+                        self.last_snapshot.as_ref(),
+                    )?
+                }
+            };
+
+            if let Some(parents) = &current_parents {
+                candidates.retain(|cand| {
+                    parents.iter().any(|parent_id| {
+                        self.is_descendant_or_self(tab_id, &cand.frame_id, parent_id, &cand.node_id)
+                    })
+                });
+            }
+
+            for filter in &seg.filters {
+                if let Some(m) = &filter.has_text {
+                    let mut next = Vec::new();
+                    for probe in candidates {
+                        if m.matches(&probe.text)? || m.matches(&probe.name)? {
+                            next.push(probe);
+                        }
+                    }
+                    candidates = next;
+                }
+                if let Some(m) = &filter.has_not_text {
+                    let mut next = Vec::new();
+                    for probe in candidates {
+                        if !m.matches(&probe.text)? && !m.matches(&probe.name)? {
+                            next.push(probe);
+                        }
+                    }
+                    candidates = next;
+                }
+                if let Some(sub_loc) = &filter.has_locator {
+                    let mut next = Vec::new();
+                    for probe in candidates {
+                        let sub = self.resolve_segments_scoped(
+                            tab_id,
+                            &sub_loc.segments,
+                            Some(std::slice::from_ref(&probe.node_id)),
+                            dom_cache,
+                        )?;
+                        if !sub.is_empty() {
+                            next.push(probe);
+                        }
+                    }
+                    candidates = next;
+                }
+                if let Some(sub_loc) = &filter.has_not_locator {
+                    let mut next = Vec::new();
+                    for probe in candidates {
+                        let sub = self.resolve_segments_scoped(
+                            tab_id,
+                            &sub_loc.segments,
+                            Some(std::slice::from_ref(&probe.node_id)),
+                            dom_cache,
+                        )?;
+                        if sub.is_empty() {
+                            next.push(probe);
+                        }
+                    }
+                    candidates = next;
+                }
+            }
+
+            if let Some(nth) = seg.nth {
+                candidates = nth.select(candidates);
+            }
+
+            current_parents = Some(candidates.iter().map(|p| p.node_id.clone()).collect());
+            current_probes = candidates;
+        }
+
+        Ok(current_probes)
     }
 
     fn find_element_script(node_id: &str) -> String {
@@ -558,14 +839,28 @@ fn raw_node_to_probe(
     }
 }
 
-fn match_segment_against_nodes(
+fn locator_needs_dom_probe(segments: &[LocatorSegment]) -> bool {
+    segments.iter().any(|seg| {
+        !matches!(seg.atom, SelectorAtom::Css { .. })
+            || seg.filters.iter().any(|f| {
+                f.has_locator
+                    .as_deref()
+                    .is_some_and(|l| locator_needs_dom_probe(&l.segments))
+                    || f.has_not_locator
+                        .as_deref()
+                        .is_some_and(|l| locator_needs_dom_probe(&l.segments))
+            })
+    })
+}
+
+fn match_segment_atom_against_nodes(
     seg: &LocatorSegment,
     nodes: &[RawDomNode],
     frame_url: &str,
     document_revision: u64,
     snapshot: Option<&AriaSnapshot>,
 ) -> Result<Vec<ElementProbe>, AutomationError> {
-    let mut matched: Vec<ElementProbe> = match &seg.atom {
+    let matched: Vec<ElementProbe> = match &seg.atom {
         SelectorAtom::SnapshotRef {
             ref_id,
             bound_revision,
@@ -682,6 +977,20 @@ fn match_segment_against_nodes(
         SelectorAtom::Css { .. } => Vec::new(),
     };
 
+    Ok(matched)
+}
+
+#[cfg(test)]
+fn match_segment_against_nodes(
+    seg: &LocatorSegment,
+    nodes: &[RawDomNode],
+    frame_url: &str,
+    document_revision: u64,
+    snapshot: Option<&AriaSnapshot>,
+) -> Result<Vec<ElementProbe>, AutomationError> {
+    let mut matched =
+        match_segment_atom_against_nodes(seg, nodes, frame_url, document_revision, snapshot)?;
+
     for filter in &seg.filters {
         if let Some(m) = &filter.has_text {
             let mut next = Vec::new();
@@ -710,7 +1019,7 @@ fn match_segment_against_nodes(
     Ok(matched)
 }
 
-impl PageBackend for LiveCdpPageBackend {
+impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
     fn current_tab_id(&self) -> Option<String> {
         Some(self.target.tab_id.clone())
     }
@@ -741,28 +1050,7 @@ impl PageBackend for LiveCdpPageBackend {
     }
 
     fn goto(&mut self, tab_id: &str, url: &str) -> Result<NavigationResult, AutomationError> {
-        self.check_tab(tab_id)?;
-        let _ = self
-            .bridge
-            .call(
-                &self.sender,
-                self.target.view_id,
-                "Page.navigate",
-                json!({ "url": url }),
-                None,
-                Duration::from_secs(5),
-            )
-            .map_err(AutomationError::Io)?;
-        self.target.url = url.to_owned();
-        self.target.document_revision = self.target.document_revision.saturating_add(1);
-        self.last_snapshot = None;
-        Ok(NavigationResult {
-            tab_id: self.target.tab_id.clone(),
-            url: self.target.url.clone(),
-            title: self.target.title.clone(),
-            document_revision: self.target.document_revision,
-            http_status: 200,
-        })
+        self.goto_with_deadline(tab_id, url, NAV_COMMIT_TIMEOUT, NAV_COMMIT_POLL_INTERVAL)
     }
 
     fn page_html(&self, tab_id: &str) -> Result<String, AutomationError> {
@@ -827,24 +1115,15 @@ impl PageBackend for LiveCdpPageBackend {
         locator: &Locator,
     ) -> Result<Vec<ElementProbe>, AutomationError> {
         self.check_tab(tab_id)?;
-        let Some(last_seg) = locator.segments.last() else {
+        if locator.segments.is_empty() {
             return Err(AutomationError::InvalidLocator("empty locator".into()));
-        };
-        if let SelectorAtom::Css { selector } = &last_seg.atom {
-            let mut matched = self.probe_css_selector(selector)?;
-            if let Some(nth) = last_seg.nth {
-                matched = nth.select(matched);
-            }
-            return Ok(matched);
         }
-        let payload = self.probe_dom()?;
-        match_segment_against_nodes(
-            last_seg,
-            &payload.nodes,
-            &payload.url,
-            self.target.document_revision,
-            self.last_snapshot.as_ref(),
-        )
+        let mut dom_cache = if locator_needs_dom_probe(&locator.segments) {
+            Some(self.probe_dom()?)
+        } else {
+            None
+        };
+        self.resolve_segments_scoped(tab_id, &locator.segments, None, &mut dom_cache)
     }
 
     fn advance_frame(&mut self, _tab_id: &str) {
@@ -905,7 +1184,14 @@ impl PageBackend for LiveCdpPageBackend {
               }}
               const anc = findDeep(document, a);
               const cand = findDeep(document, c);
-              return Boolean(anc && cand && (anc === cand || anc.contains(cand)));
+              if (!anc || !cand) return false;
+              if (anc === cand || anc.contains(cand)) return true;
+              let cur = cand;
+              while (cur) {{
+                if (cur === anc) return true;
+                cur = cur.parentNode || cur.host || null;
+              }}
+              return false;
             }})({a}, {c})"#
         );
         self.cdp_eval_value(&js)
@@ -1112,15 +1398,16 @@ impl PageBackend for LiveCdpPageBackend {
             .unwrap_or_default();
         let bytes = base64_decode_simple(data_b64);
         let bytes_len = bytes.len();
-        let sha = format!("{:016x}", fnv1a_hash(&bytes));
+        let (width, height) = parse_image_dimensions(&bytes);
+        let sha = sha256_hex(&bytes);
         if let Some(path) = &opts.path {
             std::fs::write(path, &bytes)
                 .map_err(|e| AutomationError::Io(format!("failed writing screenshot: {e}")))?;
         }
         Ok(ScreenshotArtifact {
             mime_type: format!("image/{fmt}"),
-            width: 0,
-            height: 0,
+            width,
+            height,
             bytes,
             bytes_len,
             sha256: sha,
@@ -1135,9 +1422,9 @@ impl PageBackend for LiveCdpPageBackend {
 
     fn subscribe_events(&mut self, tab_id: &str) -> Result<EventSubscriptionId, AutomationError> {
         self.check_tab(tab_id)?;
-        let id = EventSubscriptionId(self.next_sub_id);
-        self.next_sub_id += 1;
-        Ok(id)
+        Err(AutomationError::Unsupported(
+            "page event subscription requires DevTools event streaming in omasium-cef".into(),
+        ))
     }
 
     fn unsubscribe_events(&mut self, _tab_id: &str, _sub_id: EventSubscriptionId) {}
@@ -1153,9 +1440,10 @@ impl PageBackend for LiveCdpPageBackend {
         _handler: RouteHandler,
     ) -> Result<RouteId, AutomationError> {
         self.check_tab(tab_id)?;
-        let id = RouteId(self.next_route_id);
-        self.next_route_id += 1;
-        Ok(id)
+        Err(AutomationError::Unsupported(
+            "network route interception requires Fetch/network event streaming in omasium-cef"
+                .into(),
+        ))
     }
 
     fn remove_route(&mut self, _tab_id: &str, _route_id: RouteId) -> bool {
@@ -1164,10 +1452,14 @@ impl PageBackend for LiveCdpPageBackend {
 
     fn dispatch_network_request(
         &mut self,
-        _tab_id: &str,
+        tab_id: &str,
         _request: NetworkRequest,
     ) -> Result<Option<NetworkResponse>, AutomationError> {
-        Ok(None)
+        self.check_tab(tab_id)?;
+        Err(AutomationError::Unsupported(
+            "synthetic network request dispatch requires Fetch/network event streaming in omasium-cef"
+                .into(),
+        ))
     }
 
     fn pop_pending_route(&mut self, _tab_id: &str) -> Option<PendingRouteRequest> {
@@ -1176,12 +1468,14 @@ impl PageBackend for LiveCdpPageBackend {
 
     fn complete_pending_route(
         &mut self,
-        _tab_id: &str,
+        tab_id: &str,
         _pending_id: u64,
         _action: RouteAction,
     ) -> Result<NetworkResponse, AutomationError> {
+        self.check_tab(tab_id)?;
         Err(AutomationError::Unsupported(
-            "pending network route completion is unavailable in live CDP backend".into(),
+            "pending network route completion requires Fetch/network event streaming in omasium-cef"
+                .into(),
         ))
     }
 }
@@ -1325,6 +1619,7 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
         .args
         .get("timeout_ms")
         .and_then(Value::as_u64)
+        .or(req.timeout_ms)
         .unwrap_or(5_000)
         .clamp(100, 30_000);
     let force = req
@@ -1665,13 +1960,196 @@ fn map_dom_key_to_cdp(key: &str) -> (&'static str, i32) {
     }
 }
 
-fn fnv1a_hash(bytes: &[u8]) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+/// Parse real `(width, height)` pixel dimensions from PNG IHDR or JPEG SOF markers.
+fn parse_image_dimensions(bytes: &[u8]) -> (u32, u32) {
+    const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() >= 24 && bytes[0..8] == PNG_SIG && &bytes[12..16] == b"IHDR" {
+        let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+        let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+        return (width, height);
     }
-    h
+
+    // JPEG: SOI (0xFF 0xD8) followed by marker segments up to SOF0/SOF2/etc.
+    if bytes.len() >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8 {
+        let mut pos = 2usize;
+        while pos < bytes.len() {
+            while pos < bytes.len() && bytes[pos] != 0xFF {
+                pos += 1;
+            }
+            while pos < bytes.len() && bytes[pos] == 0xFF {
+                pos += 1;
+            }
+            if pos >= bytes.len() {
+                break;
+            }
+            let marker = bytes[pos];
+            pos += 1;
+            if marker == 0xD9 || marker == 0xDA {
+                // EOI or SOS (start of entropy-coded scan).
+                break;
+            }
+            if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+                continue;
+            }
+            if pos + 2 > bytes.len() {
+                break;
+            }
+            let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+            if seg_len < 2 || pos + seg_len > bytes.len() {
+                break;
+            }
+            let is_sof = (0xC0..=0xCF).contains(&marker) && !matches!(marker, 0xC4 | 0xC8 | 0xCC);
+            if is_sof && seg_len >= 7 {
+                let height = u32::from(u16::from_be_bytes([bytes[pos + 3], bytes[pos + 4]]));
+                let width = u32::from(u16::from_be_bytes([bytes[pos + 5], bytes[pos + 6]]));
+                return (width, height);
+            }
+            pos += seg_len;
+        }
+    }
+
+    (0, 0)
+}
+
+/// Pure-Rust RFC 6234 SHA-256 hex digest (zero extra crate dependencies).
+fn sha256_hex(data: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a_2f98,
+        0x7137_4491,
+        0xb5c0_fbcf,
+        0xe9b5_dba5,
+        0x3956_c25b,
+        0x59f1_11f1,
+        0x923f_82a4,
+        0xab1c_5ed5,
+        0xd807_aa98,
+        0x1283_5b01,
+        0x2431_85be,
+        0x550c_7dc3,
+        0x72be_5d74,
+        0x80de_b1fe,
+        0x9bdc_06a7,
+        0xc19b_f174,
+        0xe49b_69c1,
+        0xefbe_4786,
+        0x0fc1_9dc6,
+        0x240c_a1cc,
+        0x2de9_2c6f,
+        0x4a74_84aa,
+        0x5cb0_a9dc,
+        0x76f9_88da,
+        0x983e_5152,
+        0xa831_c66d,
+        0xb003_27c8,
+        0xbf59_7fc7,
+        0xc6e0_0bf3,
+        0xd5a7_9147,
+        0x06ca_6351,
+        0x1429_2967,
+        0x27b7_0a85,
+        0x2e1b_2138,
+        0x4d2c_6dfc,
+        0x5338_0d13,
+        0x650a_7354,
+        0x766a_0abb,
+        0x81c2_c92e,
+        0x9272_2c85,
+        0xa2bf_e8a1,
+        0xa81a_664b,
+        0xc24b_8b70,
+        0xc76c_51a3,
+        0xd192_e819,
+        0xd699_0624,
+        0xf40e_3585,
+        0x106a_a070,
+        0x19a4_c116,
+        0x1e37_6c08,
+        0x2748_774c,
+        0x34b0_bcb5,
+        0x391c_0cb3,
+        0x4ed8_aa4a,
+        0x5b9c_ca4f,
+        0x682e_6ff3,
+        0x748f_82ee,
+        0x78a5_636f,
+        0x84c8_7814,
+        0x8cc7_0208,
+        0x90be_fffa,
+        0xa450_6ceb,
+        0xbef9_a3f7,
+        0xc671_78f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09_e667,
+        0xbb67_ae85,
+        0x3c6e_f372,
+        0xa54f_f53a,
+        0x510e_527f,
+        0x9b05_688c,
+        0x1f83_d9ab,
+        0x5be0_cd19,
+    ];
+
+    let bit_len = (data.len() as u64).wrapping_mul(8);
+    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
+    padded.extend_from_slice(data);
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+
+    for chunk in padded.as_chunks::<64>().0 {
+        let mut w = [0u32; 64];
+        for (slot, word_bytes) in w.iter_mut().take(16).zip(chunk.as_chunks::<4>().0) {
+            *slot = u32::from_be_bytes(*word_bytes);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
 }
 
 fn base64_decode_simple(input: &str) -> Vec<u8> {
@@ -1880,5 +2358,640 @@ mod tests {
         assert_eq!(matched.len(), 1);
         assert_eq!(matched[0].node_id, "n2");
         assert_eq!(matched[0].role, "textbox");
+    }
+
+    type MockCdpHandler =
+        dyn Fn(u64, u64, &str, &Value) -> Option<CdpCallReply> + Send + Sync + 'static;
+
+    #[derive(Clone)]
+    struct MockCdpHost {
+        bridge: Arc<LiveCdpBridge>,
+        handler: Arc<MockCdpHandler>,
+        recorded: Arc<Mutex<Vec<(u64, String, Value)>>>,
+    }
+
+    impl MockCdpHost {
+        fn new<F>(bridge: Arc<LiveCdpBridge>, handler: F) -> Self
+        where
+            F: Fn(u64, u64, &str, &Value) -> Option<CdpCallReply> + Send + Sync + 'static,
+        {
+            Self {
+                bridge,
+                handler: Arc::new(handler),
+                recorded: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+    }
+
+    impl HostCommandSender for MockCdpHost {
+        fn send_host_command(&self, command: &HostCommand) {
+            if let HostCommand::ExecuteCdp {
+                view_id,
+                request_id,
+                method,
+                params,
+                ..
+            } = command
+            {
+                self.recorded
+                    .lock()
+                    .unwrap()
+                    .push((*view_id, method.clone(), params.clone()));
+                if let Some(reply) = (self.handler)(*view_id, *request_id, method, params) {
+                    self.bridge.complete(*request_id, reply);
+                }
+            }
+        }
+    }
+
+    fn base64_encode_test(input: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for chunk in input.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(n & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn live_cdp_unsupported_event_and_route_methods_return_explicit_unsupported_error() {
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), |_, _, _, _| None);
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+
+        assert!(matches!(
+            backend.subscribe_events("tab_1"),
+            Err(AutomationError::Unsupported(ref msg)) if msg.contains("omasium-cef")
+        ));
+        assert!(matches!(
+            backend.add_route(
+                "tab_1",
+                UrlPattern::parse("https://example.test/*").unwrap(),
+                RouteHandler::Static(RouteAction::abort(
+                    omasium_automation::AbortReason::BlockedByClient,
+                )),
+            ),
+            Err(AutomationError::Unsupported(ref msg)) if msg.contains("omasium-cef")
+        ));
+        assert!(matches!(
+            backend.dispatch_network_request(
+                "tab_1",
+                NetworkRequest {
+                    request_id: "req-1".into(),
+                    method: "GET".into(),
+                    url: "https://example.test/api".into(),
+                    headers: std::collections::BTreeMap::new(),
+                    post_data: None,
+                    resource_type: "fetch".into(),
+                    frame_id: "main".into(),
+                    timestamp_ms: 0,
+                },
+            ),
+            Err(AutomationError::Unsupported(ref msg)) if msg.contains("omasium-cef")
+        ));
+        assert!(matches!(
+            backend.complete_pending_route(
+                "tab_1",
+                99,
+                RouteAction::continue_with(None, std::collections::BTreeMap::new()),
+            ),
+            Err(AutomationError::Unsupported(ref msg)) if msg.contains("omasium-cef")
+        ));
+
+        // Unknown tab still reports UnknownTab before Unsupported.
+        assert!(matches!(
+            backend.subscribe_events("unknown_tab"),
+            Err(AutomationError::UnknownTab(_))
+        ));
+    }
+
+    #[test]
+    fn live_cdp_goto_rejects_error_text_without_corrupting_target_state() {
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), |view_id, _, method, _| {
+            assert_eq!(method, "Page.navigate");
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({
+                    "frameId": "main",
+                    "errorText": "net::ERR_NAME_NOT_RESOLVED"
+                }),
+                error: None,
+            })
+        });
+        let initial = sample_target();
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, initial.clone());
+
+        let err = backend
+            .goto("tab_1", "https://nonexistent.invalid/")
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            AutomationError::Io(ref msg) if msg.contains("navigation failed: net::ERR_NAME_NOT_RESOLVED")
+        ));
+        assert_eq!(backend.target().url, initial.url);
+        assert_eq!(backend.target().title, initial.title);
+        assert_eq!(
+            backend.target().document_revision,
+            initial.document_revision
+        );
+    }
+
+    #[test]
+    fn live_cdp_goto_correlates_committed_url_title_and_real_http_status() {
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let eval_step = Arc::new(AtomicU64::new(0));
+        let eval_step_c = Arc::clone(&eval_step);
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, _| {
+            if method == "Page.navigate" {
+                return Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({ "frameId": "main" }),
+                    error: None,
+                });
+            }
+            if method == "Runtime.evaluate" {
+                let step = eval_step_c.fetch_add(1, Ordering::SeqCst);
+                let payload = match step {
+                    // 1st navigation: stale previous URL, then loading, then committed 200 redirect.
+                    0 => json!({
+                        "readyState": "complete",
+                        "href": "https://example.test/app",
+                        "title": "Example App",
+                        "responseStatus": 200
+                    }),
+                    1 => json!({
+                        "readyState": "loading",
+                        "href": "https://docs.omasium.dev/start",
+                        "title": "",
+                        "responseStatus": 0
+                    }),
+                    2 => json!({
+                        "readyState": "interactive",
+                        "href": "https://docs.omasium.dev/start/welcome",
+                        "title": "Omasium Docs",
+                        "responseStatus": 200
+                    }),
+                    // 2nd navigation: non-HTTP scheme where responseStatus is unavailable (0).
+                    3 => json!({
+                        "readyState": "complete",
+                        "href": "data:text/html,hi",
+                        "title": "",
+                        "responseStatus": 0
+                    }),
+                    // 3rd navigation: HTTP 404 committed page.
+                    4 => json!({
+                        "readyState": "complete",
+                        "href": "https://docs.omasium.dev/missing",
+                        "title": "Not Found",
+                        "responseStatus": 404
+                    }),
+                    // 4th navigation: stays stuck loading -> must timeout without mutating state.
+                    _ => json!({
+                        "readyState": "loading",
+                        "href": "",
+                        "title": "",
+                        "responseStatus": 0
+                    }),
+                };
+                return Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({ "result": { "value": payload.to_string() } }),
+                    error: None,
+                });
+            }
+            None
+        });
+
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+
+        let nav1 = backend
+            .goto("tab_1", "https://docs.omasium.dev/start")
+            .unwrap();
+        assert_eq!(nav1.url, "https://docs.omasium.dev/start/welcome");
+        assert_eq!(nav1.title, "Omasium Docs");
+        assert_eq!(nav1.http_status, 200);
+        assert_eq!(nav1.document_revision, 2);
+        assert_eq!(
+            backend.target().url,
+            "https://docs.omasium.dev/start/welcome"
+        );
+        assert_eq!(backend.target().title, "Omasium Docs");
+
+        let nav2 = backend.goto("tab_1", "data:text/html,hi").unwrap();
+        assert_eq!(nav2.url, "data:text/html,hi");
+        assert_eq!(nav2.http_status, 0);
+        assert_eq!(nav2.document_revision, 3);
+
+        let nav3 = backend
+            .goto("tab_1", "https://docs.omasium.dev/missing")
+            .unwrap();
+        assert_eq!(nav3.url, "https://docs.omasium.dev/missing");
+        assert_eq!(nav3.title, "Not Found");
+        assert_eq!(nav3.http_status, 404);
+        assert_eq!(nav3.document_revision, 4);
+
+        let timeout_err = backend
+            .goto_with_deadline(
+                "tab_1",
+                "https://docs.omasium.dev/hang",
+                Duration::from_millis(60),
+                Duration::from_millis(10),
+            )
+            .unwrap_err();
+        assert!(matches!(timeout_err, AutomationError::Timeout { .. }));
+        assert_eq!(backend.target().url, "https://docs.omasium.dev/missing");
+        assert_eq!(backend.target().document_revision, 4);
+    }
+
+    #[test]
+    fn live_cdp_capture_screenshot_parses_png_and_jpeg_dimensions_and_computes_real_sha256() {
+        // RFC 6234 / FIPS 180-4 SHA-256 reference vectors.
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        assert_eq!(
+            sha256_hex(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+        assert_eq!(
+            sha256_hex(b"abcdefghbcdefghicdefghijdefghijkefghijklfghijklmghijklmnhijklmnoijklmnopjklmnopqklmnopqrlmnopqrsmnopqrstnopqrstu"),
+            "cf5b16a778af8380036ce59e7b0492370b249b11e8f07a51afac45037afee9d1"
+        );
+
+        // Minimal valid PNG signature + IHDR chunk (1280x720).
+        let mut png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IHDR");
+        png_bytes.extend_from_slice(&1280u32.to_be_bytes());
+        png_bytes.extend_from_slice(&720u32.to_be_bytes());
+        png_bytes.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type, comp, filter, interlace
+        png_bytes.extend_from_slice(&[0, 0, 0, 0]); // dummy CRC
+
+        // Minimal JPEG with APP0 + SOF0 (640x480).
+        let mut jpeg_sof0 = vec![
+            0xFF, 0xD8, // SOI
+            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 (len=4)
+            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0 (len=11, precision=8)
+        ];
+        jpeg_sof0.extend_from_slice(&480u16.to_be_bytes()); // height
+        jpeg_sof0.extend_from_slice(&640u16.to_be_bytes()); // width
+        jpeg_sof0.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+
+        // Minimal progressive JPEG with SOF2 (1920x1080).
+        let mut jpeg_sof2 = vec![0xFF, 0xD8, 0xFF, 0xC2, 0x00, 0x0B, 0x08];
+        jpeg_sof2.extend_from_slice(&1080u16.to_be_bytes());
+        jpeg_sof2.extend_from_slice(&1920u16.to_be_bytes());
+        jpeg_sof2.extend_from_slice(&[0x01, 0x01, 0x11, 0x00, 0xFF, 0xD9]);
+        assert_eq!(parse_image_dimensions(&jpeg_sof2), (1920, 1080));
+
+        let png_b64 = base64_encode_test(&png_bytes);
+        let jpeg_b64 = base64_encode_test(&jpeg_sof0);
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            assert_eq!(method, "Page.captureScreenshot");
+            let data = if params.get("format").and_then(Value::as_str) == Some("jpeg") {
+                jpeg_b64.clone()
+            } else {
+                png_b64.clone()
+            };
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "data": data }),
+                error: None,
+            })
+        });
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+
+        let png_shot = backend
+            .capture_screenshot(
+                "tab_1",
+                &ScreenshotOptions {
+                    format: "png".into(),
+                    full_page: false,
+                    path: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(png_shot.mime_type, "image/png");
+        assert_eq!(png_shot.width, 1280);
+        assert_eq!(png_shot.height, 720);
+        assert_eq!(png_shot.bytes, png_bytes);
+        assert_eq!(png_shot.bytes_len, png_bytes.len());
+        assert_eq!(png_shot.sha256.len(), 64);
+        assert_eq!(png_shot.sha256, sha256_hex(&png_bytes));
+
+        let jpeg_shot = backend
+            .capture_screenshot(
+                "tab_1",
+                &ScreenshotOptions {
+                    format: "jpeg".into(),
+                    full_page: false,
+                    path: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(jpeg_shot.mime_type, "image/jpeg");
+        assert_eq!(jpeg_shot.width, 640);
+        assert_eq!(jpeg_shot.height, 480);
+        assert_eq!(jpeg_shot.sha256, sha256_hex(&jpeg_sof0));
+    }
+
+    #[test]
+    fn live_cdp_bridge_fail_view_and_fail_all_pending_unblock_inflight_calls_immediately() {
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), |_, _, _, _| None);
+
+        // 1. `fail_view` unblocks view 10 immediately while leaving view 20 pending.
+        let b1 = Arc::clone(&bridge);
+        let h1 = host.clone();
+        let t1 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = b1.call(
+                &h1,
+                10,
+                "Page.navigate",
+                json!({}),
+                None,
+                Duration::from_secs(10),
+            );
+            (res, started.elapsed())
+        });
+
+        let b2 = Arc::clone(&bridge);
+        let h2 = host.clone();
+        let t2 = std::thread::spawn(move || {
+            b2.call(
+                &h2,
+                20,
+                "Runtime.evaluate",
+                json!({}),
+                None,
+                Duration::from_secs(10),
+            )
+        });
+
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while bridge.pending.lock().unwrap().len() < 2 {
+            assert!(
+                Instant::now() < wait_deadline,
+                "timed out waiting for pending calls"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        bridge.fail_view(10, "view closed");
+        let (res1, elapsed1) = t1.join().unwrap();
+        assert_eq!(res1.unwrap_err(), "view closed");
+        assert!(
+            elapsed1 < Duration::from_secs(2),
+            "fail_view did not unblock immediately: {elapsed1:?}"
+        );
+
+        // View 20 must still be pending and completable.
+        let req20 = {
+            let guard = bridge.pending.lock().unwrap();
+            assert_eq!(guard.len(), 1);
+            *guard.keys().next().unwrap()
+        };
+        bridge.complete(
+            req20,
+            CdpCallReply {
+                view_id: 20,
+                ok: true,
+                result: json!({ "alive": true }),
+                error: None,
+            },
+        );
+        assert_eq!(t2.join().unwrap().unwrap(), json!({ "alive": true }));
+
+        // 2. `fail_all_pending` immediately unblocks in-flight calls across all views.
+        let b3 = Arc::clone(&bridge);
+        let h3 = host.clone();
+        let t3 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = b3.call(
+                &h3,
+                30,
+                "Page.navigate",
+                json!({}),
+                None,
+                Duration::from_secs(10),
+            );
+            (res, started.elapsed())
+        });
+        let b4 = Arc::clone(&bridge);
+        let h4 = host.clone();
+        let t4 = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = b4.call(
+                &h4,
+                40,
+                "Runtime.evaluate",
+                json!({}),
+                None,
+                Duration::from_secs(10),
+            );
+            (res, started.elapsed())
+        });
+
+        let wait_deadline2 = Instant::now() + Duration::from_secs(2);
+        while bridge.pending.lock().unwrap().len() < 2 {
+            assert!(
+                Instant::now() < wait_deadline2,
+                "timed out waiting for pending calls"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+
+        bridge.fail_all_pending("helper host disconnected");
+        let (res3, elapsed3) = t3.join().unwrap();
+        let (res4, elapsed4) = t4.join().unwrap();
+        assert_eq!(res3.unwrap_err(), "helper host disconnected");
+        assert_eq!(res4.unwrap_err(), "helper host disconnected");
+        assert!(elapsed3 < Duration::from_secs(2));
+        assert!(elapsed4 < Duration::from_secs(2));
+        assert!(bridge.pending.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_cdp_resolve_locator_scopes_multi_segment_chains_and_filters_non_descendants() {
+        let dom_nodes = json!({
+            "url": "https://example.test/shop",
+            "title": "Shop",
+            "nodes": [
+                {
+                    "node_id": "n1",
+                    "role": "dialog",
+                    "name": "Confirm Delete",
+                    "tag": "div",
+                    "text": "Confirm Delete",
+                    "attached": true,
+                    "bbox": { "x": 10.0, "y": 10.0, "width": 300.0, "height": 200.0 }
+                },
+                {
+                    "node_id": "n2",
+                    "role": "button",
+                    "name": "Confirm",
+                    "tag": "button",
+                    "text": "Confirm",
+                    "attached": true,
+                    "bbox": { "x": 20.0, "y": 140.0, "width": 90.0, "height": 32.0 }
+                },
+                {
+                    "node_id": "n3",
+                    "role": "button",
+                    "name": "Cancel",
+                    "tag": "button",
+                    "text": "Cancel",
+                    "attached": true,
+                    "bbox": { "x": 120.0, "y": 140.0, "width": 90.0, "height": 32.0 }
+                },
+                {
+                    "node_id": "n4",
+                    "role": "button",
+                    "name": "Confirm",
+                    "tag": "button",
+                    "text": "Confirm",
+                    "attached": true,
+                    "bbox": { "x": 400.0, "y": 20.0, "width": 90.0, "height": 32.0 }
+                },
+                {
+                    "node_id": "n5",
+                    "role": "button",
+                    "name": "Buy",
+                    "tag": "button",
+                    "text": "Buy",
+                    "attached": true,
+                    "bbox": { "x": 20.0, "y": 300.0, "width": 80.0, "height": 30.0 }
+                },
+                {
+                    "node_id": "n6",
+                    "role": "button",
+                    "name": "Buy",
+                    "tag": "button",
+                    "text": "Buy",
+                    "attached": true,
+                    "bbox": { "x": 120.0, "y": 300.0, "width": 80.0, "height": 30.0 }
+                },
+                {
+                    "node_id": "n7",
+                    "role": "button",
+                    "name": "Buy",
+                    "tag": "button",
+                    "text": "Buy",
+                    "attached": true,
+                    "bbox": { "x": 500.0, "y": 300.0, "width": 80.0, "height": 30.0 }
+                }
+            ]
+        });
+
+        let card_css_nodes = json!({
+            "url": "https://example.test/shop",
+            "title": "Shop",
+            "nodes": [
+                {
+                    "node_id": "css0_1",
+                    "role": "div",
+                    "name": "Product Card",
+                    "tag": "div",
+                    "text": "Product Card Buy",
+                    "attached": true,
+                    "bbox": { "x": 10.0, "y": 260.0, "width": 260.0, "height": 120.0 }
+                }
+            ]
+        });
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            assert_eq!(method, "Runtime.evaluate");
+            let expr = params
+                .get("expression")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let value = if expr == LIVE_DOM_PROBE_JS {
+                Value::String(dom_nodes.to_string())
+            } else if expr.contains("queryAllDeep") && expr.contains("\".card\"") {
+                Value::String(card_css_nodes.to_string())
+            } else if expr.contains("const anc = findDeep(document, a);") {
+                // Ancestor/descendant edges: n1 -> {n2, n3}; css0_1 -> {n5, n6}.
+                // n4 and n7 are top-level non-descendants.
+                let is_desc = expr.ends_with(r#"("n1", "n2")"#)
+                    || expr.ends_with(r#"("n1", "n3")"#)
+                    || expr.ends_with(r#"("css0_1", "n5")"#)
+                    || expr.ends_with(r#"("css0_1", "n6")"#);
+                Value::Bool(is_desc)
+            } else {
+                panic!("unexpected Runtime.evaluate expression in test: {expr}");
+            };
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": value } }),
+                error: None,
+            })
+        });
+
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+
+        // 1. `role=dialog >> role=button[name="Confirm"]` scopes to n2 and excludes outside n4.
+        let dlg_confirm = Locator::parse(r#"role=dialog >> role=button[name="Confirm"]"#).unwrap();
+        let matched = backend.resolve_locator("tab_1", &dlg_confirm).unwrap();
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].node_id, "n2");
+
+        // 2. `css=.card >> role=button[name="Buy"] >> nth=0` excludes outside n7 BEFORE nth=0.
+        let card_buy_0 =
+            Locator::parse(r#"css=.card >> role=button[name="Buy"] >> nth=0"#).unwrap();
+        let matched_0 = backend.resolve_locator("tab_1", &card_buy_0).unwrap();
+        assert_eq!(matched_0.len(), 1);
+        assert_eq!(matched_0[0].node_id, "n5");
+
+        let card_buy_1 =
+            Locator::parse(r#"css=.card >> role=button[name="Buy"] >> nth=1"#).unwrap();
+        let matched_1 = backend.resolve_locator("tab_1", &card_buy_1).unwrap();
+        assert_eq!(matched_1.len(), 1);
+        assert_eq!(matched_1[0].node_id, "n6");
+
+        // 3. Unmatched parent short-circuits cleanly to empty results.
+        let missing_parent =
+            Locator::parse(r#"role=dialog[name="No Such Dialog"] >> role=button[name="Confirm"]"#)
+                .unwrap();
+        let matched_empty = backend.resolve_locator("tab_1", &missing_parent).unwrap();
+        assert!(matched_empty.is_empty());
     }
 }
