@@ -54,8 +54,18 @@ pub struct SyncEngine {
 }
 
 impl SyncEngine {
-    /// Create a new [`SyncEngine`] for `device_id` using `config`.
+    /// Create a new [`SyncEngine`] for `device_id` using `config`, starting at sequence `0`.
     pub fn new(device_id: DeviceId, config: SyncConfig) -> Result<Self, SyncError> {
+        Self::with_initial_sequence(device_id, config, 0)
+    }
+
+    /// Create a [`SyncEngine`] seeded with an existing monotonic `initial_seq`
+    /// (the next locally authored op will receive `initial_seq + 1`).
+    pub fn with_initial_sequence(
+        device_id: DeviceId,
+        config: SyncConfig,
+        initial_seq: u64,
+    ) -> Result<Self, SyncError> {
         let hlc = HlcClock::new(device_id.as_str())?;
         let device_name = config
             .device_name
@@ -68,11 +78,64 @@ impl SyncEngine {
             config,
             filter,
             hlc,
-            local_seq: 0,
+            local_seq: initial_seq,
             local_log: Vec::new(),
             state: SyncState::default(),
             peer_cursors: BTreeMap::new(),
         })
+    }
+
+    /// Advance the local sequence floor so future local ops are strictly greater than `min_seq`.
+    pub fn advance_local_sequence_to(&mut self, min_seq: u64) {
+        if min_seq > self.local_seq {
+            self.local_seq = min_seq;
+        }
+    }
+
+    /// Hot-reload [`SyncConfig`] in place without resetting `local_seq`, dropping
+    /// `local_log`, or replaying local operations as remote operations.
+    pub fn update_config(&mut self, config: SyncConfig) {
+        self.device_name = config
+            .device_name
+            .clone()
+            .unwrap_or_else(|| self.device_id.to_string());
+        self.filter = CategoryFilter::from_sync_config(&config);
+        self.config = config;
+    }
+
+    /// Hydrate this device's own previously persisted local op-log entries (e.g.
+    /// from its own shard on restart) without treating them as remote operations.
+    ///
+    /// - Rejects any op whose `device_id != self.device_id` with
+    ///   [`SyncError::ForeignShardWrite`].
+    /// - Strictly advances `local_seq` and the local HLC clock past every restored op.
+    /// - Populates `local_log` and `state` idempotently.
+    pub fn restore_local_ops(&mut self, ops: &[SyncOp]) -> Result<usize, SyncError> {
+        let mut sorted = ops.to_vec();
+        sorted.sort_by_key(|op| op.seq);
+        let mut restored = 0usize;
+        for op in sorted {
+            if op.device_id != self.device_id {
+                return Err(SyncError::ForeignShardWrite {
+                    local: self.device_id.to_string(),
+                    target: op.device_id.to_string(),
+                });
+            }
+            op.validate()?;
+            if op.seq > self.local_seq {
+                self.local_seq = op.seq;
+            }
+            let outcome = self.state.apply_op(&op, Some(&self.filter))?;
+            if outcome == ApplyOutcome::Applied {
+                let _ = self.hlc.receive(&op.hlc, op.hlc.wall_ms);
+                restored += 1;
+            }
+            if !self.local_log.iter().any(|existing| existing.seq == op.seq) {
+                self.local_log.push(op);
+            }
+        }
+        self.local_log.sort_by_key(|op| op.seq);
+        Ok(restored)
     }
 
     #[must_use]
@@ -376,11 +439,18 @@ impl SyncEngine {
 
     /// Ingest a single remote [`SyncOp`], enforcing firewall checks, category
     /// filtering, causal HLC clock merge, and deterministic CRDT application.
+    ///
+    /// Operations authored by this engine's own [`DeviceId`] are never applied
+    /// through the remote ingest path (local history is restored explicitly via
+    /// [`Self::restore_local_ops`]).
     pub fn apply_remote_op(
         &mut self,
         op: &SyncOp,
         now_wall_ms: u64,
     ) -> Result<ApplyOutcome, SyncError> {
+        if op.device_id == self.device_id {
+            return Ok(ApplyOutcome::DuplicateOrCompacted);
+        }
         let outcome = self.state.apply_op(op, Some(&self.filter))?;
         if outcome == ApplyOutcome::Applied {
             let _ = self.hlc.receive(&op.hlc, now_wall_ms);
@@ -439,12 +509,13 @@ impl SyncEngine {
         }
 
         let ops_appended = transport.append_local_ops(&self.local_log)?;
+        self.advance_local_sequence_to(transport.local_shard_max_seq()?);
         if let Some(local_tabs) = self.state.open_tabs_by_device.get(&self.device_id) {
             let _ = transport.write_local_tabs_snapshot(&local_tabs.snapshot)?;
         }
 
-        let (all_ops, shards_scanned) = transport.read_all_shard_ops()?;
-        let summary = self.apply_remote_ops(&all_ops, now_wall_ms)?;
+        let (remote_ops, shards_scanned) = transport.read_remote_shard_ops()?;
+        let summary = self.apply_remote_ops(&remote_ops, now_wall_ms)?;
 
         let reading_list_files_written = if self.filter.allows_category(SyncCategory::ReadingList) {
             transport.mirror_reading_list(&self.state)?

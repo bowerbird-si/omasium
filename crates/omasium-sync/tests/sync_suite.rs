@@ -2108,3 +2108,261 @@ fn hlc_exact_wall_clock_tiebreak_and_linear_vs_divergent_markdown_bodies() {
         "linear causal edits must not produce spurious conflict copies"
     );
 }
+
+#[test]
+fn durable_sequence_restore_config_reload_and_complete_sqlite_materialization() {
+    let dir = TempDir::new().unwrap();
+    let mut ulids = UlidGenerator::with_seed(0x5EED_B00B);
+    let profile_id = ProfileId::from_ulid(ulids.generate(1_000));
+    let ws_id = WorkspaceId::from_ulid(ulids.generate(1_001));
+    let ws_del_id = WorkspaceId::from_ulid(ulids.generate(1_002));
+    let folder_parent_id = omasium_core::FolderId::from_ulid(ulids.generate(1_003));
+    let folder_child_id = omasium_core::FolderId::from_ulid(ulids.generate(1_004));
+    let pin_id = PinId::from_ulid(ulids.generate(1_005));
+    let gpin_id = PinId::from_ulid(ulids.generate(1_006));
+    let rl_id = ulids.generate(1_007);
+
+    let dev_a = DeviceId::new("dev_alpha").unwrap();
+    let dev_b = DeviceId::new("dev_beta").unwrap();
+    let t_a = FolderTransport::open(dir.path(), dev_a.clone()).unwrap();
+    let t_b = FolderTransport::open(dir.path(), dev_b.clone()).unwrap();
+
+    let mut eng_a = SyncEngine::new(dev_a.clone(), folder_sync_config("alpha")).unwrap();
+    let body_text = "# Durable CRDT Article\nContains unique_fts_token_wave_b for FTS5 search.\n";
+    let body_sha = sha256_hex(body_text.as_bytes());
+
+    eng_a
+        .upsert_workspace(
+            ws_id.as_ulid().to_string(),
+            SyncWorkspace {
+                name: "Research".to_owned(),
+                icon: Some("flask".to_owned()),
+                assigned_profile_id: Some(profile_id),
+                project_link: Some(ProjectLink {
+                    git_repo: Some("https://github.com/omacom/omasium".to_owned()),
+                    t3_project: None,
+                    dev_machine: Some("workstation".to_owned()),
+                }),
+                cleanup_override: None,
+                sort_key: "000001".to_owned(),
+            },
+            10_000,
+        )
+        .unwrap();
+    eng_a
+        .upsert_workspace(
+            ws_del_id.as_ulid().to_string(),
+            SyncWorkspace {
+                name: "Temp".to_owned(),
+                icon: None,
+                assigned_profile_id: Some(profile_id),
+                project_link: None,
+                cleanup_override: None,
+                sort_key: "000002".to_owned(),
+            },
+            10_010,
+        )
+        .unwrap();
+    eng_a
+        .upsert_folder(
+            folder_parent_id.as_ulid().to_string(),
+            SyncFolder {
+                scope: SavedScope::Workspace(ws_id),
+                parent_folder_id: None,
+                title: "Docs".to_owned(),
+                kind: FolderKind::Pinned,
+                collapsed: false,
+                sort_key: "000001".to_owned(),
+            },
+            10_020,
+        )
+        .unwrap();
+    eng_a
+        .upsert_folder(
+            folder_child_id.as_ulid().to_string(),
+            SyncFolder {
+                scope: SavedScope::Workspace(ws_id),
+                parent_folder_id: Some(folder_parent_id),
+                title: "Rust".to_owned(),
+                kind: FolderKind::Pinned,
+                collapsed: true,
+                sort_key: "000002".to_owned(),
+            },
+            10_030,
+        )
+        .unwrap();
+    eng_a
+        .upsert_pin(
+            pin_id.as_ulid().to_string(),
+            SyncPin {
+                is_global: false,
+                scope: Some(SavedScope::Workspace(ws_id)),
+                folder_id: Some(folder_child_id),
+                profile_id,
+                title: "Rust Book".to_owned(),
+                home_url: "https://doc.rust-lang.org/book/".to_owned(),
+                current_url: "https://doc.rust-lang.org/book/ch01-00-getting-started.html"
+                    .to_owned(),
+                sort_key: "000001".to_owned(),
+            },
+            10_040,
+        )
+        .unwrap();
+    eng_a
+        .upsert_pin(
+            gpin_id.as_ulid().to_string(),
+            SyncPin {
+                is_global: true,
+                scope: None,
+                folder_id: None,
+                profile_id,
+                title: "Mail".to_owned(),
+                home_url: "https://mail.example.org/".to_owned(),
+                current_url: "https://mail.example.org/inbox".to_owned(),
+                sort_key: "000001".to_owned(),
+            },
+            10_050,
+        )
+        .unwrap();
+    eng_a
+        .upsert_reading_item(
+            rl_id.to_string(),
+            SyncReadingItem {
+                url: "https://example.org/wave-b".to_owned(),
+                canonical_url: "https://example.org/wave-b".to_owned(),
+                title: "Wave B Durability".to_owned(),
+                site: "example.org".to_owned(),
+                author: Some("Ada".to_owned()),
+                relative_path: "wave-b.md".to_owned(),
+                content_sha256: body_sha,
+                base_content_sha256: None,
+                body_markdown: Some(body_text.to_owned()),
+                status: ReadingStatus::Unread,
+                scroll_pct_bps: 0,
+                word_count: 12,
+                tags: vec!["sync".to_owned()],
+                saved_at_ms: 10_060,
+            },
+            10_060,
+        )
+        .unwrap();
+
+    let r1 = eng_a.sync_folder(&t_a, 10_100).unwrap();
+    assert_eq!(r1.ops_appended, 7);
+    assert_eq!(
+        r1.ops_read, 0,
+        "local shard ops must never be read as remote ops"
+    );
+
+    // Simulate full restart of Device A using persisted max sequence + restore_local_ops.
+    let (local_ops, disk_max) =
+        FolderTransport::read_device_shard_ops_readonly(dir.path(), &dev_a).unwrap();
+    assert_eq!(disk_max, 7);
+    let mut eng_a_restarted =
+        SyncEngine::with_initial_sequence(dev_a.clone(), folder_sync_config("alpha"), disk_max)
+            .unwrap();
+    eng_a_restarted.restore_local_ops(&local_ops).unwrap();
+    assert_eq!(eng_a_restarted.local_seq(), 7);
+
+    // Hot-reload config must preserve sequence and state in place.
+    eng_a_restarted.update_config(folder_sync_config("alpha-renamed"));
+    assert_eq!(eng_a_restarted.local_seq(), 7);
+
+    // Post-restart delete gets seq 8 and MUST append to disk!
+    let del_op = eng_a_restarted
+        .delete_entity(
+            SyncCategory::Workspaces,
+            ws_del_id.as_ulid().to_string(),
+            Some("cleanup".to_owned()),
+            11_000,
+        )
+        .unwrap();
+    assert_eq!(del_op.seq, 8);
+    let r2 = eng_a_restarted.sync_folder(&t_a, 11_100).unwrap();
+    assert_eq!(r2.ops_appended, 1);
+    assert_eq!(r2.ops_read, 0);
+
+    // Device B pulls all 8 ops from A, then sends a metadata-only update with empty body
+    // for the reading item — which must NOT wipe out the Markdown body in CRDT or FTS5!
+    let mut eng_b = SyncEngine::new(dev_b.clone(), folder_sync_config("beta")).unwrap();
+    let rb = eng_b.sync_folder(&t_b, 11_200).unwrap();
+    assert_eq!(rb.ops_read, 8);
+
+    let mut store_b = Store::open_in_memory("dev_beta").unwrap();
+    let report_b = eng_b.persist_to_store(&mut store_b).unwrap();
+    assert_eq!(report_b.workspaces_written, 2);
+    assert_eq!(report_b.folders_written, 2);
+    assert_eq!(report_b.pins_written, 2);
+    assert_eq!(report_b.reading_items_written, 1);
+
+    // Set a device-local Hyprland desktop mapping on store_b and verify subsequent sync preserves it!
+    store_b
+        .connection_mut()
+        .execute(
+            "UPDATE workspaces SET desktop_display = 'DP-1', desktop_slot = 4 WHERE id = ?1",
+            rusqlite::params![ws_id.as_ulid().to_string()],
+        )
+        .unwrap();
+
+    // Metadata-only update with empty body_markdown from Device B.
+    eng_b
+        .upsert_reading_item(
+            rl_id.to_string(),
+            SyncReadingItem {
+                url: "https://example.org/wave-b".to_owned(),
+                canonical_url: "https://example.org/wave-b".to_owned(),
+                title: "Wave B Durability".to_owned(),
+                site: "example.org".to_owned(),
+                author: Some("Ada".to_owned()),
+                relative_path: "wave-b.md".to_owned(),
+                content_sha256: String::new(),
+                base_content_sha256: None,
+                body_markdown: Some(String::new()),
+                status: ReadingStatus::Reading,
+                scroll_pct_bps: 4200,
+                word_count: 12,
+                tags: vec!["sync".to_owned(), "verified".to_owned()],
+                saved_at_ms: 10_060,
+            },
+            12_000,
+        )
+        .unwrap();
+    eng_b.persist_to_store(&mut store_b).unwrap();
+
+    let snap_b = store_b.load_session_snapshot().unwrap();
+    assert_eq!(
+        snap_b.workspaces.len(),
+        1,
+        "deleted workspace must be tombstoned"
+    );
+    assert_eq!(snap_b.workspaces[0].name, "Research");
+    assert_eq!(snap_b.workspaces[0].icon.as_deref(), Some("flask"));
+    assert_eq!(
+        snap_b.workspaces[0].desktop_mapping,
+        Some(DesktopMapping {
+            display: Some("DP-1".to_owned()),
+            slot: Some(4),
+        }),
+        "device-local Hyprland mapping must survive CRDT workspace merge"
+    );
+    assert_eq!(snap_b.folders.len(), 2);
+    assert_eq!(snap_b.pins.len(), 1);
+    assert_eq!(snap_b.pins[0].folder_id, Some(folder_child_id));
+    assert_eq!(snap_b.global_pins.len(), 1);
+    assert_eq!(snap_b.global_pins[0].title, "Mail");
+
+    // Verify FTS5 reading_list body survived the empty-body metadata update!
+    let hits = store_b
+        .search_reading_list("unique_fts_token_wave_b", 10)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, rl_id);
+    assert_eq!(
+        store_b.get_reading_item_body(rl_id).unwrap().as_deref(),
+        Some(body_text)
+    );
+    let items = store_b.list_reading_items().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].status, ReadingStatus::Reading);
+    store_b.check_integrity().unwrap();
+}

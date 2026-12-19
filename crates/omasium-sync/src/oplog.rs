@@ -569,6 +569,7 @@ impl SyncReadingItem {
     ) -> Self {
         let clamped = rec.scroll_pct.clamp(0.0, 1.0);
         let bps = (clamped * 10_000.0).round() as u16;
+        let body_markdown = body_markdown.filter(|b| !b.is_empty());
         let computed_sha = body_markdown
             .as_deref()
             .map(|b| sha256_hex(b.as_bytes()))
