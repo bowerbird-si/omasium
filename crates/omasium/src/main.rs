@@ -69,7 +69,7 @@ use shell::host_protocol::{
     validate_reader_image_url,
 };
 use shell::icons::{Icon, icon_svg, keybind_tooltip};
-use shell::layout::{PanelPresentation, UltraNarrowSide};
+use shell::layout::{PanelPresentation, UltraNarrowSide, WorkspaceSwitcherPlacement};
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
 };
@@ -99,6 +99,7 @@ use shell::reader_view::{
     html_from_a11y_tree, render_reader_viewport, resolve_local_fixture_figure_image,
     save_article_to_reading_list_file,
 };
+use shell::settings::{SettingsSection, SettingsSnapshot, render_settings_page};
 use shell::shortcuts::{
     EscapeAction, EscapeContext, FocusRegion, HELD_CTRL_HINT_DELAY, HeldCtrlHints,
     HeldCtrlTransition, cycle_focus_region, resolve_escape_action,
@@ -155,6 +156,7 @@ actions!(
         ToggleDownloadsArchive,
         ToggleWorkspaceDropdown,
         ToggleTabOverview,
+        ToggleSettings,
         ToggleShortcutGuide,
         TogglePalette,
         TogglePaletteCommands,
@@ -297,6 +299,14 @@ pub(crate) struct Shell {
     last_synced_color_scheme: Option<(bool, u32)>,
     last_disconnect_error: Option<String>,
     synthetic_surface: Option<SyntheticSurfaceState>,
+    chrome_flags_cache: std::cell::RefCell<Option<ChromeFlagsCacheEntry>>,
+}
+
+struct ChromeFlagsCacheEntry {
+    url: String,
+    pin_id: Option<omasium_core::PinId>,
+    has_note: bool,
+    lowered_shield: bool,
 }
 
 impl Shell {
@@ -550,7 +560,15 @@ impl Shell {
                 match event {
                     InputEvent::PressEnter { .. } => {
                         let value = input.read(cx).value();
-                        if let Some(page) = Page::resolve(&value) {
+                        let trimmed = value.trim();
+                        if trimmed.eq_ignore_ascii_case("omasium://settings")
+                            || trimmed.eq_ignore_ascii_case("omasium://settings/")
+                        {
+                            this.address_editing = false;
+                            this.chrome.fullscreen_bar_revealed = false;
+                            this.restore_address(window, cx);
+                            this.open_overlay(OverlayKind::Settings, window, cx);
+                        } else if let Some(page) = Page::resolve(&value) {
                             this.address_editing = false;
                             this.chrome.fullscreen_bar_revealed = false;
                             this.navigate_to(page, window, cx);
@@ -1070,6 +1088,7 @@ impl Shell {
             last_synced_color_scheme: None,
             last_disconnect_error: None,
             synthetic_surface: None,
+            chrome_flags_cache: std::cell::RefCell::new(None),
         };
         shell.apply_engine_effects(initial_effects, window, cx);
         shell.tick_ram_engine(window, cx);
@@ -1250,13 +1269,35 @@ impl Shell {
     // Store & Note Queries (merged cleanly across SQLite + NotesStore)
     // -------------------------------------------------------------------------
 
-    pub(crate) fn active_has_note(&self) -> bool {
+    pub(crate) fn invalidate_chrome_flags_cache(&self) {
+        self.chrome_flags_cache.borrow_mut().take();
+    }
+
+    fn active_chrome_flags(&self) -> (bool, bool) {
         let Some(tab) = self.controller.active_tab() else {
-            return false;
+            return (false, false);
         };
         let pin_id = tab.pin_id.or(tab.global_pin_id);
-        page_has_note(&self.notes_store, &tab.current_url, pin_id)
-            || self.controller.active_has_note()
+        if let Some(entry) = self.chrome_flags_cache.borrow().as_ref()
+            && entry.url == tab.current_url
+            && entry.pin_id == pin_id
+        {
+            return (entry.has_note, entry.lowered_shield);
+        }
+        let has_note = page_has_note(&self.notes_store, &tab.current_url, pin_id)
+            || self.controller.active_has_note();
+        let lowered_shield = self.controller.active_show_lowered_shield();
+        *self.chrome_flags_cache.borrow_mut() = Some(ChromeFlagsCacheEntry {
+            url: tab.current_url.clone(),
+            pin_id,
+            has_note,
+            lowered_shield,
+        });
+        (has_note, lowered_shield)
+    }
+
+    pub(crate) fn active_has_note(&self) -> bool {
+        self.active_chrome_flags().0
     }
 
     pub(crate) fn list_bookmarks_live(&self) -> Vec<BookmarkRecord> {
@@ -1414,6 +1455,38 @@ impl Shell {
                 cx,
             );
             let _ = envelope.reply_tx.send(resp);
+            cx.notify();
+            return;
+        }
+
+        if action_name == "settings.open" {
+            let section = envelope
+                .request
+                .args
+                .get("section")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|s| match s.to_ascii_lowercase().as_str() {
+                    "general" => Some(SettingsSection::General),
+                    "appearance" => Some(SettingsSection::Appearance),
+                    "reader" => Some(SettingsSection::Reader),
+                    "privacy" | "shield" => Some(SettingsSection::Privacy),
+                    "system" | "memory" | "sync" => Some(SettingsSection::System),
+                    "lua" | "config" => Some(SettingsSection::LuaConfig),
+                    _ => None,
+                });
+            if let Some(sec) = section {
+                self.chrome.settings_section = sec;
+            }
+            if self.chrome.overlay != Some(OverlayKind::Settings) {
+                self.open_overlay(OverlayKind::Settings, window, cx);
+            }
+            let _ = envelope.reply_tx.send(omasium_protocol::ActionResponse::ok(
+                &envelope.request,
+                serde_json::json!({
+                    "open": true,
+                    "section": self.chrome.settings_section.label(),
+                }),
+            ));
             cx.notify();
             return;
         }
@@ -1742,40 +1815,79 @@ impl Shell {
         }
         let url = self.committed_address().to_owned();
         let page = Page::from_stored_url(&url);
-        // If another primary Omasium instance is listening on the local broker socket,
-        // promote directly into a new tab there; otherwise open a full Browser window.
+        let render_pref = self.render_preference;
+        let current_win_id = window.window_handle().window_id();
+
+        // First try zero-blocking same-process promotion directly into an open primary Browser window.
+        for handle in cx.windows() {
+            if handle.window_id() == current_win_id {
+                continue;
+            }
+            if let Some(shell_win) = handle.downcast::<Shell>() {
+                let is_browser = shell_win
+                    .read_with(cx, |shell, _| shell.window_mode == WindowMode::Browser)
+                    .unwrap_or(false);
+                if is_browser {
+                    let page_clone = page.clone();
+                    let _ = shell_win.update(cx, |shell, target_win, cx| {
+                        shell.open_page_in_new_tab(page_clone, target_win, cx);
+                        target_win.activate_window();
+                    });
+                    window.remove_window();
+                    return;
+                }
+            }
+        }
+
+        // Otherwise attempt non-blocking cross-process broker IPC off the GPUI thread,
+        // falling back to opening a new Browser window if no primary instance answers.
         let sock = shell::broker_bridge::resolve_broker_socket_path();
         let token_path = PathBuf::from(format!("{}.token", sock.display()));
-        let promoted_via_ipc = if sock.exists()
-            && let Ok(raw_tok) = std::fs::read_to_string(&token_path)
-            && !raw_tok.trim().is_empty()
-            && let Ok(mut client) = omasium_broker::BrokerClient::connect_owner(
-                &sock,
-                omasium_broker::PairingToken::from_raw(raw_tok.trim().to_owned()),
-            ) {
-            let req = omasium_protocol::ActionRequest::new(
-                "peek-promote",
-                omasium_protocol::ActionId::new("tab.open"),
-            )
-            .with_args(serde_json::json!({ "url": url, "activate": true }));
-            client
-                .send(&req)
-                .is_ok_and(|r| r.status == omasium_protocol::ActionStatus::Ok)
-        } else {
-            false
-        };
-        if !promoted_via_ipc {
-            open_omasium_window(
-                page,
-                false,
-                self.render_preference,
-                None,
-                WindowMode::Browser,
-                true,
-                cx,
-            );
-        }
         window.remove_window();
+        cx.spawn(async move |_, cx| {
+            let promoted = cx
+                .background_executor()
+                .spawn(async move {
+                    if !sock.exists() {
+                        return false;
+                    }
+                    let Ok(raw_tok) = std::fs::read_to_string(&token_path) else {
+                        return false;
+                    };
+                    if raw_tok.trim().is_empty() {
+                        return false;
+                    }
+                    let Ok(mut client) = omasium_broker::BrokerClient::connect_owner(
+                        &sock,
+                        omasium_broker::PairingToken::from_raw(raw_tok.trim().to_owned()),
+                    ) else {
+                        return false;
+                    };
+                    let req = omasium_protocol::ActionRequest::new(
+                        "peek-promote",
+                        omasium_protocol::ActionId::new("tab.open"),
+                    )
+                    .with_args(serde_json::json!({ "url": url, "activate": true }));
+                    client
+                        .send(&req)
+                        .is_ok_and(|r| r.status == omasium_protocol::ActionStatus::Ok)
+                })
+                .await;
+            if !promoted {
+                cx.update(|app| {
+                    open_omasium_window(
+                        page,
+                        false,
+                        render_pref,
+                        None,
+                        WindowMode::Browser,
+                        true,
+                        app,
+                    );
+                });
+            }
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_site_routing_rule_for_active(
@@ -3899,7 +4011,10 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.reader_scroll_inertia_task.is_some() && self.reader_scroll_tab == Some(tab_id) {
+        if self.reader_scroll_inertia_task.is_some()
+            && self.reader_scroll_tab == Some(tab_id)
+            && !initial_wait.is_zero()
+        {
             return;
         }
         self.reader_scroll_tab = Some(tab_id);
@@ -4999,6 +5114,7 @@ impl Shell {
         }
         let wire_mode = store_to_wire_shield_mode(mode);
         let cmd = self.controller.set_host_shield_mode(&host, wire_mode);
+        self.invalidate_chrome_flags_cache();
         self.send_host_command(cmd);
         self.show_toast(format!("Shield for {host}: {}", mode.as_str()), window, cx);
     }
@@ -5462,6 +5578,7 @@ impl Shell {
             deleted_at: None,
         };
         let _ = store.upsert_note_meta(&rec, &doc.content);
+        self.invalidate_chrome_flags_cache();
     }
 
     pub(crate) fn reload_active_note_from_disk(
@@ -5470,6 +5587,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         self.sync_note_editor_for_active_tab(window, cx);
+        self.invalidate_chrome_flags_cache();
         self.right_panel.note_status_message = Some("Reloaded from disk".into());
         cx.notify();
     }
@@ -5922,6 +6040,7 @@ impl Shell {
             "archive.downloads" => self.open_archive_at_scope(ArchiveScope::Downloads, window, cx),
             "overview.toggle" => self.open_overlay(OverlayKind::TabOverview, window, cx),
             "shortcuts.guide" => self.open_overlay(OverlayKind::ShortcutGuide, window, cx),
+            "settings.open" => self.open_overlay(OverlayKind::Settings, window, cx),
             "workspace.switch" => self.open_overlay(OverlayKind::WorkspaceDropdown, window, cx),
             "workspace.new" => self.open_new_workspace_prompt(window, cx),
             "workspace.change_icon" => self.open_workspace_icon_picker_for_active(window, cx),
@@ -6054,33 +6173,42 @@ impl Shell {
         }
     }
 
-    fn reload_lua_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn apply_live_config_effects(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cfg = self.config_manager.config().clone();
+        self.right_panel.apply_config(&cfg.panel);
+        self.notes_store = NotesStore::from_config(&cfg.notes);
+        self.controller.set_reading_list_config(&cfg.reading_list);
+        self.controller.apply_memory_config(&cfg.memory);
+        self.controller.sync_configured_workspaces(&cfg.workspaces);
+        let sync_data_dir = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join("omasium");
+        self.sync_manager
+            .reload_config(cfg.sync.clone(), &sync_data_dir);
+        self.mpris.update_config(cfg.media.clone());
+        self.send_host_command(HostCommand::ConfigureDownloads {
+            download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
+            write_origin_xattr: cfg.downloads.write_origin_xattr,
+        });
+        for reader in self.reader_tabs.values_mut() {
+            reader.font_size = (cfg.reader.font_size as f32).clamp(12.0, 32.0);
+        }
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.invalidate_chrome_flags_cache();
+        cx.notify();
+    }
+
+    pub(crate) fn reload_lua_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let outcome = self.config_manager.reload();
         if outcome.applied {
-            let cfg = self.config_manager.config().clone();
-            self.right_panel.apply_config(&cfg.panel);
-            self.notes_store = NotesStore::from_config(&cfg.notes);
-            self.controller.set_reading_list_config(&cfg.reading_list);
-            self.controller.apply_memory_config(&cfg.memory);
-            self.controller.sync_configured_workspaces(&cfg.workspaces);
-            let sync_data_dir = std::env::var_os("XDG_DATA_HOME")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-                .or_else(|| {
-                    std::env::var_os("HOME")
-                        .filter(|v| !v.is_empty())
-                        .map(|h| PathBuf::from(h).join(".local/share"))
-                })
-                .unwrap_or_else(|| PathBuf::from("/tmp"))
-                .join("omasium");
-            self.sync_manager
-                .reload_config(cfg.sync.clone(), &sync_data_dir);
-            self.mpris.update_config(cfg.media.clone());
-            self.send_host_command(HostCommand::ConfigureDownloads {
-                download_dir: expand_tilde(&cfg.downloads.dir).display().to_string(),
-                write_origin_xattr: cfg.downloads.write_origin_xattr,
-            });
-            self.sync_note_editor_for_active_tab(window, cx);
+            self.apply_live_config_effects(window, cx);
             self.show_toast("Reloaded Lua configuration", window, cx);
         } else {
             let count = outcome.diagnostics.len();
@@ -6090,6 +6218,177 @@ impl Shell {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn settings_snapshot(&self) -> SettingsSnapshot {
+        let active = self.config_manager.active();
+        let mem = self.controller.memory_status();
+        let preset_label = match mem.policy_preset {
+            omasium_ram::MemoryPreset::Light => "Light",
+            omasium_ram::MemoryPreset::Balanced => "Balanced",
+            omasium_ram::MemoryPreset::Performance => "Performance",
+            omasium_ram::MemoryPreset::Custom => "Custom",
+        };
+        let ram_pressure_summary = format!(
+            "{:?} pressure · {} MiB budget · {} max renderers",
+            mem.pressure_level, mem.budget_mb, mem.max_active_renderers
+        );
+        let sync_snap = self.sync_manager.snapshot();
+        let sync_summary = format!(
+            "Mode: {} · {} synced entities · {}",
+            sync_snap.mode_label,
+            sync_snap.live_entities,
+            sync_snap
+                .last_summary
+                .as_deref()
+                .unwrap_or(&sync_snap.folder_path)
+        );
+        SettingsSnapshot {
+            config: active.config.clone(),
+            provenance: active.provenance.clone(),
+            ui_overrides: self.config_manager.ui_overrides().clone(),
+            config_lua_path: self.config_manager.config_path().display().to_string(),
+            config_lua_loaded: active.loaded_from.is_some(),
+            ui_prefs_path: self.config_manager.ui_prefs_path().display().to_string(),
+            workspace_switcher_placement: self.chrome.workspace_switcher_placement,
+            ram_preset_label: preset_label.to_owned(),
+            ram_pressure_summary,
+            sync_summary,
+        }
+    }
+
+    pub(crate) fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.settings_section = section;
+        self.chrome
+            .settings_scroll
+            .set_offset(gpui::point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn apply_settings_ui_override(
+        &mut self,
+        field: &str,
+        value: serde_json::Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.config_manager.set_ui_override(field, value) {
+            Ok(omasium_config::UiOverrideStatus::Applied) => {
+                if let Err(err) = self.config_manager.save_ui_overrides() {
+                    self.show_toast(format!("Failed saving UI prefs: {err}"), window, cx);
+                    return;
+                }
+                self.apply_live_config_effects(window, cx);
+                self.show_toast(format!("Saved {field}"), window, cx);
+            }
+            Ok(omasium_config::UiOverrideStatus::ShadowedByLua { line, .. }) => {
+                let line_note = line.map_or_else(String::new, |l| format!(" (line {l})"));
+                self.show_toast(
+                    format!("{field} is managed by config.lua{line_note} — edit in Lua Config"),
+                    window,
+                    cx,
+                );
+            }
+            Err(err) => {
+                self.show_toast(format!("Invalid setting {field}: {err}"), window, cx);
+            }
+        }
+    }
+
+    pub(crate) fn set_settings_bool(
+        &mut self,
+        field: &str,
+        value: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_settings_ui_override(field, serde_json::Value::Bool(value), window, cx);
+    }
+
+    pub(crate) fn set_settings_str(
+        &mut self,
+        field: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_settings_ui_override(
+            field,
+            serde_json::Value::String(value.to_owned()),
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn set_settings_u64(
+        &mut self,
+        field: &str,
+        value: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.apply_settings_ui_override(field, serde_json::Value::from(value), window, cx);
+    }
+
+    pub(crate) fn clear_settings_ui_override(
+        &mut self,
+        field: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.config_manager.clear_ui_override(field) {
+            Ok(true) => {
+                self.apply_live_config_effects(window, cx);
+                self.show_toast(format!("Reset {field} to default"), window, cx);
+            }
+            Ok(false) => {}
+            Err(err) => self.show_toast(format!("Reset failed: {err}"), window, cx),
+        }
+    }
+
+    pub(crate) fn reset_all_settings_ui_overrides(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.config_manager.clear_all_ui_overrides() {
+            Ok(n) => {
+                self.apply_live_config_effects(window, cx);
+                self.show_toast(format!("Reset {n} UI override(s)"), window, cx);
+            }
+            Err(err) => self.show_toast(format!("Reset failed: {err}"), window, cx),
+        }
+    }
+
+    pub(crate) fn open_config_lua_in_editor(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.config_manager.ensure_starter_config_lua() {
+            Ok(path) => match open_note_in_external_editor(&path) {
+                Ok(editor) => {
+                    self.show_toast(format!("Opened config.lua in {editor}"), window, cx);
+                }
+                Err(err) => {
+                    self.show_toast(format!("Could not open config.lua: {err}"), window, cx);
+                }
+            },
+            Err(err) => self.show_toast(format!("Could not prepare config.lua: {err}"), window, cx),
+        }
+    }
+
+    pub(crate) fn set_workspace_switcher_placement(
+        &mut self,
+        placement: WorkspaceSwitcherPlacement,
+        cx: &mut Context<Self>,
+    ) {
+        self.chrome.workspace_switcher_placement = placement;
+        cx.notify();
     }
 
     pub(crate) fn open_archive_at_scope(
@@ -7562,7 +7861,10 @@ impl Shell {
             ),
             archive_open: self.chrome.overlay == Some(OverlayKind::Archive),
             peek_open: self.chrome.peek_open,
-            tab_overview_open: self.chrome.overlay == Some(OverlayKind::TabOverview),
+            tab_overview_open: matches!(
+                self.chrome.overlay,
+                Some(OverlayKind::TabOverview | OverlayKind::Settings)
+            ),
             rail_presentation: layout.rail_presentation,
             right_panel_presentation: layout.right_panel_presentation,
             focus_region,
@@ -9792,8 +10094,7 @@ impl Render for Shell {
         let committed_url = self.committed_address().to_owned();
         let workspace_label = self.controller.workspace_chip_label();
         let rail_open = !self.controller.rail_folded();
-        let has_note = self.active_has_note();
-        let show_lowered_shield = self.controller.active_show_lowered_shield();
+        let (has_note, show_lowered_shield) = self.active_chrome_flags();
         let download_linger =
             Duration::from_secs(self.config_manager.config().downloads.pill_linger_secs);
         let download_pill =
@@ -9843,6 +10144,16 @@ impl Render for Shell {
                 &theme,
                 cx,
             )
+        } else if self.chrome.overlay == Some(OverlayKind::Settings) {
+            let snap = self.settings_snapshot();
+            render_settings_page(
+                self.chrome.settings_section,
+                &snap,
+                &self.chrome.settings_scroll,
+                &theme,
+                cx,
+            )
+            .into_any_element()
         } else if let Some(split) = self.controller.active_split() {
             self.render_split_viewport(split, layout.page_bounds, &theme, window, cx)
         } else if let Some(active_tid) = self.controller.active_tab_id() {
@@ -10088,6 +10399,13 @@ impl Render for Shell {
                     }
                     return;
                 }
+                if kind == OverlayKind::Settings && key.key == "tab" {
+                    let reverse = key.modifiers.shift;
+                    let next = this.chrome.settings_section.step(reverse);
+                    this.select_settings_section(next, cx);
+                    cx.stop_propagation();
+                    return;
+                }
                 if key.modifiers != Modifiers::default() {
                     return;
                 }
@@ -10217,6 +10535,9 @@ impl Render for Shell {
             )
             .on_action(cx.listener(|this, _: &ToggleTabOverview, window, cx| {
                 this.open_overlay(OverlayKind::TabOverview, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+                this.open_overlay(OverlayKind::Settings, window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleShortcutGuide, window, cx| {
                 this.open_overlay(OverlayKind::ShortcutGuide, window, cx)
@@ -10792,6 +11113,7 @@ fn main() {
                 KeyBinding::new("ctrl-shift-\\", OpenVaultPicker, Some("Browser")),
                 KeyBinding::new("ctrl-shift-|", OpenVaultPicker, Some("Browser")),
                 KeyBinding::new("ctrl-shift-a", ToggleTabOverview, Some("Browser")),
+                KeyBinding::new("ctrl-,", ToggleSettings, None),
                 KeyBinding::new("ctrl-shift-/", ToggleShortcutGuide, None),
                 KeyBinding::new("ctrl-?", ToggleShortcutGuide, None),
                 KeyBinding::new("ctrl-k", TogglePalette, Some("Browser")),

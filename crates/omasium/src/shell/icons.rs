@@ -84,6 +84,7 @@ pub enum Icon {
     Puzzle,
     Moon,
     Archive,
+    Settings,
 }
 
 impl Icon {
@@ -158,6 +159,7 @@ impl Icon {
         Self::Puzzle,
         Self::Moon,
         Self::Archive,
+        Self::Settings,
     ];
 
     /// Asset key registered in [`OmasiumAssets`].
@@ -234,6 +236,7 @@ impl Icon {
             Self::Puzzle => "icons/puzzle.svg",
             Self::Moon => "icons/moon.svg",
             Self::Archive => "icons/archive.svg",
+            Self::Settings => "icons/settings.svg",
         }
     }
 
@@ -450,6 +453,9 @@ impl Icon {
             }
             Self::Archive => {
                 r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="4.5" rx="1.2"/><path d="M5 8.5v10a1.5 1.5 0 0 0 1.5 1.5h11a1.5 1.5 0 0 0 1.5-1.5v-10"/><path d="M10 13h4"/></svg>"##
+            }
+            Self::Settings => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#000" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6.5" x2="20" y2="6.5"/><circle cx="9" cy="6.5" r="2.2" fill="none"/><line x1="4" y1="12" x2="20" y2="12"/><circle cx="15" cy="12" r="2.2" fill="none"/><line x1="4" y1="17.5" x2="20" y2="17.5"/><circle cx="10" cy="17.5" r="2.2" fill="none"/></svg>"##
             }
         }
     }

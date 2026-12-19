@@ -50,6 +50,10 @@ const GO_TO_GROUP: ShortcutGroup = ShortcutGroup {
             label: "Tab overview",
             keys: &["Ctrl", "⇧", "A"],
         },
+        ShortcutEntry {
+            label: "Settings / Control Centre",
+            keys: &["Ctrl", ","],
+        },
     ],
 };
 

@@ -39,6 +39,7 @@ pub mod peek_pip;
 pub mod permissions;
 pub mod rail;
 pub mod reader_view;
+pub mod settings;
 pub mod shortcut_guide;
 pub mod shortcuts;
 pub mod switcher;

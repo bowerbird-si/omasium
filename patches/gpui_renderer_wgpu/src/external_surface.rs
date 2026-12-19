@@ -266,6 +266,7 @@ struct RegistryState {
     bindings_by_image: HashMap<ImageId, BindingEntry>,
     image_by_texture: HashMap<AtlasTextureId, ImageId>,
     device_lost_listeners: Vec<DeviceLostCallback>,
+    cached_capabilities: Option<(u64, GpuSurfaceCapabilities)>,
 }
 
 /// Process-local active surface registry for the live GPUI window renderer.
@@ -306,6 +307,7 @@ impl ExternalSurfaceRegistry {
                 bindings_by_image: HashMap::new(),
                 image_by_texture: HashMap::new(),
                 device_lost_listeners: Vec::new(),
+                cached_capabilities: None,
             }),
             cpu_upload_bytes: AtomicU64::new(0),
             frames_submitted: AtomicU64::new(0),
@@ -337,13 +339,28 @@ impl ExternalSurfaceRegistry {
             .push(Box::new(listener));
     }
 
-    /// Queries real Vulkan / wgpu DMA-BUF import capabilities on GPUI's device.
+    /// Queries real Vulkan / wgpu DMA-BUF import capabilities on GPUI's device,
+    /// cached per `device_generation` so 120 Hz rendering never re-probes the driver.
     pub fn capabilities(&self) -> GpuSurfaceCapabilities {
-        let (adapter, device) = {
+        let (adapter, device, device_gen) = {
             let state = self.state.lock();
-            (state.adapter.clone(), Arc::clone(&state.device))
+            if let Some((cached_gen, cached)) = &state.cached_capabilities
+                && *cached_gen == state.device_generation
+            {
+                return cached.clone();
+            }
+            (
+                state.adapter.clone(),
+                Arc::clone(&state.device),
+                state.device_generation,
+            )
         };
-        query_capabilities(adapter.as_ref(), &device)
+        let caps = query_capabilities(adapter.as_ref(), &device);
+        let mut state = self.state.lock();
+        if state.device_generation == device_gen {
+            state.cached_capabilities = Some((device_gen, caps.clone()));
+        }
+        caps
     }
 
     /// Allocates a synthetic checkerboard texture rendered purely on GPUI's GPU
@@ -584,6 +601,7 @@ impl ExternalSurfaceRegistry {
             state.device = Arc::clone(&context.device);
             state.queue = Arc::clone(&context.queue);
             state.device_generation = state.device_generation.wrapping_add(1);
+            state.cached_capabilities = None;
             let new_generation = state.device_generation;
             let callbacks: Vec<ReleaseCallback> = state
                 .bindings_by_image
@@ -610,6 +628,7 @@ impl ExternalSurfaceRegistry {
         let (new_generation, callbacks) = {
             let mut state = self.state.lock();
             state.device_generation = state.device_generation.wrapping_add(1);
+            state.cached_capabilities = None;
             let new_generation = state.device_generation;
             let callbacks: Vec<ReleaseCallback> = state
                 .bindings_by_image

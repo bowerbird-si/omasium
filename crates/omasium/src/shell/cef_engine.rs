@@ -1930,6 +1930,17 @@ impl ShellController {
             .flatten()
     }
 
+    /// Current navigable web [`Route`] for `view_id`, used to rehydrate surviving views
+    /// cleanly whenever `omasium-cef` restarts or switches render mode (e.g. Vulkan -> Software).
+    #[must_use]
+    pub fn view_current_route(&self, view_id: ViewId) -> Option<Route> {
+        let tab = self.state.tab_by_view(view_id)?;
+        match Page::from_stored_url(&tab.current_url) {
+            Page::Web(route) => Some(route),
+            _ => None,
+        }
+    }
+
     /// Return `(profile_id_str, profile_name, is_private)` for `view_id`.
     #[must_use]
     pub fn profile_info_for_view(&self, view_id: ViewId) -> (String, String, bool) {

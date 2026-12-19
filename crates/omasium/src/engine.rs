@@ -231,8 +231,8 @@ impl HostSender {
 pub struct HostSession {
     socket: Arc<Mutex<UnixStream>>,
     frame_channel: Option<FrameChannel>,
-    child: Child,
-    _profile: tempfile::TempDir,
+    child: Option<Child>,
+    _profile: Option<tempfile::TempDir>,
 }
 
 pub struct HostChannels {
@@ -385,8 +385,8 @@ impl HostSession {
         let session = Self {
             socket: Arc::new(Mutex::new(socket)),
             frame_channel,
-            child,
-            _profile: home,
+            child: Some(child),
+            _profile: Some(home),
         };
 
         let queue_state = Arc::new(Mutex::new(HostControlQueueState {
@@ -475,19 +475,32 @@ impl Drop for HostSession {
         if let Ok(socket) = self.socket.lock() {
             let _ = socket.shutdown(Shutdown::Both);
         }
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            match self.child.try_wait() {
-                Ok(Some(_)) => return,
-                Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(10)),
-                _ => {
-                    eprintln!("omasium: engine failed to shut down in time");
-                    let _ = self.child.kill();
-                    let _ = self.child.wait();
-                    return;
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let profile = self._profile.take();
+        // Reap the CEF helper asynchronously so switching render modes or closing a window
+        // never blocks GPUI's UI thread for up to 4 seconds while Chromium flushes/exits.
+        let _ = thread::Builder::new()
+            .name("omasium-cef-reaper".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(4);
+                loop {
+                    match child.try_wait() {
+                        Ok(Some(_)) => break,
+                        Ok(None) if Instant::now() < deadline => {
+                            thread::sleep(Duration::from_millis(15));
+                        }
+                        _ => {
+                            eprintln!("omasium: engine failed to shut down in time");
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            break;
+                        }
+                    }
                 }
-            }
-        }
+                drop(profile);
+            });
     }
 }
 
