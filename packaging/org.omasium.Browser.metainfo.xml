@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.omasium.Browser</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Omasium</name>
+  <summary>Browse the web with keyboard shortcuts on Wayland</summary>
+  <description>
+    <p>Organize tabs into workspaces, search commands from the keyboard, and take notes alongside web pages. Omasium combines a native Rust shell with a separate Chromium engine.</p>
+  </description>
+  <launchable type="desktop-id">omasium.desktop</launchable>
+  <url type="homepage">https://github.com/bowerbird-si/omasium</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Browser window with workspace and tab navigation</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/bowerbird-si/omasium/f4067e5b82f1651fd25b6bc83097ae25a0fd32ef/pr-31/01-main-shell.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Search for browser commands from the keyboard</caption>
+      <image type="source" width="1440" height="900">https://raw.githubusercontent.com/bowerbird-si/omasium/f4067e5b82f1651fd25b6bc83097ae25a0fd32ef/pr-31/06-command-palette.png</image>
+    </screenshot>
+  </screenshots>
+</component>

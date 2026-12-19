@@ -120,6 +120,7 @@ if command -v strip >/dev/null 2>&1; then
 fi
 
 # 3. Desktop integration & docs
+install -Dm644 packaging/org.omasium.Browser.metainfo.xml "${BUNDLE}/share/metainfo/org.omasium.Browser.metainfo.xml"
 install -m644 packaging/omasium.desktop "${BUNDLE}/share/applications/omasium.desktop"
 install -m644 packaging/omasium.svg "${BUNDLE}/share/icons/hicolor/scalable/apps/omasium.svg"
 install -m644 README.md "${BUNDLE}/README.md"
@@ -179,6 +180,7 @@ for flavor in zst gz; do
     "${BUNDLE_NAME}/lib/omasium/omasium-cef" \
     "${BUNDLE_NAME}/lib/omasium/libcef.so" \
     "${BUNDLE_NAME}/lib/omasium/locales/en-US.pak" \
+    "${BUNDLE_NAME}/share/metainfo/org.omasium.Browser.metainfo.xml" \
     "${BUNDLE_NAME}/share/licenses/omasium/LICENSE" \
     "${BUNDLE_NAME}/BUILD_MANIFEST.json"; do
     if [[ ! -e "${VERIFY_ROOT}/${flavor}/${req}" ]]; then
