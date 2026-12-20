@@ -40,6 +40,12 @@ OMASIUM_TEST_PLAYBACK_SECONDS=1800 scripts/live-smoke --moves --avc
 
 `--public` contacts X and matches each video to its post. It checks advancing time and frame counts before and after a tab switch. Inspect `report.json` in the printed directory to distinguish a login prompt, an inaccessible post, a media error or a stall. Keep this check out of routine CI. The optional GPU tests check for GPU frames with zero CPU upload in the browser log. The 30-minute test uses a local looping 640×360 H.264 clip with silent AAC audio and alternates tab and picture-in-picture transfers. Each line in `playback.jsonl` records timing, frame counters and available process measurements. The CPU sample includes the browser and its children and can exceed 100% across cores. Dropped frame counts include background intervals.
 
+### ARM64 sustained playback on 20 December 2026
+
+A v0.4.0 development build with Magnetite CEF 160.1.0 ran the local 640×360, 24 fps clip on an Apple M1 Pro in a private Sway compositor. The player kept its identity and unmuted state for 30 minutes, including 30 background tab switches and 30 picture-in-picture round trips. Presented frames advanced between all 339 samples, spaced about five seconds apart. Shorter stalls are possible. The audio track contained silence.
+
+Chromium reported 689 dropped frames out of 42,912 (1.61%). Of those, 685 were counted during intervals containing a background tab switch, none during picture-in-picture intervals, two before the first measurement and two during steady playback. Process-tree CPU averaged 16.1% of one core over the one-second samples. Median proportional memory was 204 MiB and the peak was 570 MiB. This measures a local clip. The public X tests above cover shorter playback sessions.
+
 ## Original investigation
 
 ## Evidence from the distributed browser

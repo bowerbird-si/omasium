@@ -110,7 +110,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Extend regression coverage to adaptive streams and prolonged playback. |
 | M2 | Media failure categories, codec support and user-initiated page handoff. Compared public X posts on the same machine with both engines. The [live test](media-playback-plan.md#repeating-the-playback-checks) checks playback across tab switches. | Trace selected tracks and check network and Shield behavior in signed-in feeds. |
 | M3 | Pinned opt-in runtime, isolated staging, provenance check, resource checksums and a strict media gate. | Distribution review for including a codec-enabled runtime in standard downloads. |
-| M4 | Native playback on three public X posts. Synthetic H.264/AAC tests include seeking, unmuting and decoded frames across floating-video transitions. | Signed-in playback, audible output, fullscreen and power use on physical hardware. |
+| M4 | Native playback on three public X posts. H.264/AAC tests include seeking, unmuting and [30 minutes of playback](media-playback-plan.md#arm64-sustained-playback-on-20-december-2026) with 60 tab or window changes. | Signed-in playback, audible output, fullscreen and power use on physical hardware. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
 | D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
 | D3 | Shared device writer, atomic bookmark and Reading List change tracking, incoming SQLite and search index rollback, two-device restart and retry tests. | Workspace and pin mutation journaling, complete live convergence, Markdown note conflicts and folder watcher. |
@@ -126,18 +126,40 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
-| P1 | The [v0.3.0 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50548889565) passed on ARM64 and x86_64, including checks of the extracted archives, desktop files, media and upgrades. | Install and exercise Debian and RPM packages on their target distributions. |
-| P2 | Arch version ordering and a local ARM64 pacman upgrade in an isolated root passed. The v0.3.0 package retained the v0.2.0 tab and bookmark through a restart. | Verify downstream package transactions. The v0.3.0 workflow skipped AUR publication. |
-| P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives. | Nix builds, downstream publication, channel expansion and release documentation automation. |
+| P1 | The [v0.4.0 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50673041358) verified both architectures, native package contents, helpers and upgrades. The published ARM64 packages passed the [container tests](#repeating-a-native-package-upgrade) on Debian 13, Ubuntu 24.04 and 26.04, and Fedora 44. | Native package transactions on x86-64, portal downloads and real desktop integration on each distribution. |
+| P2 | Arch version ordering and an isolated ARM64 pacman upgrade passed. The v0.4.0 media package retained the v0.3.0 tab and bookmark through a restart. | Verify downstream package transactions. The v0.4.0 workflow skipped AUR publication. |
+| P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives, evaluated both platforms and built the ARM64 package. | x86-64 Nix build, full NixOS desktop, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
 ## Package and upgrade checks
+
+On 20 December 2026, the [published release](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.0) had 14 assets. The checksums matched, the Arch recipe reproduced from source, and the signed checksum list, recipe and native ARM64 archive matched commit `67164f6`. The Linux archives for both architectures used stock CEF 158. The separate ARM64 media build passed the twelve playback cases with CEF 160.1.0, including native H.264 and AAC.
+
+The ARM64 Nix package built from the new archive and launched in private Sway with and without a persistent keyboard. The in-place test retained a tab and bookmark from v0.3.0, passed SQLite integrity checks and reopened twice. This used Nix inside a container. A full NixOS desktop remains untested.
 
 Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
 
 Release builds test startup and a migration from v0.3.0 with disposable data. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
 
 The RPM requires `atk` and `at-spi2-atk` for Chromium on Fedora. Release builds run `scripts/test-linux-packages VERSION ARCH DIST` to compare the native payloads, desktop integration and engine against the tested portable archive. Local execution needs libarchive’s `bsdtar` and the RPM CLI to check RPM metadata.
+
+### Repeating a native package upgrade
+
+Run these checks in the source checkout as a regular user with rootless Podman and its init helper. Supply verified releases for the native CPU. The script starts a disposable container, installs the older package and performs a package-manager upgrade. It runs the Chromium check before bringing in the compositor so that extra desktop packages cannot hide missing browser dependencies. A separate Sway session tests startup with and without a keyboard, migrates a saved tab and bookmark between the installed binaries, checks a second restart and removes the package. The container has no access to the host browser or desktop.
+
+```sh
+arch=$(uname -m)
+old="omasium-0.3.0-linux-$arch"
+new="omasium-0.4.0-linux-$arch"
+if [ "$arch" = aarch64 ]; then
+  scripts/test-native-upgrade debian "$old.deb" "$new.deb"
+  scripts/test-native-upgrade ubuntu "$old.deb" "$new.deb"
+fi
+scripts/test-native-upgrade ubuntu-26.04 "$old.deb" "$new.deb"
+scripts/test-native-upgrade fedora "$old.rpm" "$new.rpm"
+```
+
+The x86-64 v0.3.0 browser requires glibc 2.43. It cannot serve as the old executable on Debian 13 or Ubuntu 24.04. Use a compatible prior release there or run the v0.3.0 migration on Ubuntu 26.04, as the release workflow does. Both v0.4.0 architectures are built on Ubuntu 24.04. The [glibc check](../scripts/check-glibc) rejects binaries and libraries requiring a version above 2.39. The optional media engine is verified separately.
 
 ## Local verification
 

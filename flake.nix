@@ -4,10 +4,10 @@
 
   outputs = { nixpkgs, ... }:
     let
-      version = "0.3.0";
+      version = "0.4.0";
       hashes = {
-        x86_64-linux = "8d53603fc99b8cbdf542b1e2503def1c10ae7bbf87d505b923720ee3beffb05d";
-        aarch64-linux = "bb2eac65f21209578c12c34489c85cbca06f0960bce6caf75a5466793025e4d6";
+        x86_64-linux = "e5bb6f369d30ebc92b688ec6b883472e690cde51b4ad52390f78c30d38807930";
+        aarch64-linux = "90dff7c887979ebf23b468a176b0d00031c6efc6a0f2451ff5725cb456271574";
       };
     in {
       packages = nixpkgs.lib.mapAttrs (system: sha256:

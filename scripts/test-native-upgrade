@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Real package transactions and graphical profile migration in a rootless
+# container. Both inputs must already be verified native Omasium packages.
+set -euo pipefail
+
+usage() {
+  echo "Usage: scripts/test-native-upgrade {debian|ubuntu|ubuntu-26.04|fedora} OLD_PACKAGE NEW_PACKAGE" >&2
+  exit 2
+}
+[[ $# == 3 ]] || usage
+case "$1" in
+  debian) image=docker.io/library/debian:trixie-slim; format=deb ;;
+  ubuntu) image=docker.io/library/ubuntu:24.04; format=deb ;;
+  ubuntu-26.04) image=docker.io/library/ubuntu:26.04; format=deb ;;
+  fedora) image=registry.fedoraproject.org/fedora:44; format=rpm ;;
+  *) usage ;;
+esac
+old=$(realpath -e -- "$2")
+new=$(realpath -e -- "$3")
+[[ -f $old && -f $new && $old == *."$format" && $new == *."$format" ]] || usage
+[[ $(podman info --format '{{.Host.Security.Rootless}}') == true ]] || {
+  echo 'Use a rootless Podman installation' >&2
+  exit 1
+}
+
+cd "$(dirname "$0")/.."
+# The init process reaps Chromium descendants. No desktop sockets or home
+# directories are shared with the test. Only copy the two packages and tests.
+container=$(podman run --init --rm -d "$image" sleep 1800)
+trap 'podman stop -t 2 "$container" >/dev/null || true' EXIT
+inside() {
+  podman exec -e DEBIAN_FRONTEND=noninteractive "$container" "$@"
+}
+browser() {
+  podman exec --user 65534:65534 -e OMASIUM_TEST_BIN_DIR=/usr/bin \
+    -e PATH=/opt/tests:/usr/local/bin:/usr/bin:/usr/sbin:/bin "$container" "$@"
+}
+install_packages() {
+  if [[ $format == deb ]]; then
+    inside apt-get install -y --no-install-recommends "$@"
+  else
+    inside dnf install -y --setopt=install_weak_deps=False "$@"
+  fi
+}
+podman cp "$old" "$container:/tmp/old.$format"
+podman cp "$new" "$container:/tmp/new.$format"
+if [[ $format == deb ]]; then inside apt-get update; fi
+install_packages "/tmp/old.$format"
+previous=$(browser omasium --version)
+inside cp -a /usr/lib/omasium /opt/previous
+install_packages "/tmp/new.$format"
+current=$(browser omasium --version)
+[[ $current != "$previous" && $current == "omasium "* ]]
+echo "$previous -> $current"
+for bin in omasium-ctl omasium-mcp; do
+  [[ $(browser "$bin" --version) == "$bin ${current#omasium }" ]]
+done
+# Do this before installing the test compositor. Its dependencies can mask
+# missing libraries in an otherwise minimal browser installation.
+browser sh -ec 'export HOME=$(mktemp -d); omasium --check-engine'
+inside test -s /usr/share/applications/omasium.desktop
+inside test -s /usr/share/icons/hicolor/scalable/apps/omasium.svg
+inside mkdir -p /opt/tests/scripts /opt/tests/target
+inside chown 65534:65534 /opt/tests/target
+for script in live-smoke startup-smoke upgrade-smoke; do
+  podman cp "scripts/$script" "$container:/opt/tests/scripts/"
+done
+if [[ $format == deb ]]; then
+  install_packages python3 sway grim wtype fonts-dejavu-core mesa-vulkan-drivers libegl1 libgl1-mesa-dri
+else
+  install_packages python3 sway grim wtype dejavu-sans-fonts mesa-vulkan-drivers mesa-libEGL mesa-dri-drivers
+  # Fedora's Sway requests CAP_SYS_NICE. A plain copy needs no capabilities
+  # for the headless backend in this container.
+  inside install -m755 /usr/bin/sway /opt/tests/sway
+fi
+browser python3 /opt/tests/scripts/startup-smoke --cycles 1
+browser python3 /opt/tests/scripts/upgrade-smoke --old /opt/previous/omasium --new /usr/bin/omasium
+if [[ $format == deb ]]; then
+  inside apt-get remove -y omasium
+else
+  inside dnf remove -y --no-autoremove omasium
+fi
+inside sh -ec 'test ! -L /usr/bin/omasium && test ! -e /usr/lib/omasium/omasium'
+echo "$1 install, upgrade, startup, migration and removal passed"
