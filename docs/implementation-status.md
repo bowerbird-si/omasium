@@ -100,7 +100,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 
 | Item | v0.4.0 | Still open |
 | --- | --- | --- |
-| R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Qualify accelerated graphics on hardware. Local 100%, 150% and 200% frame tests passed. |
+| R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Exercise recovery from hardware device loss. Apple M1 Pro GPU frame delivery passed at 100%, 150% and 200% in private Sway. |
 | R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
 | R3 | One application session registry checkpoints all ordinary windows in a SQLite transaction. Four tabs in two windows retained IDs and order after forced termination. | Shared workspace changes across independently held window models, monitor placement and the full split and restore matrix. |
 | R4 | Background snapshots, writer lock, retry, clean-exit marker, transactional recovery checkpoint rotation, selective CLI restore and reversible fresh start. | Graphical recovery picker, extension-safe startup, full disk and power-loss tests. |
@@ -108,7 +108,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | R6 | History retention and Save As are connected. CEF tests cover acceptance, cancellation and stale responses. | Desktop portal walkthrough, retention preview and complete settings audit. |
 | R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Full MCP target parity across moves. |
 | M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Extend regression coverage to adaptive streams and prolonged playback. |
-| M2 | Media failure categories, codec support and user-initiated page handoff. Compared public X posts on the same machine with both engines. | Trace selected tracks and check network and Shield behavior in signed-in feeds. |
+| M2 | Media failure categories, codec support and user-initiated page handoff. Compared public X posts on the same machine with both engines. The [live test](media-playback-plan.md#repeating-the-playback-checks) checks playback across tab switches. | Trace selected tracks and check network and Shield behavior in signed-in feeds. |
 | M3 | Pinned opt-in runtime, isolated staging, provenance check, resource checksums and a strict media gate. | Distribution review for including a codec-enabled runtime in standard downloads. |
 | M4 | Native playback on three public X posts. Synthetic H.264/AAC tests include seeking, unmuting and decoded frames across floating-video transitions. | Signed-in playback, audible output, fullscreen and power use on physical hardware. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
@@ -136,6 +136,8 @@ The middle column describes current behavior and test coverage. Each right-hand 
 Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
 
 Release builds test startup and a migration from v0.3.0 with disposable data. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
+
+The RPM requires `atk` and `at-spi2-atk` for Chromium on Fedora. Release builds run `scripts/test-linux-packages VERSION ARCH DIST` to compare the native payloads, desktop integration and engine against the tested portable archive. Local execution needs libarchive’s `bsdtar` and the RPM CLI to check RPM metadata.
 
 ## Local verification
 

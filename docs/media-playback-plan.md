@@ -23,6 +23,23 @@ To use an existing archive, replace `--download` with `--archive /path/to/cef_bi
 
 **Local validation.** On an ARM64 MacBook Pro running Linux, public [SpaceX](https://x.com/SpaceX/status/1960535661984817592), [NASA](https://x.com/NASA/status/2039908597748940872) and [NASA Artemis](https://x.com/NASAArtemis/status/2040231537371725888) posts returned media error 4 and zero decoded frames in the v0.3.0 release. In disposable Wayland profiles using the media build, all three started and advanced at 1280 or 1920 pixels wide. This checks playback without signing in. It does not establish support for all X posts or protected streams.
 
+### Repeating the playback checks
+
+From the source checkout, set `OMASIUM_TEST_BIN_DIR` to a directory containing the matching browser and CLI. The live checks start an isolated Sway compositor and a fresh profile. On an ARM64 MacBook Pro, the three posts above also continued playing after switching to another tab and back in both software and accelerated rendering tests.
+
+```sh
+export OMASIUM_TEST_BIN_DIR=/usr/bin
+scripts/live-smoke --moves --avc
+scripts/x-playback --public
+# Optional GPU tests require an accessible DRM render node.
+export OMASIUM_TEST_RENDER_DEVICE=/dev/dri/renderD128
+scripts/live-smoke
+scripts/x-playback --public
+OMASIUM_TEST_PLAYBACK_SECONDS=1800 scripts/live-smoke --moves --avc
+```
+
+`--public` contacts X and matches each video to its post. It checks advancing time and frame counts before and after a tab switch. Inspect `report.json` in the printed directory to distinguish a login prompt, an inaccessible post, a media error or a stall. Keep this check out of routine CI. The optional GPU tests check for GPU frames with zero CPU upload in the browser log. The 30-minute test uses a local looping 640×360 H.264 clip with silent AAC audio and alternates tab and picture-in-picture transfers. Each line in `playback.jsonl` records timing, frame counters and available process measurements. The CPU sample includes the browser and its children and can exceed 100% across cores. Dropped frame counts include background intervals.
+
 ## Original investigation
 
 ## Evidence from the distributed browser

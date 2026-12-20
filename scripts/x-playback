@@ -1,0 +1,144 @@
+#!/usr/bin/env python3
+"""Manually test public X videos in a disposable, signed-out Omasium instance."""
+
+import argparse
+import json
+import os
+import runpy
+import signal
+import subprocess as sp
+import time
+from pathlib import Path
+
+live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
+broker = live["broker"]
+POSTS = (
+    "SpaceX/status/1960535661984817592",
+    "NASA/status/2039908597748940872",
+    "NASAArtemis/status/2040231537371725888",
+)
+
+# Only measure the post identified by its permalink, never a reply or
+# recommendation that happens to autoplay. Don't record page text or media URLs.
+SAMPLE = r"""(() => {
+    const id = 'POST_ID';
+    const video = [...document.querySelectorAll('article video')].find(v => {
+        if (!v.checkVisibility() || !v.offsetWidth || !v.offsetHeight) return false;
+        const links = v.closest('article').querySelectorAll('a[href]');
+        return [...links].some(a => a.origin === location.origin &&
+            a.pathname.split('/status/')[1]?.split('/')[0] === id);
+    });
+    if (!video) {
+        if (location.pathname.includes('/login') ||
+            document.querySelector('input[autocomplete="username"]')) return {state:'login'};
+        if (/access denied|rate limit|something went wrong|try reloading/i.test(document.body?.innerText))
+            return {state:'access'};
+        return {state:'missing'};
+    }
+    const quality = video.getVideoPlaybackQuality();
+    return {
+        state:video.error ? 'media_error' : video.paused ? 'paused' : 'active',
+        error:video.error?.code || 0,
+        seconds:video.currentTime,
+        width:video.videoWidth,
+        frames:quality.totalVideoFrames - quality.droppedVideoFrames,
+        dropped:quality.droppedVideoFrames,
+        avcMse:MediaSource.isTypeSupported('video/mp4; codecs="avc1.42E01E"')
+    };
+})()"""
+
+
+def progress(env, tab, post):
+    expression = json.dumps(
+        {"expression": SAMPLE.replace("POST_ID", post.rsplit("/", 1)[1])}
+    )
+    end = time.monotonic() + 18
+    start = None
+    sample = {"state": "unavailable"}
+    while time.monotonic() < end:
+        time.sleep(0.6)
+        try:
+            sample = broker(env, "page.eval", "--tab", tab, "--args", expression)[
+                "value"
+            ]
+        except RuntimeError:
+            # Opening the page can briefly leave the renderer between documents.
+            continue
+        if sample["state"] in ("login", "access", "media_error"):
+            return sample
+        if sample["state"] != "active" or not sample["width"] or not sample["frames"]:
+            start = None
+            continue
+        if start is None:
+            start = sample
+        elif (
+            sample["seconds"] > start["seconds"] + 0.3
+            and sample["frames"] > start["frames"] + 3
+        ):
+            return dict(
+                sample,
+                state="playing",
+                additional_frames=sample["frames"] - start["frames"],
+            )
+    if sample["state"] == "active":
+        sample["state"] = "stalled"
+    return sample
+
+
+def exercise(index, out, env):
+    report = {}
+    mode = "--accelerated" if env.get("OMASIUM_TEST_RENDER_DEVICE") else "--software"
+    with (out / f"playback-{index}.log").open("wb") as stream:
+        app = sp.Popen(
+            [live["APP"], mode],
+            env=env,
+            stdout=stream,
+            stderr=sp.STDOUT,
+            start_new_session=True,
+        )
+        try:
+            sock = Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock"
+            live["until"](sock.is_socket, "test browser did not start")
+            initial = broker(env, "tab.list")["tabs"][0]["tab_id"]
+            for post in POSTS:
+                args = json.dumps({"url": "https://x.com/" + post})
+                tab = broker(env, "tab.open", "--args", args)["tab_id"]
+                result = report[post] = {"start": progress(env, tab, post)}
+                if result["start"]["state"] == "playing":
+                    broker(env, "tab.activate", "--tab", initial)
+                    time.sleep(0.8)
+                    broker(env, "tab.activate", "--tab", tab)
+                    result["resume"] = progress(env, tab, post)
+                broker(env, "tab.close", "--tab", tab)
+                if any(
+                    step["state"] in ("login", "access") for step in result.values()
+                ):
+                    break
+            live["close_test_browser"](app, env)
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=8)
+    if all(r["start"]["state"] == "playing" for r in report.values()):
+        live["check_gpu_frames"](env, out / f"playback-{index}.log", len(report))
+    return report
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--public",
+        action="store_true",
+        help="allow loading three public posts from x.com",
+    )
+    if not parser.parse_args().public:
+        parser.error("Use --public to run this live check. It requires network access.")
+    [result] = live["main"](exercise, (1,))["runs"]
+    if any(
+        result.get(post, {}).get(step, {}).get("state") != "playing"
+        for post in POSTS
+        for step in ("start", "resume")
+    ):
+        raise SystemExit(
+            "Some public posts were inaccessible or failed playback. See report.json."
+        )

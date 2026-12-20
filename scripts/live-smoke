@@ -116,6 +116,21 @@ def close_test_browser(proc, env):
     until(lambda: not session_exists(proc.pid), "browser helper survived close")
 
 
+def check_gpu_frames(env, log, minimum=1):
+    """Treat software fallback as a failure only in explicit render-node tests."""
+    if not env.get("OMASIUM_TEST_RENDER_DEVICE"):
+        return
+    frames = [
+        line for line in log.read_text(errors="replace").splitlines()
+        if line.startswith("omasium: tab ") and " · first frame " in line
+    ]
+    require(len(frames) >= minimum, f"missing GPU frame observations in {log}")
+    require(
+        all("GPU, cpu_upload_bytes=0)" in frame for frame in frames),
+        f"unexpected software presentation in {log}",
+    )
+
+
 def exercise(index, out, env):
     log = out / f"window-{index}.log"
 
@@ -261,6 +276,7 @@ def exercise(index, out, env):
                 not re.search(rb'"app_id"\s*:\s*"omasium"', run("swaymsg", "-r", "-t", "get_tree")),
                 "window survived close",
             )
+            check_gpu_frames(env, log)
             return result
         finally:
             if app.poll() is None:
@@ -925,6 +941,55 @@ def passkey(out, env):
     return {"native_dialog": True, "dialogs": sorted(dialogs), "abort": True, "retry": True}
 
 
+def playback_soak(env, out, app, video_tab, other_tab, position, original, seconds):
+    """Sample a looping local clip across repeated background and PiP transfers."""
+    start = time.monotonic()
+    previous = original
+    next_move = start + 15
+    switches = 0
+    with (out / "playback.jsonl").open("w") as report:
+        while time.monotonic() - start < seconds:
+            if time.monotonic() >= next_move:
+                if switches % 2:
+                    floating = broker(env, "pip.toggle", "--tab", video_tab)
+                    until(lambda: position()["visible"], "video did not float")
+                    time.sleep(1.5)
+                    broker(env, "pip.toggle", "--window", floating["window_id"])
+                    until(lambda: position()["width"] == 160, "video did not return")
+                else:
+                    broker(env, "tab.activate", "--tab", other_tab)
+                    time.sleep(1.5)
+                    broker(env, "tab.activate", "--tab", video_tab)
+                switches += 1
+                next_move += 30
+            time.sleep(4)
+            try:
+                usage = measure(app.pid)
+                usage["playback_cpu_percent"] = usage.pop("idle_cpu_percent")
+            except (FileNotFoundError, ProcessLookupError):
+                # A child may exit while its CPU usage is being sampled.
+                usage = {}
+            sample = position()
+            row = {
+                "elapsed": round(time.monotonic() - start, 2),
+                "switches": switches,
+                "time": sample["time"],
+                "frames": sample["frames"],
+                "dropped": sample["dropped"],
+                "total": sample["total"],
+                **usage,
+            }
+            print(json.dumps(row), file=report, flush=True)
+            require(
+                sample["id"] == original["id"] and sample["players"] == 1
+                and sample["muted"] == original["muted"] and not sample["paused"],
+                "video was replaced, muted or paused",
+            )
+            require(sample["frames"] > previous["frames"], "video stalled during playback")
+            previous = sample
+    return row
+
+
 def moves(out, env):
     """Use the installed CLI protocol to ensure both directions reuse the same view."""
 
@@ -942,6 +1007,10 @@ def moves(out, env):
     from threading import Thread
 
     avc = "--avc" in os.sys.argv
+    soak = int(os.environ.get("OMASIUM_TEST_PLAYBACK_SECONDS", "0"))
+    require(0 <= soak <= 86400, "invalid playback duration")
+    require(not soak or avc, "long playback tests require --moves --avc")
+    size = "640x360:r=24" if soak else "128x72:r=10"
     mime = b"video/mp4" if avc else b"video/webm"
     codec = (
         [
@@ -959,7 +1028,7 @@ def moves(out, env):
             "-f",
             "lavfi",
             "-i",
-            "testsrc2=s=128x72:r=10:d=30",
+            f"testsrc2=s={size}:d=30",
             "-threads",
             "1",
             *codec,
@@ -970,7 +1039,7 @@ def moves(out, env):
     player = (
         b"""<!doctype html><title>starting</title>
         <div style="transform:translateX(1px);overflow:hidden;width:184px">
-          <video width="160" autoplay muted src="data:"""
+          <video width="160" autoplay loop muted src="data:"""
         + mime + b";base64,"
         + base64.b64encode(clip)
         + b""""></video>
@@ -1083,6 +1152,8 @@ def moves(out, env):
             def position():
                 expression = """({ id:window.marker, time:player.currentTime, paused:player.paused,
                     frames:window.presented, muted:player.muted, widthPx:player.videoWidth,
+                    dropped:player.getVideoPlaybackQuality().droppedVideoFrames,
+                    total:player.getVideoPlaybackQuality().totalVideoFrames,
                     controls:player.controls, players:document.querySelectorAll('video').length,
                     visible:player.matches(':popover-open') && player.offsetWidth===innerWidth &&
                             player.offsetHeight===innerHeight, width:player.offsetWidth })"""
@@ -1094,7 +1165,7 @@ def moves(out, env):
                 broker(env, "page.click", "--tab", vid, "--args", '{"selector":"video"}')
                 until(lambda: not position()["muted"], "trusted unmute failed")
             before = position()
-            require(before["widthPx"] == 128 and before["frames"] > 0, "missing decoded frames")
+            require(before["widthPx"] == (640 if soak else 128) and before["frames"] > 0, "missing decoded frames")
             floating = broker(env, "pip.toggle", "--tab", vid)
             until(lambda: position()["visible"], "playing video did not fill floating window")
             time.sleep(0.45)
@@ -1119,6 +1190,8 @@ def moves(out, env):
                 ),
                 "duplicate player, paused or reloaded video",
             )
+            if soak:
+                print(playback_soak(env, out, app, vid, start["tab_id"], position, after, soak))
             broker(env, "tab.close", "--tab", vid)
             broker(env, "profile.create", "--args", json.dumps({"name": "Studio"}))
             app_url = f"http://127.0.0.1:{http.server_port}/test"
@@ -1506,6 +1579,19 @@ def main(exercise=exercise, indices=(1, 2, 3)):
             WLR_RENDERER="pixman",
             WLR_HEADLESS_OUTPUTS="1",
         )
+        # Keep the normal smoke suite usable on CI hosts without a GPU.
+        # A local render node lets the same private compositor exercise DMA-BUF.
+        if device := os.environ.get("OMASIUM_TEST_RENDER_DEVICE"):
+            path = Path(device).resolve(strict=True)
+            require(
+                path.is_char_device() and re.fullmatch(r"/dev/dri/renderD[0-9]+", str(path)),
+                "expected a DRM render node",
+            )
+            env.update(
+                WLR_RENDERER="gles2",
+                WLR_RENDER_DRM_DEVICE=str(path),
+                OMASIUM_RENDER_MODE="accelerated",
+            )
         for key in ("OMASIUM_TOKEN", "OMASIUM_SESSION_TOKEN", "OMASIUM_SOCKET", "OMASIUM_OWNER_TOKEN"):
             env.pop(key, None)
         sway = sp.Popen(["sway", "--unsupported-gpu", "-c", config], env=env, stdout=stream, stderr=sp.STDOUT)
@@ -1536,9 +1622,11 @@ def main(exercise=exercise, indices=(1, 2, 3)):
                 "page_bytes": os.sysconf("SC_PAGE_SIZE"),
                 "kernel": platform.release(),
                 "compositor": sp.check_output(["sway", "--version"], text=True).strip(),
+                "render_node": env.get("OMASIUM_TEST_RENDER_DEVICE"),
                 "runs": runs,
             }
             (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+            return report
         finally:
             if sway.poll() is None:
                 sway.terminate()

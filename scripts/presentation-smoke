@@ -113,8 +113,9 @@ def exercise(index, out, env):
 
     theme("#00ff00")
     url = f"http://127.0.0.1:{server.server_port}/article"
+    mode = "--accelerated" if env.get("OMASIUM_TEST_RENDER_DEVICE") else "--software"
     with (out / "presentation.log").open("wb") as stream:
-        app = sp.Popen([live["APP"], "--software", url], env=env, stdout=stream,
+        app = sp.Popen([live["APP"], mode, url], env=env, stdout=stream,
                        stderr=sp.STDOUT, start_new_session=True)
         try:
             wait_title(r"\|hidden")
@@ -144,6 +145,7 @@ def exercise(index, out, env):
             wait_title(styled + re.escape("|/other"))
             require(server.visits == 1, "presentation change reloaded the page")
             live["close_test_browser"](app, env)
+            live["check_gpu_frames"](env, out / "presentation.log")
             return {"article_requests": server.visits, "scroll": scroll}
         finally:
             if app.poll() is None:
