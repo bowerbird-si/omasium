@@ -5,7 +5,7 @@
 - Enable native H.264 and AAC with the optional [Magnetite CEF 160 build](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0). Three public X posts that failed in v0.3.0 played in this build on ARM64. The standard downloads still use stock CEF 158.
 - On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified recipe in a clean directory. The downloaded third-party engine runs every tab and can upgrade your Chromium profile. Back up your closed profile before switching. [Portable instructions and verification](https://github.com/bowerbird-si/omasium/blob/v0.4.0/docs/media-playback-plan.md#using-the-optional-media-engine).
 - Check Bluetooth power with **Ctrl+K → >Check phone passkeys**. Slow requests show guidance if Bluetooth is unavailable. Use the QR code in Chromium’s sign-in window. Completing a phone sign-in still needs physical verification.
-- Install the two ATK libraries required by Chromium on minimal Fedora systems.
+- Install the two ATK libraries required by Chromium on minimal Fedora systems. Build both Linux architectures against glibc 2.39 for Ubuntu 24.04 and Debian 13 compatibility.
 - Test decoded frames and unmute during floating-video transfers, verify both engines on Linux, and check upgrades from v0.3.0.
 
 ## v0.3.0 (2026-12-19)

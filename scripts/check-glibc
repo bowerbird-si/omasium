@@ -1,0 +1,16 @@
+#!/usr/bin/env bash
+# Ubuntu 24.04 is the build baseline for both architectures. Check what the
+# staged binaries actually import, including native dependencies from caches.
+set -euo pipefail
+export LC_ALL=C
+bundle=${1:?extracted native bundle}
+baseline=2.39
+for path in "$bundle"/bin/omasium-{ctl,mcp} "$bundle"/lib/omasium/{omasium,omasium-cef,chrome-sandbox,*.so,*.so.*}; do
+  [[ -f $path ]] || { echo "Missing ELF file $path" >&2; exit 1; }
+  required=$(readelf --version-info --wide "$path" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)
+  if [[ $(printf '%s\n' "$baseline" "${required#GLIBC_}" | sort -V | tail -1) != "$baseline" ]]; then
+    echo "$path requires $required, newer than glibc $baseline" >&2
+    exit 1
+  fi
+done
+echo "Verified glibc <= $baseline in $bundle"

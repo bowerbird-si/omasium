@@ -35,7 +35,7 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - arch: aarch64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
@@ -98,24 +98,6 @@ jobs:
             pkg-config \
             zstd
 
-      - name: Check sandbox startup and prepare previous release for the upgrade test
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          case "$(uname -m)" in
-            x86_64) sha=6ce8c7d05d76093acda9049402bd845ce19448273f2da98899ed0d9211c4ae27 ;;
-            aarch64) sha=f5908f3935e9e990f96779a4d4e076819c8f87177df792b85201fc962a2a5443 ;;
-            *) exit 2 ;;
-          esac
-          archive="omasium-0.3.0-linux-$(uname -m).tar.zst"
-          mkdir -p "$RUNNER_TEMP/previous"
-          gh release download v0.3.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
-          unset GH_TOKEN
-          echo "$sha  $RUNNER_TEMP/$archive" | sha256sum -c -
-          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/previous" --strip-components=1
-          scripts/ci-cef-profile "$RUNNER_TEMP/previous/lib/omasium/omasium-cef"
-          OMASIUM_TEST_BIN_DIR="$RUNNER_TEMP/previous/bin" scripts/startup-smoke --cycles 1
-
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
         with:
@@ -124,7 +106,7 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          key: release-${{ matrix.arch }}
+          key: release-${{ matrix.runner }}-${{ matrix.arch }}
 
       - name: Cache CEF binary distribution
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -147,7 +129,6 @@ jobs:
         env:
           OMASIUM_TEST_ARCHIVES: "1"
           OMASIUM_CI_PROFILE: "1"
-          OMASIUM_UPGRADE_FROM: ${{ runner.temp }}/previous/bin/omasium
           OMASIUM_DRY_RUN: ${{ steps.meta.outputs.is_tag == 'true' && '0' || '1' }}
           OMASIUM_REQUIRE_AVC: ${{ vars.OMASIUM_REQUIRE_AVC || '0' }}
         run: |
@@ -230,9 +211,69 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # v0.3.0 on x86_64 imports GLIBC_2.43. Test its upgrade on a compatible
+  # runner while keeping both new builds on the Ubuntu 24.04 baseline.
+  upgrade-linux:
+    needs: build-linux
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-26.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install browser and private compositor dependencies
+        run: |
+          scripts/ci-apt update
+          scripts/ci-apt install -y --no-install-recommends \
+            apparmor sway grim wtype mesa-vulkan-drivers fonts-dejavu-core zstd \
+            libasound2t64 libatk-bridge2.0-0t64 libatk1.0-0t64 libcups2t64 libnss3 \
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2 libgbm1 libvulkan1
+
+      - name: Check sandbox startup and prepare previous release for the upgrade test
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$(uname -m)" in
+            x86_64) sha=6ce8c7d05d76093acda9049402bd845ce19448273f2da98899ed0d9211c4ae27 ;;
+            aarch64) sha=f5908f3935e9e990f96779a4d4e076819c8f87177df792b85201fc962a2a5443 ;;
+            *) exit 2 ;;
+          esac
+          archive="omasium-0.3.0-linux-$(uname -m).tar.zst"
+          mkdir -p "$RUNNER_TEMP/previous"
+          gh release download v0.3.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
+          unset GH_TOKEN
+          echo "$sha  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/previous" --strip-components=1
+          scripts/ci-cef-profile "$RUNNER_TEMP/previous/lib/omasium/omasium-cef"
+          OMASIUM_TEST_BIN_DIR="$RUNNER_TEMP/previous/bin" scripts/startup-smoke --cycles 1
+
+      - name: Download the tested release packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-linux-${{ matrix.arch }}
+          path: candidate
+
+      - name: Verify the upgrade and second start from the new archive
+        run: |
+          mkdir -p "$RUNNER_TEMP/current"
+          tar --zstd -xf candidate/omasium-*-linux-$(uname -m).tar.zst -C "$RUNNER_TEMP/current" --strip-components=1
+          scripts/ci-cef-profile "$RUNNER_TEMP/current/lib/omasium/omasium-cef"
+          scripts/upgrade-smoke --old "$RUNNER_TEMP/previous/bin/omasium" --new "$RUNNER_TEMP/current/bin/omasium"
+
   publish-release:
     name: Publish GitHub Release & Arch PKGBUILD
-    needs: build-linux
+    needs: [build-linux, upgrade-linux]
     outputs:
       prerelease: ${{ steps.finalize.outputs.prerelease }}
       recipe_sha: ${{ steps.finalize.outputs.recipe_sha }}

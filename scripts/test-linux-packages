@@ -17,6 +17,7 @@ base=$dist/$name
 tar --zstd -xf "$base.tar.zst" -C "$tmp"
 ref=$tmp/$name
 cmp "$ref/BUILD_MANIFEST.json" "$base.manifest.json"
+scripts/check-glibc "$ref"
 bsdtar -xOf "$base.deb" control.tar.gz | bsdtar -xOf - ./control >"$tmp/control"
 grep -Fxq 'Package: omasium' "$tmp/control"
 grep -Fxq "Architecture: $deb_arch" "$tmp/control"
