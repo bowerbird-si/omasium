@@ -60,7 +60,7 @@ overrides:
       - libxkbcommon0
       - libxrandr2
   rpm:
-    depends: [alsa-lib, at-spi2-core, cairo, cups-libs, dbus-libs, expat, fontconfig,
+    depends: [alsa-lib, at-spi2-core, atk, at-spi2-atk, cairo, cups-libs, dbus-libs, expat, fontconfig,
       freetype, glib2, libdrm, libwayland-client, libX11, libxcb, libXcomposite,
       libXdamage, libXext, libXfixes, libxkbcommon, libXrandr, mesa-libgbm, nspr,
       nss, pango, systemd-libs, vulkan-loader]

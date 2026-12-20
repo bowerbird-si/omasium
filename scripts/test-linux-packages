@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Compare native packages to a trusted release archive without installing them.
+set -euo pipefail
+
+version=${1:?version}
+arch=${2:?architecture}
+dist=$(realpath -e "${3:-dist}")
+case $arch in
+  x86_64) deb_arch=amd64 ;;
+  aarch64) deb_arch=arm64 ;;
+  *) exit 2 ;;
+esac
+name="omasium-$version-linux-$arch"
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+base=$dist/$name
+tar --zstd -xf "$base.tar.zst" -C "$tmp"
+ref=$tmp/$name
+cmp "$ref/BUILD_MANIFEST.json" "$base.manifest.json"
+bsdtar -xOf "$base.deb" control.tar.gz | bsdtar -xOf - ./control >"$tmp/control"
+grep -Fxq 'Package: omasium' "$tmp/control"
+grep -Fxq "Architecture: $deb_arch" "$tmp/control"
+grep -Fxq "Version: ${version/-/\~}-1" "$tmp/control"
+for format in deb rpm; do
+  dir="$tmp/$format"
+  mkdir "$dir"
+  if [[ $format == deb ]]; then
+    bsdtar -xOf "$base.deb" data.tar.gz | bsdtar -xf - -C "$dir"
+    cmp packaging/ubuntu/omasium-cef "$dir/etc/apparmor.d/omasium-cef"
+  else
+    if command -v rpm >/dev/null; then
+      identity=$(rpm -qp --queryformat '%{NAME} %{VERSION}-%{RELEASE} %{ARCH}' "$base.rpm")
+      [[ $identity == "omasium ${version/-/\~}-1 $arch" ]]
+      # Fedora ships both ATK libraries separately from at-spi2-core.
+      rpm -qpR "$base.rpm" >"$tmp/requires"
+      grep -Fxq 'atk' "$tmp/requires"
+      grep -Fxq 'at-spi2-atk' "$tmp/requires"
+    elif [[ ${GITHUB_ACTIONS:-} == true ]]; then
+      echo 'Missing rpm command for native metadata validation' >&2
+      exit 1
+    fi
+    bsdtar -xf "$base.rpm" -C "$dir"
+    [[ ! -e $dir/etc/apparmor.d/omasium-cef ]]
+  fi
+  usr="$dir/usr"
+  [[ $(readlink "$usr/bin/omasium") == /usr/lib/omasium/omasium ]]
+  cmp "$ref/BUILD_MANIFEST.json" "$usr/share/doc/omasium/BUILD_MANIFEST.json"
+  diff -r --no-dereference "$ref/lib/omasium" "$usr/lib/omasium"
+  for folder in applications icons licenses metainfo; do
+    diff -r --no-dereference "$ref/share/$folder" "$usr/share/$folder"
+  done
+  for bin in bin/omasium-ctl bin/omasium-mcp lib/omasium/omasium lib/omasium/omasium-cef; do
+    [[ -x $usr/$bin ]]
+    cmp "$ref/$bin" "$usr/$bin"
+  done
+  echo "Verified $format payload for $arch $version"
+done

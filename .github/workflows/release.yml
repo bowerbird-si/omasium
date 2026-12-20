@@ -71,7 +71,7 @@ jobs:
           scripts/ci-apt install -y --no-install-recommends \
             ffmpeg \
             apparmor sway grim wtype mesa-vulkan-drivers desktop-file-utils \
-            binutils \
+            binutils libarchive-tools rpm \
             bzip2 \
             clang \
             cmake \
@@ -171,6 +171,9 @@ jobs:
           echo "$sha  $archive" | sha256sum -c -
           tar xzf "$archive" -C "$RUNNER_TEMP" nfpm
           PATH="$RUNNER_TEMP:$PATH" scripts/package-linux.sh "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
+
+      - name: Compare native package contents against the tested portable release
+        run: scripts/test-linux-packages "${{ steps.meta.outputs.version }}" "${{ matrix.arch }}"
 
       - name: Generate deterministic SPDX 2.3 SBOM from Cargo metadata
         env:
