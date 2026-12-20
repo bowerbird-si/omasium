@@ -1,7 +1,7 @@
 # Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
 pkgname=omasium-bin
-pkgver=0.3.0
-_tagver=0.3.0
+pkgver=0.4.0
+_tagver=0.4.0
 # Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
 epoch=1
 pkgrel=1
@@ -49,14 +49,43 @@ source_aarch64=("https://github.com/bowerbird-si/omasium/releases/download/v${_t
 sha256sums_x86_64=('SKIP')
 sha256sums_aarch64=('SKIP')
 
+# Opt in at build time. The public Omasium archive always contains stock CEF.
+_engine=${OMASIUM_MEDIA_ENGINE:-stock}
+if [[ $_engine == magnetite ]]; then
+  makedepends=('python' 'ffmpeg')
+  _media_base="https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0"
+  _media_file="cef_binary_160.1.0+g2ac1e63+chromium-160.0.8195.78"
+  _arm="${_media_file}_linuxarm64_minimal.tar.bz2"
+  _x86="${_media_file}_linux64_minimal.tar.bz2"
+  noextract=("$_arm" "$_x86")
+  source_x86_64+=("$_media_base/$_x86")
+  source_aarch64+=("$_media_base/$_arm")
+  sha256sums_x86_64+=('6e449b3be93995a4859adf64ad4b5372b8cc89ca7fa4bd13744667b2118a77e7')
+  sha256sums_aarch64+=('bbdb938e0743dffc90c9ae84a10d684a1aad3dc295d30572f6f0c34d12a4f264')
+fi
+
+build() {
+  case "$_engine" in
+    stock) return 0 ;;
+    magnetite)
+      local archive=$_x86
+      if [[ $CARCH == aarch64 ]]; then archive=$_arm; fi
+      "${srcdir}/omasium-${_tagver}-linux-${CARCH}/scripts/media-engine" \
+        --archive "$srcdir/$archive" --output "$srcdir/omasium-media"
+      ;;
+    *) echo "Choose stock or magnetite for OMASIUM_MEDIA_ENGINE" >&2; return 1 ;;
+  esac
+}
+
 package() {
   local _root="${srcdir}/omasium-${_tagver}-linux-${CARCH}"
+  if [[ $_engine == magnetite ]]; then _root="$srcdir/omasium-media"; fi
 
   install -dm755 "${pkgdir}/usr/lib/omasium" "${pkgdir}/usr/bin"
   cp -a "${_root}/lib/omasium/." "${pkgdir}/usr/lib/omasium/"
 
   # Ensure Chromium sandbox helper carries expected ownership/permissions when userns is unavailable
-  if [ -f "${pkgdir}/usr/lib/omasium/chrome-sandbox" ]; then
+  if [[ $_engine == stock && -f "${pkgdir}/usr/lib/omasium/chrome-sandbox" ]]; then
     chmod 4755 "${pkgdir}/usr/lib/omasium/chrome-sandbox"
   fi
 

@@ -247,6 +247,16 @@ jobs:
           scripts/live-smoke --automation
           scripts/live-smoke --inspect
 
+      - name: Test the optional pinned media engine in a disposable bundle
+        run: |
+          output="$RUNNER_TEMP/omasium-media"
+          OMASIUM_CI_PROFILE=1 scripts/media-engine --download --bins target/debug --output "$output"
+          scripts/ci-cef-profile "$output/lib/omasium/omasium-cef"
+          export OMASIUM_TEST_BIN_DIR="$output/bin"
+          scripts/live-smoke --moves --avc
+          scripts/live-smoke --passkey
+          scripts/live-smoke --automation
+
   dependency-review:
     name: Dependency review
     if: github.event_name == 'pull_request'

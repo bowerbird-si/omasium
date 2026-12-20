@@ -941,6 +941,16 @@ def moves(out, env):
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
     from threading import Thread
 
+    avc = "--avc" in os.sys.argv
+    mime = b"video/mp4" if avc else b"video/webm"
+    codec = (
+        [
+            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=30",
+            "-c:v", "libx264", "-profile:v", "high", "-g", "10",
+            "-c:a", "aac", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+            "-f", "mp4",
+        ] if avc else ["-c:v", "libvpx-vp9", "-cpu-used", "8", "-f", "webm"]
+    )
     clip = sp.check_output(
         [
             "ffmpeg",
@@ -952,12 +962,7 @@ def moves(out, env):
             "testsrc2=s=128x72:r=10:d=30",
             "-threads",
             "1",
-            "-c:v",
-            "libvpx-vp9",
-            "-cpu-used",
-            "8",
-            "-f",
-            "webm",
+            *codec,
             "-",
         ],
         timeout=20,
@@ -965,12 +970,21 @@ def moves(out, env):
     player = (
         b"""<!doctype html><title>starting</title>
         <div style="transform:translateX(1px);overflow:hidden;width:184px">
-          <video width="160" autoplay muted src="data:video/webm;base64,"""
+          <video width="160" autoplay muted src="data:"""
+        + mime + b";base64,"
         + base64.b64encode(clip)
         + b""""></video>
         </div><script>
           window.player = document.querySelector('video');
           window.marker = crypto.randomUUID();
+          window.presented = 0;
+          player.requestVideoFrameCallback(function frame(_, meta) {
+            window.presented = meta.presentedFrames;
+            player.requestVideoFrameCallback(frame);
+          });
+          player.onclick = event => {
+            if (event.isTrusted && navigator.userActivation.isActive) player.muted = false;
+          };
           player.ontimeupdate = () => { if(player.currentTime > .4) document.title = "Playing"; };
         </script>"""
     )
@@ -1062,12 +1076,13 @@ def moves(out, env):
             )["tab_id"]
             until(
                 lambda: any(t["tab_id"] == vid and t["title"] == "Playing" for t in rows()),
-                "VP9 did not start",
+                f"{mime.decode()} did not start",
                 12,
             )
 
             def position():
                 expression = """({ id:window.marker, time:player.currentTime, paused:player.paused,
+                    frames:window.presented, muted:player.muted, widthPx:player.videoWidth,
                     controls:player.controls, players:document.querySelectorAll('video').length,
                     visible:player.matches(':popover-open') && player.offsetWidth===innerWidth &&
                             player.offsetHeight===innerHeight, width:player.offsetWidth })"""
@@ -1075,7 +1090,11 @@ def moves(out, env):
                     env, "page.eval", "--tab", vid, "--args", json.dumps({"expression": expression})
                 )["value"]
 
+            if avc:
+                broker(env, "page.click", "--tab", vid, "--args", '{"selector":"video"}')
+                until(lambda: not position()["muted"], "trusted unmute failed")
             before = position()
+            require(before["widthPx"] == 128 and before["frames"] > 0, "missing decoded frames")
             floating = broker(env, "pip.toggle", "--tab", vid)
             until(lambda: position()["visible"], "playing video did not fill floating window")
             time.sleep(0.45)
@@ -1091,6 +1110,9 @@ def moves(out, env):
                 not after["controls"] and not after["visible"] and after["time"] > during["time"],
                 "video playback or controls not restored",
             )
+            require(before["frames"] < during["frames"] < after["frames"], "video frames stalled")
+            if avc:
+                require(not during["muted"] and not after["muted"], "unmute lost across transfers")
             require(
                 all(
                     p["id"] == before["id"] and not p["paused"] and p["players"] == 1 for p in (during, after)
@@ -1251,6 +1273,7 @@ printf '%s' "$item"
         "live_peek": True,
         "floating_round_trip": True,
         "playing_video": True,
+        "video_format": "H.264 + AAC" if avc else "VP9",
         "stable_view": True,
         "apps": True,
     }

@@ -53,8 +53,45 @@ unsafe extern "C" {
     fn cef_version_info(entry: i32) -> i32;
 }
 
+// The Linux bindings use CEF's versioned stable API. Only the exact stock
+// runtime and the explicitly selected, pinned media build are qualified.
+const MEDIA_REVISION: &CStr = c"2ac1e63c992fa2987abb5eb247cd9a2c794cd526";
+const MEDIA_VERSION: [i32; 7] = [160, 1, 0, 160, 0, 8195, 78];
+const STOCK_VERSION: [i32; 7] = [
+    sys::CEF_VERSION_MAJOR,
+    sys::CEF_VERSION_MINOR,
+    sys::CEF_VERSION_PATCH,
+    sys::CHROME_VERSION_MAJOR,
+    sys::CHROME_VERSION_MINOR,
+    sys::CHROME_VERSION_BUILD,
+    sys::CHROME_VERSION_PATCH,
+];
+
+fn check_runtime(api: &CStr, revision: &CStr, version: [i32; 7]) -> Result<()> {
+    ensure!(api == API_HASH, "libcef API hash mismatch: {api:?}");
+    ensure!(
+        (revision == REVISION && version == STOCK_VERSION)
+            || (revision == MEDIA_REVISION && version == MEDIA_VERSION),
+        "unrecognized CEF revision or Chromium build: {revision:?} {version:?}"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn rejects_mismatched_runtime_components() {
+    check_runtime(API_HASH, REVISION, STOCK_VERSION).unwrap();
+    check_runtime(API_HASH, MEDIA_REVISION, MEDIA_VERSION).unwrap();
+    assert!(check_runtime(API_HASH, REVISION, MEDIA_VERSION).is_err());
+    assert!(check_runtime(API_HASH, MEDIA_REVISION, STOCK_VERSION).is_err());
+    assert!(check_runtime(c"other", MEDIA_REVISION, MEDIA_VERSION).is_err());
+    let mut patched = MEDIA_VERSION;
+    patched[6] += 1;
+    assert!(check_runtime(API_HASH, MEDIA_REVISION, patched).is_err());
+}
+
 fn runtime_version() -> Result<String> {
-    for (entry, expected) in [(0, API_HASH), (2, REVISION)] {
+    let get = |entry| -> Result<&'static CStr> {
         let hash = cef::api_hash(sys::CEF_API_VERSION_LAST, entry);
         ensure!(
             !hash.is_null(),
@@ -62,27 +99,13 @@ fn runtime_version() -> Result<String> {
             sys::CEF_API_VERSION_LAST
         );
         // SAFETY: for these entries CEF owns a static, NUL-terminated string.
-        let actual = unsafe { CStr::from_ptr(hash) };
-        ensure!(
-            actual == expected,
-            "libcef hash mismatch: {actual:?}, expected {expected:?}"
-        );
-    }
+        Ok(unsafe { CStr::from_ptr(hash) })
+    };
+    let api = get(0)?;
+    let revision = get(2)?;
     // SAFETY: entries 0..=7 are the integer version fields in cef_version_info.h.
     let [a, b, c, _, w, x, y, z] = std::array::from_fn(|i| unsafe { cef_version_info(i as i32) });
-    ensure!(
-        [a, b, c, w, x, y, z]
-            == [
-                sys::CEF_VERSION_MAJOR,
-                sys::CEF_VERSION_MINOR,
-                sys::CEF_VERSION_PATCH,
-                sys::CHROME_VERSION_MAJOR,
-                sys::CHROME_VERSION_MINOR,
-                sys::CHROME_VERSION_BUILD,
-                sys::CHROME_VERSION_PATCH,
-            ],
-        "libcef version does not match the Rust bindings"
-    );
+    check_runtime(api, revision, [a, b, c, w, x, y, z])?;
     Ok(format!("Chromium {w}.{x}.{y}.{z} · CEF {a}.{b}.{c}"))
 }
 
@@ -158,10 +181,19 @@ fn check_zygote(exe: &Path, dir: &Path, quiet_stdout: bool) -> Result<()> {
 
 fn check_resources(quiet_stdout: bool) -> Result<()> {
     let bundle = cef::resource_bundle_get_global().context("missing CEF resource bundle")?;
-    let text = CefString::from(&bundle.localized_string(sys::IDS_CANCEL)).to_string();
+    // Resource numbers change between builds even with the same stable API.
+    // SAFETY: CEF is initialized and both names are static NUL-terminated strings.
+    let (cancel, license_id) = unsafe {
+        (
+            sys::cef_id_for_pack_string_name(c"IDS_CANCEL".as_ptr()),
+            sys::cef_id_for_pack_resource_name(c"IDR_CEF_LICENSE_TXT".as_ptr()),
+        )
+    };
+    ensure!(cancel >= 0 && license_id >= 0, "missing CEF resource IDs");
+    let text = CefString::from(&bundle.localized_string(cancel)).to_string();
     ensure!(text == "Cancel", "unexpected en-US translation {text:?}");
     let license = bundle
-        .data_resource(sys::IDR_CEF_LICENSE_TXT)
+        .data_resource(license_id)
         .context("missing CEF license")?;
     ensure!(license.size() > 0, "empty CEF license");
     log_status(

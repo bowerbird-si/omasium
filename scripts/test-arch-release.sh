@@ -21,6 +21,14 @@ for version in 0.2.0-alpha.1 0.2.0; do
     stable="$epoch:$pkgver-$pkgrel"
   fi
 done
+OMASIUM_MEDIA_ENGINE=magnetite scripts/generate-srcinfo.sh "$dist"
+for arch in x86_64 aarch64; do
+  [[ $(grep -c "sha256sums_${arch} =" "$dist/.SRCINFO") == 2 ]]
+  [[ $(grep -c "source_${arch} = https://github.com/magnetite-browser/" "$dist/.SRCINFO") == 1 ]]
+done
+grep -q 'makedepends = ffmpeg' "$dist/.SRCINFO"
+scripts/generate-srcinfo.sh "$dist"
+! grep -q 'magnetite-browser' "$dist/.SRCINFO"
 [[ $(vercmp "$alpha" "$stable") == -1 ]]
 [[ $(vercmp 0.2.0.alpha.1-1 "$stable") == -1 ]]
 # This recipe and a downstream copy need the same epoch for users to

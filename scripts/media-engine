@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Build a separate local Omasium bundle with the pinned Magnetite CEF runtime."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess as sp
+import tarfile
+import tempfile
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+REPO = "magnetite-browser/magnetite-cef"
+TAG = "160.1.0"
+VERSION = "160.1.0+g2ac1e63+chromium-160.0.8195.78"
+SOURCE = "68026caf1aaaab3b6162e080197b67f297224c76"
+# The upstream workflow's source commit and the CEF revision in the
+# versioned ABI are distinct. See docs/media-playback-plan.md.
+PINS = {
+    "aarch64": (
+        "linuxarm64",
+        "bbdb938e0743dffc90c9ae84a10d684a1aad3dc295d30572f6f0c34d12a4f264",
+        "b5c94302725bb3f5aaffdc3b3b3408a66ccee6c325b947182064ac8f9008e5af",
+    ),
+    "x86_64": (
+        "linux64",
+        "6e449b3be93995a4859adf64ad4b5372b8cc89ca7fa4bd13744667b2118a77e7",
+        "c735e65d43741d72616ee1ebd806f3dc8450d1475228e26f5f0491f180bf9b21",
+    ),
+}
+LIB = Path("lib/omasium")
+LICENSES = Path("share/licenses/omasium")
+FILES = {
+    **{
+        f"Release/{name}": LIB / name
+        for name in (
+            "libcef.so",
+            "libvk_swiftshader.so",
+            "libvulkan.so.1",
+            "vk_swiftshader_icd.json",
+            "v8_context_snapshot.bin",
+            "chrome-sandbox",
+        )
+    },
+    **{
+        f"Resources/{name}": LIB / name
+        for name in (
+            "icudtl.dat",
+            "resources.pak",
+            "chrome_100_percent.pak",
+            "chrome_200_percent.pak",
+        )
+    },
+    "LICENSE.txt": LICENSES / "CEF_LICENSE.txt",
+    "CREDITS.html": LICENSES / "CHROMIUM_CREDITS.html",
+    "Release/magnetite-patches.txt": LICENSES / "magnetite-patches.txt",
+}
+
+
+def digest(path):
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def install_engine(archive, root, folder):
+    installed = set()
+    with tarfile.open(archive, "r|bz2") as stream:
+        for member in stream:
+            prefix, _, name = member.name.partition("/")
+            if prefix != folder or member.isdir():
+                continue
+            dst = FILES.get(name)
+            if re.fullmatch(r"Resources/locales/[A-Za-z0-9_-]+\.pak", name):
+                dst = LIB / "locales" / Path(name).name
+            if dst is None:
+                continue
+            if not member.isfile() or not member.size or dst in installed:
+                raise SystemExit(f"Invalid CEF resource {name}")
+            path = root / dst
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with stream.extractfile(member) as src, path.open("xb") as out:
+                shutil.copyfileobj(src, out)
+            # Never grant setuid permissions to the optional sandbox binary.
+            path.chmod(0o755 if name == "Release/chrome-sandbox" else 0o644)
+            installed.add(dst)
+    missing = (set(FILES.values()) | {LIB / "locales/en-US.pak"}) - installed
+    if missing:
+        raise SystemExit(f"Missing CEF files: {sorted(missing)}")
+
+
+def copy_app(bundle, bins, dest, arch):
+    manifest = {}
+    if bins is None:
+        manifest = json.loads((bundle / "BUILD_MANIFEST.json").read_text())
+        if manifest["arch"] != arch or manifest["engine_source"] is not None:
+            raise SystemExit("Expected a native, unmodified Omasium release")
+        for path, sha in manifest["executables"].items():
+            if digest(bundle / path) != sha:
+                raise SystemExit(f"Modified Omasium executable: {path}")
+        for folder in ("share", "docs"):
+            shutil.copytree(bundle / folder, dest / folder)
+        (dest / LICENSES / "CHROMIUM_CREDITS.html").unlink(missing_ok=True)
+        for doc in ("README.md", "SECURITY.md"):
+            shutil.copy2(bundle / doc, dest / doc)
+    (dest / LIB).mkdir(parents=True)
+    (dest / "bin").mkdir()
+    for name in ("omasium", "omasium-cef", "omasium-ctl", "omasium-mcp"):
+        rel = (LIB if name in ("omasium", "omasium-cef") else Path("bin")) / name
+        shutil.copy2(bins / name if bins else bundle / rel, dest / rel)
+    (dest / "bin/omasium").symlink_to("../lib/omasium/omasium")
+    return manifest
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
+        "--archive", type=Path, help="already downloaded Magnetite archive"
+    )
+    source.add_argument(
+        "--download", action="store_true", help="download the pinned build from GitHub"
+    )
+    parser.add_argument(
+        "--bins", type=Path, help="use a local Cargo output directory for development"
+    )
+    parser.add_argument(
+        "--output",
+        required=True,
+        type=Path,
+        help="new directory outside the source bundle",
+    )
+    parser.add_argument(
+        "--attest", action="store_true", help="also check upstream provenance with gh"
+    )
+    args = parser.parse_args()
+    arch = platform.machine()
+    if arch not in PINS or platform.system() != "Linux":
+        raise SystemExit("Only Linux aarch64 and x86_64 are qualified")
+    system, archive_hash, library_hash = PINS[arch]
+    folder = f"cef_binary_{VERSION}_{system}_minimal"
+    filename = folder + ".tar.bz2"
+    url = f"https://github.com/{REPO}/releases/download/{TAG}/{filename}"
+    output = args.output.resolve()
+    if output.exists() or (not args.bins and ROOT in output.parents):
+        raise SystemExit("Choose a new output directory outside the bundle")
+    output.parent.mkdir(exist_ok=True, parents=True)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        archive = Path(tmp) / filename
+        if args.download:
+            print(f"Downloading {url}", flush=True)
+            with (
+                urllib.request.urlopen(url, timeout=90) as response,
+                archive.open("xb") as stream,
+            ):
+                shutil.copyfileobj(response, stream)
+        else:
+            shutil.copyfile(args.archive, archive)
+        if digest(archive) != archive_hash:
+            raise SystemExit(f"Expected {filename} with SHA-256 {archive_hash}")
+        if args.attest:
+            sp.run(
+                [
+                    "gh",
+                    "attestation",
+                    "verify",
+                    archive,
+                    "--repo",
+                    REPO,
+                    "--signer-workflow",
+                    f"{REPO}/.github/workflows/build.yml",
+                    "--source-ref",
+                    "refs/heads/magnetite/8195",
+                    "--source-digest",
+                    SOURCE,
+                ],
+                check=True,
+            )
+        root = Path(tmp) / "bundle"
+        manifest = copy_app(ROOT, args.bins, root, arch)
+        install_engine(archive, root, folder)
+        if digest(root / LIB / "libcef.so") != library_hash:
+            raise SystemExit("Unexpected libcef.so")
+        helper = root / LIB / "omasium-cef"
+        if args.bins and os.environ.get("OMASIUM_CI_PROFILE") == "1":
+            sp.run([ROOT / "scripts/ci-cef-profile", helper], check=True)
+        # Keep browser tests isolated from existing sessions and credentials.
+        env = {"HOME": tmp, "PATH": os.environ["PATH"], "LANG": "C.UTF-8"}
+        sp.run(
+            [root / "bin/omasium", "--check-engine"], env=env, check=True, timeout=40
+        )
+        report = Path(tmp) / "media.json"
+        sp.run(
+            [
+                ROOT / "scripts/media-playback",
+                "--helper",
+                helper,
+                "--require-avc",
+                "--out",
+                report,
+            ],
+            env=env,
+            check=True,
+            stdout=sp.DEVNULL,
+            timeout=180,
+        )
+        media = json.loads(report.read_text())
+        if (
+            not media["ok"]
+            or not media["h264_aac_playback"]
+            or media["libcef_sha256"] != library_hash
+        ):
+            raise SystemExit("The pinned runtime did not pass the full playback test")
+        manifest["engine_source"] = {
+            "url": url,
+            "archive_sha256": archive_hash,
+            "source_commit": SOURCE,
+            "api": 15800,
+            "attestation_verified": args.attest,
+        }
+        manifest["media"] = media
+        (root / "BUILD_MANIFEST.json").write_text(json.dumps(manifest, indent=2) + "\n")
+        root.rename(output)
+        print(f"Verified H.264 and AAC playback in {output / 'bin/omasium'}")
+
+
+if __name__ == "__main__":
+    main()
