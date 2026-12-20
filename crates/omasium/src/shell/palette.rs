@@ -879,9 +879,9 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
-        id: "passkey.preview",
-        title: "Preview Passkey Modal",
-        subtitle: "Open integrated passkey prompt with live QR code and security key",
+        id: "passkey.check_phone",
+        title: "Check phone passkeys",
+        subtitle: "Check Bluetooth before using an iPhone or Android passkey",
         shortcut: None,
     },
 ];
@@ -2188,12 +2188,12 @@ mod tests {
                 .any(|c| c.action == PaletteAction::RunCommand("user.deploy_docs".into()))
         );
 
-        // Owner-only `> Preview Passkey Modal` command is discoverable via `>`.
-        let passkey_cmds = build_palette_results("> Preview Passkey", &sources);
+        // Owner-only `> Check phone passkeys` command is discoverable via `>`.
+        let passkey_cmds = build_palette_results("> Check phone passkeys", &sources);
         assert!(
             passkey_cmds
                 .iter()
-                .any(|c| c.action == PaletteAction::RunCommand("passkey.preview".into()))
+                .any(|c| c.action == PaletteAction::RunCommand("passkey.check_phone".into()))
         );
 
         // `> New workspace` command is discoverable via `>`.

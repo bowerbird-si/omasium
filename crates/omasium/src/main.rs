@@ -1581,11 +1581,18 @@ impl Shell {
     }
 
     pub(crate) fn show_toast_bg(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.show_timed_hint(message, Duration::from_millis(2400), cx);
+    }
+
+    pub(crate) fn show_timed_hint(
+        &mut self,
+        message: impl Into<String>,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) {
         self.chrome.toast_message = Some(message.into());
         self.toast_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(2400))
-                .await;
+            cx.background_executor().timer(duration).await;
             let _ = this.update(cx, |shell, cx| {
                 shell.chrome.toast_message = None;
                 cx.notify();
@@ -3679,9 +3686,7 @@ impl Shell {
                 self.export_bookmarks_html_default(window, cx);
             }
             "config.reload" => self.reload_lua_config(window, cx),
-            "passkey.preview" => {
-                self.open_passkey_preview(PasskeyPreviewStage::ChoosingTransport, window, cx);
-            }
+            "passkey.check_phone" => self.check_phone_passkeys(None, cx),
             other => {
                 self.show_toast(
                     format!("Action `{other}` is unavailable in this window"),

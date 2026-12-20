@@ -43,7 +43,7 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 ## Features
 
-See the [v0.3.0 implementation status](docs/implementation-status.md) for what has been tested since v0.2.0 and what still needs work.
+See the [v0.4.0 implementation status](docs/implementation-status.md) for what has been tested since v0.3.0 and what still needs work.
 
 <table>
 <tr>
@@ -249,30 +249,32 @@ Choose a [Linux release](https://github.com/bowerbird-si/omasium/releases) for `
 Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
 
 ```sh
-gh release download v0.3.0 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
+gh release download v0.4.0 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
   grep '  PKGBUILD$' SHA256SUMS.txt | sha256sum -c - &&
   makepkg -si
 ```
 
+**Native H.264 and AAC, including X videos.** To use [Magnetite CEF 160](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0), replace the final `makepkg -si` above with `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si`. The recipe downloads a separately maintained Chromium build and checks its pinned SHA-256, sandbox, and playback before packaging. The choice applies to all tabs. Use a fresh build directory for each variant and repeat your choice on updates. See the [media guide](docs/media-playback-plan.md#using-the-optional-media-engine) for requirements and profile precautions.
+
 Once published, install from the AUR with `yay -S omasium-bin`.
 
 ### Debian, Ubuntu and Fedora
 
-Choose the v0.3.0 package for your distribution.
+Choose the v0.4.0 package for your distribution.
 
 ```sh
 # Debian / Ubuntu
-file="omasium-0.3.0-linux-$(uname -m).deb"
-gh release download v0.3.0 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.4.0-linux-$(uname -m).deb"
+gh release download v0.4.0 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo apt install "./$file"
 ```
 
 ```sh
 # Fedora / Nobara
-file="omasium-0.3.0-linux-$(uname -m).rpm"
-gh release download v0.3.0 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.4.0-linux-$(uname -m).rpm"
+gh release download v0.4.0 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo dnf install "./$file"
 ```
@@ -292,7 +294,7 @@ nix run github:bowerbird-si/omasium
 Use GitHub CLI and GNU tar with zstd support. Verify the checksum list and the matching archive before extracting.
 
 ```sh
-version=0.3.0
+version=0.4.0
 bundle="omasium-$version-linux-$(uname -m)"
 gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p SHA256SUMS.txt &&
   gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
@@ -301,6 +303,8 @@ gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p 
   tar --zstd -xf "$bundle.tar.zst" &&
   "./$bundle/bin/omasium"
 ```
+
+For the optional media build, use the [portable instructions](docs/media-playback-plan.md#using-the-optional-media-engine) after extraction.
 
 ### Build from source
 

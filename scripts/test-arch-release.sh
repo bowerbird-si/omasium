@@ -28,7 +28,10 @@ for arch in x86_64 aarch64; do
 done
 grep -q 'makedepends = ffmpeg' "$dist/.SRCINFO"
 scripts/generate-srcinfo.sh "$dist"
-! grep -q 'magnetite-browser' "$dist/.SRCINFO"
+if grep -q 'magnetite-browser' "$dist/.SRCINFO"; then
+  echo 'The stock recipe unexpectedly includes an optional engine' >&2
+  exit 1
+fi
 [[ $(vercmp "$alpha" "$stable") == -1 ]]
 [[ $(vercmp 0.2.0.alpha.1-1 "$stable") == -1 ]]
 # This recipe and a downstream copy need the same epoch for users to

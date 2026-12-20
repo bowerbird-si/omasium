@@ -619,8 +619,39 @@ pub struct BluezReport {
     pub adapters: Vec<String>,
     pub bluetoothd_running: bool,
     pub bluetoothctl_found: bool,
+    /// True if any adapter is on. None means the power state is unknown.
+    #[serde(default)]
+    pub powered: Option<bool>,
     pub ready: bool,
     pub notes: Vec<String>,
+}
+
+impl BluezReport {
+    pub fn phone_hint(&self) -> &'static str {
+        if !self.dbus_socket_present || !self.bluetoothd_running {
+            "Phone passkeys need the system Bluetooth service running."
+        } else if self.adapters.is_empty() {
+            "No Bluetooth adapter found. Connect one or use a security key."
+        } else {
+            match self.powered {
+                Some(false) => "Turn on Bluetooth here, then request a new passkey code.",
+                Some(true) => "Bluetooth is on. Keep your phone nearby with Bluetooth enabled.",
+                None => "Check Bluetooth on both devices, then scan a fresh code.",
+            }
+        }
+    }
+}
+
+/// Check only the Bluetooth transport, without enumerating credentials or profiles.
+/// Run on a background thread. No service is started and no settings are changed.
+pub fn phone_bluetooth() -> BluezReport {
+    let paths = PasskeyCheckPaths::system_default();
+    inspect_bluez(
+        &paths.dbus_system_socket,
+        &paths.sys_bluetooth_dir,
+        &paths.proc_dir,
+        &paths.search_path_dirs,
+    )
 }
 
 /// Static MV3 extension manifest scan entry (`"world": "MAIN"` detection).
@@ -796,10 +827,7 @@ pub fn inspect_passkey_environment(paths: &PasskeyCheckPaths) -> PasskeyCheckRep
         );
     }
     if !bluez.ready {
-        recommendations.push(
-            "Ensure `bluetooth.service` (`bluetoothd`) and host D-Bus are active for phone hybrid QR (caBLE v2) passkeys."
-                .to_owned(),
-        );
+        recommendations.push(bluez.phone_hint().to_owned());
     }
 
     let has_passkey_extension = extensions
@@ -924,6 +952,38 @@ fn is_likely_fido_name(name: &str) -> bool {
         || lower.contains("titan")
 }
 
+fn adapter_power(adapter: &str, sys_dir: &Path) -> Option<bool> {
+    if sys_dir != Path::new("/sys/class/bluetooth") {
+        // Injected test paths must never query the host bus.
+        return fs::read_to_string(sys_dir.join(adapter).join("powered"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok();
+    }
+    let result = std::process::Command::new("/usr/bin/busctl")
+        .args([
+            "--system",
+            "--auto-start=no",
+            "--timeout=600ms",
+            "get-property",
+            "org.bluez",
+            &format!("/org/bluez/{adapter}"),
+            "org.bluez.Adapter1",
+            "Powered",
+        ])
+        .output()
+        .ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    match result.stdout.trim_ascii() {
+        b"b true" => Some(true),
+        b"b false" => Some(false),
+        _ => None,
+    }
+}
+
 fn inspect_bluez(
     dbus_socket: &Path,
     sys_bluetooth_dir: &Path,
@@ -935,7 +995,9 @@ fn inspect_bluez(
     if let Ok(entries) = fs::read_dir(sys_bluetooth_dir) {
         for entry in entries.flatten() {
             if let Some(name) = entry.file_name().to_str()
-                && name.starts_with("hci")
+                && name
+                    .strip_prefix("hci")
+                    .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
             {
                 adapters.push(name.to_owned());
             }
@@ -947,7 +1009,24 @@ fn inspect_bluez(
     let bluetoothctl_found =
         find_executable_in_dirs(Path::new("bluetoothctl"), search_path_dirs).is_some();
 
-    let ready = dbus_socket_present && bluetoothd_running && !adapters.is_empty();
+    let mut powered = None;
+    if dbus_socket_present && bluetoothd_running && !adapters.is_empty() {
+        // Bound time on machines with many adapters. One powered adapter is
+        // enough. Report "off" only when every adapter was confirmed off.
+        let mut unknown = adapters.len() > 4;
+        powered = if adapters.iter().take(4).any(|adapter| {
+            let power = adapter_power(adapter, sys_bluetooth_dir);
+            unknown |= power.is_none();
+            power == Some(true)
+        }) {
+            Some(true)
+        } else if unknown {
+            None
+        } else {
+            Some(false)
+        };
+    }
+    let ready = powered == Some(true);
     let mut notes = Vec::new();
     if !dbus_socket_present {
         notes.push(format!(
@@ -961,12 +1040,23 @@ fn inspect_bluez(
     if !bluetoothd_running {
         notes.push("`bluetoothd` process does not appear to be running.".to_owned());
     }
+    if dbus_socket_present && bluetoothd_running && !adapters.is_empty() {
+        notes.push(
+            match powered {
+                Some(true) => "At least one Bluetooth adapter is powered on.",
+                Some(false) => "All Bluetooth adapters are powered off.",
+                None => "Could not read adapter power from BlueZ.",
+            }
+            .to_owned(),
+        );
+    }
 
     BluezReport {
         dbus_socket_present,
         adapters,
         bluetoothd_running,
         bluetoothctl_found,
+        powered,
         ready,
         notes,
     }

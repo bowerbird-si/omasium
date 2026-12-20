@@ -558,6 +558,7 @@ fn passkey_check_inspects_hidraw_bluez_and_static_main_world_extension_conflicts
     .unwrap();
 
     // Synthetic BlueZ ready state.
+    fs::write(sys_bt_dir.join("hci0/powered"), "true").unwrap();
     fs::write(&dbus_socket, b"").unwrap();
     fs::write(proc_dir.join("1234/comm"), "bluetoothd\n").unwrap();
 
@@ -627,6 +628,21 @@ fn passkey_check_inspects_hidraw_bluez_and_static_main_world_extension_conflicts
     assert_eq!(clean_report.hidraw.likely_fido_count, 1);
     assert!(clean_report.bluez.ready);
     assert_eq!(clean_report.bluez.adapters, vec!["hci0"]);
+    assert_eq!(clean_report.bluez.powered, Some(true));
+    let radio = paths.sys_bluetooth_dir.join("hci0/powered");
+    fs::write(&radio, "false").unwrap();
+    let disabled = inspect_passkey_environment(&paths).bluez;
+    assert_eq!(disabled.powered, Some(false));
+    assert!(!disabled.ready);
+    assert!(disabled.phone_hint().contains("Turn on Bluetooth"));
+    fs::create_dir(paths.sys_bluetooth_dir.join("hci0:1")).unwrap();
+    fs::create_dir(paths.sys_bluetooth_dir.join("hci1")).unwrap();
+    let unknown = inspect_passkey_environment(&paths).bluez;
+    assert_eq!(unknown.adapters, vec!["hci0", "hci1"]);
+    assert_eq!(unknown.powered, None);
+    assert!(!unknown.ready);
+    fs::write(paths.sys_bluetooth_dir.join("hci1/powered"), "true").unwrap();
+    assert!(inspect_passkey_environment(&paths).bluez.ready);
     assert!(clean_report.extensions.conflicts.is_empty());
 
     // Now install Bitwarden ALSO in `Main` -> MUST detect dual `"world": "MAIN"` passkey conflict!

@@ -183,7 +183,7 @@ fn scrub_bytes(slice: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
-/// Preview stages supported by owner-only `> Preview Passkey Modal` and `--preview-passkey[=<stage>]`.
+/// Preview stages supported by `--preview-passkey[=<stage>]`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PasskeyPreviewStage {
     #[default]
@@ -268,7 +268,7 @@ impl PasskeyModalSession {
     }
 
     /// Start an owner-only local preview of the GPUI Passkey Modal with a real
-    /// FIDO CTAP 2.2 `QrMatrix` and live host diagnostics (`Ctrl+K` / `--preview-passkey`).
+    /// FIDO CTAP 2.2 `QrMatrix` and live host diagnostics (`--preview-passkey`).
     pub fn start_preview(
         profile_name: impl Into<String>,
         is_private_window: bool,

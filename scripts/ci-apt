@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# The hosted runner includes third-party repositories that Omasium doesn't use.
+# Limit this invocation to Ubuntu's signed distribution sources.
+set -euo pipefail
+[[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]] || exit 2
+source_list=/etc/apt/sources.list.d/ubuntu.sources
+if [[ ! -s $source_list ]]; then source_list=/etc/apt/sources.list; fi
+[[ -s $source_list ]] || { echo "Missing Ubuntu package sources" >&2; exit 1; }
+exec sudo -n apt-get -o "Dir::Etc::sourcelist=$source_list" -o "Dir::Etc::sourceparts=-" \
+  -o APT::Get::List-Cleanup=false -o Acquire::Retries=3 "$@"

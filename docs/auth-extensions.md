@@ -86,6 +86,8 @@ Working Linux passkeys are a **hard daily-driver release gate** ([implementation
 
 After the shell checks the active view, origin, relying party and frame policy, Chromium handles the original request in its **Passkeys & Security Keys** window. Choose a phone or tablet there and scan the code in that window. Keep Bluetooth enabled on both devices. Chromium owns discovery, the connection and the credential response. The shell pauses external clients until the browser operation finishes or the view goes away.
 
+Press **Ctrl+K**, type `>Check phone passkeys` and press Enter to check the Bluetooth service and adapter power. The same check runs in the background if the original request is still active after 12 seconds. It gives a hint if Bluetooth is unavailable. It never switches Bluetooth on, reads the QR code or submits a response. The command-line report includes `bluez.powered` with a value of `true`, `false` or `null` for unknown.
+
 If Chromium goes straight to **Use your security key** and offers no phone option, check that Linux can see a powered Bluetooth adapter and that the Bluetooth service is running. Cancel and start a fresh request after restoring Bluetooth.
 
 Older builds may show an in-window QR that leaves the phone on **Connecting**. Choose **Use Chromium dialog…** and scan the new code. The custom QR generator has no working phone transport. It is now restricted to `--preview-passkey`. Both values of the legacy hardware host preference use Chromium for live requests.
@@ -147,7 +149,7 @@ omasium ext remove <ext-id> --profile Main
 omasium setup vault                       # checks NativeMessagingHosts, /etc/1password/custom_allowed_browsers, op/rbw/keepassxc/pass
 
 # Passkey & WebAuthn environment diagnostic (hidraw, BlueZ/D-Bus, extension conflict check)
-omasium auth passkey-check --json
+omasium-ctl --json auth passkey-check
 ```
 
 ```lua

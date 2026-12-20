@@ -3,7 +3,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{ClipboardItem, Context, FocusHandle, KeyDownEvent, Window};
+use gpui::{AppContext, ClipboardItem, Context, FocusHandle, KeyDownEvent, Window};
 use omasium_config::PanelTab;
 use omasium_core::TabId;
 use omasium_engine::ViewId;
@@ -627,9 +627,11 @@ impl Shell {
 
         match PasskeyModalSession::chromium_request(request_id.clone(), view_id, ctx, request) {
             Ok(command) => {
-                self.native_passkeys.insert((view_id, request_id));
+                let pending = (view_id, request_id);
+                self.native_passkeys.insert(pending.clone());
                 self.sync_broker_private_step();
                 self.send_host_command(command);
+                self.check_phone_passkeys(Some(pending), cx);
                 cx.notify();
             }
             Err(err) => {
@@ -641,6 +643,43 @@ impl Shell {
                 });
             }
         }
+    }
+
+    /// Leave the system prompt and its keyboard focus alone. A slow request
+    /// can outlive a tab switch, cancellation or retry, so re-check its identity.
+    pub(crate) fn check_phone_passkeys(
+        &mut self,
+        request: Option<(ViewId, String)>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let current = |shell: &Shell| {
+                request.as_ref().is_none_or(|key| {
+                    shell.native_passkeys.contains(key)
+                        && shell.controller.active_view_id() == Some(key.0)
+                })
+            };
+            if request.is_some() {
+                cx.background_executor()
+                    .timer(Duration::from_secs(12))
+                    .await;
+                if !this
+                    .read_with(cx, |shell, _| current(shell))
+                    .unwrap_or(false)
+                {
+                    return;
+                }
+            }
+            let bluetooth = cx
+                .background_spawn(async { omasium_vault::diagnostics::phone_bluetooth() })
+                .await;
+            let _ = this.update(cx, |shell, cx| {
+                if current(shell) && (request.is_none() || !bluetooth.ready) {
+                    shell.show_timed_hint(bluetooth.phone_hint(), Duration::from_secs(7), cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn handle_webauthn_aborted(

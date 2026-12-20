@@ -1,8 +1,8 @@
-# Omasium v0.3.0
+# Omasium v0.4.0
 
-[Published 19 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.3.0) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+[20 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.0) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
-These features require v0.3.0. Installed v0.2.0 packages still have the older behavior. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
+v0.4.0 adds the optional video engine and phone Bluetooth checks. Agent approvals, scoped snapshots and session recovery arrived in v0.3.0. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
 
 ## Let a local agent keep working
 
@@ -68,11 +68,13 @@ widget_call page.snapshot '{"selector":"#hosts"}'
 
 ## Phone sign-in and playback
 
-Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The old in-window QR had no working phone connection. On an older build choose **Use Chromium dialog…** and scan the fresh code. The new flow passed launch, cancellation, retry and broker suspension checks. Physical completion on a phone and hardware key remains open.
+Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The old in-window QR had no working phone connection. On an older build choose **Use Chromium dialog…** and scan the fresh code. In v0.4.0, use **Ctrl+K** and type `>Check phone passkeys` to check the Bluetooth service, adapters and power state. A pending request can show guidance after 12 seconds. The new flow passed launch, cancellation, retry and broker suspension checks. Physical completion on a phone and hardware key remains open.
 
-The stock ARM64 helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. This is a plausible cause of the X reports. A live X track selection and successful playback have yet to be verified. **Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
+The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with v0.4.0’s optional [Magnetite CEF 160 engine](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0) in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
 
-Run `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` to require H.264 and AAC. A stock build is expected to fail that check. The [runtime tool](../scripts/cef-runtime) identifies, builds and stages a complete pinned distribution. A codec-enabled engine still needs an x86-64 build host, runtime checks, distribution review and live playback evidence. Keep the strict gate enabled for any candidate claiming support.
+On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.0 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
+
+**Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
 
 ## Recover windows
 
@@ -96,24 +98,24 @@ With Omasium closed, use `omasium --list-recovery` to see the previous checkpoin
 
 The middle column describes current behavior and test coverage. Each right-hand entry remains part of the corresponding acceptance criteria.
 
-| Item | v0.3.0 | Still open |
+| Item | v0.4.0 | Still open |
 | --- | --- | --- |
-| R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Confirm hosted runs and accelerated graphics gates. Local 100%, 150% and 200% frame tests passed. |
+| R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Qualify accelerated graphics on hardware. Local 100%, 150% and 200% frame tests passed. |
 | R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
 | R3 | One application session registry checkpoints all ordinary windows in a SQLite transaction. Four tabs in two windows retained IDs and order after forced termination. | Shared workspace changes across independently held window models, monitor placement and the full split and restore matrix. |
 | R4 | Background snapshots, writer lock, retry, clean-exit marker, transactional recovery checkpoint rotation, selective CLI restore and reversible fresh start. | Graphical recovery picker, extension-safe startup, full disk and power-loss tests. |
 | R5 | Lua shortcuts, unbinds, site passthrough and supported user commands use the live dispatchers. Corrected shortcut conflicts. | Complete action parity, generated labels and conflict checks for every binding. |
 | R6 | History retention and Save As are connected. CEF tests cover acceptance, cancellation and stale responses. | Desktop portal walkthrough, retention preview and complete settings audit. |
 | R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks. Snapshots have scoped pagination, stable references and explicit stale element errors. | Full MCP target parity across moves. |
-| M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Verify hosted x86-64 and ARM64 artifacts against the same fixtures. |
-| M2 | Media failure categories, codec support and user-initiated page handoff. | Trace selected tracks on X, compare controls and check network and Shield behavior. |
-| M3 | Pinned CEF build, isolated linking and staging, resource checksums and a strict media gate. The ARM64 stock control was compiled and tested. | Build, validate and qualify a distributable codec-enabled runtime. |
-| M4 | Reproducible stock failure and positive open-codec controls. | Native X playback, seeking, audio, fullscreen, power use and upgrade sign-off. |
+| M1 | Twelve deterministic cases with byte ranges, pause, seek, replay, decoding, MSE and malformed data checks. Stripped builds record results. | Extend regression coverage to adaptive streams and prolonged playback. |
+| M2 | Media failure categories, codec support and user-initiated page handoff. Compared public X posts on the same machine with both engines. | Trace selected tracks and check network and Shield behavior in signed-in feeds. |
+| M3 | Pinned opt-in runtime, isolated staging, provenance check, resource checksums and a strict media gate. | Distribution review for including a codec-enabled runtime in standard downloads. |
+| M4 | Native playback on three public X posts. Synthetic H.264/AAC tests include seeking, unmuting and decoded frames across floating-video transitions. | Signed-in playback, audible output, fullscreen and power use on physical hardware. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
 | D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
 | D3 | Shared device writer, atomic bookmark and Reading List change tracking, incoming SQLite and search index rollback, two-device restart and retry tests. | Workspace and pin mutation journaling, complete live convergence, Markdown note conflicts and folder watcher. |
 | D4 | Peek and floating-tab promotion preserve the live view. Transfer rollback and stable IDs are exercised. | Cross-window drag, split and move undo across every layout. |
-| D5 | A playing VP9 video fills the floating window with native controls. The same player keeps advancing both ways and restores its size and controls. | Cross-origin players, complex sites, audio continuity, camera, microphone, conferencing and screen-share qualification. |
+| D5 | A playing VP9 or H.264 video fills the floating window with native controls. The same player keeps advancing both ways and restores its size and controls. | Cross-origin players, complex sites, audio continuity, camera, microphone, conferencing and screen-share qualification. |
 | D6 | Bounded navigation and download event streams with cancellation, stale document handling and explicit unsupported errors. | Remaining event categories, supported request routing and developer-tool coverage. |
 | D7 | URL and configurable search resolution, bangs and profile-filtered local recall. | Engine preview, full ranking and keyboard behavior matrix. |
 | D8 | Extracted session, dispatch, access, import, style and inspection modules. Isolated live tests use disposable profiles. | Multi-day use, performance budgets and hardware benchmarks. |
@@ -124,8 +126,8 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
-| P1 | The [release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50548889565) passed on ARM64 and x86_64, including checks of the extracted archives, desktop files, media and upgrades. | Install and exercise Debian and RPM packages on their target distributions. |
-| P2 | Arch version ordering and a local ARM64 pacman upgrade in an isolated root passed. The published package retained the v0.2.0 tab and bookmark through a restart. | Verify downstream package transactions. The v0.3.0 workflow skipped AUR publication. |
+| P1 | The [v0.3.0 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50548889565) passed on ARM64 and x86_64, including checks of the extracted archives, desktop files, media and upgrades. | Install and exercise Debian and RPM packages on their target distributions. |
+| P2 | Arch version ordering and a local ARM64 pacman upgrade in an isolated root passed. The v0.3.0 package retained the v0.2.0 tab and bookmark through a restart. | Verify downstream package transactions. The v0.3.0 workflow skipped AUR publication. |
 | P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives. | Nix builds, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
@@ -133,7 +135,7 @@ The middle column describes current behavior and test coverage. Each right-hand 
 
 Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
 
-Release builds test startup and a migration from v0.2.0 with disposable data. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
+Release builds test startup and a migration from v0.3.0 with disposable data. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
 
 ## Local verification
 

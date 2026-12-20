@@ -89,6 +89,16 @@ jobs:
       - name: Check Nix release refresh and mismatched assets
         run: scripts/test-refresh-release
 
+      - name: Reject a corrupt engine archive before unpacking
+        run: |
+          printf 'corrupt\n' > "$RUNNER_TEMP/invalid.tar.bz2"
+          if scripts/media-engine --archive "$RUNNER_TEMP/invalid.tar.bz2" --output "$RUNNER_TEMP/result" 2>"$RUNNER_TEMP/error"; then
+            echo 'An invalid engine archive was accepted' >&2
+            exit 1
+          fi
+          grep -q 'with SHA-256' "$RUNNER_TEMP/error"
+          [[ ! -e $RUNNER_TEMP/result ]]
+
       - name: Check Arch upgrades and generated metadata
         run: |
           docker run --rm -v "$PWD:/work:ro" -w /work archlinux:base-devel \
@@ -115,8 +125,8 @@ jobs:
 
       - name: Install Linux native build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          scripts/ci-apt update
+          scripts/ci-apt install -y --no-install-recommends \
             pkg-config \
             libxkbcommon-dev \
             libwayland-dev \
@@ -173,8 +183,8 @@ jobs:
 
       - name: Install Linux native GPUI & CEF build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          scripts/ci-apt update
+          scripts/ci-apt install -y --no-install-recommends \
             bzip2 \
             clang \
             cmake \
@@ -231,7 +241,7 @@ jobs:
 
       - name: Exercise CEF integration on a private compositor
         run: |
-          sudo apt-get install -y --no-install-recommends apparmor sway grim wtype wl-clipboard mesa-vulkan-drivers dbus-x11 ffmpeg
+          scripts/ci-apt install -y --no-install-recommends apparmor sway grim wtype wl-clipboard mesa-vulkan-drivers dbus-x11 ffmpeg
           scripts/ci-cef-profile target/debug/omasium-cef
           cargo test --locked --workspace --features cef
           cargo build --locked --features cef -p omasium -p omasium-cli -p omasium-mcp --bins

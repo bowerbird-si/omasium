@@ -67,8 +67,8 @@ jobs:
 
       - name: Install Linux native GPUI & CEF build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          scripts/ci-apt update
+          scripts/ci-apt install -y --no-install-recommends \
             ffmpeg \
             apparmor sway grim wtype mesa-vulkan-drivers desktop-file-utils \
             binutils \
