@@ -35,7 +35,12 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
     let suspended = live
         .iter()
         .any(|(_, s)| s.read(cx).is_private_step_active());
-    if suspended && request.action.as_str() != "capabilities" {
+    let allowed_during_private_step =
+        matches!(
+            request.action.as_str(),
+            "capabilities" | "supervision.status" | "page.origin"
+        ) || crate::shell::broker_bridge::is_origin_only_wait_request(request);
+    if suspended && !allowed_during_private_step {
         let _ = envelope.reply_tx.send(ActionResponse::err(
             request,
             ActionStatus::Denied,

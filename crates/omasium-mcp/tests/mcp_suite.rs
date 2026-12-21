@@ -1977,7 +1977,12 @@ fn page_and_workflow_automation_actions_mcp_catalog_and_invocation_parity() {
         .collect();
 
     let expected_shipped = [
+        "page.origin",
         "page.snapshot",
+        "page.read_text",
+        "page.select_option",
+        "page.canvas_view",
+        "page.choose_file",
         "page.click",
         "page.fill",
         "page.press",
@@ -2064,8 +2069,15 @@ fn page_and_workflow_automation_actions_mcp_catalog_and_invocation_parity() {
             );
         }
 
-        // Read-only annotations for snapshot & markdown extraction.
-        if matches!(spec.id.as_str(), "page.snapshot" | "page.extract_markdown") {
+        // Read-only annotations for origin, snapshot, scoped text, canvas view & markdown extraction.
+        if matches!(
+            spec.id.as_str(),
+            "page.origin"
+                | "page.snapshot"
+                | "page.read_text"
+                | "page.canvas_view"
+                | "page.extract_markdown"
+        ) {
             assert_eq!(
                 tool["annotations"]["readOnlyHint"],
                 json!(true),
@@ -2077,9 +2089,30 @@ fn page_and_workflow_automation_actions_mcp_catalog_and_invocation_parity() {
 
     // 2. `build_action_request_from_tool_call` maps targets, action args, and `timeout_ms` cleanly.
     let cases: &[(&str, Value, bool)] = &[
+        ("page.origin", json!({ "tab_id": "tab_1" }), false),
         (
             "page.snapshot",
             json!({ "tab_id": "tab_1", "timeout_ms": 4000 }),
+            false,
+        ),
+        (
+            "page.read_text",
+            json!({ "tab_id": "tab_1", "scope": "dialog", "offset": 0, "max_chars": 4000 }),
+            false,
+        ),
+        (
+            "page.select_option",
+            json!({ "tab_id": "tab_1", "role": "combobox", "name": "Storage", "label": "2 x 960 GB NVMe", "timeout_ms": 5000 }),
+            true,
+        ),
+        (
+            "page.canvas_view",
+            json!({ "tab_id": "tab_1", "selector": "canvas.kvm", "max_width": 800, "max_height": 600, "reason": "Inspect boot screen" }),
+            false,
+        ),
+        (
+            "page.choose_file",
+            json!({ "tab_id": "tab_1", "selector": "input[type=file]", "reason": "Attach local ISO" }),
             false,
         ),
         (

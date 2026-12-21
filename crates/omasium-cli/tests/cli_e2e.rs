@@ -625,7 +625,12 @@ fn page_and_workflow_automation_actions_contract_parity_via_cli() {
         .collect();
 
     let expected_shipped = [
+        "page.origin",
         "page.snapshot",
+        "page.read_text",
+        "page.select_option",
+        "page.canvas_view",
+        "page.choose_file",
         "page.click",
         "page.fill",
         "page.press",
@@ -742,6 +747,13 @@ fn page_and_workflow_automation_actions_contract_parity_via_cli() {
 
     for spec in &automation_specs {
         let sample_args = match spec.id.as_str() {
+            "page.origin" => r#"{}"#,
+            "page.read_text" => r#"{"scope":"dialog","offset":0,"max_chars":4000}"#,
+            "page.select_option" => {
+                r#"{"role":"combobox","name":"Storage","label":"2 x 960 GB NVMe","timeout_ms":3000}"#
+            }
+            "page.canvas_view" => r#"{"selector":"canvas","max_width":800,"max_height":600}"#,
+            "page.choose_file" => r#"{"selector":"input[type=file]","reason":"Attach mock ISO"}"#,
             "page.click" => r#"{"role":"button","name":"Submit","timeout_ms":3000}"#,
             "page.fill" => {
                 r#"{"role":"textbox","name":"Search","value":"omasium","timeout_ms":3000}"#

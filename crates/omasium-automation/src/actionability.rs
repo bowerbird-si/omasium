@@ -386,6 +386,31 @@ pub trait PageBackend {
         ))
     }
 
+    /// Read structured, visibility-filtered rendered text (light DOM, open Shadow DOM,
+    /// `<dl>`, tables, dialogs, control states, masked sensitive inputs) from `tab_id`.
+    fn read_scoped_text(
+        &mut self,
+        _tab_id: &str,
+        _args: &serde_json::Value,
+    ) -> Result<serde_json::Value, AutomationError> {
+        Err(AutomationError::Unsupported(
+            "Scoped rendered text extraction requires a live document".into(),
+        ))
+    }
+
+    /// Select an option by exact visible label on a native `<select>` (light or open
+    /// Shadow DOM) or ARIA combobox/listbox, returning post-selection readback.
+    fn select_option(
+        &mut self,
+        _tab_id: &str,
+        _target: &ActionTarget,
+        _label: &str,
+    ) -> Result<serde_json::Value, AutomationError> {
+        Err(AutomationError::Unsupported(
+            "Option selection requires a live document".into(),
+        ))
+    }
+
     /// Scroll only when the target's center is clipped. A layout change
     /// invalidates all previous samples and requires a fresh hit test.
     fn reveal_for_input(&mut self, _tab_id: &str, _node_id: &str) -> Result<bool, AutomationError> {

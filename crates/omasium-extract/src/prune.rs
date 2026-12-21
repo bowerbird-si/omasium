@@ -153,8 +153,10 @@ fn prune_walk(
 
         // Offscreen skip links, explicit modal dialogs, and overlay/cookie banners outside `<main>`/`<article>`.
         if is_offscreen_skip_link(dom, id)
-            || is_explicit_modal_dialog(dom, id)
-            || (!inside_main_or_article && is_overlay_or_cookie_dialog(dom, id))
+            || (!options.include_dialogs && is_explicit_modal_dialog(dom, id))
+            || (!options.include_dialogs
+                && !inside_main_or_article
+                && is_overlay_or_cookie_dialog(dom, id))
         {
             let before = *stripped_nodes;
             mark_subtree_pruned(dom, id, pruned, stripped_nodes);

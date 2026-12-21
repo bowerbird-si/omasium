@@ -840,3 +840,57 @@ fn wikipedia_dom_marker_detection_without_base_url_and_resolved_cite_links_and_p
     assert!(res.markdown.contains("*Wayland compositor architecture.*"));
     assert!(!res.markdown.contains("Enlarge"));
 }
+
+#[test]
+fn full_mode_with_include_dialogs_preserves_modal_body_while_article_mode_prunes_it() {
+    let html = r##"<!doctype html>
+<html>
+<head><title>Synthetic Dedicated Server Console</title></head>
+<body>
+  <main>
+    <h1>Hardware</h1>
+    <dl>
+      <dt>Processor</dt><dd>EPYC 4464P · 12c / 24t</dd>
+      <dt>Memory</dt><dd>64 GB DDR5 ECC</dd>
+      <dt>Storage</dt><dd>2 x 960 GB NVMe RAID 1</dd>
+    </dl>
+  </main>
+  <dialog open aria-modal="true" role="dialog">
+    <h2>Hardware diagnostics</h2>
+    <p>SMART quick test running: 42% complete — NVMe0 healthy.</p>
+  </dialog>
+</body>
+</html>"##;
+
+    let article = extract_html(
+        html,
+        &ExtractOptions {
+            mode: ExtractMode::Article,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect("article extract");
+    assert!(
+        !article.markdown.contains("SMART quick test running"),
+        "Reader Article mode must continue pruning explicit modal dialogs"
+    );
+
+    let full_with_dialogs = extract_html(
+        html,
+        &ExtractOptions {
+            mode: ExtractMode::Full,
+            include_dialogs: true,
+            ..ExtractOptions::default()
+        },
+    )
+    .expect("full extract with dialogs");
+    assert!(full_with_dialogs.markdown.contains("EPYC 4464P"));
+    assert!(full_with_dialogs.markdown.contains("64 GB DDR5 ECC"));
+    assert!(
+        full_with_dialogs
+            .markdown
+            .contains("SMART quick test running: 42% complete"),
+        "Full automation mode with include_dialogs must keep visible modal dialog text:\n{}",
+        full_with_dialogs.markdown
+    );
+}

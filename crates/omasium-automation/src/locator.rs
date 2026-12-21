@@ -734,6 +734,10 @@ pub struct ControlState {
     pub selected_items: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub selected_items_truncated: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub options_truncated: Option<bool>,
 }
 
 /// Single ARIA snapshot node assigned a compact `@eN` reference valid ONLY for
@@ -875,6 +879,14 @@ impl AriaSnapshot {
             }
             if state.selected_items_truncated == Some(true) {
                 attrs.push("selected_items_truncated=true".into());
+            }
+            if let Some(options) = &state.options
+                && !options.is_empty()
+            {
+                attrs.push(format!("options={options:?}"));
+            }
+            if state.options_truncated == Some(true) {
+                attrs.push("options_truncated=true".into());
             }
             if node.in_shadow_dom {
                 attrs.push("shadow".to_owned());

@@ -1993,3 +1993,62 @@ fn dev_cdp_guard_supports_0600_unix_socket_stdio_pipe_and_ttl_expiry() {
     assert_eq!(pipe_h.cancel.reason(), Some(CancelReason::SessionRevoked));
     assert_eq!(guard.active_count(), 0);
 }
+
+#[test]
+fn wait_for_url_timeout_redacts_query_fragment_and_userinfo() {
+    use omasium_automation::{redact_url_origin, redact_url_origin_path, redact_url_pattern};
+
+    assert_eq!(
+        redact_url_origin(
+            "https://alice:hunter2@auth.idp.example:8443/oauth2/authorize?code=SECRET_CODE&redirect_uri=https://console.example/cb&state=STATE123#id_token=JWT_SECRET"
+        ),
+        "https://auth.idp.example:8443"
+    );
+    assert_eq!(
+        redact_url_origin_path(
+            "https://alice:hunter2@auth.idp.example:8443/oauth2/authorize?code=SECRET_CODE&redirect_uri=https://console.example/cb&state=STATE123#id_token=JWT_SECRET"
+        ),
+        "https://auth.idp.example:8443/oauth2/authorize"
+    );
+    assert_eq!(
+        redact_url_origin("data:text/html;base64,c2VjcmV0"),
+        "data:[REDACTED]"
+    );
+    assert_eq!(
+        redact_url_pattern("https://user:pass@console.example/cb?token=secret#frag"),
+        "https://console.example/cb"
+    );
+
+    let mut backend = FakePageBackend::new();
+    let page = FakePage::new(
+        "t_oauth",
+        "https://alice:hunter2@auth.idp.example/login?code=SUPER_SECRET_CODE&redirect_uri=https%3A%2F%2Fconsole.example%2Fcb&state=NONCE_999#access_token=TOK_XYZ",
+        "Sign in",
+    );
+    backend.insert_page(page, true);
+
+    let pat =
+        UrlPattern::parse("https://console.example/dedicated/*?token=SHOULD_NOT_ECHO").unwrap();
+    let cancel = CancelToken::new();
+    let err = wait_for_url(&mut backend, "t_oauth", &pat, &fast_wait_opts(10), &cancel)
+        .expect_err("expected timeout");
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("https://auth.idp.example/login"),
+        "expected redacted origin+path in timeout error: {rendered}"
+    );
+    for secret in [
+        "alice",
+        "hunter2",
+        "SUPER_SECRET_CODE",
+        "redirect_uri",
+        "NONCE_999",
+        "TOK_XYZ",
+        "SHOULD_NOT_ECHO",
+    ] {
+        assert!(
+            !rendered.contains(secret),
+            "timeout error leaked '{secret}': {rendered}"
+        );
+    }
+}

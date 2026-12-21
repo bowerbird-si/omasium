@@ -57,7 +57,7 @@ pub use network::{
     PageErrorEvent, PageEvent, PendingRouteRequest, PopupEvent, REDACTED_PLACEHOLDER, RequestEvent,
     ResponseEvent, RouteAction, RouteEntry, RouteHandler, RouteId, RouteRegistry,
     RustRouteCallback, UrlPattern, is_sensitive_header, redact_headers, redact_url,
-    resolve_route_action,
+    redact_url_origin, redact_url_origin_path, redact_url_pattern, resolve_route_action,
 };
 pub use trace::{
     TRACE_BUNDLE_VERSION, TraceActionEntry, TraceBundle, TraceConsoleEntry, TraceNetworkEntry,

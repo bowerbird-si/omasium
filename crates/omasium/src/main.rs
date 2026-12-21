@@ -77,6 +77,7 @@ use shell::host_protocol::HostCommand;
 use shell::icons::{Icon, icon_svg, keybind_tooltip};
 use shell::layout::{
     PanelPresentation, RAIL_WIDTH, TOP_BAR_HEIGHT, UltraNarrowSide, WorkspaceSwitcherPlacement,
+    clamp_rail_width,
 };
 use shell::omarchy_bridge::{
     MprisBridge, await_mpris_shutdown, decision_url, resolve_cli_launch_url,
@@ -263,6 +264,8 @@ pub(crate) struct Shell {
     pub(crate) presentation: presentation::Presentations,
     pub(crate) pending_reader_nav_timeouts: BTreeMap<ViewId, Task<()>>,
     pub(crate) split_resize_drag: Option<(f32, f32, f32, SplitAxis)>,
+    pub(crate) rail_width: f32,
+    pub(crate) rail_resize_drag: Option<(f32, f32)>,
     pub(crate) devtools_drawer: Option<DevToolsDrawerState>,
     pub(crate) devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
     pub(crate) find_bar: FindBarState,
@@ -379,16 +382,18 @@ struct LeftRailView {
 }
 
 impl Render for LeftRailView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(shell_entity) = self.shell.upgrade() else {
             return div().w(px(RAIL_WIDTH)).h_full().into_any_element();
         };
         let theme = cx.global::<Theme>().clone();
         shell_entity.update(cx, |shell, shell_cx| {
+            let layout = shell.chrome_layout(window);
             render_left_rail(
                 shell,
                 &shell.controller,
                 PanelPresentation::Docked,
+                layout.effective_rail_width,
                 shell.chrome.workspace_switcher_placement,
                 &shell.rail_focus,
                 shell.held_ctrl.is_visible(),
@@ -1299,6 +1304,12 @@ impl Shell {
                 }
             }
         });
+        let initial_rail_width = controller
+            .store()
+            .and_then(|s| s.get_preference("ui.rail_width.v1").ok().flatten())
+            .and_then(|raw| raw.parse::<f32>().ok())
+            .map(clamp_rail_width)
+            .unwrap_or(RAIL_WIDTH);
         let mut shell = Self {
             controller,
             config_manager,
@@ -1351,6 +1362,8 @@ impl Shell {
             presentation: Default::default(),
             pending_reader_nav_timeouts: BTreeMap::new(),
             split_resize_drag: None,
+            rail_width: initial_rail_width,
+            rail_resize_drag: None,
             devtools_drawer: None,
             devtools_resize_drag: None,
             find_bar: FindBarState::default(),
@@ -1655,6 +1668,16 @@ impl Shell {
         let private_step_suspended = self.is_private_step_active();
         let action_name = envelope.request.action.as_str().to_owned();
 
+        // Dedicated per-target human consent flows (never bundled into general browsing grants).
+        if action_name == "page.canvas_view" {
+            self.handle_canvas_view_broker_request(envelope, window, cx);
+            return;
+        }
+        if action_name == "page.choose_file" {
+            self.handle_choose_file_broker_request(envelope, window, cx);
+            return;
+        }
+
         let approved_browser_access = match self.external_access(&envelope, window, cx) {
             Ok(allowed) => allowed,
             Err(response) => {
@@ -1664,7 +1687,11 @@ impl Shell {
         };
         // Wave 3 · Live internal CEF CDP automation actions (`page.snapshot`, `page.click`,
         // `page.fill`, `page.press`, `page.wait`, `page.eval`, `page.extract_markdown`, `workflow.run`).
-        if is_live_automation_action(&action_name) {
+        // Origin-only `page.wait` (`origin` / `origin_not`) and `page.origin` run strictly on
+        // browser-side tab metadata (zero DOM snapshot / zero CDP) in `dispatch_broker_action_with_private_step`.
+        if is_live_automation_action(&action_name)
+            && !crate::shell::broker_bridge::is_origin_only_wait_request(&envelope.request)
+        {
             if private_step_suspended && !envelope.caller.is_owner() {
                 let _ = envelope
                     .reply_tx
@@ -1737,7 +1764,7 @@ impl Shell {
             };
             if matches!(
                 action_name.as_str(),
-                "page.click" | "page.fill" | "page.press"
+                "page.click" | "page.fill" | "page.press" | "page.select_option"
             ) && self.controller.active_view_id() == Some(view_id)
                 && envelope
                     .request
@@ -2538,6 +2565,49 @@ impl Shell {
         self.right_panel.resize_coalescer.reset();
         self.right_panel.resize_drag = Some((start_x, self.right_panel.width));
         cx.notify();
+    }
+
+    pub(crate) fn begin_left_rail_resize(
+        &mut self,
+        start_x: f32,
+        click_count: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if click_count >= 2 {
+            self.rail_width = RAIL_WIDTH;
+            self.rail_resize_drag = None;
+            self.persist_rail_width();
+            self.flush_pending_drag_resize(window, cx);
+            cx.notify();
+            return;
+        }
+        self.right_panel.resize_coalescer.reset();
+        self.rail_resize_drag = Some((start_x, self.rail_width));
+        cx.notify();
+    }
+
+    pub(crate) fn finish_left_rail_resize(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.rail_resize_drag.take().is_some() {
+            self.persist_rail_width();
+            self.flush_pending_drag_resize(window, cx);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn persist_rail_width(&mut self) {
+        let now = self.now_wall_ms() as i64;
+        let width_str = format!("{}", self.rail_width.round() as i32);
+        if let Some(store) = self.controller.store_mut() {
+            let _ = store.set_preference("ui.rail_width.v1", Some(&width_str), now);
+        }
     }
 
     pub(crate) fn set_active_shield_mode(
@@ -6827,7 +6897,7 @@ impl Render for Shell {
                     row.child(
                         self.left_rail_view.clone().cached(
                             StyleRefinement::default()
-                                .w(px(RAIL_WIDTH))
+                                .w(px(layout.effective_rail_width))
                                 .h_full()
                                 .flex_none(),
                         ),
@@ -6860,6 +6930,7 @@ impl Render for Shell {
                         self,
                         &self.controller,
                         PanelPresentation::Overlay,
+                        layout.effective_rail_width,
                         self.chrome.workspace_switcher_placement,
                         &self.rail_focus,
                         self.held_ctrl.is_visible(),
@@ -6926,7 +6997,11 @@ impl Render for Shell {
             .text_color(rgb(theme.foreground))
             .bg(rgb(theme.background))
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start_x, start_width)) = this.right_panel.resize_drag {
+                if let Some((start_x, start_width)) = this.rail_resize_drag {
+                    let delta = f32::from(event.position.x) - start_x;
+                    this.rail_width = clamp_rail_width(start_width + delta);
+                    cx.notify();
+                } else if let Some((start_x, start_width)) = this.right_panel.resize_drag {
                     let delta = start_x - f32::from(event.position.x);
                     this.right_panel.set_width(start_width + delta);
                     cx.notify();
@@ -6937,6 +7012,7 @@ impl Render for Shell {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, window, cx| {
+                    this.finish_left_rail_resize(window, cx);
                     this.finish_right_panel_resize(window, cx);
                     this.finish_split_divider_drag(window, cx);
                 }),
