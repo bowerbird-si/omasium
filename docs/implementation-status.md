@@ -195,12 +195,18 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
-| P1 | The [v0.4.2 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50872782692) verified both architectures, native package contents, helpers and upgrades. The published ARM64 packages passed the [container tests](#repeating-a-native-package-upgrade) on Debian 13, Ubuntu 24.04 and 26.04, and Fedora 44. | Native package transactions on x86-64, portal downloads and real desktop integration on each distribution. |
-| P2 | The ARM64 Arch media package retained a tab and bookmark through a v0.4.1 to v0.4.2 upgrade and restart. Restoring the profile preserved the saved data and created an undo backup. The portable installer retained the selected engine. | Verify downstream package transactions. The v0.4.2 workflow skipped the AUR update step. |
-| P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives, evaluated both platforms and built the ARM64 package. | x86-64 Nix build, full NixOS desktop, downstream publication, channel expansion and release documentation automation. |
+| P1 | The [v0.4.3 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50889267408) verified both architectures, native package contents, helpers and upgrades. The v0.4.2 ARM64 packages passed the [container tests](#repeating-a-native-package-upgrade) on Debian 13, Ubuntu 24.04 and 26.04, and Fedora 44. | Native package transactions on x86-64, portal downloads and real desktop integration on each distribution. |
+| P2 | The ARM64 Arch media package retained a tab and bookmark through a v0.4.2 to v0.4.3 upgrade and restart. Restoring the profile preserved the saved data and created an undo backup. The portable installer retained the selected engine. | Verify downstream package transactions. The v0.4.3 workflow skipped the AUR update step. |
+| P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives. For v0.4.2, evaluated both platforms and built the ARM64 package. | x86-64 Nix build, full NixOS desktop, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
 ## Package and upgrade checks
+
+### v0.4.3
+
+The [release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50889267408) built both Linux architectures and tested upgrades from v0.4.2. The [CI suite](https://github.com/bowerbird-si/omasium/actions/runs/50889199325) and [security checks](https://github.com/bowerbird-si/omasium/actions/runs/50889200344) passed. The published checksums matched, the Arch recipe reproduced from source and the attestations for the checksum list, recipe and ARM64 archive identified commit `56171b1`.
+
+The popup test exercises an embedded button, account selection by form submission, an HTTP redirect, a message back to the original frame and automatic close. It failed on v0.4.2. On v0.4.3 it passed with both engines. The live Claude test stopped at Google's sign-in screen before any credentials were entered.
 
 ### v0.4.2
 

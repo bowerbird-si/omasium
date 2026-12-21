@@ -250,6 +250,8 @@ Use **Ctrl+K** and type `>Check for updates`, or run `omasium --check-updates`. 
 
 Choose a [Linux release](https://github.com/bowerbird-si/omasium/releases) for `x86_64` or `aarch64`. Each includes the browser, `omasium-ctl` and `omasium-mcp`. See the [changelog](CHANGELOG.md) for version details.
 
+Choose one installation method for daily use. Installing a portable copy alongside a distribution package adds a second launcher, **Omasium (local)**. Both use the same default profile. To update a system installation, keep using its package manager.
+
 ### Arch Linux and Omarchy
 
 Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
