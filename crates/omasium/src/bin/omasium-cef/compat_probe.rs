@@ -2573,8 +2573,12 @@ fn run_confined_worker_coordinator(cli: &CompatCli, runtime_version: &str) -> Re
         &format!("--human-sentinel-dir={}", human_profile_dir.display()),
     ]);
     if let Some(ref ozone) = cli.ozone_platform {
+        if ozone == "wayland" {
+            omasium::apply_wayland_cef_gpu_env(&mut cmd);
+        }
         cmd.arg(format!("--ozone-platform={ozone}"));
     } else if has_wayland {
+        omasium::apply_wayland_cef_gpu_env(&mut cmd);
         cmd.arg("--ozone-platform=wayland");
     } else {
         cmd.arg("--ozone-platform=headless");
@@ -3649,6 +3653,9 @@ fn run_sites_media_16k_coordinator(cli: &CompatCli, runtime_version: &str) -> Re
         &cli.fixtures_dir.to_string_lossy(),
     ]);
     if let Some(ref ozone) = cli.ozone_platform {
+        if ozone == "wayland" {
+            omasium::apply_wayland_cef_gpu_env(&mut media_cmd);
+        }
         media_cmd.arg(format!("--ozone-platform={ozone}"));
     }
     if cli.disable_gpu {
