@@ -19,7 +19,7 @@ FIXTURES_DIR = ROOT / "fixtures/auth-probe"
 BIN_PATH = ROOT / "target/debug/omasium-cef"
 SHARED_CEF_CANDIDATES = (
     ROOT / "target/cef",
-    Path("/home/ruttydm/Projects/omarchy-browser/target/cef"),
+    Path.home() / ".cache/omasium/cef",
 )
 
 

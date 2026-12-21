@@ -23,7 +23,8 @@ use serde::{Deserialize, Serialize};
 pub use dmabuf::{
     DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE, DRM_FORMAT_MOD_APPLE_GPU_TILED,
     DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, DRM_FORMAT_MOD_INVALID, DRM_FORMAT_MOD_LINEAR,
-    FdSnapshot, modifier_name, open_fd_count, open_fd_snapshot,
+    FdSnapshot, I915_FORMAT_MOD_4_TILED, I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED,
+    modifier_name, open_fd_count, open_fd_snapshot,
 };
 pub use pool::{SlotPool, SlotPoolStats, SlotState};
 pub use signature::{FrameInspection, fnv1a_64, inspect_bgra_frame, render_synthetic_pattern_bgra};

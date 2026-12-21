@@ -21,7 +21,8 @@ use serde::{Deserialize, Serialize};
 
 use super::dmabuf::{
     self, DMA_BUF_SYNC_READ, DMA_BUF_SYNC_WRITE, DRM_FORMAT_MOD_APPLE_GPU_TILED,
-    DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, DRM_FORMAT_MOD_LINEAR,
+    DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED, DRM_FORMAT_MOD_LINEAR, I915_FORMAT_MOD_4_TILED,
+    I915_FORMAT_MOD_X_TILED, I915_FORMAT_MOD_Y_TILED,
 };
 use super::pool::SlotPool;
 use super::{
@@ -75,6 +76,28 @@ fn device_type_name(ty: vk::PhysicalDeviceType) -> &'static str {
     }
 }
 
+fn hardware_device_priority(ty: vk::PhysicalDeviceType) -> u8 {
+    match ty {
+        vk::PhysicalDeviceType::INTEGRATED_GPU => 0,
+        vk::PhysicalDeviceType::DISCRETE_GPU => 1,
+        vk::PhysicalDeviceType::VIRTUAL_GPU => 2,
+        vk::PhysicalDeviceType::OTHER => 3,
+        _ => 4,
+    }
+}
+
+fn owned_modifier_candidates(preferred: u64) -> [u64; 7] {
+    [
+        preferred,
+        DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
+        DRM_FORMAT_MOD_APPLE_GPU_TILED,
+        I915_FORMAT_MOD_4_TILED,
+        I915_FORMAT_MOD_Y_TILED,
+        I915_FORMAT_MOD_X_TILED,
+        DRM_FORMAT_MOD_LINEAR,
+    ]
+}
+
 /// Owned Vulkan instance + logical device on a verified hardware GPU.
 pub struct VulkanContext {
     _entry: ash::Entry,
@@ -114,16 +137,24 @@ impl VulkanContext {
         let instance = unsafe { entry.create_instance(&instance_info, None) }
             .map_err(|e| vk_err("vkCreateInstance", e))?;
 
-        let physical_devices = unsafe { instance.enumerate_physical_devices() }.map_err(|e| {
-            unsafe { instance.destroy_instance(None) };
-            vk_err("vkEnumeratePhysicalDevices", e)
-        })?;
+        let mut physical_devices =
+            unsafe { instance.enumerate_physical_devices() }.map_err(|e| {
+                unsafe { instance.destroy_instance(None) };
+                vk_err("vkEnumeratePhysicalDevices", e)
+            })?;
 
         if physical_devices.is_empty() {
             unsafe { instance.destroy_instance(None) };
             return Err(GpuError::NoHardwareGpu(
                 "Vulkan reported zero physical devices".into(),
             ));
+        }
+
+        if target_device_uuid.is_none() {
+            physical_devices.sort_by_key(|&pdev| {
+                let props = unsafe { instance.get_physical_device_properties(pdev) };
+                hardware_device_priority(props.device_type)
+            });
         }
 
         let required_exts = [
@@ -540,15 +571,9 @@ impl VulkanContext {
             |modifier: u64| allowed_modifiers.is_none_or(|list| list.contains(&modifier));
 
         // Try preferred source modifier first (keeps native GPU tiling/compression),
-        // then common single-plane tiled/linear modifiers, then any verified
-        // single-plane exportable+importable modifier on this GPU.
-        let candidates = [
-            preferred,
-            DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED,
-            DRM_FORMAT_MOD_APPLE_GPU_TILED,
-            DRM_FORMAT_MOD_LINEAR,
-        ];
-        for candidate in candidates {
+        // then common single-plane tiled modifiers (Apple, Intel) before linear,
+        // then any verified single-plane exportable+importable modifier on this GPU.
+        for candidate in owned_modifier_candidates(preferred) {
             if is_allowed(candidate)
                 && self
                     .verify_single_plane_modifier(candidate, usage, req, width, height)
@@ -2638,5 +2663,44 @@ impl Drop for SyntheticSourceGenerator {
             self.ctx.device.destroy_image(self.image, None);
             self.ctx.device.free_memory(self.memory, None);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn owned_modifier_candidates_prefer_intel_tiled_before_linear() {
+        let candidates = owned_modifier_candidates(0xdead_beef);
+        assert_eq!(candidates[0], 0xdead_beef);
+        let pos = |m: u64| candidates.iter().position(|&x| x == m).unwrap();
+        assert!(pos(I915_FORMAT_MOD_4_TILED) < pos(DRM_FORMAT_MOD_LINEAR));
+        assert!(pos(I915_FORMAT_MOD_Y_TILED) < pos(DRM_FORMAT_MOD_LINEAR));
+        assert!(pos(I915_FORMAT_MOD_X_TILED) < pos(DRM_FORMAT_MOD_LINEAR));
+        assert_eq!(
+            dmabuf::modifier_name(I915_FORMAT_MOD_Y_TILED),
+            "I915_FORMAT_MOD_Y_TILED"
+        );
+        assert_eq!(
+            dmabuf::modifier_name(I915_FORMAT_MOD_4_TILED),
+            "I915_FORMAT_MOD_4_TILED"
+        );
+    }
+
+    #[test]
+    fn hardware_device_priority_prefers_real_gpus_over_virtual_and_cpu() {
+        assert!(
+            hardware_device_priority(vk::PhysicalDeviceType::INTEGRATED_GPU)
+                < hardware_device_priority(vk::PhysicalDeviceType::VIRTUAL_GPU)
+        );
+        assert!(
+            hardware_device_priority(vk::PhysicalDeviceType::DISCRETE_GPU)
+                < hardware_device_priority(vk::PhysicalDeviceType::VIRTUAL_GPU)
+        );
+        assert!(
+            hardware_device_priority(vk::PhysicalDeviceType::VIRTUAL_GPU)
+                < hardware_device_priority(vk::PhysicalDeviceType::CPU)
+        );
     }
 }

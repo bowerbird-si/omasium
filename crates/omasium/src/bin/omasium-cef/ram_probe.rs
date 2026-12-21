@@ -2900,7 +2900,9 @@ fn spawn_e5_worker(
         .env("XDG_STATE_HOME", root.join("state"))
         .env("LANGUAGE", "en_US")
         .env_remove("DISPLAY");
-    if !keep_wayland {
+    if keep_wayland {
+        omasium::apply_wayland_cef_gpu_env(&mut cmd);
+    } else {
         cmd.env_remove("WAYLAND_DISPLAY");
         cmd.env_remove("WAYLAND_SOCKET");
     }
