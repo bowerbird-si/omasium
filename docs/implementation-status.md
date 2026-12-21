@@ -122,7 +122,7 @@ widget_call page.snapshot '{"selector":"#hosts"}'
 
 Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The old in-window QR had no working phone connection. On an older build choose **Use Chromium dialog…** and scan the fresh code. Use **Ctrl+K** and type `>Check phone passkeys` to check the Bluetooth service, adapters and power state. A pending request can show guidance after 12 seconds. The new flow passed launch, cancellation, retry and broker suspension checks. Physical completion on a phone and hardware key remains open.
 
-The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with v0.4.1’s optional [Magnetite CEF 160 engine](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0) in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
+The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with the optional engine in v0.4.1. In v0.4.2 with [Magnetite 160.1.0-3](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-3) and Chromium 160.0.8195.80, all three started and resumed after switching tabs in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
 
 On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.2 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
 
@@ -187,12 +187,22 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | E5 | Local origin-scoped styles, live reload, removal and restart checks. | Visual editor, selector highlighting, reversible preview and global toggle. |
 | E6 | Profile-filtered recall includes indexed visits, articles and owner note bodies. | Rebuild, incremental maintenance, filters and ranking tests. |
 | E7 | Opt-in on-demand listing and stable tab activation through the Omarchy menu. A disposable menu test covers inactive workspaces, duplicate titles and stale selections. | Live desktop menu walkthrough and screen-lock behavior. |
-| P1 | The [v0.4.1 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50840271094) verified both architectures, native package contents, helpers and upgrades. The published ARM64 packages passed the [container tests](#repeating-a-native-package-upgrade) on Debian 13, Ubuntu 24.04 and 26.04, and Fedora 44. | Native package transactions on x86-64, portal downloads and real desktop integration on each distribution. |
-| P2 | Arch version ordering and an isolated ARM64 pacman upgrade passed. The v0.4.1 media package retained the v0.4.0 tab and bookmark through a restart. The portable installer retained the selected engine. | Verify downstream package transactions. The v0.4.1 workflow skipped the AUR update step. |
+| P1 | The [v0.4.2 release workflow](https://github.com/bowerbird-si/omasium/actions/runs/50872782692) verified both architectures, native package contents, helpers and upgrades. The published ARM64 packages passed the [container tests](#repeating-a-native-package-upgrade) on Debian 13, Ubuntu 24.04 and 26.04, and Fedora 44. | Native package transactions on x86-64, portal downloads and real desktop integration on each distribution. |
+| P2 | The ARM64 Arch media package retained a tab and bookmark through a v0.4.1 to v0.4.2 upgrade and restart. Restoring the profile preserved the saved data and created an undo backup. The portable installer retained the selected engine. | Verify downstream package transactions. The v0.4.2 workflow skipped the AUR update step. |
 | P3 | Verified both architecture manifests and both archive formats. Updated Nix hashes from the published archives, evaluated both platforms and built the ARM64 package. | x86-64 Nix build, full NixOS desktop, downstream publication, channel expansion and release documentation automation. |
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
 ## Package and upgrade checks
+
+### v0.4.2
+
+The [release](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.2) contains 14 assets. The checksums matched, and GitHub attestations for the checksum list, Arch recipe and ARM64 archive identified commit `d29ab24`. The Arch recipe reproduced byte for byte from source. Both standard archives use CEF 158. The [CI suite](https://github.com/bowerbird-si/omasium/actions/runs/50870131677) and [security workflow](https://github.com/bowerbird-si/omasium/actions/runs/50870131547) passed for that commit.
+
+On ARM64, disposable Arch, Debian, Ubuntu and Fedora installations upgraded from v0.4.1. The Nix flake evaluated for both architectures. Its ARM64 package built and passed startup and upgrade tests in a container. The upgrade tests retained the tab and bookmark, checked database integrity, restored the pre-upgrade backup and verified that an undo backup was available.
+
+The installed Arch media build restored a tab icon offline, cleared each category of site data separately, moved a tab between windows, undid the move and restored two splits. The recovery picker and Safe Mode also passed in a separate Sway session. All three public X videos played and resumed after switching tabs. Native passkey prompts opened for sign-in and registration, and cancellation and retry worked without a phone or account.
+
+### v0.4.1
 
 On 21 December 2026, the [published release](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.1) had 14 assets. The checksums matched, the Arch recipe reproduced from source, and the signed checksum list, recipe and native ARM64 archive matched commit `46fc751`. The Linux archives for both architectures used stock CEF 158. The separate ARM64 media build passed the twelve playback cases with CEF 160.1.0, including native H.264 and AAC.
 
@@ -200,9 +210,11 @@ The installed ARM64 media build played all three public X clips before and after
 
 The ARM64 Nix package built from the new archive and launched in private Sway with and without a persistent keyboard. The in-place test retained a tab and bookmark from v0.4.0, passed SQLite integrity checks and reopened twice. This used Nix inside a container. A full NixOS desktop remains untested.
 
+### Package requirements
+
 Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
 
-Release builds test startup and migration from v0.4.0 with disposable data. An additional ARM64 migration from stock v0.3.0 to the optional v0.4.1 media build preserved the bookmark and tab through a second launch. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
+The v0.4.2 release builds test startup and migration from v0.4.1 with disposable data. An earlier ARM64 migration from stock v0.3.0 to the optional v0.4.1 media build preserved the bookmark and tab through a second launch. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
 
 The RPM requires `atk` and `at-spi2-atk` for Chromium on Fedora. Release builds run `scripts/test-linux-packages VERSION ARCH DIST` to compare the native payloads, desktop integration and engine against the tested portable archive. Local execution needs libarchive’s `bsdtar` and the RPM CLI to check RPM metadata.
 
