@@ -29,7 +29,7 @@ use crate::{Shell, Theme};
 
 use super::cef_engine::{RailDropTarget, ShellController};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon, workspace_icon};
-use super::layout::{PanelPresentation, RAIL_WIDTH, WorkspaceSwitcherPlacement};
+use super::layout::{PanelPresentation, WorkspaceSwitcherPlacement};
 use super::origin::{classify_origin, tab_display_label};
 use super::views::{OverlayKind, RailFolderPrompt};
 
@@ -274,6 +274,7 @@ pub fn render_left_rail(
     shell: &Shell,
     controller: &ShellController,
     presentation: PanelPresentation,
+    rail_width: f32,
     workspace_placement: WorkspaceSwitcherPlacement,
     rail_focus: &FocusHandle,
     ctrl_hints_visible: bool,
@@ -1436,51 +1437,15 @@ pub fn render_left_rail(
 
     let is_overlay = presentation == PanelPresentation::Overlay;
     let rail_focus_handle = rail_focus.clone();
-    div()
-        .id("browser-rail")
-        .track_focus(&rail_focus_handle)
-        .w(px(RAIL_WIDTH))
+    let rail_content = div()
+        .id("browser-rail-content")
+        .flex_1()
+        .min_w_0()
         .h_full()
-        .flex_none()
         .flex()
         .flex_col()
         .px(px(6.))
         .py(px(6.))
-        .bg(rgb(theme.field))
-        .border_r_1()
-        .border_color(rgb(if is_overlay {
-            theme.border
-        } else {
-            theme.hairline
-        }))
-        .text_size(px(theme.text_ui()))
-        .on_mouse_down(
-            MouseButton::Left,
-            cx.listener(|this, _, _, cx| {
-                this.mark_focus_in_left_rail(cx);
-            }),
-        )
-        .on_mouse_down(
-            MouseButton::Right,
-            cx.listener(|this, event: &MouseDownEvent, window, cx| {
-                cx.stop_propagation();
-                this.open_tab_bar_context_menu(
-                    f32::from(event.position.x),
-                    f32::from(event.position.y),
-                    window,
-                    cx,
-                );
-            }),
-        )
-        .when(is_overlay, |rail| {
-            rail.absolute()
-                .top_0()
-                .left_0()
-                .bottom_0()
-                .occlude()
-                .shadow(theme.card_shadow())
-                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
-        })
         .when(
             workspace_placement == WorkspaceSwitcherPlacement::RailTop,
             |rail| {
@@ -1606,5 +1571,71 @@ pub fn render_left_rail(
                         }))
                 }),
         )
-        .child(footer)
+        .child(footer);
+
+    let resize_handle = div()
+        .id("left-rail-resize-handle")
+        .w(px(4.))
+        .h_full()
+        .flex_none()
+        .cursor_col_resize()
+        .hover(|s| s.bg(rgb(theme.accent)))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.begin_left_rail_resize(
+                    f32::from(event.position.x),
+                    event.click_count,
+                    window,
+                    cx,
+                );
+            }),
+        );
+
+    div()
+        .id("browser-rail")
+        .track_focus(&rail_focus_handle)
+        .w(px(rail_width))
+        .h_full()
+        .flex_none()
+        .flex()
+        .flex_row()
+        .bg(rgb(theme.field))
+        .border_r_1()
+        .border_color(rgb(if is_overlay {
+            theme.border
+        } else {
+            theme.hairline
+        }))
+        .text_size(px(theme.text_ui()))
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(|this, _, _, cx| {
+                this.mark_focus_in_left_rail(cx);
+            }),
+        )
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.open_tab_bar_context_menu(
+                    f32::from(event.position.x),
+                    f32::from(event.position.y),
+                    window,
+                    cx,
+                );
+            }),
+        )
+        .when(is_overlay, |rail| {
+            rail.absolute()
+                .top_0()
+                .left_0()
+                .bottom_0()
+                .occlude()
+                .shadow(theme.card_shadow())
+                .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+        })
+        .child(rail_content)
+        .child(resize_handle)
 }

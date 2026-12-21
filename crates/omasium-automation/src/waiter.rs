@@ -354,15 +354,13 @@ pub fn wait_for_url<B: PageBackend + ?Sized>(
         }
         let now = Instant::now();
         if now >= deadline {
+            let safe_current = crate::network::redact_url_origin_path(&meta.url);
+            let safe_pattern = crate::network::redact_url_pattern(url_pattern.raw());
             return Err(AutomationError::Timeout {
-                operation: format!("wait_for_url({})", url_pattern.raw()),
+                operation: format!("wait_for_url({safe_pattern})"),
                 failing_check: None,
                 elapsed_ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                last_reason: format!(
-                    "current URL '{}' did not match '{}'",
-                    meta.url,
-                    url_pattern.raw()
-                ),
+                last_reason: format!("current URL '{safe_current}' did not match '{safe_pattern}'"),
             });
         }
         backend.advance_frame(tab_id);

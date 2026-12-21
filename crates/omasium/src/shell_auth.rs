@@ -170,27 +170,105 @@ impl Shell {
         cx.notify();
     }
 
-    pub(crate) fn open_pairing_consent_modal(
+    pub(crate) fn open_pairing_consent_modal_for_tab(
         &mut self,
+        target_tab: Option<TabId>,
         client_label: String,
         requested_action: String,
         reason: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
-        let tab_id = self
-            .controller
-            .active_tab_id()
+        let active_tab_id = self.controller.active_tab_id();
+        let tab_id = target_tab
+            .or(active_tab_id)
             .unwrap_or_else(|| TabId::from_ulid(omasium_core::Ulid::from_u128(1)));
-        let url = self.committed_address().to_owned();
+        let (url, tab_title) = if let Some(tab) = self.controller.tab(tab_id) {
+            (tab.current_url.clone(), tab.title.clone())
+        } else {
+            (self.committed_address().to_owned(), String::new())
+        };
+        let safe_origin = omasium_automation::redact_url_origin(&url);
         let host = host_from_url(&url);
-        let origin = if host.is_empty() { url } else { host };
+        let base_origin = if !host.is_empty() { host } else { safe_origin };
+        let origin = if active_tab_id.is_some_and(|active| active != tab_id) {
+            let label = tab_display_label(&tab_title, &base_origin);
+            format!("{base_origin} (background tab: {label})")
+        } else {
+            base_origin
+        };
         self.access.pending = None;
         let decision_id = self.supervision.request_grant_modal(
             tab_id,
             client_label,
             requested_action,
             origin,
+            reason,
+        );
+        self.chrome.open_overlay(OverlayKind::TrustModal);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.trust_modal_focus.focus(window, cx);
+        self.sync_broker_private_step();
+        cx.notify();
+        decision_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_canvas_view_consent_modal(
+        &mut self,
+        tab_id: TabId,
+        client_label: String,
+        origin: String,
+        canvas_node_id: String,
+        region_width: u32,
+        region_height: u32,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.access.pending_canvas = None;
+        let decision_id = self.supervision.request_canvas_view_modal(
+            tab_id,
+            client_label,
+            origin,
+            canvas_node_id,
+            region_width,
+            region_height,
+            reason,
+        );
+        self.chrome.open_overlay(OverlayKind::TrustModal);
+        self.suspend_page_interaction(window, cx);
+        self.page_input
+            .update(cx, |p, cx| p.suspend_for_overlay(cx));
+        self.trust_modal_focus.focus(window, cx);
+        self.sync_broker_private_step();
+        cx.notify();
+        decision_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn open_file_picker_consent_modal(
+        &mut self,
+        tab_id: TabId,
+        client_label: String,
+        origin: String,
+        element_node_id: String,
+        input_label: String,
+        accept_hint: String,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> String {
+        self.access.pending_file = None;
+        let decision_id = self.supervision.request_file_picker_modal(
+            tab_id,
+            client_label,
+            origin,
+            element_node_id,
+            input_label,
+            accept_hint,
             reason,
         );
         self.chrome.open_overlay(OverlayKind::TrustModal);
@@ -214,6 +292,7 @@ impl Shell {
         let session_id = self
             .supervision
             .enter_private_handoff(tab_id, origin, reason);
+        self.access.invalidate_scoped_grants_for(None);
         self.chrome.toast_message = None;
         self.chrome.open_overlay(OverlayKind::TrustModal);
         self.suspend_page_interaction(window, cx);
@@ -261,6 +340,8 @@ impl Shell {
 
     fn close_trust_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.access.pending = None;
+        self.access.pending_canvas = None;
+        self.access.pending_file = None;
         if self.chrome.overlay == Some(OverlayKind::TrustModal) {
             self.chrome.overlay = None;
             self.page_input
@@ -269,6 +350,7 @@ impl Shell {
     }
 
     pub(crate) fn deny_trust_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.record_denied_scoped_consent();
         self.supervision.deny_active_modal();
         self.close_trust_overlay(window, cx);
         self.sync_broker_private_step();
@@ -405,7 +487,15 @@ impl Shell {
                     .map(str::to_owned)
                     .or(caller_sum.label)
                     .unwrap_or(caller_sum.id);
-                let decision_id = self.open_pairing_consent_modal(
+                let target_tab = req
+                    .target
+                    .tab_id
+                    .as_deref()
+                    .or_else(|| req.args.get("tab_id").and_then(serde_json::Value::as_str))
+                    .and_then(|raw| raw.parse::<TabId>().ok())
+                    .filter(|&tid| self.controller.tab(tid).is_some());
+                let decision_id = self.open_pairing_consent_modal_for_tab(
+                    target_tab,
                     client_label,
                     requested_action,
                     reason,

@@ -36,8 +36,27 @@
     return !node.closest('[aria-hidden="true"]') &&
       node.checkVisibility({opacityProperty:true,visibilityProperty:true}) && node.getClientRects().length;
   }
-  if (combo.matches('select[multiple]')) {
-    for (const opt of combo.selectedOptions) if (!opt.hidden) add(opt.label);
+  if (combo.matches('select')) {
+    for (const opt of combo.selectedOptions) {
+      if (!opt.hidden) add(opt.label || opt.textContent);
+    }
+    const visibleOptions = [];
+    let truncated = false;
+    for (const opt of Array.from(combo.options || [])) {
+      if (opt.hidden) continue;
+      const lbl = (opt.label || opt.textContent || '').replace(/\s+/g, ' ').trim();
+      if (!lbl) continue;
+      if (visibleOptions.length >= 32) {
+        truncated = true;
+        break;
+      }
+      if (lbl.length > 120) truncated = true;
+      visibleOptions.push(lbl.slice(0, 120));
+    }
+    if (visibleOptions.length) {
+      state.options = visibleOptions;
+      if (truncated) state.options_truncated = true;
+    }
   }
   const groups = new Set([...lists, ...linked(attr('aria-describedby')), combo]);
   // Limit unlinked chip discovery to a local container with a single editor.

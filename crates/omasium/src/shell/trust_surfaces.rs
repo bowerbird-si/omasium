@@ -88,6 +88,50 @@ pub enum TrustModalState {
         reason: WaitingReason,
         resume_countdown_secs: Option<u8>,
     },
+    /// Explicit one-shot, region-limited, in-memory `<canvas>` view consent
+    /// (zero disk output, zero recording, auto-revoked on navigation/origin change).
+    CanvasViewConsent {
+        decision_id: String,
+        client_label: String,
+        tab_id: TabId,
+        origin: String,
+        canvas_node_id: String,
+        region_width: u32,
+        region_height: u32,
+        reason: String,
+    },
+    /// Explicit one-file user-picker grant bound to tab, origin, `<input type="file">`,
+    /// and the single regular file selected by the human (displaying filename & size).
+    FilePickerConsent {
+        decision_id: String,
+        client_label: String,
+        tab_id: TabId,
+        origin: String,
+        element_node_id: String,
+        input_label: String,
+        accept_hint: String,
+        reason: String,
+        chosen_file_name: Option<String>,
+        chosen_size_bytes: Option<u64>,
+    },
+}
+
+/// Format a byte count into a human-readable file size with exact byte count.
+#[must_use]
+pub fn format_human_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB ({bytes} bytes)", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MiB ({bytes} bytes)", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KiB ({bytes} bytes)", b / KIB)
+    } else {
+        format!("{bytes} bytes")
+    }
 }
 
 /// Live external agent session attached to a specific tab.
@@ -214,6 +258,120 @@ impl SupervisionManager {
         id
     }
 
+    /// Open an explicit, region-limited, in-memory `<canvas>` view consent modal.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_canvas_view_modal(
+        &mut self,
+        tab_id: TabId,
+        client_label: impl Into<String>,
+        origin: impl Into<String>,
+        canvas_node_id: impl Into<String>,
+        region_width: u32,
+        region_height: u32,
+        reason: impl Into<String>,
+    ) -> String {
+        let id = format!("canvas-{}", self.next_seq);
+        self.next_seq += 1;
+        let client = client_label.into();
+        let orig = origin.into();
+        let node = canvas_node_id.into();
+        let rsn = reason.into();
+        self.active_modal = Some(TrustModalState::CanvasViewConsent {
+            decision_id: id.clone(),
+            client_label: client.clone(),
+            tab_id,
+            origin: orig.clone(),
+            canvas_node_id: node,
+            region_width,
+            region_height,
+            reason: rsn,
+        });
+        let session_id = format!("sess-{id}");
+        self.upsert_session(ConnectedAgentSession {
+            session_id,
+            client_label: client,
+            tab_id,
+            origin: orig,
+            state: SessionActivityState::Waiting {
+                reason: WaitingReason::ActionApproval,
+                summary: format!("Requesting {region_width}×{region_height} canvas view"),
+                decision_id: Some(id.clone()),
+            },
+            loan_preview: None,
+            loan_duration: None,
+        });
+        id
+    }
+
+    /// Open a one-file user-picker consent modal bound to a specific `<input type="file">`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_file_picker_modal(
+        &mut self,
+        tab_id: TabId,
+        client_label: impl Into<String>,
+        origin: impl Into<String>,
+        element_node_id: impl Into<String>,
+        input_label: impl Into<String>,
+        accept_hint: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> String {
+        let id = format!("file-{}", self.next_seq);
+        self.next_seq += 1;
+        let client = client_label.into();
+        let orig = origin.into();
+        let node = element_node_id.into();
+        let lbl = input_label.into();
+        let acc = accept_hint.into();
+        let rsn = reason.into();
+        self.active_modal = Some(TrustModalState::FilePickerConsent {
+            decision_id: id.clone(),
+            client_label: client.clone(),
+            tab_id,
+            origin: orig.clone(),
+            element_node_id: node,
+            input_label: lbl,
+            accept_hint: acc,
+            reason: rsn,
+            chosen_file_name: None,
+            chosen_size_bytes: None,
+        });
+        let session_id = format!("sess-{id}");
+        self.upsert_session(ConnectedAgentSession {
+            session_id,
+            client_label: client,
+            tab_id,
+            origin: orig,
+            state: SessionActivityState::Waiting {
+                reason: WaitingReason::ActionApproval,
+                summary: "Choose one file to attach".to_owned(),
+                decision_id: Some(id.clone()),
+            },
+            loan_preview: None,
+            loan_duration: None,
+        });
+        id
+    }
+
+    /// Update the active `FilePickerConsent` modal with the human-chosen filename and size.
+    pub fn set_file_picker_choice(
+        &mut self,
+        decision_id: &str,
+        file_name: String,
+        size_bytes: u64,
+    ) {
+        if let Some(TrustModalState::FilePickerConsent {
+            decision_id: active_id,
+            chosen_file_name,
+            chosen_size_bytes,
+            ..
+        }) = &mut self.active_modal
+            && active_id == decision_id
+        {
+            *chosen_file_name = Some(file_name);
+            *chosen_size_bytes = Some(size_bytes);
+        }
+    }
+
     /// Open the **Lend this tab** modal with automatic full-document credential/secret redaction.
     pub fn open_lend_tab_modal(
         &mut self,
@@ -323,6 +481,56 @@ impl SupervisionManager {
             TrustModalState::PrivateHandoff { session_id, .. } => {
                 self.resume_from_private_handoff(&session_id)
             }
+            TrustModalState::CanvasViewConsent {
+                decision_id,
+                client_label,
+                tab_id,
+                origin,
+                region_width,
+                region_height,
+                ..
+            } => {
+                let session_id = format!("sess-{decision_id}");
+                let sess = ConnectedAgentSession {
+                    session_id,
+                    client_label,
+                    tab_id,
+                    origin,
+                    state: SessionActivityState::Working {
+                        summary: format!(
+                            "One-shot {region_width}×{region_height} canvas view (in-memory only)"
+                        ),
+                    },
+                    loan_preview: None,
+                    loan_duration: None,
+                };
+                self.upsert_session(sess.clone());
+                Some(sess)
+            }
+            TrustModalState::FilePickerConsent {
+                decision_id,
+                client_label,
+                tab_id,
+                origin,
+                chosen_file_name,
+                ..
+            } => {
+                let session_id = format!("sess-{decision_id}");
+                let fname = chosen_file_name.unwrap_or_else(|| "file".to_owned());
+                let sess = ConnectedAgentSession {
+                    session_id,
+                    client_label,
+                    tab_id,
+                    origin,
+                    state: SessionActivityState::Working {
+                        summary: format!("One-file attach grant ({fname})"),
+                    },
+                    loan_preview: None,
+                    loan_duration: None,
+                };
+                self.upsert_session(sess.clone());
+                Some(sess)
+            }
         }
     }
 
@@ -330,7 +538,9 @@ impl SupervisionManager {
     pub fn deny_active_modal(&mut self) {
         if let Some(modal) = self.active_modal.take() {
             match modal {
-                TrustModalState::PairingConsent { decision_id, .. } => {
+                TrustModalState::PairingConsent { decision_id, .. }
+                | TrustModalState::CanvasViewConsent { decision_id, .. }
+                | TrustModalState::FilePickerConsent { decision_id, .. } => {
                     let sid = format!("sess-{decision_id}");
                     self.disconnect_session(&sid);
                 }
@@ -1281,6 +1491,281 @@ pub fn render_trust_modal(
                         ),
                 )
         }
+
+        TrustModalState::CanvasViewConsent {
+            client_label,
+            origin,
+            region_width,
+            region_height,
+            reason,
+            ..
+        } => div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(icon_svg(Icon::Lock, 16., theme.accent))
+                    .child(
+                        div()
+                            .text_size(px(theme.text_title()))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(theme.foreground))
+                            .child("Allow one-time canvas view"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(theme.text_ui()))
+                    .text_color(rgb(theme.muted))
+                    .child(format!(
+                        "{client_label} wants to view a {region_width}×{region_height} px <canvas> region on {origin}."
+                    )),
+            )
+            .when(!reason.trim().is_empty(), |col| {
+                col.child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(theme.hairline))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.foreground))
+                        .child(reason.clone()),
+                )
+            })
+            .child(
+                div()
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .bg(rgb(theme.field))
+                    .border_1()
+                    .border_color(rgb(theme.hairline))
+                    .text_size(px(theme.text_meta()))
+                    .text_color(rgb(theme.muted))
+                    .child("Region-limited to this <canvas> only · Single ephemeral frame · No recording · No disk output · Auto-revoked on navigation or tab switch."),
+            )
+            .child(
+                div()
+                    .pt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("trust-modal-deny")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.muted))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.deny_trust_modal(window, cx);
+                            }))
+                            .child("Deny (Esc)"),
+                    )
+                    .child(
+                        div()
+                            .id("trust-modal-approve")
+                            .role(Role::Button)
+                            .cursor_pointer()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(theme.accent))
+                            .bg(rgb(theme.selection))
+                            .hover(move |s| s.bg(rgb(hover_bg)))
+                            .flex()
+                            .items_center()
+                            .text_size(px(theme.text_meta()))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(theme.foreground))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.approve_trust_modal(window, cx);
+                            }))
+                            .child("Allow one view"),
+                    ),
+            ),
+
+        TrustModalState::FilePickerConsent {
+            client_label,
+            origin,
+            input_label,
+            accept_hint,
+            reason,
+            chosen_file_name,
+            chosen_size_bytes,
+            ..
+        } => {
+            let has_choice = chosen_file_name.is_some() && chosen_size_bytes.is_some();
+            let chosen_summary = match (chosen_file_name, chosen_size_bytes) {
+                (Some(name), Some(size)) => {
+                    format!("{name} · {}", format_human_file_size(*size))
+                }
+                _ => "No file selected yet. Choose one local file to inspect its name and size before attaching.".to_owned(),
+            };
+            let target_desc = if accept_hint.trim().is_empty() {
+                format!("{client_label} wants to attach one local file to \"{input_label}\" on {origin}.")
+            } else {
+                format!("{client_label} wants to attach one local file ({accept_hint}) to \"{input_label}\" on {origin}.")
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon_svg(Icon::Lock, 16., theme.accent))
+                        .child(
+                            div()
+                                .text_size(px(theme.text_title()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.foreground))
+                                .child("Attach one local file"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.text_ui()))
+                        .text_color(rgb(theme.muted))
+                        .child(target_desc),
+                )
+                .when(!reason.trim().is_empty(), |col| {
+                    col.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(6.))
+                            .bg(rgb(theme.field))
+                            .border_1()
+                            .border_color(rgb(theme.hairline))
+                            .text_size(px(theme.text_meta()))
+                            .text_color(rgb(theme.foreground))
+                            .child(reason.clone()),
+                    )
+                })
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.field))
+                        .border_1()
+                        .border_color(rgb(if has_choice {
+                            theme.accent
+                        } else {
+                            theme.hairline
+                        }))
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(11.5))
+                        .text_color(rgb(theme.foreground))
+                        .child(chosen_summary),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child("Bound strictly to this tab, origin, file input, and selected file. Consumed once; full local path is never shared with the agent."),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("trust-file-pick")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme.border))
+                                .bg(rgb(theme.field))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme.text_meta()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.foreground))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.pick_file_for_trust_modal(window, cx);
+                                }))
+                                .child(if has_choice {
+                                    "Change file…"
+                                } else {
+                                    "Choose file…"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .id("trust-modal-deny")
+                                        .role(Role::Button)
+                                        .cursor_pointer()
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .rounded(px(6.))
+                                        .border_1()
+                                        .border_color(rgb(theme.hairline))
+                                        .hover(move |s| s.bg(rgb(hover_bg)))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(theme.text_meta()))
+                                        .text_color(rgb(theme.muted))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.deny_trust_modal(window, cx);
+                                        }))
+                                        .child("Cancel (Esc)"),
+                                )
+                                .when(has_choice, |row| {
+                                    row.child(
+                                        div()
+                                            .id("trust-modal-approve")
+                                            .role(Role::Button)
+                                            .cursor_pointer()
+                                            .h(px(28.))
+                                            .px(px(12.))
+                                            .rounded(px(6.))
+                                            .border_1()
+                                            .border_color(rgb(theme.accent))
+                                            .bg(rgb(theme.selection))
+                                            .hover(move |s| s.bg(rgb(hover_bg)))
+                                            .flex()
+                                            .items_center()
+                                            .text_size(px(theme.text_meta()))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(theme.foreground))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.approve_trust_modal(window, cx);
+                                            }))
+                                            .child("Attach file"),
+                                    )
+                                }),
+                        ),
+                )
+        }
     };
 
     div()
@@ -1384,5 +1869,62 @@ mod tests {
         assert!(r.full_text.contains("[REDACTED CREDENTIAL / TOKEN LINE]"));
         assert!(r.modal_preview.contains("redacted across page"));
         assert!(r.categories.iter().any(|c| c.contains("(1)")));
+    }
+
+    #[test]
+    fn canvas_view_and_file_picker_consent_modals_support_size_preview_approve_and_cancel() {
+        assert_eq!(format_human_file_size(512), "512 bytes");
+        assert_eq!(format_human_file_size(2048), "2.0 KiB (2048 bytes)");
+        assert_eq!(
+            format_human_file_size(1_524_629_504),
+            "1.42 GiB (1524629504 bytes)"
+        );
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = SupervisionManager::with_bar_chip_path(tmp.path().join("bar.json"));
+        let tid = TabId::from_ulid(omasium_core::Ulid::from_u128(42));
+
+        let cid = mgr.request_canvas_view_modal(
+            tid,
+            "mbp-agent",
+            "https://kvm.example",
+            "n1_canvas",
+            1024,
+            768,
+            "Inspect boot menu",
+        );
+        assert!(matches!(
+            mgr.active_modal,
+            Some(TrustModalState::CanvasViewConsent {
+                region_width: 1024,
+                region_height: 768,
+                ..
+            })
+        ));
+        let approved = mgr.approve_active_modal().expect("approve canvas view");
+        assert!(approved.state.summary().contains("in-memory only"));
+        mgr.disconnect_session(&format!("sess-{cid}"));
+
+        let fid = mgr.request_file_picker_modal(
+            tid,
+            "mbp-agent",
+            "https://kvm.example",
+            "n1_iso",
+            "Virtual media ISO",
+            ".iso",
+            "Attach installer image",
+        );
+        mgr.set_file_picker_choice(&fid, "omarchy-mock.iso".into(), 10_485_760);
+        assert!(matches!(
+            &mgr.active_modal,
+            Some(TrustModalState::FilePickerConsent {
+                chosen_file_name: Some(name),
+                chosen_size_bytes: Some(10_485_760),
+                ..
+            }) if name == "omarchy-mock.iso"
+        ));
+        mgr.deny_active_modal();
+        assert!(mgr.active_modal.is_none());
+        assert_eq!(mgr.bar_chip_state(), BarChipState::Hidden);
     }
 }

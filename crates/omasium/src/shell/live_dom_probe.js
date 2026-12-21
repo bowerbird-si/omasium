@@ -119,7 +119,17 @@
       return;
     }
     const control = el.matches('input,textarea,select');
-    const sensitive = el.matches('input[type="password"],input[type="hidden"],input[type="file"],[autocomplete="one-time-code"]');
+    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+    const sensitiveHint = control
+      ? [el.getAttribute('name') || '', el.id || '', el.getAttribute('aria-label') || '', el.getAttribute('placeholder') || '']
+          .join(' ')
+          .replace(/([a-z])([A-Z])/g, '$1 $2')
+          .replace(/[_\-\.\/]+/g, ' ')
+      : '';
+    const sensitive = el.matches('input[type="password"],input[type="hidden"],input[type="file"],[autocomplete="one-time-code"],[data-sensitive],[data-secret]')
+      || ac.includes('password')
+      || ac.startsWith('cc-')
+      || (control && /\b(pass(word|phrase)?|secret|token|api[_\-\s]?key|private[_\-\s]?key|totp|otp|cvv|cvc|pin|ssn|credit[_\-\s]?card)\b/i.test(sensitiveHint));
     const checked = el.matches('input[type="checkbox"],input[type="radio"]') ? el.checked
       : el.hasAttribute('aria-checked') ? el.getAttribute('aria-checked') === 'true' : null;
     out.push({

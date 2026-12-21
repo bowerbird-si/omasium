@@ -721,7 +721,101 @@ pub fn redact_headers(headers: &BTreeMap<String, String>) -> BTreeMap<String, St
         .collect()
 }
 
-/// Redact URL userinfo (`user:pass@`) and sensitive query parameters (`token`, `api_key`, etc.).
+/// Redact a URL down to its origin (`scheme://host[:port]`) with zero userinfo,
+/// path, query string, or fragment.
+///
+/// Non-network / opaque schemes (`data:`, `blob:`, `file:`, unparseable strings)
+/// return `<scheme>:[redacted]` or `[redacted]` so opaque data or local paths never leak.
+#[must_use]
+pub fn redact_url_origin(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(parsed) = Url::parse(trimmed) else {
+        return REDACTED_PLACEHOLDER.to_owned();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "ws" | "wss" => {
+            if let Some(host) = parsed.host_str() {
+                match parsed.port() {
+                    Some(port) => format!("{scheme}://{host}:{port}"),
+                    None => format!("{scheme}://{host}"),
+                }
+            } else {
+                format!("{scheme}:{REDACTED_PLACEHOLDER}")
+            }
+        }
+        "omasium" => match parsed.host_str() {
+            Some(host) => format!("omasium://{host}"),
+            None => format!("omasium:{REDACTED_PLACEHOLDER}"),
+        },
+        "about" => {
+            let route = parsed.path().trim();
+            if route.is_empty() {
+                "about:blank".to_owned()
+            } else {
+                format!("about:{route}")
+            }
+        }
+        _ => format!("{scheme}:{REDACTED_PLACEHOLDER}"),
+    }
+}
+
+/// Redact a URL down to its origin and route (`scheme://host[:port]/path`),
+/// unconditionally stripping any userinfo (`user:pass@`), `?query`, and `#fragment`.
+///
+/// Safe default for timeout errors, logs, and external-facing URL diagnostics where
+/// query or redirect parameters may contain OAuth tokens, state, or secrets.
+#[must_use]
+pub fn redact_url_origin_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Ok(mut parsed) = Url::parse(trimmed) else {
+        return REDACTED_PLACEHOLDER.to_owned();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    match scheme.as_str() {
+        "http" | "https" | "ws" | "wss" | "omasium" => {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+            parsed.set_query(None);
+            parsed.set_fragment(None);
+            parsed.into()
+        }
+        "about" => redact_url_origin(trimmed),
+        _ => format!("{scheme}:{REDACTED_PLACEHOLDER}"),
+    }
+}
+
+/// Redact a URL pattern string (which may be a full URL, glob, regex, or substring)
+/// so error messages never echo embedded credentials, query parameters, or fragments.
+#[must_use]
+pub fn redact_url_pattern(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.contains("://") && Url::parse(trimmed).is_ok() {
+        return redact_url_origin_path(trimmed);
+    }
+    // Strip any query or fragment suffix from partial URLs/globs/substrings.
+    let without_q_f = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    if let Some((scheme, rest)) = without_q_f.split_once("://")
+        && let Some((authority, tail)) = rest.split_once('/')
+    {
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host_part)| host_part);
+        return format!("{scheme}://{host}/{tail}");
+    }
+    if let Some((scheme, rest)) = without_q_f.split_once("://")
+        && let Some((_, host_part)) = rest.rsplit_once('@')
+    {
+        return format!("{scheme}://{host_part}");
+    }
+    without_q_f.to_owned()
+}
+
+/// Redact URL userinfo (`user:pass@`), sensitive query parameters (`token`, `api_key`,
+/// `redirect_uri`, `state`, etc.), and fragments containing tokens or secrets.
 #[must_use]
 pub fn redact_url(raw: &str) -> String {
     let Ok(mut parsed) = Url::parse(raw) else {
@@ -754,9 +848,23 @@ pub fn redact_url(raw: &str) -> String {
                         | "session"
                         | "session_id"
                         | "code"
+                        | "state"
+                        | "nonce"
+                        | "redirect"
+                        | "redirect_uri"
+                        | "redirect_url"
+                        | "return_to"
+                        | "next"
+                        | "sig"
+                        | "signature"
+                        | "samlrequest"
+                        | "samlresponse"
+                        | "assertion"
+                        | "jwt"
                 ) || kl.contains("token")
                     || kl.contains("secret")
-                    || kl.contains("password");
+                    || kl.contains("password")
+                    || kl.contains("redirect");
                 if sensitive {
                     changed = true;
                     (k.into_owned(), REDACTED_PLACEHOLDER.to_owned())
@@ -767,6 +875,18 @@ pub fn redact_url(raw: &str) -> String {
             .collect();
         if changed {
             parsed.query_pairs_mut().clear().extend_pairs(pairs);
+        }
+    }
+    if let Some(frag) = parsed.fragment() {
+        let fl = frag.to_ascii_lowercase();
+        if fl.contains("token")
+            || fl.contains("secret")
+            || fl.contains("code=")
+            || fl.contains("state=")
+            || fl.contains("password")
+        {
+            parsed.set_fragment(None);
+            changed = true;
         }
     }
     if changed {

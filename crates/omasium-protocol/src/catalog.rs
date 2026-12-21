@@ -209,6 +209,11 @@ impl SpecBuilder {
         self
     }
 
+    fn confirmation(mut self, rule: ConfirmationRule) -> Self {
+        self.spec.confirmation = rule;
+        self
+    }
+
     fn shortcut(mut self, chord: &str) -> Self {
         self.spec.default_shortcut = Some(chord.to_owned());
         self
@@ -1099,6 +1104,38 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("format",ParamType::String,false,"png or jpeg")
         .build(),
         SpecBuilder::new(
+            "page.canvas_view",
+            ActionDomain::Tab,
+            "Explicitly consented, region-limited, in-memory single-frame view of a visible <canvas> element (no recording, no disk output)",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .confirmation(ConfirmationRule::AlwaysHumanConfirmation)
+        .availability(ActionAvailability::Shipped)
+        .param("ref", ParamType::String, false, "Optional snapshot ref (e.g. @e12) of the target <canvas>")
+        .param("selector", ParamType::String, false, "CSS selector matching the target <canvas> (default: 'canvas')")
+        .param("max_width", ParamType::Integer, false, "Maximum viewport-clipped width in CSS px (64–1280, default 1280)")
+        .param("max_height", ParamType::Integer, false, "Maximum viewport-clipped height in CSS px (64–800, default 800)")
+        .param("format", ParamType::String, false, "png or jpeg (default: png)")
+        .param("reason", ParamType::String, false, "Short explanation shown in Omasium's canvas view consent dialog")
+        .example("omasium-ctl call page.canvas_view --tab <tab_id> --request-approval --args '{\"selector\":\"canvas.kvm\",\"reason\":\"Read KVM boot status\"}'")
+        .build(),
+        SpecBuilder::new(
+            "page.choose_file",
+            ActionDomain::Tab,
+            "Attach a single human-picked local file to a specific <input type=\"file\"> via an explicit OS picker grant bound to tab, origin, element and file",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .confirmation(ConfirmationRule::AlwaysHumanConfirmation)
+        .availability(ActionAvailability::Shipped)
+        .param("ref", ParamType::String, false, "Optional snapshot ref (e.g. @e8) of the target <input type=\"file\">")
+        .param("selector", ParamType::String, false, "CSS selector matching the target <input type=\"file\"> (pierces open shadow DOM)")
+        .param("name", ParamType::String, false, "Optional accessible name or label of the target file input")
+        .param("reason", ParamType::String, false, "Short explanation shown in Omasium's file picker consent dialog")
+        .example("omasium-ctl call page.choose_file --tab <tab_id> --request-approval --args '{\"selector\":\"input[type=file]\",\"reason\":\"Attach installer ISO\"}'")
+        .build(),
+        SpecBuilder::new(
             "page.snapshot",
             ActionDomain::Tab,
             "Inspect @eN refs, expanded controls, selected items and pagination. If truncated, follow next_offset",
@@ -1111,6 +1148,37 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("selector",ParamType::String,false,"Restrict the snapshot to matching CSS roots and their descendants")
         .example("omasium-ctl call page.snapshot --focused --json")
         .example("omasium-ctl call page.snapshot --args '{\"selector\":\"main\",\"offset\":0,\"limit\":100}'")
+        .build(),
+        SpecBuilder::new(
+            "page.read_text",
+            ActionDomain::Tab,
+            "Read-only scoped rendered text across light DOM, open shadow roots, definition lists, tables, and modal dialogs with control states and sensitive-field masking",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .availability(ActionAvailability::Shipped)
+        .param("scope", ParamType::String, false, "document | main | dialog (default: document)")
+        .param("selector", ParamType::String, false, "CSS selector (pierces open shadow DOM) to scope text extraction")
+        .param("ref", ParamType::String, false, "Snapshot ref (e.g. @e4) to scope text extraction to that subtree")
+        .param("offset", ParamType::Integer, false, "Zero-based character offset for pagination (default 0)")
+        .param("max_chars", ParamType::Integer, false, "Maximum characters to return (256–32768, default 12000)")
+        .example("omasium-ctl call page.read_text --tab <tab_id> --args '{\"scope\":\"dialog\"}' --json")
+        .build(),
+        SpecBuilder::new(
+            "page.select_option",
+            ActionDomain::Tab,
+            "Select an option by exact visible label on a native <select> (light or open shadow DOM) or ARIA combobox with post-selection readback",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .availability(ActionAvailability::Shipped)
+        .param("label", ParamType::String, true, "Exact visible option label to select")
+        .param("ref", ParamType::String, false, "Revision-pinned snapshot ref (e.g. @e5)")
+        .param("selector", ParamType::String, false, "CSS selector (pierces open shadow DOM)")
+        .param("role", ParamType::String, false, "ARIA role (e.g. combobox, listbox)")
+        .param("name", ParamType::String, false, "Accessible name or label of the select/combobox")
+        .param("timeout_ms", ParamType::Integer, false, "Actionability timeout in milliseconds")
+        .example("omasium-ctl call page.select_option --tab <tab_id> --args '{\"role\":\"combobox\",\"name\":\"Storage\",\"label\":\"2 x 960 GB NVMe\"}'")
         .build(),
         SpecBuilder::new(
             "page.click",
@@ -1163,9 +1231,19 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .availability(ActionAvailability::Shipped)
         .build(),
         SpecBuilder::new(
+            "page.origin",
+            ActionDomain::Tab,
+            "Read only a tab's redacted origin (scheme://host[:port]) and Private Step status without taking a DOM snapshot",
+            AuthorityRequirement::OwnerOrApprovedGrant,
+        )
+        .targets(&[TargetKind::Tab])
+        .availability(ActionAvailability::Shipped)
+        .example("omasium-ctl call page.origin --tab <tab_id> --json")
+        .build(),
+        SpecBuilder::new(
             "page.wait",
             ActionDomain::Tab,
-            "Wait for a live element, visible text, or URL pattern on a tab",
+            "Wait for a live element, visible text, URL pattern, or redacted origin predicate on a tab",
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Tab])
@@ -1174,7 +1252,9 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         .param("role", ParamType::String, false, "ARIA role to wait for")
         .param("expanded", ParamType::Boolean, false, "Match the declared aria-expanded state for a role")
         .param("name", ParamType::String, false, "Accessible name to wait for")
-        .param("url", ParamType::String, false, "URL glob or substring to wait for")
+        .param("url", ParamType::String, false, "URL glob or substring to wait for (timeouts report redacted origin/route only)")
+        .param("origin", ParamType::String, false, "Redacted origin (scheme://host[:port]) to wait for without taking a DOM snapshot")
+        .param("origin_not", ParamType::String, false, "Redacted origin (scheme://host[:port]) to wait to leave (e.g. after IdP sign-in) without taking a DOM snapshot")
         .param("timeout_ms", ParamType::Integer, false, "Wait timeout in milliseconds")
         .availability(ActionAvailability::Shipped)
         .build(),

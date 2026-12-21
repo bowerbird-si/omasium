@@ -23,7 +23,8 @@ use omasium_automation::{
     NetworkResponse, PageBackend, PageEvent, PendingRouteRequest, RoleOptions, RouteAction,
     RouteHandler, RouteId, ScreenshotArtifact, ScreenshotOptions, SelectorAtom, SessionAuthority,
     SnapshotNode, TabMeta, UrlPattern, WaitState, discover_workflows, normalize_snapshot_ref,
-    normalize_ws, run_lua_workflow, text_matches,
+    normalize_ws, redact_url_origin, redact_url_origin_path, redact_url_pattern, run_lua_workflow,
+    text_matches,
 };
 use omasium_broker::CallerIdentity;
 use omasium_extract::{
@@ -243,6 +244,91 @@ pub struct LiveTabTarget {
 /// DOM snapshots and action probes share one document-scoped identity table.
 const LIVE_DOM_PROBE_JS: &str = include_str!("live_dom_probe.js");
 const CONTROL_STATE_JS: &str = include_str!("control_state.js");
+const LIVE_READ_TEXT_JS: &str = include_str!("live_read_text.js");
+const LIVE_SELECT_OPTION_JS: &str = include_str!("live_select_option.js");
+
+/// Defense-in-depth Rust-side redaction for rendered text read by external clients.
+fn line_has_inline_secret(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("bearer ")
+        || lower.contains("authorization:")
+        || lower.contains("cookie:")
+        || lower.contains("set-cookie:")
+        || lower.contains("-----begin ")
+        || lower.contains("private key-----")
+        || lower.contains("omap_")
+        || lower.contains("omag_")
+        || lower.contains("omal_")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+        || lower.contains("sk-live-")
+        || lower.contains("sk-proj-")
+        || lower.contains("password=")
+        || lower.contains("passwd=")
+        || lower.contains("api_key=")
+        || lower.contains("apikey=")
+        || lower.contains("secret=")
+        || lower.contains("access_token=")
+        || lower.contains("refresh_token=")
+        || lower.contains("id_token=")
+}
+
+fn redact_rendered_text(raw: &str) -> (String, usize) {
+    let mut redacted = 0usize;
+    let mut in_pem = false;
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("-----begin ") && lower.contains("private key") {
+            in_pem = true;
+            redacted += 1;
+            out.push("[REDACTED PRIVATE KEY]".to_owned());
+            continue;
+        }
+        if in_pem {
+            if lower.contains("-----end ") {
+                in_pem = false;
+            }
+            continue;
+        }
+        if line_has_inline_secret(line) {
+            redacted += 1;
+            out.push("[REDACTED]".to_owned());
+        } else {
+            out.push(line.to_owned());
+        }
+    }
+    (out.join("\n"), redacted)
+}
+
+fn redact_json_strings(val: &mut Value, redacted_count: &mut usize) {
+    match val {
+        Value::String(s) => {
+            let (clean, n) = redact_rendered_text(s);
+            if n > 0 {
+                *redacted_count += n;
+                *s = clean;
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_json_strings(item, redacted_count);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if k == "url"
+                    && let Some(raw_url) = v.as_str()
+                {
+                    *v = Value::String(redact_url_origin_path(raw_url));
+                    continue;
+                }
+                redact_json_strings(v, redacted_count);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Parsed raw DOM node entry emitted by [`LIVE_DOM_PROBE_JS`].
 #[derive(Clone, Debug, serde::Deserialize)]
@@ -952,6 +1038,170 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             .to_owned())
     }
 
+    fn read_scoped_text(&mut self, tab_id: &str, args: &Value) -> Result<Value, AutomationError> {
+        self.check_tab(tab_id)?;
+        let script = format!("({LIVE_READ_TEXT_JS})({args},{CONTROL_STATE_JS})");
+        let val = self.cdp_eval_value(&script)?;
+        let raw = val.as_str().ok_or_else(|| {
+            AutomationError::Io("live read_text probe did not return JSON".into())
+        })?;
+        let mut parsed: Value = serde_json::from_str(raw)
+            .map_err(|e| AutomationError::Io(format!("live read_text JSON parse failed: {e}")))?;
+        if let Some(err) = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            return Err(AutomationError::InvalidLocator(err.to_owned()));
+        }
+        let mut extra_redacted = 0usize;
+        redact_json_strings(&mut parsed, &mut extra_redacted);
+        if extra_redacted > 0 {
+            let prev = parsed
+                .get("redacted_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            parsed["redacted_count"] = json!(prev + extra_redacted as u64);
+            if let Some(cats) = parsed
+                .get_mut("redacted_categories")
+                .and_then(Value::as_array_mut)
+            {
+                let tag = json!("inline_secret");
+                if !cats.contains(&tag) {
+                    cats.push(tag);
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn select_option(
+        &mut self,
+        tab_id: &str,
+        target: &ActionTarget,
+        label: &str,
+    ) -> Result<Value, AutomationError> {
+        self.check_tab(tab_id)?;
+        let run_once = |this: &Self| -> Result<Value, AutomationError> {
+            let opts = json!({
+                "nodeId": target.node_id,
+                "label": label,
+            });
+            let script = format!("({LIVE_SELECT_OPTION_JS})({opts})");
+            let val = this.cdp_eval_value(&script)?;
+            let raw = val.as_str().ok_or_else(|| {
+                AutomationError::Io("live select_option script did not return JSON".into())
+            })?;
+            serde_json::from_str::<Value>(raw).map_err(|e| {
+                AutomationError::Io(format!("live select_option JSON parse failed: {e}"))
+            })
+        };
+
+        let mut reply = run_once(self)?;
+        if reply.get("code").and_then(Value::as_str) == Some("listbox_closed") {
+            // Expand custom ARIA combobox once via real input, then re-inspect visible options.
+            self.dispatch_click(target)?;
+            std::thread::sleep(Duration::from_millis(80));
+            reply = run_once(self)?;
+        }
+
+        if reply.get("ok").and_then(Value::as_bool) == Some(true)
+            && reply.get("kind").and_then(Value::as_str) == Some("aria_listbox_click")
+        {
+            let opt_id = reply
+                .get("option_node_id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let px = reply
+                .pointer("/point/x")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let py = reply
+                .pointer("/point/y")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let click_target = ActionTarget {
+                tab_id: target.tab_id.clone(),
+                frame_id: target.frame_id.clone(),
+                node_id: opt_id.clone(),
+                locator_summary: format!("option[{label:?}]"),
+                point: (px, py),
+                document_revision: target.document_revision,
+            };
+            self.dispatch_click(&click_target)?;
+            std::thread::sleep(Duration::from_millis(40));
+            let find = Self::find_element_script(&target.node_id);
+            let readback_js = format!(
+                r#"(function(cs) {{
+                  {find}
+                  if (!el) return JSON.stringify({{ selected_label: null }});
+                  const st = cs(el, true);
+                  const txt = (el.value || el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+                  return JSON.stringify({{
+                    selected_label: (st.selected_items && st.selected_items[0]) || txt || null,
+                    selected_labels: st.selected_items || (txt ? [txt] : []),
+                    expanded: typeof st.expanded === 'boolean' ? st.expanded : null
+                  }});
+                }})({CONTROL_STATE_JS})"#
+            );
+            let rb = self
+                .cdp_eval_value(&readback_js)
+                .ok()
+                .and_then(|v| {
+                    v.as_str()
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                })
+                .unwrap_or_else(|| json!({}));
+            return Ok(json!({
+                "selected": true,
+                "kind": "aria_listbox",
+                "node_id": target.node_id,
+                "option_node_id": opt_id,
+                "selected_label": rb.get("selected_label").cloned().unwrap_or_else(|| json!(label)),
+                "selected_labels": rb.get("selected_labels").cloned().unwrap_or_else(|| json!([label])),
+                "expanded": rb.get("expanded").cloned().unwrap_or(Value::Null),
+                "available_options": reply.get("available_options").cloned().unwrap_or_else(|| json!([])),
+            }));
+        }
+
+        if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            return Ok(json!({
+                "selected": true,
+                "kind": reply.get("kind").cloned().unwrap_or_else(|| json!("native_select")),
+                "node_id": reply.get("node_id").cloned().unwrap_or_else(|| json!(target.node_id)),
+                "selected_label": reply.get("selected_label").cloned().unwrap_or(Value::Null),
+                "selected_value": reply.get("selected_value").cloned().unwrap_or(Value::Null),
+                "selected_index": reply.get("selected_index").cloned().unwrap_or(Value::Null),
+                "selected_labels": reply.get("selected_labels").cloned().unwrap_or_else(|| json!([])),
+                "option_count": reply.get("option_count").cloned().unwrap_or_else(|| json!(0)),
+                "available_options": reply.get("available_options").cloned().unwrap_or_else(|| json!([])),
+            }));
+        }
+
+        let err_msg = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Failed to select option");
+        let avail = reply
+            .get("available_options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|o| o.get("label").and_then(Value::as_str))
+                    .take(12)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let detail = if avail.is_empty() {
+            err_msg.to_owned()
+        } else {
+            format!("{err_msg} (available: {avail})")
+        };
+        Err(AutomationError::Unsupported(detail))
+    }
+
     fn snapshot(&mut self, tab_id: &str) -> Result<AriaSnapshot, AutomationError> {
         self.snapshot_page(tab_id, 0, 240, None)
             .map(|(page, _)| page)
@@ -1645,12 +1895,541 @@ pub fn parse_locator_from_args(args: &Value) -> Result<Locator, AutomationError>
     ))
 }
 
+/// Verified visible `<canvas>` element region strictly clamped to the live viewport.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CanvasRegionProbe {
+    pub canvas_node_id: String,
+    pub clip_x: i32,
+    pub clip_y: i32,
+    pub clip_width: u32,
+    pub clip_height: u32,
+    pub time_origin_bits: u64,
+}
+
+/// Verified connected `<input type="file">` target metadata for single-file user-picker grants.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FileInputProbe {
+    pub element_node_id: String,
+    pub input_label: String,
+    pub accept_hint: String,
+}
+
+/// Verified regular file metadata chosen by the browser owner through the native OS picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedLocalFile {
+    pub canonical_path: PathBuf,
+    pub file_name: String,
+    pub size_bytes: u64,
+}
+
+/// Maximum logical dimensions and encoded payload size for consented in-memory `<canvas>` views.
+pub const CANVAS_VIEW_MAX_WIDTH: u32 = 1280;
+pub const CANVAS_VIEW_MAX_HEIGHT: u32 = 800;
+pub const CANVAS_VIEW_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Validate a human-selected local file path: canonicalize symlinks, require a regular
+/// readable file (rejecting directories, FIFOs, sockets, and device nodes), and extract
+/// its basename and exact byte size.
+pub fn validate_regular_file_choice(path: &std::path::Path) -> Result<ValidatedLocalFile, String> {
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Selected file could not be resolved: {e}"))?;
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("Selected file metadata unavailable: {e}"))?;
+    if !meta.is_file() {
+        return Err(
+            "Choose a single regular file (directories and special files are not allowed)".into(),
+        );
+    }
+    let file_name = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .ok_or_else(|| "Selected file has an invalid filename".to_owned())?
+        .to_owned();
+    Ok(ValidatedLocalFile {
+        canonical_path: canonical,
+        file_name,
+        size_bytes: meta.len(),
+    })
+}
+
+/// Probe a visible `<canvas>` element (via optional `@eN` ref or CSS selector piercing open
+/// shadow roots) and compute its viewport-clamped region (`<= 1280×800`).
+pub fn probe_canvas_region<S: HostCommandSender + ?Sized>(
+    bridge: &LiveCdpBridge,
+    sender: &S,
+    view_id: u64,
+    ref_id: Option<&str>,
+    selector: Option<&str>,
+    max_width: u32,
+    max_height: u32,
+) -> Result<CanvasRegionProbe, AutomationError> {
+    let mw = max_width.clamp(64, CANVAS_VIEW_MAX_WIDTH);
+    let mh = max_height.clamp(64, CANVAS_VIEW_MAX_HEIGHT);
+    let sel = selector.unwrap_or("canvas");
+    let opts = json!({
+        "ref": ref_id,
+        "selector": sel,
+        "maxWidth": mw,
+        "maxHeight": mh,
+    });
+    let js = format!(
+        r#"(function(o) {{
+          const key = Symbol.for('omasium.liveDom.v1');
+          const state = document[key] ||= {{
+            ids: new WeakMap(), refs: new WeakMap(), next: 0, nextRef: 0,
+            byId: new Map(), cleanup: new FinalizationRegistry(id => state.byId.delete(id))
+          }};
+          function idOf(el) {{
+            if (!state.ids.has(el)) {{
+              const id = 'n' + performance.timeOrigin + '_' + (++state.next);
+              state.ids.set(el, id);
+              state.byId.set(id, new WeakRef(el));
+              state.cleanup.register(el, id);
+            }}
+            return state.ids.get(el);
+          }}
+          function queryDeep(root, selector, out) {{
+            for (const el of root.querySelectorAll(selector)) out.push(el);
+            for (const el of root.querySelectorAll('*')) {{
+              if (el.shadowRoot) queryDeep(el.shadowRoot, selector, out);
+            }}
+          }}
+          let el = null;
+          if (o.ref) {{
+            for (const weak of state.byId.values()) {{
+              const cand = weak.deref();
+              if (cand && cand.isConnected && state.refs.get(cand) === o.ref) {{ el = cand; break; }}
+            }}
+          }} else {{
+            const matches = [];
+            try {{ queryDeep(document, o.selector, matches); }} catch (e) {{
+              return JSON.stringify({{ ok: false, error: 'Invalid CSS selector' }});
+            }}
+            const visible = matches.filter(c => {{
+              if (!c.isConnected || c.tagName.toLowerCase() !== 'canvas') return false;
+              const cs = getComputedStyle(c);
+              if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) return false;
+              const r = c.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            }});
+            if (visible.length === 1) el = visible[0];
+            else if (visible.length > 1) return JSON.stringify({{ ok: false, error: 'Multiple visible <canvas> elements matched; specify selector or ref' }});
+          }}
+          if (!el || !el.isConnected) return JSON.stringify({{ ok: false, error: 'Target <canvas> element not found' }});
+          if (el.tagName.toLowerCase() !== 'canvas') return JSON.stringify({{ ok: false, error: 'Target element is not a <canvas>' }});
+          const cs = getComputedStyle(el);
+          if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) {{
+            return JSON.stringify({{ ok: false, error: 'Target <canvas> is not visible' }});
+          }}
+          const r = el.getBoundingClientRect();
+          const x1 = Math.max(0, Math.floor(r.left));
+          const y1 = Math.max(0, Math.floor(r.top));
+          const x2 = Math.min(Math.floor(window.innerWidth || 0), Math.ceil(r.right));
+          const y2 = Math.min(Math.floor(window.innerHeight || 0), Math.ceil(r.bottom));
+          const w = Math.min(o.maxWidth, x2 - x1);
+          const h = Math.min(o.maxHeight, y2 - y1);
+          if (w <= 0 || h <= 0) {{
+            return JSON.stringify({{ ok: false, error: 'Target <canvas> is outside the visible viewport' }});
+          }}
+          return JSON.stringify({{
+            ok: true,
+            canvas_node_id: idOf(el),
+            clip_x: x1,
+            clip_y: y1,
+            clip_width: w,
+            clip_height: h,
+            time_origin: performance.timeOrigin
+          }});
+        }})({opts})"#
+    );
+    let reply = bridge
+        .call(
+            sender,
+            view_id,
+            "Runtime.evaluate",
+            json!({ "expression": js, "returnByValue": true, "awaitPromise": false }),
+            None,
+            Duration::from_secs(3),
+        )
+        .map_err(AutomationError::Io)?;
+    let raw = reply
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AutomationError::Io("Canvas probe did not return JSON".into()))?;
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| AutomationError::Io(format!("Canvas probe JSON parse failed: {e}")))?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("Canvas element unavailable");
+        return Err(AutomationError::InvalidLocator(msg.to_owned()));
+    }
+    let clip_x = parsed["clip_x"].as_i64().unwrap_or(0) as i32;
+    let clip_y = parsed["clip_y"].as_i64().unwrap_or(0) as i32;
+    let clip_width = (parsed["clip_width"].as_u64().unwrap_or(0) as u32).min(mw);
+    let clip_height = (parsed["clip_height"].as_u64().unwrap_or(0) as u32).min(mh);
+    let time_origin_bits = parsed["time_origin"].as_f64().unwrap_or(0.0).to_bits();
+    let canvas_node_id = parsed["canvas_node_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if canvas_node_id.is_empty() || clip_width == 0 || clip_height == 0 {
+        return Err(AutomationError::Unsupported(
+            "Invalid or empty <canvas> viewport region".into(),
+        ));
+    }
+    Ok(CanvasRegionProbe {
+        canvas_node_id,
+        clip_x,
+        clip_y,
+        clip_width,
+        clip_height,
+        time_origin_bits,
+    })
+}
+
+/// Capture a single ephemeral, region-limited `<canvas>` frame strictly in memory
+/// (`captureBeyondViewport: false`, zero disk output, zero recording).
+pub fn capture_canvas_in_memory<S: HostCommandSender + ?Sized>(
+    bridge: &LiveCdpBridge,
+    sender: &S,
+    view_id: u64,
+    probe: &CanvasRegionProbe,
+    format: &str,
+) -> Result<Value, AutomationError> {
+    let fmt = if format.eq_ignore_ascii_case("jpeg") {
+        "jpeg"
+    } else {
+        "png"
+    };
+    let w = probe.clip_width.min(CANVAS_VIEW_MAX_WIDTH);
+    let h = probe.clip_height.min(CANVAS_VIEW_MAX_HEIGHT);
+    if w == 0 || h == 0 || probe.clip_x < 0 || probe.clip_y < 0 {
+        return Err(AutomationError::Unsupported(
+            "Invalid region-limited <canvas> bounds".into(),
+        ));
+    }
+    // Re-verify the exact canvas node is still connected and document timeOrigin matches.
+    let find = LiveCdpPageBackend::<HostSender>::find_element_script(&probe.canvas_node_id);
+    let verify_js = format!(
+        r#"(() => {{
+          {find}
+          if (!el || !el.isConnected || el.tagName.toLowerCase() !== 'canvas') return null;
+          return performance.timeOrigin;
+        }})()"#
+    );
+    let before = bridge
+        .call(
+            sender,
+            view_id,
+            "Runtime.evaluate",
+            json!({ "expression": verify_js, "returnByValue": true, "awaitPromise": false }),
+            None,
+            Duration::from_secs(2),
+        )
+        .map_err(AutomationError::Io)?;
+    let before_origin = before
+        .pointer("/result/value")
+        .and_then(Value::as_f64)
+        .ok_or_else(|| AutomationError::Io("Target <canvas> changed before capture".into()))?;
+    if before_origin.to_bits() != probe.time_origin_bits {
+        return Err(AutomationError::Io(
+            "Document navigated before consented canvas view".into(),
+        ));
+    }
+
+    let reply = bridge
+        .call(
+            sender,
+            view_id,
+            "Page.captureScreenshot",
+            json!({
+                "format": fmt,
+                "fromSurface": true,
+                "captureBeyondViewport": false,
+                "clip": {
+                    "x": probe.clip_x,
+                    "y": probe.clip_y,
+                    "width": w,
+                    "height": h,
+                    "scale": 1
+                }
+            }),
+            None,
+            Duration::from_secs(5),
+        )
+        .map_err(AutomationError::Io)?;
+    let data_b64 = reply
+        .get("data")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if data_b64.is_empty() {
+        return Err(AutomationError::Io("Empty canvas view reply".into()));
+    }
+    let bytes = base64_decode_simple(data_b64);
+    if bytes.is_empty() || bytes.len() > CANVAS_VIEW_MAX_BYTES {
+        return Err(AutomationError::Io(
+            "Canvas view frame exceeded maximum in-memory size limit (4 MiB)".into(),
+        ));
+    }
+    let (img_w, img_h) = parse_image_dimensions(&bytes);
+    if img_w == 0
+        || img_h == 0
+        || img_w > CANVAS_VIEW_MAX_WIDTH * 4
+        || img_h > CANVAS_VIEW_MAX_HEIGHT * 4
+    {
+        return Err(AutomationError::Io(
+            "Invalid canvas frame dimensions".into(),
+        ));
+    }
+    let sha = sha256_hex(&bytes);
+    Ok(json!({
+        "mime_type": format!("image/{fmt}"),
+        "width": img_w,
+        "height": img_h,
+        "bytes_len": bytes.len(),
+        "sha256": sha,
+        "data_base64": data_b64,
+        "canvas_node_id": probe.canvas_node_id,
+        "region": {
+            "x": probe.clip_x,
+            "y": probe.clip_y,
+            "width": w,
+            "height": h
+        },
+        "disk_output": false,
+        "recorded": false,
+        "grant_consumed": true
+    }))
+}
+
+/// Probe a specific connected, enabled `<input type="file">` target (piercing open shadow roots).
+pub fn probe_file_input<S: HostCommandSender + ?Sized>(
+    bridge: &LiveCdpBridge,
+    sender: &S,
+    view_id: u64,
+    ref_id: Option<&str>,
+    selector: Option<&str>,
+    name: Option<&str>,
+) -> Result<FileInputProbe, AutomationError> {
+    let opts = json!({
+        "ref": ref_id,
+        "selector": selector.unwrap_or("input[type=\"file\"]"),
+        "name": name,
+    });
+    let js = format!(
+        r#"(function(o) {{
+          const key = Symbol.for('omasium.liveDom.v1');
+          const state = document[key] ||= {{
+            ids: new WeakMap(), refs: new WeakMap(), next: 0, nextRef: 0,
+            byId: new Map(), cleanup: new FinalizationRegistry(id => state.byId.delete(id))
+          }};
+          function idOf(el) {{
+            if (!state.ids.has(el)) {{
+              const id = 'n' + performance.timeOrigin + '_' + (++state.next);
+              state.ids.set(el, id);
+              state.byId.set(id, new WeakRef(el));
+              state.cleanup.register(el, id);
+            }}
+            return state.ids.get(el);
+          }}
+          const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+          function labelOf(el) {{
+            const aria = norm(el.getAttribute('aria-label'));
+            if (aria) return aria;
+            if (el.labels && el.labels.length) {{
+              const t = Array.from(el.labels, l => norm(l.innerText || l.textContent)).filter(Boolean).join(' ');
+              if (t) return t;
+            }}
+            const p = el.closest && el.closest('label');
+            if (p && norm(p.textContent)) return norm(p.textContent);
+            return norm(el.getAttribute('name') || el.id || 'File input');
+          }}
+          function queryDeep(root, selector, out) {{
+            for (const el of root.querySelectorAll(selector)) out.push(el);
+            for (const el of root.querySelectorAll('*')) {{
+              if (el.shadowRoot) queryDeep(el.shadowRoot, selector, out);
+            }}
+          }}
+          let el = null;
+          if (o.ref) {{
+            for (const weak of state.byId.values()) {{
+              const cand = weak.deref();
+              if (cand && cand.isConnected && state.refs.get(cand) === o.ref) {{ el = cand; break; }}
+            }}
+          }} else {{
+            const matches = [];
+            try {{ queryDeep(document, o.selector, matches); }} catch (e) {{
+              return JSON.stringify({{ ok: false, error: 'Invalid CSS selector' }});
+            }}
+            let files = matches.filter(c => c.isConnected && c.tagName.toLowerCase() === 'input' && (c.getAttribute('type') || '').toLowerCase() === 'file');
+            if (o.name) {{
+              const wanted = norm(o.name).toLowerCase();
+              files = files.filter(c => labelOf(c).toLowerCase().includes(wanted));
+            }}
+            if (files.length === 1) el = files[0];
+            else if (files.length > 1) return JSON.stringify({{ ok: false, error: 'Multiple <input type="file"> elements matched; specify selector, ref, or name' }});
+          }}
+          if (!el || !el.isConnected) return JSON.stringify({{ ok: false, error: 'Target <input type="file"> element not found' }});
+          if (el.tagName.toLowerCase() !== 'input' || (el.getAttribute('type') || '').toLowerCase() !== 'file') {{
+            return JSON.stringify({{ ok: false, error: 'Target element is not an <input type="file">' }});
+          }}
+          if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) {{
+            return JSON.stringify({{ ok: false, error: 'Target <input type="file"> is disabled' }});
+          }}
+          return JSON.stringify({{
+            ok: true,
+            element_node_id: idOf(el),
+            input_label: labelOf(el).slice(0, 140),
+            accept_hint: norm(el.getAttribute('accept')).slice(0, 120)
+          }});
+        }})({opts})"#
+    );
+    let reply = bridge
+        .call(
+            sender,
+            view_id,
+            "Runtime.evaluate",
+            json!({ "expression": js, "returnByValue": true, "awaitPromise": false }),
+            None,
+            Duration::from_secs(3),
+        )
+        .map_err(AutomationError::Io)?;
+    let raw = reply
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AutomationError::Io("File input probe did not return JSON".into()))?;
+    let parsed: Value = serde_json::from_str(raw)
+        .map_err(|e| AutomationError::Io(format!("File input probe JSON parse failed: {e}")))?;
+    if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+        let msg = parsed
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("File input unavailable");
+        return Err(AutomationError::InvalidLocator(msg.to_owned()));
+    }
+    let element_node_id = parsed["element_node_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if element_node_id.is_empty() {
+        return Err(AutomationError::InvalidLocator(
+            "Target <input type=\"file\"> node identity unavailable".into(),
+        ));
+    }
+    Ok(FileInputProbe {
+        element_node_id,
+        input_label: parsed["input_label"]
+            .as_str()
+            .unwrap_or("File input")
+            .to_owned(),
+        accept_hint: parsed["accept_hint"].as_str().unwrap_or("").to_owned(),
+    })
+}
+
+/// Attach a single human-approved regular file to the exact bound `<input type="file">`
+/// element via in-process CDP `DOM.setFileInputFiles`. Never exposes host filesystem paths.
+pub fn attach_single_file_via_cdp<S: HostCommandSender + ?Sized>(
+    bridge: &LiveCdpBridge,
+    sender: &S,
+    view_id: u64,
+    element_node_id: &str,
+    file: &ValidatedLocalFile,
+) -> Result<Value, AutomationError> {
+    let find = LiveCdpPageBackend::<HostSender>::find_element_script(element_node_id);
+    let resolve_js = format!(
+        r#"(() => {{
+          {find}
+          if (!el || !el.isConnected || el.tagName.toLowerCase() !== 'input' || (el.getAttribute('type') || '').toLowerCase() !== 'file' || el.matches(':disabled')) {{
+            return null;
+          }}
+          return el;
+        }})()"#
+    );
+    let obj_reply = bridge
+        .call(
+            sender,
+            view_id,
+            "Runtime.evaluate",
+            json!({ "expression": resolve_js, "returnByValue": false, "awaitPromise": false }),
+            None,
+            Duration::from_secs(3),
+        )
+        .map_err(AutomationError::Io)?;
+    let object_id = obj_reply
+        .pointer("/result/objectId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| {
+            AutomationError::Io(
+                "Bound <input type=\"file\"> is no longer connected or enabled".into(),
+            )
+        })?;
+    let path_str = file
+        .canonical_path
+        .to_str()
+        .ok_or_else(|| AutomationError::Unsupported("File path is not valid UTF-8".into()))?;
+    bridge
+        .call(
+            sender,
+            view_id,
+            "DOM.setFileInputFiles",
+            json!({
+                "objectId": object_id,
+                "files": [path_str]
+            }),
+            None,
+            Duration::from_secs(5),
+        )
+        .map_err(AutomationError::Io)?;
+
+    // Verify attachment & emit change/input readback without returning full local path.
+    let verify_js = format!(
+        r#"(() => {{
+          {find}
+          if (!el || !el.files || el.files.length !== 1) return JSON.stringify({{ ok: false }});
+          const f = el.files[0];
+          return JSON.stringify({{ ok: true, name: f.name || '', size: Number(f.size || 0) }});
+        }})()"#
+    );
+    let verify_reply = bridge
+        .call(
+            sender,
+            view_id,
+            "Runtime.evaluate",
+            json!({ "expression": verify_js, "returnByValue": true, "awaitPromise": false }),
+            None,
+            Duration::from_secs(2),
+        )
+        .map_err(AutomationError::Io)?;
+    let verified = verify_reply
+        .pointer("/result/value")
+        .and_then(Value::as_str)
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or_else(|| json!({ "ok": false }));
+    if verified.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(AutomationError::Io(
+            "Browser did not confirm attached file on target input".into(),
+        ));
+    }
+    Ok(json!({
+        "attached": true,
+        "element_node_id": element_node_id,
+        "file_name": file.file_name,
+        "size_bytes": file.size_bytes,
+        "grant_consumed": true
+    }))
+}
+
 /// Returns `true` when `action` is an async live CDP automation action handled by [`spawn_live_automation_action`].
 #[must_use]
 pub fn is_live_automation_action(action: &str) -> bool {
     matches!(
         action,
         "page.snapshot"
+            | "page.read_text"
+            | "page.select_option"
             | "page.screenshot"
             | "page.click"
             | "page.fill"
@@ -1774,6 +2553,42 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                 Err(err) => automation_err_response(req, err),
             }
         }
+        "page.canvas_view" => {
+            if req.args.get("path").is_some() {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "disk_output_forbidden",
+                    "page.canvas_view is strictly in-memory with no disk output",
+                );
+            }
+            ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "canvas_consent_required",
+                "Explicit per-canvas human consent in Omasium is required for page.canvas_view",
+            )
+        }
+        "page.choose_file" => {
+            if req.args.get("path").is_some()
+                || req.args.get("paths").is_some()
+                || req.args.get("file").is_some()
+                || req.args.get("files").is_some()
+            {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "arbitrary_file_access_forbidden",
+                    "page.choose_file never accepts client-supplied paths; the browser owner must pick one file in Omasium",
+                );
+            }
+            ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "file_picker_consent_required",
+                "Explicit one-file human picker consent in Omasium is required for page.choose_file",
+            )
+        }
         "page.snapshot" => {
             let number = |key: &str, default: usize| {
                 req.args.get(key).map_or(Some(default), |v| {
@@ -1814,6 +2629,144 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                         }),
                     )
                 }
+                Err(err) => automation_err_response(req, err),
+            }
+        }
+        "page.read_text" => {
+            let scope = req
+                .args
+                .get("scope")
+                .and_then(Value::as_str)
+                .unwrap_or("document");
+            if !matches!(scope, "document" | "main" | "dialog") {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_scope",
+                    "Use scope 'document', 'main', or 'dialog'",
+                );
+            }
+            let selector = req.args.get("selector").and_then(Value::as_str);
+            if req.args.get("selector").is_some()
+                && selector.is_none_or(|s| s.trim().is_empty() || s.len() > 4096)
+            {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_selector",
+                    "Use a non-empty CSS selector up to 4096 bytes",
+                );
+            }
+            let ref_id = match req.args.get("ref") {
+                Some(v) => match v.as_str().map(normalize_snapshot_ref) {
+                    Some(Ok(norm)) => Some(norm),
+                    Some(Err(err)) => return automation_err_response(req, err),
+                    None => {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "invalid_ref",
+                            "Parameter 'ref' must be a snapshot ref such as @e4",
+                        );
+                    }
+                },
+                None => None,
+            };
+            let number = |key: &str, default: usize| {
+                req.args.get(key).map_or(Some(default), |v| {
+                    v.as_u64().and_then(|n| usize::try_from(n).ok())
+                })
+            };
+            let (Some(offset), Some(max_chars @ 256..=32_768)) =
+                (number("offset", 0), number("max_chars", 12_000))
+            else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_pagination",
+                    "Use a nonnegative offset and max_chars between 256 and 32768",
+                );
+            };
+            let query = json!({
+                "scope": scope,
+                "selector": selector,
+                "ref": ref_id,
+            });
+            match backend.read_scoped_text(&target.tab_id, &query) {
+                Ok(mut payload) => {
+                    let full_text = payload
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let chars: Vec<char> = full_text.chars().collect();
+                    let total_chars = chars.len();
+                    let start = offset.min(total_chars);
+                    let end = start.saturating_add(max_chars).min(total_chars);
+                    let page_text: String = chars[start..end].iter().collect();
+                    let next_offset = (end < total_chars).then_some(end);
+                    let raw_url = payload
+                        .get("url")
+                        .and_then(Value::as_str)
+                        .unwrap_or(&target.url)
+                        .to_owned();
+                    let safe_url = redact_url_origin_path(&raw_url);
+                    let safe_origin = redact_url_origin(&raw_url);
+                    payload["tab_id"] = json!(target.tab_id);
+                    payload["document_revision"] = json!(target.document_revision);
+                    payload["url"] = json!(safe_url);
+                    payload["origin"] = json!(safe_origin);
+                    payload["text"] = json!(page_text);
+                    payload["offset"] = json!(start);
+                    payload["max_chars"] = json!(max_chars);
+                    payload["total_chars"] = json!(total_chars);
+                    payload["has_more"] = json!(next_offset.is_some());
+                    payload["truncated"] = json!(
+                        next_offset.is_some()
+                            || payload.get("truncated_by_nodes").and_then(Value::as_bool)
+                                == Some(true)
+                    );
+                    payload["next_offset"] = json!(next_offset);
+                    ActionResponse::ok(req, payload)
+                }
+                Err(err) => automation_err_response(req, err),
+            }
+        }
+        "page.select_option" => {
+            let Some(raw_label) = req.args.get("label").and_then(Value::as_str) else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "missing_parameter",
+                    "page.select_option requires string parameter 'label'",
+                );
+            };
+            let wanted_label = normalize_ws(raw_label);
+            if wanted_label.is_empty() {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_parameter",
+                    "page.select_option requires a non-empty option 'label'",
+                );
+            }
+            let locator = match parse_locator_from_args(&req.args) {
+                Ok(l) => l,
+                Err(err) => return automation_err_response(req, err),
+            };
+            let outcome = match ActionabilityEngine::ensure_actionable(
+                &mut backend,
+                &target.tab_id,
+                &locator,
+                ActionKind::WaitFor(WaitState::Visible),
+                &opts,
+                &cancel,
+            ) {
+                Ok(o) => o,
+                Err(err) => return automation_err_response(req, err),
+            };
+            match backend.select_option(&target.tab_id, &outcome.target, &wanted_label) {
+                Ok(result) => ActionResponse::ok(req, result),
                 Err(err) => automation_err_response(req, err),
             }
         }
@@ -1918,28 +2871,158 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                 Err(err) => automation_err_response(req, err),
             }
         }
+        "page.origin" => match backend.tab_meta(&target.tab_id) {
+            Ok(meta) => ActionResponse::ok(
+                req,
+                json!({
+                    "tab_id": target.tab_id,
+                    "origin": redact_url_origin(&meta.url),
+                    "redacted": false,
+                    "private_step_active": false,
+                    "handoff_state": "ready",
+                }),
+            ),
+            Err(err) => automation_err_response(req, err),
+        },
         "page.wait" => {
+            if super::broker_bridge::is_origin_only_wait_request(req) {
+                let expected = match req.args.get("origin") {
+                    Some(v) => match v
+                        .as_str()
+                        .map(super::broker_bridge::normalize_origin_predicate)
+                    {
+                        Some(Ok(norm)) => Some(norm),
+                        Some(Err(msg)) => {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "invalid_origin",
+                                msg,
+                            );
+                        }
+                        None => {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "invalid_origin",
+                                "Parameter 'origin' must be a string",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let excluded = match req.args.get("origin_not") {
+                    Some(v) => match v
+                        .as_str()
+                        .map(super::broker_bridge::normalize_origin_predicate)
+                    {
+                        Some(Ok(norm)) => Some(norm),
+                        Some(Err(msg)) => {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "invalid_origin",
+                                msg,
+                            );
+                        }
+                        None => {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "invalid_origin",
+                                "Parameter 'origin_not' must be a string",
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+                loop {
+                    match backend.tab_meta(&target.tab_id) {
+                        Ok(meta) => {
+                            let current_origin = redact_url_origin(&meta.url);
+                            let is_web = current_origin.starts_with("http://")
+                                || current_origin.starts_with("https://");
+                            let ok_expected = expected
+                                .as_deref()
+                                .is_none_or(|exp| current_origin.eq_ignore_ascii_case(exp));
+                            let ok_excluded = excluded.as_deref().is_none_or(|exc| {
+                                is_web && !current_origin.eq_ignore_ascii_case(exc)
+                            });
+                            if ok_expected && ok_excluded {
+                                return ActionResponse::ok(
+                                    req,
+                                    json!({
+                                        "matched": true,
+                                        "tab_id": target.tab_id,
+                                        "origin": current_origin,
+                                        "redacted": false,
+                                        "private_step_active": false,
+                                        "handoff_state": "ready",
+                                    }),
+                                );
+                            }
+                            if Instant::now() < deadline {
+                                backend.advance_frame(&target.tab_id);
+                                std::thread::sleep(Duration::from_millis(15));
+                            } else {
+                                let mut clauses = Vec::new();
+                                if let Some(exp) = &expected {
+                                    clauses.push(format!("origin '{exp}'"));
+                                }
+                                if let Some(exc) = &excluded {
+                                    clauses.push(format!("origin leaving '{exc}'"));
+                                }
+                                return ActionResponse::err(
+                                    req,
+                                    ActionStatus::Timeout,
+                                    "wait_timeout",
+                                    format!(
+                                        "timed out waiting for {} (current origin: '{}')",
+                                        clauses.join(" and "),
+                                        current_origin
+                                    ),
+                                );
+                            }
+                        }
+                        Err(err) => return automation_err_response(req, err),
+                    }
+                }
+            }
             if let Some(url_pattern) = req.args.get("url").and_then(Value::as_str) {
                 let deadline = Instant::now() + Duration::from_millis(timeout_ms);
                 loop {
                     match backend.tab_meta(&target.tab_id) {
                         Ok(meta) if meta.url.contains(url_pattern) => {
+                            let safe_route = redact_url_origin_path(&meta.url);
+                            let safe_origin = redact_url_origin(&meta.url);
+                            let reported_url = if caller.is_owner() {
+                                meta.url
+                            } else {
+                                safe_route.clone()
+                            };
                             return ActionResponse::ok(
                                 req,
-                                json!({ "matched": true, "url": meta.url }),
+                                json!({
+                                    "matched": true,
+                                    "url": reported_url,
+                                    "route": safe_route,
+                                    "origin": safe_origin,
+                                }),
                             );
                         }
                         Ok(_) if Instant::now() < deadline => {
                             backend.advance_frame(&target.tab_id);
                         }
                         Ok(meta) => {
+                            let safe_current = redact_url_origin_path(&meta.url);
+                            let safe_pattern = redact_url_pattern(url_pattern);
                             return ActionResponse::err(
                                 req,
                                 ActionStatus::Timeout,
                                 "wait_timeout",
                                 format!(
-                                    "timed out waiting for URL matching '{url_pattern}' (current: '{}')",
-                                    meta.url
+                                    "timed out waiting for URL matching '{safe_pattern}' (current: '{safe_current}')"
                                 ),
                             );
                         }
@@ -2010,6 +3093,7 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                     base_url: Some(url.to_owned()),
                     mode,
                     header: HeaderFormat::None,
+                    include_dialogs: matches!(mode, ExtractMode::Full),
                     ..ExtractOptions::default()
                 },
             ) {
@@ -3301,5 +4385,634 @@ mod tests {
                 .unwrap();
         let matched_empty = backend.resolve_locator("tab_1", &missing_parent).unwrap();
         assert!(matched_empty.is_empty());
+    }
+
+    #[test]
+    fn page_wait_redacts_sensitive_urls_on_timeout_and_supports_origin_predicates() {
+        let secret_url = "https://alice:hunter2@auth.idp.example/oauth2/login?code=SECRET_999&redirect_uri=https://console.example/cb&state=STATE_XYZ#access_token=TOK_123";
+        let make_backend = || {
+            let mut backend = omasium_automation::FakePageBackend::new();
+            let page = omasium_automation::FakePage::new("tab_1", secret_url, "IdP Sign-in");
+            backend.insert_page(page, true);
+            backend
+        };
+
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-1".into(),
+            client_id: "cli-agent".into(),
+        };
+        let target = LiveTabTarget {
+            tab_id: "tab_1".into(),
+            view_id: 1,
+            url: secret_url.into(),
+            title: "IdP Sign-in".into(),
+            document_revision: 1,
+            is_private: false,
+            profile_name: "Main".into(),
+        };
+
+        // 1. URL timeout redacts userinfo, query params, and fragment.
+        let mut wait_url = ActionRequest::new("w1", ActionId::new("page.wait"));
+        wait_url.args = json!({
+            "url": "https://console.example/server?token=NO_ECHO",
+            "timeout_ms": 100
+        });
+        let resp = execute_automation_request(&ext, &wait_url, &target, make_backend(), None);
+        assert_eq!(resp.status, ActionStatus::Timeout);
+        let msg = &resp.error.as_ref().unwrap().message;
+        assert!(
+            msg.contains("https://auth.idp.example/oauth2/login"),
+            "{msg}"
+        );
+        for (idx, marker) in [
+            "alice",
+            "hunter2",
+            "SECRET_999",
+            "redirect_uri",
+            "STATE_XYZ",
+            "TOK_123",
+            "NO_ECHO",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !msg.contains(marker),
+                "page.wait timeout leaked disallowed test marker #{idx}"
+            );
+        }
+
+        // 2. page.origin returns only redacted origin.
+        let orig_req = ActionRequest::new("o1", ActionId::new("page.origin"));
+        let orig_resp = execute_automation_request(&ext, &orig_req, &target, make_backend(), None);
+        assert_eq!(orig_resp.status, ActionStatus::Ok);
+        assert_eq!(
+            orig_resp.result.as_ref().unwrap()["origin"],
+            json!("https://auth.idp.example")
+        );
+
+        // 3. origin_not timeout leaks ONLY scheme://host.
+        let mut orig_wait = ActionRequest::new("w2", ActionId::new("page.wait"));
+        orig_wait.args = json!({
+            "origin_not": "https://auth.idp.example",
+            "timeout_ms": 100
+        });
+        let orig_timeout =
+            execute_automation_request(&ext, &orig_wait, &target, make_backend(), None);
+        assert_eq!(orig_timeout.status, ActionStatus::Timeout);
+        let omsg = &orig_timeout.error.as_ref().unwrap().message;
+        assert!(omsg.contains("https://auth.idp.example"), "{omsg}");
+        assert!(!omsg.contains("/oauth2/login"), "{omsg}");
+        assert!(!omsg.contains("SECRET_999"), "{omsg}");
+    }
+
+    #[test]
+    fn page_read_text_masks_inline_secrets_and_paginates_structured_spa_output() {
+        let mock_payload = json!({
+            "url": "https://user:pass@console.example/server/ns123?token=SECRET_Q#frag",
+            "title": "Dedicated Server Mock",
+            "scope": "document",
+            "root_count": 1,
+            "text": "# Hardware\nProcessor: EPYC 4464P\nAuthorization: Bearer SUPER_SECRET_BEARER\n-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0\n-----END PRIVATE KEY-----\n[dialog: Hardware Test]\nSMART test running: 65%\n[/dialog]\n[password] Root password = [REDACTED]",
+            "dialogs": [{ "title": "Hardware Test", "text": "SMART test running: 65%\napi_key=LEAKED_KEY" }],
+            "definition_lists": [[{ "term": "Processor", "value": "EPYC 4464P" }, { "term": "RAM", "value": "64 GB ECC" }]],
+            "tables": [{ "headers": ["Interface", "Bandwidth"], "rows": [["eth0", "1 Gbps"]] }],
+            "controls": [{
+                "node_id": "n1",
+                "tag": "select",
+                "role": "combobox",
+                "name": "Storage layout",
+                "value": "2 x 960 GB NVMe",
+                "sensitive": false,
+                "disabled": false,
+                "selected_label": "2 x 960 GB NVMe",
+                "options": [
+                    { "label": "2 x 480 GB SSD", "selected": false, "disabled": false },
+                    { "label": "2 x 960 GB NVMe", "selected": true, "disabled": false }
+                ]
+            }],
+            "redacted_count": 1,
+            "redacted_categories": ["sensitive_input"],
+            "truncated_by_nodes": false,
+            "error": null
+        });
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            assert_eq!(method, "Runtime.evaluate");
+            let expr = params
+                .get("expression")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            assert!(expr.contains("omasium.liveDom.v1"));
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": mock_payload.to_string() } }),
+                error: None,
+            })
+        });
+
+        let backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-1".into(),
+            client_id: "mbp-agent".into(),
+        };
+        let mut req = ActionRequest::new("rt1", ActionId::new("page.read_text"));
+        req.args = json!({ "scope": "document", "offset": 0, "max_chars": 512 });
+
+        let resp = execute_automation_request(&ext, &req, &sample_target(), backend, None);
+        assert_eq!(resp.status, ActionStatus::Ok);
+        let res = resp.result.as_ref().unwrap();
+        let serialized = res.to_string();
+        assert_eq!(res["url"], json!("https://console.example/server/ns123"));
+        assert_eq!(res["origin"], json!("https://console.example"));
+        assert!(serialized.contains("EPYC 4464P"));
+        assert!(serialized.contains("SMART test running: 65%"));
+        assert!(serialized.contains("2 x 960 GB NVMe"));
+        assert!(res["redacted_count"].as_u64().unwrap() >= 3);
+        for (idx, marker) in [
+            "SUPER_SECRET_BEARER",
+            "MIIEvAIBADANBgkqhkiG9w0",
+            "LEAKED_KEY",
+            "SECRET_Q",
+            "user:pass",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !serialized.contains(marker),
+                "page.read_text leaked disallowed test marker #{idx}"
+            );
+        }
+    }
+
+    #[test]
+    fn page_select_option_selects_native_select_by_exact_label_with_readback() {
+        let probe_nodes = json!({
+            "url": "https://console.example/install",
+            "title": "OS Installer",
+            "total": 1,
+            "nodes": [{
+                "ref_id": "@e1",
+                "node_id": "n_sel",
+                "role": "combobox",
+                "name": "Storage layout",
+                "tag": "select",
+                "text": "",
+                "value": "opaque_id_1",
+                "attached": true,
+                "disabled": false,
+                "in_shadow_dom": true,
+                "selected_count": 1,
+                "selected_items": ["2 x 480 GB SSD"],
+                "options": ["2 x 480 GB SSD", "2 x 960 GB NVMe (RAID 1)"],
+                "bbox": { "x": 20.0, "y": 40.0, "width": 260.0, "height": 34.0 }
+            }]
+        });
+        let select_reply = json!({
+            "ok": true,
+            "kind": "native_select",
+            "node_id": "n_sel",
+            "selected_label": "2 x 960 GB NVMe (RAID 1)",
+            "selected_value": "opaque_id_2",
+            "selected_index": 1,
+            "selected_labels": ["2 x 960 GB NVMe (RAID 1)"],
+            "option_count": 2,
+            "available_options": [
+                { "label": "2 x 480 GB SSD", "selected": false, "disabled": false },
+                { "label": "2 x 960 GB NVMe (RAID 1)", "selected": true, "disabled": false }
+            ]
+        });
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            assert_eq!(method, "Runtime.evaluate");
+            let expr = params
+                .get("expression")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let val = if expr.starts_with(LIVE_DOM_PROBE_JS) {
+                Value::String(probe_nodes.to_string())
+            } else if expr.contains("findInnerSelect") {
+                assert!(expr.contains("2 x 960 GB NVMe (RAID 1)"));
+                Value::String(select_reply.to_string())
+            } else {
+                panic!("unexpected CDP expression: {expr}");
+            };
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": val } }),
+                error: None,
+            })
+        });
+
+        let backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-1".into(),
+            client_id: "mbp-agent".into(),
+        };
+        let mut req = ActionRequest::new("sel1", ActionId::new("page.select_option"));
+        req.args = json!({
+            "role": "combobox",
+            "name": "Storage layout",
+            "label": "2 x 960 GB NVMe (RAID 1)"
+        });
+        let resp = execute_automation_request(&ext, &req, &sample_target(), backend, None);
+        assert_eq!(resp.status, ActionStatus::Ok, "{resp:?}");
+        let res = resp.result.as_ref().unwrap();
+        assert_eq!(res["selected"], json!(true));
+        assert_eq!(res["kind"], json!("native_select"));
+        assert_eq!(res["selected_label"], json!("2 x 960 GB NVMe (RAID 1)"));
+        assert_eq!(res["selected_index"], json!(1));
+    }
+
+    #[test]
+    fn canvas_view_and_single_file_picker_enforce_in_memory_bounds_and_zero_path_leakage() {
+        // Minimal valid 2x2 PNG bytes (IHDR 2x2) encoded as base64.
+        let png_bytes: Vec<u8> = vec![
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00,
+            0x00, 0xFD, 0xD4, 0x9A, 0x73,
+        ];
+        let png_b64 = base64_encode_test(&png_bytes);
+
+        // 1. Canvas view probe + in-memory capture strictly sets captureBeyondViewport=false
+        //    and returns zero disk output.
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let png_b64_clone = png_b64.clone();
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            if method == "Runtime.evaluate" {
+                let expr = params["expression"].as_str().unwrap_or("");
+                let val = if expr.contains("clip_width") {
+                    Value::String(
+                        json!({
+                            "ok": true,
+                            "canvas_node_id": "n_kvm",
+                            "clip_x": 16,
+                            "clip_y": 48,
+                            "clip_width": 800,
+                            "clip_height": 600,
+                            "time_origin": 4242.5
+                        })
+                        .to_string(),
+                    )
+                } else {
+                    json!(4242.5)
+                };
+                Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({ "result": { "value": val } }),
+                    error: None,
+                })
+            } else if method == "Page.captureScreenshot" {
+                assert_eq!(params["captureBeyondViewport"], json!(false));
+                assert_eq!(params["clip"]["width"], json!(800));
+                assert_eq!(params["clip"]["height"], json!(600));
+                Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({ "data": png_b64_clone }),
+                    error: None,
+                })
+            } else {
+                panic!("unexpected CDP method: {method}");
+            }
+        });
+
+        let probe = probe_canvas_region(&bridge, &host, 1, None, Some("canvas.kvm"), 1280, 800)
+            .expect("canvas probe");
+        assert_eq!(probe.canvas_node_id, "n_kvm");
+        let frame = capture_canvas_in_memory(&bridge, &host, 1, &probe, "png")
+            .expect("in-memory canvas capture");
+        assert_eq!(frame["disk_output"], json!(false));
+        assert_eq!(frame["recorded"], json!(false));
+        assert_eq!(frame["grant_consumed"], json!(true));
+        assert_eq!(frame["width"], json!(2));
+        assert_eq!(frame["height"], json!(2));
+        assert_eq!(frame["data_base64"], json!(png_b64));
+
+        // 2. Arbitrary path parameters on page.canvas_view and page.choose_file are denied.
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "s1".into(),
+            client_id: "mbp-agent".into(),
+        };
+        let mut bad_canvas = ActionRequest::new("c1", ActionId::new("page.canvas_view"));
+        bad_canvas.args = json!({ "path": "/tmp/forbidden.png" });
+        let bad_canvas_resp = execute_automation_request(
+            &ext,
+            &bad_canvas,
+            &sample_target(),
+            omasium_automation::FakePageBackend::new(),
+            None,
+        );
+        assert_eq!(bad_canvas_resp.status, ActionStatus::Denied);
+        assert_eq!(
+            bad_canvas_resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("disk_output_forbidden")
+        );
+
+        let mut bad_file = ActionRequest::new("f1", ActionId::new("page.choose_file"));
+        bad_file.args = json!({ "path": "/etc/passwd" });
+        let bad_file_resp = execute_automation_request(
+            &ext,
+            &bad_file,
+            &sample_target(),
+            omasium_automation::FakePageBackend::new(),
+            None,
+        );
+        assert_eq!(bad_file_resp.status, ActionStatus::Denied);
+        assert_eq!(
+            bad_file_resp.error.as_ref().map(|e| e.code.as_str()),
+            Some("arbitrary_file_access_forbidden")
+        );
+
+        // 3. Regular file validation rejects directories and accepts a real mock ISO file,
+        //    and attach_single_file_via_cdp sends DOM.setFileInputFiles without leaking host path.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(validate_regular_file_choice(tmp.path()).is_err());
+        let iso_path = tmp.path().join("mock-installer.iso");
+        std::fs::write(&iso_path, vec![0xABu8; 4096]).unwrap();
+        let validated = validate_regular_file_choice(&iso_path).expect("valid regular file");
+        assert_eq!(validated.file_name, "mock-installer.iso");
+        assert_eq!(validated.size_bytes, 4096);
+
+        let expected_path = validated.canonical_path.to_str().unwrap().to_owned();
+        let fbridge = Arc::new(LiveCdpBridge::new());
+        let fhost = MockCdpHost::new(Arc::clone(&fbridge), move |view_id, _, method, params| {
+            if method == "Runtime.evaluate" {
+                if params["returnByValue"] == json!(false) {
+                    Some(CdpCallReply {
+                        view_id,
+                        ok: true,
+                        result: json!({ "result": { "objectId": "obj-iso-input" } }),
+                        error: None,
+                    })
+                } else {
+                    Some(CdpCallReply {
+                        view_id,
+                        ok: true,
+                        result: json!({
+                            "result": {
+                                "value": json!({
+                                    "ok": true,
+                                    "name": "mock-installer.iso",
+                                    "size": 4096
+                                }).to_string()
+                            }
+                        }),
+                        error: None,
+                    })
+                }
+            } else if method == "DOM.setFileInputFiles" {
+                assert_eq!(params["objectId"], json!("obj-iso-input"));
+                assert_eq!(params["files"], json!([expected_path]));
+                Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({}),
+                    error: None,
+                })
+            } else {
+                panic!("unexpected CDP method: {method}");
+            }
+        });
+
+        let attached = attach_single_file_via_cdp(&fbridge, &fhost, 1, "n_iso", &validated)
+            .expect("attach single file");
+        assert_eq!(attached["attached"], json!(true));
+        assert_eq!(attached["file_name"], json!("mock-installer.iso"));
+        assert_eq!(attached["size_bytes"], json!(4096));
+        assert_eq!(attached["grant_consumed"], json!(true));
+        assert!(
+            !attached.to_string().contains(tmp.path().to_str().unwrap()),
+            "host directory path must never leak into external response: {attached}"
+        );
+    }
+
+    #[test]
+    fn live_read_text_and_select_option_js_syntax_and_mock_dom_contract() {
+        let node = std::process::Command::new("node").arg("--version").output();
+        let Ok(out) = node else {
+            return;
+        };
+        if !out.status.success() {
+            return;
+        }
+        let harness = format!(
+            r#"
+const readTextFn = {LIVE_READ_TEXT_JS};
+const controlStateFn = {CONTROL_STATE_JS};
+const selectOptionFn = {LIVE_SELECT_OPTION_JS};
+if (typeof readTextFn !== 'function' || typeof controlStateFn !== 'function' || typeof selectOptionFn !== 'function') {{
+  throw new Error('scripts did not evaluate to functions');
+}}
+
+// Minimal synthetic DOM + open Shadow DOM harness (no external deps).
+globalThis.performance = {{ timeOrigin: 1000 }};
+globalThis.location = {{ href: 'https://console.example/server/ns1?token=SECRET' }};
+globalThis.Event = class Event {{ constructor(type, opts) {{ this.type = type; this.bubbles = !!opts?.bubbles; this.composed = !!opts?.composed; }} }};
+globalThis.getComputedStyle = el => ({{ display: el._display || 'block', visibility: 'visible', opacity: '1' }});
+
+class TextNode {{
+  constructor(text) {{ this.nodeType = 3; this.textContent = text; }}
+}}
+class Elem {{
+  constructor(tag, attrs = {{}}, children = []) {{
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.localName = tag.toLowerCase();
+    this._attrs = Object.assign({{}}, attrs);
+    this.childNodes = [];
+    this.children = [];
+    this.isConnected = true;
+    this.hidden = false;
+    this.disabled = !!attrs.disabled;
+    this.open = !!attrs.open;
+    this.id = attrs.id || '';
+    this.value = attrs.value || '';
+    this.shadowRoot = null;
+    this.parentElement = null;
+    this._root = null;
+    this._events = [];
+    for (const c of children) this.appendChild(c);
+  }}
+  appendChild(c) {{
+    if (typeof c === 'string') c = new TextNode(c);
+    this.childNodes.push(c);
+    if (c.nodeType === 1) {{
+      c.parentElement = this;
+      this.children.push(c);
+    }}
+    return c;
+  }}
+  getAttribute(k) {{ return k in this._attrs ? String(this._attrs[k]) : null; }}
+  hasAttribute(k) {{ return k in this._attrs; }}
+  getRootNode() {{ return this._root || globalThis.document; }}
+  closest(sel) {{
+    let p = this;
+    while (p) {{ if (p.matches(sel)) return p; p = p.parentElement; }}
+    return null;
+  }}
+  matches(sel) {{
+    return sel.split(',').some(part => {{
+      const s = part.trim();
+      if (s === ':disabled') return this.disabled;
+      if (s === 'select') return this.localName === 'select';
+      if (s === 'select[multiple]') return this.localName === 'select' && !!this.multiple;
+      if (s === 'option') return this.localName === 'option';
+      if (s === '[role="combobox"]') return this.getAttribute('role') === 'combobox';
+      if (s === 'input[list]') return this.localName === 'input' && this.hasAttribute('list');
+      if (s === 'input[type="checkbox"]') return this.localName === 'input' && this.getAttribute('type') === 'checkbox';
+      if (s === 'input[type="radio"]') return this.localName === 'input' && this.getAttribute('type') === 'radio';
+      if (s === '[aria-hidden="true"]') return this.getAttribute('aria-hidden') === 'true';
+      if (s === '[inert]') return this.hasAttribute('inert');
+      if (s === '[aria-disabled="true"]') return this.getAttribute('aria-disabled') === 'true';
+      if (s === 'dialog[open]') return this.localName === 'dialog' && this.open;
+      if (s === '[role="dialog"]') return this.getAttribute('role') === 'dialog';
+      if (s === '[role="alertdialog"]') return this.getAttribute('role') === 'alertdialog';
+      if (s === '[aria-modal="true"]') return this.getAttribute('aria-modal') === 'true';
+      if (s === 'main') return this.localName === 'main';
+      if (s === '[role="main"]') return this.getAttribute('role') === 'main';
+      if (s === 'input,textarea,select') return ['input','textarea','select'].includes(this.localName);
+      if (s === 'input:not([type="hidden"]),textarea') return (this.localName === 'input' && this.getAttribute('type') !== 'hidden') || this.localName === 'textarea';
+      return s === this.localName;
+    }});
+  }}
+  checkVisibility() {{ return true; }}
+  getBoundingClientRect() {{ return {{ x: 10, y: 10, width: 200, height: 30 }}; }}
+  getClientRects() {{ return [{{ width: 200, height: 30 }}]; }}
+  focus() {{}}
+  dispatchEvent(ev) {{ this._events.push(ev.type); return true; }}
+  get textContent() {{ return this.childNodes.map(c => c.textContent).join(''); }}
+  get innerText() {{ return this.textContent; }}
+  querySelectorAll(sel) {{
+    const out = [];
+    const walk = n => {{
+      for (const ch of n.children || []) {{
+        if (ch.matches(sel)) out.push(ch);
+        walk(ch);
+      }}
+    }};
+    walk(this);
+    return out;
+  }}
+  contains(other) {{
+    if (this === other) return true;
+    return this.children.some(c => c.contains(other));
+  }}
+}}
+
+// Build synthetic dedicated-server SPA with open Shadow DOM, <dl>, <table>, <dialog open>,
+// sensitive inputs, and a shadow-wrapped native <select> with opaque values.
+const body = new Elem('body');
+const main = new Elem('main');
+const cardHost = new Elem('ods-hardware-card');
+const sr = {{
+  children: [], childNodes: [],
+  querySelectorAll(sel) {{ return new Elem('div', {{}}, this.children).querySelectorAll(sel); }}
+}};
+const dl = new Elem('dl', {{}}, [
+  new Elem('dt', {{}}, ['Processor']),
+  new Elem('dd', {{}}, ['EPYC 4464P 12c']),
+  new Elem('dt', {{}}, ['RAM']),
+  new Elem('dd', {{}}, ['64 GB DDR5 ECC']),
+]);
+const tbl = new Elem('table', {{}}, [
+  new Elem('tr', {{}}, [new Elem('th', {{}}, ['Link']), new Elem('th', {{}}, ['Bandwidth'])]),
+  new Elem('tr', {{}}, [new Elem('td', {{}}, ['eth0']), new Elem('td', {{}}, ['1 Gbps'])]),
+]);
+const pw = new Elem('input', {{ type: 'password', name: 'root_pw', value: 'TOP_SECRET_PW' }});
+const tok = new Elem('input', {{ type: 'text', name: 'api_token', value: 'SECRET_API_TOKEN_99' }});
+
+// Native <select> inside open Shadow DOM with opaque option values.
+const opt1 = new Elem('option', {{ value: 'opaque_ssd_480' }}, ['2 x 480 GB SSD']);
+opt1.label = '2 x 480 GB SSD'; opt1.selected = true;
+const opt2 = new Elem('option', {{ value: 'opaque_nvme_960' }}, ['2 x 960 GB NVMe (RAID 1)']);
+opt2.label = '2 x 960 GB NVMe (RAID 1)'; opt2.selected = false;
+const opt3 = new Elem('option', {{ value: 'opaque_disabled', disabled: true }}, ['Legacy HDD']);
+opt3.label = 'Legacy HDD'; opt3.selected = false;
+const sel = new Elem('select', {{ 'aria-label': 'Storage layout' }}, [opt1, opt2, opt3]);
+sel.options = [opt1, opt2, opt3];
+Object.defineProperty(sel, 'selectedIndex', {{
+  get() {{ return sel.options.findIndex(o => o.selected); }},
+  set(i) {{ sel.options.forEach((o, idx) => {{ o.selected = idx === i; }}); }}
+}});
+Object.defineProperty(sel, 'selectedOptions', {{
+  get() {{ return sel.options.filter(o => o.selected); }}
+}});
+sel._root = sr;
+sr.children = [dl, tbl, pw, tok, sel];
+sr.childNodes = sr.children;
+cardHost.shadowRoot = sr;
+main.appendChild(cardHost);
+
+const dlg = new Elem('dialog', {{ open: true, role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Hardware Test' }}, [
+  new Elem('p', {{}}, ['SMART test running: 42% complete — NVMe0 healthy.'])
+]);
+body.appendChild(main);
+body.appendChild(dlg);
+
+globalThis.document = {{
+  title: 'Dedicated Server Mock',
+  body,
+  documentElement: body,
+  children: [body],
+  querySelectorAll: s => body.querySelectorAll(s),
+  getElementById: () => null,
+}};
+
+// 1. Verify live_read_text.js extracts shadow DOM <dl>, <table>, <dialog open>, <select> options,
+//    and strictly masks password + api_token inputs.
+const readOut = JSON.parse(readTextFn({{ scope: 'document' }}, controlStateFn));
+if (readOut.error) throw new Error('readText error: ' + readOut.error);
+if (!readOut.text.includes('EPYC 4464P 12c')) throw new Error('missing shadow dl value: ' + readOut.text);
+if (!readOut.text.includes('1 Gbps')) throw new Error('missing shadow table value: ' + readOut.text);
+if (!readOut.text.includes('SMART test running: 42% complete')) throw new Error('missing dialog body: ' + readOut.text);
+if (readOut.text.includes('TOP_SECRET_PW') || readOut.text.includes('SECRET_API_TOKEN_99')) {{
+  throw new Error('leaked sensitive input value in readText: ' + readOut.text);
+}}
+if (readOut.redacted_count < 2) throw new Error('expected >= 2 redacted controls');
+
+// 2. Verify control_state.js surfaces selected_items & options for single-select <select>.
+const cs = controlStateFn(sel, true);
+if (!cs.selected_items || cs.selected_items[0] !== '2 x 480 GB SSD') {{
+  throw new Error('controlState missing selected label: ' + JSON.stringify(cs));
+}}
+if (!cs.options || !cs.options.includes('2 x 960 GB NVMe (RAID 1)')) {{
+  throw new Error('controlState missing sanitized options: ' + JSON.stringify(cs));
+}}
+
+// 3. Verify live_select_option.js selects inner shadow <select> by exact label & reads back.
+const selCtrl = readOut.controls.find(c => c.tag === 'select');
+const selectOk = JSON.parse(selectOptionFn({{ nodeId: selCtrl.node_id, label: '2 x 960 GB NVMe (RAID 1)' }}));
+if (!selectOk.ok || selectOk.selected_label !== '2 x 960 GB NVMe (RAID 1)' || selectOk.selected_index !== 1) {{
+  throw new Error('selectOption failed: ' + JSON.stringify(selectOk));
+}}
+if (!sel._events.includes('input') || !sel._events.includes('change')) {{
+  throw new Error('selectOption did not dispatch input+change: ' + JSON.stringify(sel._events));
+}}
+const selectDisabled = JSON.parse(selectOptionFn({{ nodeId: selCtrl.node_id, label: 'Legacy HDD' }}));
+if (selectDisabled.ok || selectDisabled.code !== 'option_disabled') {{
+  throw new Error('expected option_disabled: ' + JSON.stringify(selectDisabled));
+}}
+console.log('JS_MOCK_DOM_OK');
+"#
+        );
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("run node mock DOM contract test");
+        assert!(
+            run.status.success(),
+            "Node JS mock DOM contract test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("JS_MOCK_DOM_OK"));
     }
 }

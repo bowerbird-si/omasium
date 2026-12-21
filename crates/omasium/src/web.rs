@@ -762,6 +762,7 @@ impl Shell {
             window_width: f32::from(win.width),
             window_height: f32::from(win.height),
             rail_open: !self.controller.rail_folded(),
+            rail_width: self.rail_width,
             right_panel_open: self.right_panel.open,
             right_panel_width: self.right_panel.width,
             right_panel_maximized: self.right_panel.maximized,
@@ -2315,7 +2316,7 @@ impl Shell {
         if self.host.as_ref().is_some_and(|h| h.mode != effective) {
             let _ = self.ensure_host(effective, window, cx);
         }
-        if self.right_panel.resize_drag.is_some() {
+        if self.right_panel.resize_drag.is_some() || self.rail_resize_drag.is_some() {
             if let Some(quantized) =
                 self.right_panel
                     .resize_coalescer

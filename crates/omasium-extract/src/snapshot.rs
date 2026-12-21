@@ -245,6 +245,20 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
 
       const liveKids = liveEl.children;
       const cloneKids = cloneEl.children;
+      if (liveEl.shadowRoot && liveEl.shadowRoot.children && liveEl.shadowRoot.children.length > 0) {
+        try {
+          const shadowWrap = doc.createElement("div");
+          shadowWrap.setAttribute("data-omasium-shadow-root", "1");
+          const srKids = liveEl.shadowRoot.children;
+          for (let i = 0; i < srKids.length; i++) {
+            const srLive = srKids[i];
+            const srClone = srLive.cloneNode(true);
+            shadowWrap.appendChild(srClone);
+            stack.push([srLive, srClone, nextInBody]);
+          }
+          cloneEl.appendChild(shadowWrap);
+        } catch (_) {}
+      }
       if (liveKids && cloneKids) {
         const count = Math.min(liveKids.length, cloneKids.length);
         for (let i = count - 1; i >= 0; i--) {

@@ -54,6 +54,208 @@ pub const SOCKET_ENV: &str = "OMASIUM_SOCKET";
 /// isolated smoke harnesses when socket binding is undesired).
 pub const DISABLE_BROKER_ENV: &str = "OMASIUM_DISABLE_BROKER";
 
+/// Return `true` when `req` is an origin-only `page.wait` predicate (`origin` and/or
+/// `origin_not`, with no DOM/URL-substring selectors) that can be evaluated purely from
+/// browser-side tab origin metadata without ever taking a DOM snapshot.
+#[must_use]
+pub fn is_origin_only_wait_request(req: &ActionRequest) -> bool {
+    if req.action.as_str() != "page.wait" {
+        return false;
+    }
+    let has_origin_pred = req.args.get("origin").is_some() || req.args.get("origin_not").is_some();
+    if !has_origin_pred {
+        return false;
+    }
+    let has_dom_or_url = [
+        "url",
+        "selector",
+        "locator",
+        "ref",
+        "role",
+        "name",
+        "text",
+        "label",
+        "placeholder",
+    ]
+    .iter()
+    .any(|k| req.args.get(*k).is_some());
+    !has_dom_or_url
+}
+
+/// Validate and normalize an `origin` / `origin_not` predicate to `scheme://host[:port]`.
+pub fn normalize_origin_predicate(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err("Provide an HTTP or HTTPS origin (e.g. https://example.com)".into());
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| "Provide an HTTP or HTTPS origin (e.g. https://example.com)".to_owned())?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+    {
+        return Err(
+            "Origin predicate must be an http:// or https:// origin without credentials".into(),
+        );
+    }
+    Ok(omasium_automation::redact_url_origin(trimmed))
+}
+
+fn evaluate_origin_request(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+    private_step_suspended: bool,
+    is_wait: bool,
+) -> ActionResponse {
+    let tab_id = match resolve_target_tab_id(controller, req, true) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let Some(tab) = controller.tab(tab_id) else {
+        return ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "tab_not_found",
+            "Target tab is no longer available",
+        );
+    };
+    if !caller.is_owner()
+        && (tab.is_private
+            || controller.is_private_workspace_active()
+            || tab.profile_id != controller.active_profile_id())
+    {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            if tab.is_private || controller.is_private_workspace_active() {
+                "private_window_forbidden"
+            } else {
+                "wrong_profile"
+            },
+            "The selected tab is outside this profile",
+        );
+    }
+
+    let expected_origin = match req.args.get("origin") {
+        Some(v) => match v.as_str().map(normalize_origin_predicate) {
+            Some(Ok(norm)) => Some(norm),
+            Some(Err(msg)) => {
+                return ActionResponse::err(req, ActionStatus::Unsupported, "invalid_origin", msg);
+            }
+            None => {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_origin",
+                    "Parameter 'origin' must be a string",
+                );
+            }
+        },
+        None => None,
+    };
+    let excluded_origin = match req.args.get("origin_not") {
+        Some(v) => match v.as_str().map(normalize_origin_predicate) {
+            Some(Ok(norm)) => Some(norm),
+            Some(Err(msg)) => {
+                return ActionResponse::err(req, ActionStatus::Unsupported, "invalid_origin", msg);
+            }
+            None => {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_origin",
+                    "Parameter 'origin_not' must be a string",
+                );
+            }
+        },
+        None => None,
+    };
+
+    if private_step_suspended {
+        let mut payload = json!({
+            "tab_id": tab_id.to_string(),
+            "origin": Value::Null,
+            "redacted": true,
+            "private_step_active": true,
+            "handoff_state": "private_step",
+        });
+        if is_wait {
+            payload["matched"] = json!(false);
+        }
+        return ActionResponse::ok(req, payload);
+    }
+
+    let current_origin = omasium_automation::redact_url_origin(&tab.current_url);
+    if !is_wait {
+        return ActionResponse::ok(
+            req,
+            json!({
+                "tab_id": tab_id.to_string(),
+                "origin": current_origin,
+                "redacted": false,
+                "private_step_active": false,
+                "handoff_state": "ready",
+            }),
+        );
+    }
+
+    let is_web_origin =
+        current_origin.starts_with("http://") || current_origin.starts_with("https://");
+    let matches_expected = expected_origin
+        .as_deref()
+        .is_none_or(|exp| current_origin.eq_ignore_ascii_case(exp));
+    let matches_excluded = excluded_origin
+        .as_deref()
+        .is_none_or(|exc| is_web_origin && !current_origin.eq_ignore_ascii_case(exc));
+    let matched = matches_expected && matches_excluded;
+
+    ActionResponse::ok(
+        req,
+        json!({
+            "matched": matched,
+            "tab_id": tab_id.to_string(),
+            "origin": current_origin,
+            "redacted": false,
+            "private_step_active": false,
+            "handoff_state": "ready",
+        }),
+    )
+}
+
+fn format_origin_wait_timeout_message(req: &ActionRequest, last_result: &Value) -> String {
+    if last_result["private_step_active"] == true {
+        return "timed out waiting for origin condition while a Private Step is active".into();
+    }
+    let current = last_result["origin"]
+        .as_str()
+        .unwrap_or(omasium_automation::REDACTED_PLACEHOLDER);
+    let mut clauses = Vec::new();
+    if let Some(exp) = req
+        .args
+        .get("origin")
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_origin_predicate(s).ok())
+    {
+        clauses.push(format!("origin '{exp}'"));
+    }
+    if let Some(exc) = req
+        .args
+        .get("origin_not")
+        .and_then(Value::as_str)
+        .and_then(|s| normalize_origin_predicate(s).ok())
+    {
+        clauses.push(format!("origin leaving '{exc}'"));
+    }
+    let target_desc = if clauses.is_empty() {
+        "origin condition".to_owned()
+    } else {
+        clauses.join(" and ")
+    };
+    format!("timed out waiting for {target_desc} (current origin: '{current}')")
+}
+
 const DEFAULT_DISPATCH_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Resolve the broker Unix socket path, honoring `OMASIUM_SOCKET` if set and non-empty.
@@ -491,9 +693,10 @@ fn handle_connection(
                     .timeout_ms
                     .map(Duration::from_millis)
                     .unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
-                // The worker can wait for a human without occupying the UI thread.
-                // Only a read-only status request can ever be repeated.
+                // The worker can wait for a human or an origin transition without
+                // occupying the UI thread. Only read-only status/origin checks repeat.
                 let started = std::time::Instant::now();
+                let origin_wait = is_origin_only_wait_request(&req) && !req.dry_run;
                 let wait = if req.action.as_str() == "supervision.status"
                     && !req.dry_run
                     && matches!(caller, CallerIdentity::ExternalClient { .. })
@@ -503,10 +706,19 @@ fn handle_connection(
                         .and_then(Value::as_u64)
                         .unwrap_or_default()
                         .min(60_000)
+                } else if origin_wait {
+                    req.args
+                        .get("timeout_ms")
+                        .and_then(Value::as_u64)
+                        .or(req.timeout_ms)
+                        .unwrap_or(5_000)
+                        .clamp(100, 60_000)
                 } else {
                     0
                 };
-                let timeout = if req.timeout_ms.is_none() && wait > 0 {
+                let timeout = if (req.timeout_ms.is_none() && wait > 0)
+                    || (origin_wait && timeout < Duration::from_millis(wait + 500))
+                {
                     Duration::from_millis(wait + 1500)
                 } else {
                     timeout
@@ -549,14 +761,38 @@ fn handle_connection(
                     if wait == 0 || shutdown.load(Ordering::SeqCst) {
                         break resp;
                     }
-                    let waiting = resp
-                        .result
+                    if origin_wait {
+                        if resp.status != ActionStatus::Ok {
+                            break resp;
+                        }
+                        if let Some(result) = &resp.result {
+                            if result["matched"] == true {
+                                break resp;
+                            }
+                            if started.elapsed() >= limit {
+                                break ActionResponse::err(
+                                    &req,
+                                    ActionStatus::Timeout,
+                                    "wait_timeout",
+                                    format_origin_wait_timeout_message(&req, result),
+                                );
+                            }
+                        } else {
+                            break resp;
+                        }
+                        thread::sleep(
+                            Duration::from_millis(150).min(limit.saturating_sub(started.elapsed())),
+                        );
+                        continue;
+                    }
+                    let waiting = resp.result.as_ref().is_some_and(|r| {
+                        r["pending_decision"] == true
+                            || r["paused"] == true
+                            || r["private_step_active"] == true
+                    }) || resp
+                        .error
                         .as_ref()
-                        .is_some_and(|r| r["pending_decision"] == true || r["paused"] == true)
-                        || resp
-                            .error
-                            .as_ref()
-                            .is_some_and(|e| e.code == "private_step_suspended");
+                        .is_some_and(|e| e.code == "private_step_suspended");
                     if let Some(result) = &resp.result {
                         let current = (result["profile_id"].clone(), result["window_id"].clone());
                         if scope.as_ref().is_some_and(|old| old != &current) {
@@ -762,9 +998,18 @@ pub fn dispatch_broker_action_with_private_step(
         );
     }
 
-    // 2. Active Private Step (Passkey Modal open) halts ALL external CLI / MCP / Agent
-    //    requests immediately (`docs/auth-extensions.md` §4.3).
+    // 2. Active Private Step (Passkey Modal or Private Hand-off) halts ALL external
+    //    CLI / MCP / Agent actions immediately, except safe redacted origin status reads
+    //    for already-authorized callers (`origin: null, private_step_active: true`).
     if private_step_suspended {
+        let is_origin_read = action == "page.origin";
+        let is_origin_wait = is_origin_only_wait_request(req);
+        if (is_origin_read || is_origin_wait) && (caller.is_owner() || approved_browser_access) {
+            return (
+                evaluate_origin_request(caller, req, controller, true, is_origin_wait),
+                effects,
+            );
+        }
         return (
             ActionResponse::err(
                 req,
@@ -879,6 +1124,20 @@ pub fn dispatch_broker_action_with_private_step(
                             !t.is_private && t.profile_id == controller.active_profile_id()
                         })
                 });
+                for row in &mut tabs {
+                    if let Some(raw_url) = row["url"].as_str().map(str::to_owned) {
+                        let safe_route = omasium_automation::redact_url_origin_path(&raw_url);
+                        let safe_origin = omasium_automation::redact_url_origin(&raw_url);
+                        row["url"] = json!(safe_route);
+                        row["origin"] = json!(safe_origin);
+                    }
+                    if let Some(raw_title) = row["title"].as_str().map(str::to_owned)
+                        && (raw_title.starts_with("http://") || raw_title.starts_with("https://"))
+                    {
+                        row["title"] =
+                            json!(omasium_automation::redact_url_origin_path(&raw_title));
+                    }
+                }
             }
             ActionResponse::ok(
                 req,
@@ -888,6 +1147,10 @@ pub fn dispatch_broker_action_with_private_step(
                     "tabs": tabs,
                 }),
             )
+        }
+        "page.origin" => evaluate_origin_request(caller, req, controller, false, false),
+        "page.wait" if is_origin_only_wait_request(req) => {
+            evaluate_origin_request(caller, req, controller, false, true)
         }
         "tab.open" => {
             let url = req
@@ -2344,5 +2607,118 @@ mod tests {
         // After clean shutdown, binding succeeds again.
         let third = BrokerBridgeServer::bind(&sock).expect("bind after shutdown succeeds");
         third.shutdown();
+    }
+
+    #[test]
+    fn page_origin_and_origin_wait_track_private_step_and_redact_external_tabs() {
+        let store = Store::open_in_memory("origin-wait-test").unwrap();
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web(
+                "https://user:pass@auth.idp.example/oauth?code=SECRET_123&redirect_uri=https://console.example/cb#id_token=JWT".into(),
+            )),
+            Some(store),
+        );
+        let tab_id = ctrl.active_tab_id().unwrap().to_string();
+        let mut panel = RightPanelState::default();
+        let cfg = OmasiumConfig::default();
+        let cfg_dir = std::path::PathBuf::from("/tmp");
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-ext".into(),
+            client_id: "mbp-agent".into(),
+        };
+
+        // 1. External tab.list redacts query/fragment/userinfo to origin+path + origin.
+        let (list_resp, _) = dispatch_broker_action_with_private_step(
+            &ext,
+            &req("t_list", "tab.list"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            true,
+        );
+        assert_eq!(list_resp.status, ActionStatus::Ok);
+        let row = &list_resp.result.as_ref().unwrap()["tabs"][0];
+        assert_eq!(row["url"], json!("https://auth.idp.example/oauth"));
+        assert_eq!(row["origin"], json!("https://auth.idp.example"));
+        assert!(!row.to_string().contains("SECRET_123"));
+        assert!(!row.to_string().contains("redirect_uri"));
+
+        // 2. During an active Private Step, an approved external client reads redacted status only.
+        let mut origin_req = req("o_priv", "page.origin");
+        origin_req.target.tab_id = Some(tab_id.clone());
+        let (priv_resp, _) = dispatch_broker_action_with_private_step(
+            &ext,
+            &origin_req,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            true,
+            true,
+        );
+        assert_eq!(priv_resp.status, ActionStatus::Ok);
+        let priv_res = priv_resp.result.as_ref().unwrap();
+        assert_eq!(priv_res["origin"], Value::Null);
+        assert_eq!(priv_res["redacted"], json!(true));
+        assert_eq!(priv_res["private_step_active"], json!(true));
+
+        // Unapproved external client during Private Step stays strictly suspended.
+        let (unapproved_priv, _) = dispatch_broker_action_with_private_step(
+            &ext,
+            &origin_req,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            true,
+            false,
+        );
+        assert_eq!(unapproved_priv.status, ActionStatus::Denied);
+        assert_eq!(
+            unapproved_priv.error.as_ref().map(|e| e.code.as_str()),
+            Some("private_step_suspended")
+        );
+
+        // 3. Outside Private Step, page.origin returns only scheme://host[:port].
+        let (live_origin, _) = dispatch_broker_action_with_private_step(
+            &ext,
+            &origin_req,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            true,
+        );
+        assert_eq!(live_origin.status, ActionStatus::Ok);
+        assert_eq!(
+            live_origin.result.as_ref().unwrap()["origin"],
+            json!("https://auth.idp.example")
+        );
+
+        // 4. Origin-only wait evaluates origin_not / origin cleanly without DOM access.
+        let mut wait_req = req("w_orig", "page.wait");
+        wait_req.target.tab_id = Some(tab_id.clone());
+        wait_req.args = json!({
+            "origin": "https://console.example",
+            "origin_not": "https://auth.idp.example"
+        });
+        assert!(is_origin_only_wait_request(&wait_req));
+        let (not_yet, _) = dispatch_broker_action_with_private_step(
+            &ext, &wait_req, &mut ctrl, &mut panel, None, &cfg, &cfg_dir, false, true,
+        );
+        assert_eq!(not_yet.status, ActionStatus::Ok);
+        assert_eq!(not_yet.result.as_ref().unwrap()["matched"], json!(false));
+        let timeout_msg =
+            format_origin_wait_timeout_message(&wait_req, not_yet.result.as_ref().unwrap());
+        assert!(timeout_msg.contains("https://auth.idp.example"));
+        assert!(!timeout_msg.contains("SECRET_123"));
+        assert!(!timeout_msg.contains("/oauth"));
     }
 }

@@ -150,6 +150,11 @@ pub struct ExtractOptions {
     pub saved_at: Option<String>,
     /// Optional semantic ancestor wrappers (outermost-to-innermost) for `Selection` mode.
     pub selection_ancestors: Vec<SelectionAncestor>,
+    /// Keep explicit `<dialog>` / `[role="dialog"]` / `[role="alertdialog"]` elements
+    /// instead of pruning them in Stage 1 (opt-in for automation `ExtractMode::Full`;
+    /// defaults to `false` so Reader Mode stays clean).
+    #[serde(default)]
+    pub include_dialogs: bool,
 }
 
 impl Default for ExtractOptions {
@@ -162,6 +167,7 @@ impl Default for ExtractOptions {
             extra_strip_selectors: Vec::new(),
             saved_at: None,
             selection_ancestors: Vec::new(),
+            include_dialogs: false,
         }
     }
 }

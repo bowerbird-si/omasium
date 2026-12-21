@@ -933,7 +933,11 @@ impl<E: Engine> BrokerHost<E> {
 
                 // If caller explicitly opted into approval flow for a grant-eligible action, queue PendingDecision.
                 if req.approval_mode == ApprovalMode::RequestApproval
-                    && spec.confirmation == ConfirmationRule::ExternalApproval
+                    && matches!(
+                        spec.confirmation,
+                        ConfirmationRule::ExternalApproval
+                            | ConfirmationRule::AlwaysHumanConfirmation
+                    )
                 {
                     let dec_id = self.queue_pending_decision(
                         caller,

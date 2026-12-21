@@ -15,6 +15,12 @@ pub const TOP_BAR_HEIGHT: f32 = 30.0;
 /// Default width of the collapsible vertical left rail (`docs/right-panel.md`).
 pub const RAIL_WIDTH: f32 = 232.0;
 
+/// Minimum resizable width of the vertical left tab rail.
+pub const RAIL_MIN_WIDTH: f32 = 160.0;
+
+/// Maximum resizable width of the vertical left tab rail.
+pub const RAIL_MAX_WIDTH: f32 = 440.0;
+
 /// Default width of the collapsible T3-style right panel (`docs/right-panel.md` §2).
 pub const RIGHT_PANEL_WIDTH: f32 = 300.0;
 
@@ -50,6 +56,16 @@ pub const TOP_BAR_PADDING_X: f32 = 6.0;
 pub const TOP_BAR_BUTTON_WIDTH: f32 = 24.0;
 pub const TOP_BAR_BUTTON_HEIGHT: f32 = 22.0;
 pub const TOP_BAR_GAP: f32 = 6.0;
+
+/// Clamp a requested left-rail width into `160..=440 px`, falling back to the
+/// `232 px` default on non-finite input.
+#[must_use]
+pub fn clamp_rail_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return RAIL_WIDTH;
+    }
+    width.round().clamp(RAIL_MIN_WIDTH, RAIL_MAX_WIDTH)
+}
 
 /// Clamp a requested right-panel drawer width into `280..=520 px`, falling back
 /// to the 300 px default on non-finite input.
@@ -137,6 +153,7 @@ pub struct ChromeLayoutInput {
     pub window_width: f32,
     pub window_height: f32,
     pub rail_open: bool,
+    pub rail_width: f32,
     pub right_panel_open: bool,
     pub right_panel_width: f32,
     pub right_panel_maximized: bool,
@@ -158,6 +175,7 @@ impl Default for ChromeLayoutInput {
             window_width: 1160.0,
             window_height: 720.0,
             rail_open: true,
+            rail_width: RAIL_WIDTH,
             right_panel_open: false,
             right_panel_width: RIGHT_PANEL_WIDTH,
             right_panel_maximized: false,
@@ -187,6 +205,9 @@ pub struct ChromeLayout {
     pub right_panel_presentation: PanelPresentation,
     /// Horizontal width consumed by docked left chrome (0 when closed or overlay).
     pub docked_left_width: f32,
+    /// Effective rendered width of the left rail (`0` when closed, clamped `160..=440`
+    /// when docked or overlay).
+    pub effective_rail_width: f32,
     /// Horizontal width consumed by docked right chrome (strictly 0 when closed, overlay, or maximized).
     pub docked_right_width: f32,
     /// Effective rendered width of the right panel (`0` when closed, clamped `280..=520`
@@ -248,6 +269,7 @@ pub fn resolve_right_panel_dock_or_overlay(
 pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
     let win_w = input.window_width.max(1.0);
     let win_h = input.window_height.max(1.0);
+    let rail_width = clamp_rail_width(input.rail_width);
     let panel_width = clamp_right_panel_width(input.right_panel_width);
 
     let top_bar_visible = !input.fullscreen || input.fullscreen_bar_revealed;
@@ -280,7 +302,7 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
     };
 
     let docked_left_width = if rail_presentation == PanelPresentation::Docked {
-        RAIL_WIDTH
+        rail_width
     } else {
         0.0
     };
@@ -309,6 +331,12 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
             UltraNarrowSide::LeftRail => right_panel_presentation = PanelPresentation::Closed,
         }
     }
+
+    let effective_rail_width = match rail_presentation {
+        PanelPresentation::Closed => 0.0,
+        PanelPresentation::Docked => rail_width,
+        PanelPresentation::Overlay | PanelPresentation::Maximized => rail_width.min(win_w),
+    };
 
     let docked_right_width = if right_panel_presentation == PanelPresentation::Docked {
         panel_width
@@ -369,6 +397,7 @@ pub fn compute_chrome_layout(input: ChromeLayoutInput) -> ChromeLayout {
         rail_presentation,
         right_panel_presentation,
         docked_left_width,
+        effective_rail_width,
         docked_right_width,
         effective_right_panel_width,
         right_panel_rect,
@@ -669,5 +698,27 @@ mod tests {
         assert!(fs_revealed.top_bar_visible);
         assert_eq!(fs_revealed.top_bar_height, 30.0);
         assert_eq!(fs_revealed.page_bounds.y, 30.0);
+    }
+
+    #[test]
+    fn left_rail_width_clamps_and_updates_page_bounds() {
+        assert_eq!(clamp_rail_width(80.0), RAIL_MIN_WIDTH);
+        assert_eq!(clamp_rail_width(310.4), 310.0);
+        assert_eq!(clamp_rail_width(900.0), RAIL_MAX_WIDTH);
+        assert_eq!(clamp_rail_width(f32::NAN), RAIL_WIDTH);
+
+        let widened = compute_chrome_layout(ChromeLayoutInput {
+            window_width: 1440.0,
+            window_height: 900.0,
+            rail_open: true,
+            rail_width: 340.0,
+            ..Default::default()
+        });
+        assert_eq!(widened.docked_left_width, 340.0);
+        assert_eq!(widened.effective_rail_width, 340.0);
+        assert_eq!(
+            widened.page_bounds,
+            PageBounds::new(340.0, TOP_BAR_HEIGHT, 1100.0, 900.0 - TOP_BAR_HEIGHT)
+        );
     }
 }
