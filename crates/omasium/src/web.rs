@@ -88,7 +88,7 @@ pub(super) struct DetachedSurfaceSnapshot {
     pub(super) busy: bool,
     pub(super) zoom_level: f64,
     pub(super) mode: RenderMode,
-    pub(super) favicon: Option<Arc<gpui::Image>>,
+    pub(super) favicon: Option<(Option<String>, Arc<gpui::Image>)>,
 }
 
 /// Geometry, document, and frame-presentation state machine kept free of GPUI
@@ -1328,7 +1328,9 @@ impl Shell {
                 initial_dark,
                 initial_bg_rgb,
                 capabilities,
-                Some(&ext_plan),
+                std::env::var_os("OMASIUM_SAFE_MODE")
+                    .is_none()
+                    .then_some(&ext_plan),
                 read_chromium_native_hosts,
             )
             .map_err(|err| err.to_string())?;

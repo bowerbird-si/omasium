@@ -1,7 +1,7 @@
 # Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
 pkgname=omasium-bin
-pkgver=0.4.1
-_tagver=0.4.1
+pkgver=0.4.2
+_tagver=0.4.2
 # Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
 epoch=1
 pkgrel=1
@@ -60,15 +60,15 @@ _installed_engine() {
 _engine=${OMASIUM_MEDIA_ENGINE:-$(_installed_engine "/usr/share/doc/$pkgname/BUILD_MANIFEST.json")}
 if [[ $_engine == magnetite ]]; then
   makedepends=('python' 'ffmpeg')
-  _media_base="https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0"
-  _media_file="cef_binary_160.1.0+g2ac1e63+chromium-160.0.8195.78"
+  _media_base="https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0-3"
+  _media_file="cef_binary_160.1.0+g2ac1e63+chromium-160.0.8195.80"
   _arm="${_media_file}_linuxarm64_minimal.tar.bz2"
   _x86="${_media_file}_linux64_minimal.tar.bz2"
   noextract=("$_arm" "$_x86")
   source_x86_64+=("$_media_base/$_x86")
   source_aarch64+=("$_media_base/$_arm")
-  sha256sums_x86_64+=('6e449b3be93995a4859adf64ad4b5372b8cc89ca7fa4bd13744667b2118a77e7')
-  sha256sums_aarch64+=('bbdb938e0743dffc90c9ae84a10d684a1aad3dc295d30572f6f0c34d12a4f264')
+  sha256sums_x86_64+=('3931175d041b4845b1c5de9c0a230905adbe9edea0b50c896f9c667d3c91bc11')
+  sha256sums_aarch64+=('fa02c8276c0117f28918cb6cac30503845dbe150c09400637ac6296571991844')
 fi
 
 build() {

@@ -2263,7 +2263,6 @@ struct MultiTabContext {
     reader: Arc<reader_bridge::ReaderBridgeRuntime>,
     cdp: Arc<cdp_bridge::AutomationCdpRuntime>,
     registry: Arc<Mutex<MultiTabRegistry>>,
-    favicon_cache: Arc<Mutex<HashMap<String, Vec<u8>>>>,
     styles: Mutex<omasium::site_styles::Styles>,
     color_scheme: Mutex<(bool, u32)>,
     next_cdp_id: AtomicI32,
@@ -3211,6 +3210,7 @@ wrap_load_handler! {
             let url = CefString::from(&frame.url()).to_string();
             let document = self.state.document.fetch_add(1, Ordering::Relaxed) + 1;
             self.state.ime.lock().unwrap().reset_for_document();
+            *self.state.last_favicon_key.lock().unwrap() = None;
             let zoom_level = self.state.state.lock().unwrap().zoom_level;
             if zoom_level != 0.0
                 && let Some(host) = browser.as_deref().and_then(|b| b.host())
@@ -3345,27 +3345,8 @@ wrap_display_handler! {
                 }
                 *last = Some(key);
             }
-            if let Some(cached) = self
-                .state
-                .ctx
-                .favicon_cache
-                .lock()
-                .unwrap()
-                .get(&chosen_url)
-                .cloned()
-            {
-                write_extension_event(
-                    &self.state.ctx.socket,
-                    &self.state.ctx.extended_events,
-                    &HelperExtensionEvent::FaviconUpdated {
-                        view_id: self.state.view_id,
-                        page_url,
-                        mime_type: "image/png".into(),
-                        bytes: cached,
-                    },
-                );
-                return;
-            }
+            // Let Chromium cache within the requesting profile. A process-wide
+            // URL map would mix private and ordinary site icons.
             if let Some(host) = browser.host() {
                 let mut cb = FaviconDownloadCallback::new(
                     Arc::clone(&self.state),
@@ -3410,7 +3391,6 @@ wrap_display_handler! {
 }
 
 const MAX_FAVICON_BYTES: usize = 65_536;
-const MAX_FAVICON_CACHE_ENTRIES: usize = 256;
 
 fn extract_cef_string_list(list: &CefStringList) -> Vec<String> {
     let raw: *const sys::_cef_string_list_t = list.into();
@@ -3491,12 +3471,9 @@ wrap_download_image_callback! {
             if bytes.is_empty() || bytes.len() > MAX_FAVICON_BYTES {
                 return;
             }
-            {
-                let mut cache = self.state.ctx.favicon_cache.lock().unwrap();
-                if cache.len() >= MAX_FAVICON_CACHE_ENTRIES {
-                    cache.clear();
-                }
-                cache.insert(self.icon_url.clone(), bytes.clone());
+            if !self.state.last_favicon_key.lock().unwrap().as_ref()
+                .is_some_and(|(page,icon)| page == &self.page_url && icon == &self.icon_url) {
+                return;
             }
             write_extension_event(
                 &self.state.ctx.socket,
@@ -5094,7 +5071,6 @@ fn run_multi_tab() -> Result<()> {
             devtools_target_for_view: HashMap::new(),
             shutting_down: false,
         })),
-        favicon_cache: Arc::new(Mutex::new(HashMap::new())),
         styles: Mutex::default(),
         color_scheme: Mutex::new((initial_dark, initial_bg_rgb)),
         next_cdp_id: AtomicI32::new(600_000),

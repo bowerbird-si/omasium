@@ -3288,6 +3288,24 @@ impl BrowserState {
         options: SplitOptions,
         engine: &mut dyn Engine,
     ) -> Result<SplitPairId, CoreError> {
+        let pair_id = self.restore_split_pair(window_id, primary, secondary, options)?;
+        let target_focus = match options.focused {
+            SplitPane::Primary => primary,
+            SplitPane::Secondary => secondary,
+        };
+        self.activate_tab(target_focus, engine)?;
+        Ok(pair_id)
+    }
+
+    /// Rebuild a saved pair without loading its documents. Only the active
+    /// slot of the session is presented after all pairs have been registered.
+    pub fn restore_split_pair(
+        &mut self,
+        window_id: WindowId,
+        primary: TabId,
+        secondary: TabId,
+        options: SplitOptions,
+    ) -> Result<SplitPairId, CoreError> {
         if primary == secondary {
             return Err(CoreError::CannotSplitSameTab(primary));
         }
@@ -3344,11 +3362,6 @@ impl BrowserState {
             t.split_pair_id = Some(pair_id);
         }
 
-        let target_focus = match options.focused {
-            SplitPane::Primary => primary,
-            SplitPane::Secondary => secondary,
-        };
-        self.activate_tab(target_focus, engine)?;
         Ok(pair_id)
     }
 

@@ -855,6 +855,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: Some("Ctrl+N"),
     },
     ShellCommandDef {
+        id: "tab.undo_move",
+        title: "Undo tab move",
+        subtitle: "Return the last moved tab to its window and position",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "tab.detach",
         title: "Detach tab to new window",
         subtitle: "Move the active tab into its own Omasium window",
@@ -876,6 +882,12 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         id: "route.always_here",
         title: "Always open this site in current workspace",
         subtitle: "Save a 1-click xdg-open site routing rule in ~/.config/omasium/routing.toml",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "window.quit_all",
+        title: "Quit and keep all windows",
+        subtitle: "Save ordinary windows and tabs for the next launch",
         shortcut: None,
     },
     ShellCommandDef {
@@ -1503,7 +1515,7 @@ fn render_palette_lead(
         )
         && let Some(favicon) = shell.favicon_for_url(&url)
     {
-        return render_site_favicon(Some(favicon), &url, 16., color, false);
+        return render_site_favicon(Some(&favicon), &url, 16., color, false);
     }
     match item.kind {
         PaletteItemKind::Command => div()

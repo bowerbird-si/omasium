@@ -201,7 +201,9 @@ pub fn render_mru_switcher(
                                 let tab_url = tab.map(|t| t.current_url.as_str()).unwrap_or("");
                                 let is_private = tab.is_some_and(|t| t.is_private);
                                 let view_id = tab.and_then(|t| t.view_id);
-                                let favicon = shell.favicon_for_tab(view_id, tab_url);
+                                let favicon = tab.and_then(|t| {
+                                    shell.favicon_for_tab(view_id, tab_url, t.profile_id)
+                                });
                                 let icon_color = if row.insecure {
                                     theme.danger
                                 } else if is_selected {
@@ -213,7 +215,11 @@ pub fn render_mru_switcher(
                                     icon_svg(Icon::Alert, 14., theme.danger).into_any_element()
                                 } else if favicon.is_some() {
                                     render_site_favicon(
-                                        favicon, tab_url, 16., icon_color, is_private,
+                                        favicon.as_ref(),
+                                        tab_url,
+                                        16.,
+                                        icon_color,
+                                        is_private,
                                     )
                                 } else if row.is_pinned {
                                     icon_svg(Icon::Pin, 14., icon_color).into_any_element()

@@ -1,5 +1,15 @@
 # Omasium changelog
 
+## v0.4.2 (2026-12-21)
+
+- Keep site icons on restored and sleeping tabs. Omasium remembers ordinary icons by profile and origin after the first visit on this build. Restoring an icon works offline. Private icons stay in memory.
+- Use **Ctrl+K** and type `>Quit and keep all windows` before restarting. **Recover Windows** in the desktop launcher lets you select windows after a crash. **Safe Mode** opens a temporary profile with extensions and agent access disabled.
+- Get a local **Update ready** notice when the installed executable changes. Omasium saves a [profile backup](https://github.com/bowerbird-si/omasium/blob/v0.4.2/docs/implementation-status.md#updates-and-profile-rollback) before opening an existing profile with a new build. Allow extra time and disk space on the first launch.
+- Use **Ctrl+Shift+D** to clear cookies, persistent storage or web-app Cache Storage for the current site. Review the impact and confirm each action separately.
+- Drag an ordinary tab onto another window's target in the rail. Use `>Undo tab move` to return it. Restoring multiple splits now keeps the selected pair, pane focus, orientation and divider position.
+- Review agent names, permissions and pause state. CLI and MCP clients can wait for approval or handoff with `supervision.status` and `wait_ms`. The browser never repeats the interrupted action.
+- Update the optional media engine to [Magnetite 160.1.0-3](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-3) with Chromium 160.0.8195.80. This third-party build runs all tabs when selected. The standard downloads still use stock CEF 158. Arch and managed portable upgrades retain the engine choice.
+
 ## v0.4.1 (2026-12-21)
 
 - Keep your media engine on upgrades with the Arch recipe or the new portable `scripts/install-user` installer. New installations default to stock CEF 158. For H.264 and AAC select [Magnetite CEF 160](https://github.com/bowerbird-si/omasium/blob/v0.4.1/docs/media-playback-plan.md#using-the-optional-media-engine). The third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching.

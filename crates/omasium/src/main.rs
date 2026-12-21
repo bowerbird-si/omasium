@@ -5,11 +5,14 @@ mod bookmark_import;
 mod commands;
 mod confirmation;
 mod engine;
+mod favicons;
 mod host_router;
 mod inspect_agent;
 mod media_details;
 mod page_input;
 mod presentation;
+mod profile_backup;
+mod recovery;
 mod session;
 mod shell;
 mod site_details;
@@ -270,6 +273,7 @@ pub(crate) struct Shell {
     pub(crate) ctrl_hint_task: Option<Task<()>>,
     pub(crate) switcher_delay_task: Option<Task<()>>,
     checking_updates: bool,
+    restart_available: bool,
     pub(crate) toast_task: Option<Task<()>>,
     pub(crate) download_pill_task: Option<Task<()>>,
     pub(crate) mpris: MprisBridge,
@@ -291,8 +295,8 @@ pub(crate) struct Shell {
     pub(crate) _ram_ticker_task: Option<Task<()>>,
     pub(crate) host: Option<LiveHost>,
     pub(crate) views: BTreeMap<ViewId, TabSurface>,
-    pub(crate) favicons_by_view: BTreeMap<ViewId, Arc<gpui::Image>>,
-    pub(crate) favicons_by_host: BTreeMap<String, Arc<gpui::Image>>,
+    pub(crate) favicons_by_view: BTreeMap<ViewId, (Option<String>, Arc<gpui::Image>)>,
+    favicons: favicons::Cache,
     pub(crate) bound_input_view: Option<ViewId>,
     pub(crate) last_synced_color_scheme: Option<(bool, u32)>,
     pub(crate) last_disconnect_error: Option<String>,
@@ -347,6 +351,7 @@ impl Render for TopBarView {
                 shell.right_panel.open,
                 has_note,
                 show_lowered_shield,
+                shell.restart_available,
                 download_pill,
                 audio_pill,
                 downloads_panel_open,
@@ -1356,6 +1361,7 @@ impl Shell {
             ctrl_hint_task: None,
             switcher_delay_task: None,
             checking_updates: false,
+            restart_available: false,
             toast_task: None,
             download_pill_task: None,
             mpris,
@@ -1378,7 +1384,7 @@ impl Shell {
             host: None,
             views: BTreeMap::new(),
             favicons_by_view: BTreeMap::new(),
-            favicons_by_host: BTreeMap::new(),
+            favicons: cx.default_global::<favicons::Cache>().clone(),
             bound_input_view: None,
             last_synced_color_scheme: None,
             last_disconnect_error: None,
@@ -1422,6 +1428,7 @@ impl Shell {
                 cx,
             );
         }
+        shell.watch_installation(cx);
         shell.tick_ram_engine(window, cx);
         shell.sync_active_native_page(window, cx);
         shell.sync_note_editor_for_active_tab(window, cx);
@@ -1437,50 +1444,6 @@ impl Shell {
             .duration_since(UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_millis()).unwrap_or(0))
             .unwrap_or(0)
-    }
-
-    pub(crate) fn store_favicon(
-        &mut self,
-        view_id: ViewId,
-        page_url: &str,
-        mime_type: &str,
-        bytes: &[u8],
-    ) -> bool {
-        let Some(image) = shell::icons::decode_favicon_image(mime_type, bytes) else {
-            return false;
-        };
-        self.favicons_by_view.insert(view_id, Arc::clone(&image));
-        let host = host_from_url(page_url);
-        if !host.is_empty() {
-            if self.favicons_by_host.len() >= 256 {
-                self.favicons_by_host.clear();
-            }
-            self.favicons_by_host.insert(host, image);
-        }
-        true
-    }
-
-    #[must_use]
-    pub(crate) fn favicon_for_tab(
-        &self,
-        view_id: Option<ViewId>,
-        url: &str,
-    ) -> Option<&Arc<gpui::Image>> {
-        if let Some(vid) = view_id
-            && let Some(img) = self.favicons_by_view.get(&vid)
-        {
-            return Some(img);
-        }
-        self.favicon_for_url(url)
-    }
-
-    #[must_use]
-    pub(crate) fn favicon_for_url(&self, url: &str) -> Option<&Arc<gpui::Image>> {
-        let host = host_from_url(url);
-        if host.is_empty() {
-            return None;
-        }
-        self.favicons_by_host.get(&host)
     }
 
     #[must_use]
@@ -3632,6 +3595,7 @@ impl Shell {
             "page.view_source" => self.open_active_view_source(window, cx),
             "page.print_pdf" => self.print_active_page_to_pdf(window, cx),
             "window.new" | "window.open" => self.open_new_browser_window(None, cx),
+            "tab.undo_move" => self.undo_move(window, cx),
             "tab.detach" => {
                 if let Some(tid) = self.controller.active_tab_id() {
                     self.detach_tab_to_new_window(tid, window, cx);
@@ -3698,6 +3662,7 @@ impl Shell {
             }
             "config.reload" => self.reload_lua_config(window, cx),
             "updates.check" => self.check_updates(cx),
+            "window.quit_all" => self.quit_and_save(window, cx),
             "updates.open" => {
                 self.open_page_in_new_tab(Page::from_stored_url(updates::RELEASES), window, cx);
             }
@@ -4868,6 +4833,7 @@ impl Shell {
             self.apply_engine_effects(effects, window, cx);
             self.sync_active_native_page(window, cx);
             self.sync_note_editor_for_active_tab(window, cx);
+            self.controller.save_session_snapshot();
             self.restore_address(window, cx);
             cx.notify();
         }
@@ -5851,8 +5817,23 @@ impl Shell {
         &mut self,
         item: &RailDragItem,
         target: shell::cef_engine::RailDropTarget,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let mut undo = None;
+        if let RailDragItem::Tab { tab_id, source, .. } = item {
+            if *source != self.controller.window_id() {
+                self.drop_between_windows(
+                    *tab_id,
+                    *source,
+                    self.controller.window_id(),
+                    target,
+                    cx,
+                );
+                return;
+            }
+            undo = self.return_slot(*tab_id);
+        }
         let result = match item {
             RailDragItem::Tab { tab_id, .. } => {
                 self.controller.handle_rail_tab_drop(*tab_id, target)
@@ -5861,7 +5842,9 @@ impl Shell {
                 self.controller.handle_rail_pin_drop(*pin_id, target)
             }
         };
-        if result.is_ok() {
+        if let Ok(effects) = result {
+            self.remember_local(undo, cx);
+            self.apply_engine_effects(effects, window, cx);
             cx.notify();
         }
     }
@@ -7558,7 +7541,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
-    let usage = "Usage: omasium [--list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
@@ -7598,9 +7581,33 @@ fn main() {
         }
         return;
     }
+    if raw_args.len() == 1 && raw_args[0] == "--safe-mode" {
+        match recovery::safe_mode() {
+            Ok(status) => std::process::exit(status.code().unwrap_or(1)),
+            Err(err) => {
+                eprintln!("omasium: cannot launch safe mode: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+    if raw_args.len() == 1
+        && let Some(arg) = raw_args[0].to_str()
+        && (matches!(arg, "--backup-profile" | "--list-backups")
+            || arg.starts_with("--restore-backup="))
+    {
+        if let Err(err) = profile_backup::command(arg) {
+            eprintln!("omasium: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    let picker = raw_args.len() == 1 && raw_args[0] == "--recovery";
     let mut startup = Startup::Normal;
     let mut profile = None;
     for arg in raw_args {
+        if picker {
+            break;
+        }
         if arg == "--version" || arg == "-V" {
             println!("omasium {}", env!("CARGO_PKG_VERSION"));
             return;
@@ -7753,7 +7760,8 @@ fn main() {
             (resolved, false)
         }
     };
-    if startup == Startup::Normal
+    if !picker
+        && startup == Startup::Normal
         && (!positional.is_empty() || window_mode == WindowMode::Browser)
         && preview_passkey.is_none()
     {
@@ -7786,6 +7794,10 @@ fn main() {
         .run(move |cx: &mut App| {
             if cx.graphical_environment().is_none() {
                 eprintln!("omasium: open the window from a Wayland session");
+                std::process::exit(1);
+            }
+            if let Err(err) = profile_backup::install(cx) {
+                eprintln!("omasium: cannot prepare profile: {err}. Try --safe-mode for an isolated window.");
                 std::process::exit(1);
             }
             gpui_base::init(cx);
@@ -7887,6 +7899,10 @@ fn main() {
             })
             .detach();
 
+            if picker {
+                recovery::show(render_preference, cx);
+                return;
+            }
             let primary = if window_mode == WindowMode::Browser && preview_passkey.is_none() {
                 start_session(startup, render_preference, cx)
             } else {

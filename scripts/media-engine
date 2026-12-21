@@ -16,21 +16,21 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "magnetite-browser/magnetite-cef"
-TAG = "160.1.0"
-VERSION = "160.1.0+g2ac1e63+chromium-160.0.8195.78"
-SOURCE = "68026caf1aaaab3b6162e080197b67f297224c76"
+TAG = "160.1.0-3"
+VERSION = "160.1.0+g2ac1e63+chromium-160.0.8195.80"
+SOURCE = "447cc65305c3d85a08f371a7067ae3cb75cb252e"
 # The upstream workflow's source commit and the CEF revision in the
 # versioned ABI are distinct. See docs/media-playback-plan.md.
 PINS = {
     "aarch64": (
         "linuxarm64",
-        "bbdb938e0743dffc90c9ae84a10d684a1aad3dc295d30572f6f0c34d12a4f264",
-        "b5c94302725bb3f5aaffdc3b3b3408a66ccee6c325b947182064ac8f9008e5af",
+        "fa02c8276c0117f28918cb6cac30503845dbe150c09400637ac6296571991844",
+        "05e781c71ada71a8e67c87cb77e414e85681cce163ca2627c50f5913a7eddde5",
     ),
     "x86_64": (
         "linux64",
-        "6e449b3be93995a4859adf64ad4b5372b8cc89ca7fa4bd13744667b2118a77e7",
-        "c735e65d43741d72616ee1ebd806f3dc8450d1475228e26f5f0491f180bf9b21",
+        "3931175d041b4845b1c5de9c0a230905adbe9edea0b50c896f9c667d3c91bc11",
+        "60d1d0bdf69fa47b8b69fcc7e348f5d1d3824d8f1eab14e2f9769e8e7f77897b",
     ),
 }
 LIB = Path("lib/omasium")

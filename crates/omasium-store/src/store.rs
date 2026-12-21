@@ -316,6 +316,35 @@ impl Store {
         self.write_session_groups(states, false, None)
     }
 
+    /// Validate a staged, offline backup without applying newer schema migrations.
+    /// A profile rollback must never reinstate a withdrawn agent approval.
+    pub fn prepare_profile_restore(path: &Path, approval_key: &str) -> Result<(), StoreError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        conn.query_row("PRAGMA quick_check", [], |row| {
+            if row.get::<_, String>(0)? == "ok" {
+                Ok(())
+            } else {
+                Err(rusqlite::Error::InvalidQuery)
+            }
+        })?;
+        conn.execute(
+            "DELETE FROM app_preferences WHERE key = ?1",
+            params![approval_key],
+        )?;
+        Ok(())
+    }
+
+    /// Inspect the last saved windows without running migrations or writing a checkpoint.
+    pub fn read_latest_windows(path: &Path) -> Result<Vec<SessionSnapshot>, StoreError> {
+        let conn = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let store = Self {
+            conn,
+            hlc: HlcClock::new("recovery")?,
+            is_in_memory: false,
+        };
+        store.load_session_groups()
+    }
+
     /// Look up the recovery checkpoint without creating a database, performing
     /// migrations or taking ownership of the session.
     pub fn read_recovery(path: &Path) -> Result<Option<Vec<SessionSnapshot>>, StoreError> {
@@ -1375,7 +1404,7 @@ impl Store {
         snap: &SessionSnapshot,
         clock: Arc<dyn Clock>,
         config: BrowserConfig,
-        mut engine: Option<&mut (dyn Engine + 'e)>,
+        engine: Option<&mut (dyn Engine + 'e)>,
     ) -> Result<RestoredSession, StoreError> {
         let main = snap.profiles.iter().find(|p| p.is_default).map(|p| p.id);
         let mut state = BrowserState::with_main_profile(clock, config, main);
@@ -1650,8 +1679,8 @@ impl Store {
             ) else {
                 continue;
             };
-            let restored_pair_id = if let Some(eng) = engine.as_deref_mut() {
-                let new_pair_id = state.split_tabs(
+            let restored_pair_id = if engine.is_some() {
+                let Ok(new_pair_id) = state.restore_split_pair(
                     new_win,
                     new_primary,
                     new_secondary,
@@ -1660,8 +1689,9 @@ impl Store {
                         ratio: sp.ratio,
                         focused: sp.last_focused,
                     },
-                    eng,
-                )?;
+                ) else {
+                    continue;
+                };
                 state.set_split_pinned(new_pair_id, sp.pinned)?;
                 Some(new_pair_id)
             } else {
@@ -1680,11 +1710,24 @@ impl Store {
             });
         }
 
-        // If an engine was provided, restore active single tabs and window focus cleanly.
+        // If an engine was provided, present only each saved slot, regardless of split ID order.
         if let Some(eng) = engine {
             for win in &snap.windows {
-                if win.active_slot_kind == "single"
-                    && let Some(old_tab) = win.active_tab_id
+                let active = win.active_tab_id.or_else(|| {
+                    let pair = snap.split_pairs.iter().find(|p| {
+                        Some(p.id) == win.active_split_pair_id && p.window_id == win.id
+                    })?;
+                    Some(if pair.last_focused == SplitPane::Primary {
+                        pair.primary_tab_id
+                    } else {
+                        pair.secondary_tab_id
+                    })
+                });
+                if let Some(old_tab) = active
+                    && snap
+                        .tabs
+                        .iter()
+                        .any(|t| t.id == old_tab && t.window_id == win.id)
                     && let Some(&new_tab) = tab_id_map.get(&old_tab)
                 {
                     state.activate_tab(new_tab, eng)?;

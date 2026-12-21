@@ -3358,6 +3358,27 @@ impl ShellController {
         Ok((secondary, effects))
     }
 
+    pub fn restore_pair(
+        &mut self,
+        pair: omasium_core::SplitPair,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        let fx = self.split_existing_tabs(
+            pair.primary,
+            pair.secondary,
+            SplitOptions {
+                axis: pair.axis,
+                ratio: pair.ratio,
+                focused: pair.last_focused,
+            },
+        )?;
+        if pair.pinned
+            && let Some(id) = self.tab(pair.primary).and_then(|t| t.split_pair_id)
+        {
+            self.state.set_split_pinned(id, true)?;
+        }
+        Ok(fx)
+    }
+
     /// Pair two specific existing tabs without substituting a focused tab.
     pub fn split_existing_tabs(
         &mut self,

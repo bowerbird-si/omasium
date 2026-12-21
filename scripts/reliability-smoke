@@ -1,0 +1,296 @@
+#!/usr/bin/env python3
+"""Exercise the installed browser with an isolated home, compositor and local fixture."""
+
+from contextlib import suppress
+import json
+import os
+import runpy
+import signal
+import struct
+import subprocess as sp
+import time
+import zlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Thread
+
+live = runpy.run_path(str(Path(__file__).with_name("live-smoke")))
+until, require = live["until"], live["require"]
+COLOR = bytes((252, 17, 179))
+
+
+def icon():
+    def chunk(tag, data):
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data))
+
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", struct.pack(">IIBBBBB", 32, 32, 8, 2, 0, 0, 0))
+        + chunk(b"IDAT", zlib.compress((b"\0" + COLOR * 32) * 32))
+        + chunk(b"IEND", b"")
+    )
+
+
+class Site(BaseHTTPRequestHandler):
+    enabled = True
+    requests = 0
+
+    def do_GET(self):
+        Site.requests += 1
+        if not Site.enabled:
+            self.send_error(404)
+            return
+        png = self.path == "/icon.png"
+        self.send_response(200)
+        self.send_header("Content-Type", "image/png" if png else "text/html")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        with suppress(BrokenPipeError, ConnectionResetError):
+            self.wfile.write(
+                icon()
+                if png
+                else b"""<title>Icon fixture</title><link rel="icon" href="/icon.png">
+        <script>
+        (async () => {
+          if (location.pathname == "/seed") {
+            document.cookie="fixture=1; Path=/";
+            localStorage.setItem("fixture","one");
+            await caches.open("fixture");
+          }
+          setInterval(async () => {
+            document.title = "Fixture " + Number(!!localStorage.getItem("fixture")) +
+              Number(await caches.has("fixture")) + Number(document.cookie.includes("fixture=1"));
+          }, 120);
+        })();
+        </script>"""
+            )
+
+    def log_message(self, *args):
+        pass
+
+
+def exercise(index, out, env):
+    def run(*cmd):
+        return sp.check_output(cmd, env=env, timeout=8)
+
+    def call(action, *args):
+        return live["broker"](env, action, *args)
+
+    def key(*args):
+        run("wtype", "-s", "150", *args, "-s", "260")
+
+    def visible():
+        # Restrict the pixel check to the tab rail, not the web page.
+        pixels = run("grim", "-s", "1", "-g", "0,36 215x410", "-t", "ppm", "-").split(b"\n", 3)[-1]
+        return pixels.count(COLOR) >= 70
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Site) as server, (out / "reliability.log").open("wb") as stream:
+        Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/"
+        for phase in ("first", "restored"):
+            app = sp.Popen([live["APP"]], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True)
+            try:
+                until((Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").is_socket, "missing broker")
+                time.sleep(0.6)
+                if phase == "first":
+                    call("tab.open", "--args", json.dumps({"url": url}))
+                    until(visible, "site icon never appeared")
+                    call("tab.open", "--args", '{"url":"omasium://draft/"}')
+                    until(visible, "switching tabs removed the icon")
+                    time.sleep(0.5)
+                else:
+                    require(any(t["url"] == url for t in call("tab.list")["tabs"]), "missing restored tab")
+                    until(visible, "restored background tab lost its icon", 4)
+                    require(Site.requests == 0, "restoring an icon contacted the cold tab's site")
+                live["close_test_browser"](app, env)
+            finally:
+                if app.poll() is None:
+                    os.killpg(app.pid, signal.SIGTERM)
+                    app.wait(timeout=6)
+            Site.enabled, Site.requests = False, 0
+        Site.enabled = True
+        pointer = runpy.run_path(str(Path(__file__).with_name("record-demo")))["WaylandVirtualPointer"](
+            str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
+        )
+
+        def click(x, y):
+            pointer.move_abs(x, y, 960, 640)
+            time.sleep(0.13)
+            pointer.left_click()
+            time.sleep(0.3)
+
+        def shot(name):
+            run("grim", "-s", "1", str(out / (name + ".png")))
+
+        def title(text):
+            return text.encode() in run("swaymsg", "-r", "-t", "get_tree")
+
+        app = sp.Popen(
+            [live["APP"], url + "seed"], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True
+        )
+        try:
+            until(lambda: title("Fixture 111"), "fixture storage unavailable")
+            key("-M", "ctrl", "-M", "shift", "-k", "d", "-m", "shift", "-m", "ctrl")
+            shot("details")
+            before = "111"
+            for y, after in ((331, "110"), (377, "100"), (354, "000")):
+                click(328, y)
+                require(title("Fixture " + before), "cleared data without confirmation")
+                shot("confirm-" + after)
+                click(328, y)
+                shot("cleared-" + after)
+                until(lambda: title("Fixture " + after), "wrong site data result, expected " + after, 4)
+                before = after
+            key("-k", "Escape")
+            info = call("tab.list")
+            draft = next(t["tab_id"] for t in info["tabs"] if t["url"].startswith("omasium://draft"))
+            home = info["tabs"][0]["window_id"]
+            call("window.open", "--args", '{"url":"omasium://journal/"}')
+            until(lambda: len(call("window.list")["windows"]) == 2, "second window unavailable")
+            time.sleep(0.65)
+            shot("two")
+            pointer.move_abs(80, 148, 960, 640)
+            time.sleep(0.15)
+            pointer._send(pointer.vp_id, 2, struct.pack("<III", pointer._ms(), 0x110, 1))
+            pointer._send(pointer.vp_id, 4, b"")
+            for y in (160, 185, 210, 270, 380, 460, 540, 575):
+                pointer.move_abs(110, y, 960, 640)
+                time.sleep(0.09)
+            shot("dragging")
+            pointer._send(pointer.vp_id, 2, struct.pack("<III", pointer._ms(), 0x110, 0))
+            pointer._send(pointer.vp_id, 4, b"")
+            time.sleep(0.5)
+            shot("dropped")
+
+            def draft_home():
+                return next(t["window_id"] for t in call("tab.list")["tabs"] if t["tab_id"] == draft)
+
+            until(lambda: draft_home() != home, "drag did not move the tab")
+            key("-M", "ctrl", "-k", "k", "-m", "ctrl", "-s", "180", "-d", "20", ">undo tab move")
+            shot("undo")
+            key("-k", "Return")
+            shot("undone")
+            until(lambda: draft_home() == home, "undo did not return the tab")
+            rows = call("tab.list", "--window", home)["tabs"]
+            require(
+                [t["tab_id"] for t in rows] == [t["tab_id"] for t in info["tabs"]], "undo lost original order"
+            )
+
+            def pair(i, j, ratio):
+                return call(
+                    "tab.split",
+                    "--window",
+                    home,
+                    "--args",
+                    json.dumps(
+                        {
+                            "primary_tab_id": rows[i]["tab_id"],
+                            "secondary_tab_id": rows[j]["tab_id"],
+                            "axis": "vertical",
+                            "ratio": ratio,
+                            "focused": "secondary",
+                        }
+                    ),
+                )
+
+            pair(0, 1, 0.65)
+            pair(2, 3, 0.37)
+            call("tab.activate", "--tab", rows[1]["tab_id"])
+            time.sleep(0.65)
+            key(
+                "-M",
+                "ctrl",
+                "-k",
+                "k",
+                "-m",
+                "ctrl",
+                "-s",
+                "180",
+                "-d",
+                "20",
+                ">quit and keep all windows",
+                "-s",
+                "130",
+                "-k",
+                "Return",
+            )
+            shot("quit")
+            click(394, 362)
+            require(app.wait(timeout=8) == 0, "quit did not finish")
+            until(lambda: not live["session_exists"](app.pid), "helper survived quit")
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=6)
+        for option in ("--recovery", "--select", "--safe-mode"):
+            select = option == "--select"
+            if select:
+                option = "--recovery"
+            app = sp.Popen(
+                [live["APP"], option], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True
+            )
+            try:
+                until(
+                    lambda: (
+                        b'"app_id": "omasium"'
+                        in run("swaymsg", "-r", "-t", "get_tree").replace(b'":"', b'": "')
+                    ),
+                    "no window",
+                )
+                time.sleep(0.6)
+                shot(option[2:])
+                if option == "--recovery":
+                    if select:
+                        key("-k", "2")
+                    key("-k", "Return")
+                    until(
+                        (Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").is_socket,
+                        "recovery did not launch",
+                    )
+                    if select:
+                        time.sleep(0.8)
+                        require(len(call("window.list")["windows"]) == 1, "selection ignored")
+                        live["close_test_browser"](app, env)
+                        continue
+                    until(lambda: len(call("window.list")["windows"]) == 2, "no graphical recovery")
+                    split = call("tab.flip_split", "--window", home)
+                    require(
+                        abs(split["ratio"] - 0.65) < 0.001
+                        and split["secondary_tab_id"] == rows[1]["tab_id"]
+                        and split["focused"] == "secondary",
+                        "wrong pair restored",
+                    )
+                    call("tab.activate", "--tab", draft)
+                    other = call("tab.flip_split", "--window", home)
+                    require(abs(other["ratio"] - 0.37) < 0.001, "background split lost")
+                    os.killpg(app.pid, signal.SIGKILL)
+                    app.wait(timeout=6)
+                    until(lambda: not live["session_exists"](app.pid), "crash cleanup")
+                else:
+                    require(
+                        not (Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").exists(),
+                        "safe mode exposed a broker",
+                    )
+                    key("-M", "ctrl", "-k", "q", "-m", "ctrl")
+                    require(app.wait(timeout=10) == 0, "safe mode did not quit")
+            finally:
+                if app.poll() is None:
+                    os.killpg(app.pid, signal.SIGTERM)
+                    app.wait(timeout=6)
+        pointer.close()
+        server.shutdown()
+    return dict(
+        offline_restored_favicon=True,
+        cookies=True,
+        cache_storage=True,
+        site_storage=True,
+        cross_window_drag=True,
+        undo_order=True,
+        quit_all=True,
+        restored_splits=2,
+        graphical_recovery=True,
+        safe_mode=True,
+    )
+
+
+live["main"](exercise, (1,))

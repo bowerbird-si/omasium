@@ -1170,7 +1170,7 @@ fn render_about_tab(
         OriginSecurity::Internal | OriginSecurity::Blank
     );
     let hover_bg = theme.hover_fill();
-    let favicon = shell.favicon_for_url(&info.url).cloned();
+    let favicon = shell.favicon_for_url(&info.url);
 
     // Context-shaped Reader Outline card FIRST when Reader Mode is active.
     let reader_card: Option<AnyElement> = info.reader_outline.as_ref().map(|outline| {
@@ -3492,7 +3492,7 @@ fn render_read_tab(
                             let item_url = item.url.clone();
                             let item_title = item.title.clone();
                             let item_path = item.file_path.clone();
-                            let favicon = shell.favicon_for_url(&item.url).cloned();
+                            let favicon = shell.favicon_for_url(&item.url);
                             let is_unread = item.status == ReadingStatus::Unread;
                             let is_reading = item.status == ReadingStatus::Reading;
                             let is_archived = item.status == ReadingStatus::Archived;
@@ -4050,7 +4050,7 @@ fn render_saved_tab(
         let bm_url = bm.url.clone();
         let (bm_folder, bm_extra_tags) = omasium_library::decode_path_tags(&bm.path_tags);
         let current_folder_opt = (!bm_folder.is_empty()).then_some(bm_folder.clone());
-        let favicon = shell.favicon_for_url(&bm.url).cloned();
+        let favicon = shell.favicon_for_url(&bm.url);
         let row_group: SharedString = format!("saved-row-{idx}").into();
         let actions_group = row_group.clone();
         let host_label = {

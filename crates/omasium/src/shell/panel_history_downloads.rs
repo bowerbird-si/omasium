@@ -138,7 +138,7 @@ pub(super) fn render_history_tab(
                                     let site_host = host_from_url(&url);
                                     let is_current = !active_canon.is_empty()
                                         && canonical_url(&url) == active_canon;
-                                    let favicon = shell.favicon_for_url(&url).cloned();
+                                    let favicon = shell.favicon_for_url(&url);
                                     let time_label = format_hhmm(entry.timestamp_ms);
                                     let host_display = if !site_host.is_empty() {
                                         site_host.clone()

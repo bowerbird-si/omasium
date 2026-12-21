@@ -70,8 +70,16 @@ def desktop(dest, current):
     (dest / DESKTOP).write_text("\n".join(lines) + "\n")
 
 
+def switch(opt, dest, current):
+    with tempfile.TemporaryDirectory(dir=opt) as tmp:
+        new = Path(tmp) / "link"
+        new.symlink_to(dest)
+        new.replace(current)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--rollback", action="store_true", help="switch to the prior verified local build after restoring a compatible profile")
     parser.add_argument("--engine", choices=["stock", "magnetite"], help="override the previous choice")
     parser.add_argument("--archive", type=Path, help="local pinned Magnetite archive instead of downloading")
     parser.add_argument("--attest", action="store_true", help="also verify Magnetite provenance using gh")
@@ -84,6 +92,9 @@ def main():
     local = Path.home() / ".local"
     opt = local / "opt"
     current = opt / "omasium-current"
+    prior = opt / "omasium-previous"
+    if os.path.lexists(prior) and not prior.is_symlink():
+        parser.error(f"Refusing to replace unmanaged path {prior}")
     previous = None
     if current.is_symlink():
         old = current.resolve(strict=True)
@@ -94,6 +105,32 @@ def main():
         parser.error(f"Refusing to replace {current}")
     elif (opt / "omasium-0.4.0/BUILD_MANIFEST.json").is_file():
         previous = manifest(opt / "omasium-0.4.0")
+    if args.rollback:
+        if args.engine or args.archive or args.attest or not current.is_symlink() or not prior.is_symlink():
+            parser.error("Use --rollback alone after a managed upgrade")
+        dest = prior.resolve(strict=True)
+        data = manifest(dest)
+        if dest != opt.resolve() / f"omasium-{data['version']}-{engine(data)}" or not (dest / DESKTOP).is_file():
+            parser.error("Unmanaged previous release")
+        verify(dest, data)
+        profile = Path(os.environ.get("XDG_DATA_HOME") or local / "share") / "omasium"
+        if profile.is_dir():
+            import fcntl
+            with (profile / "omasium.session.lock").open("a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    parser.error("Quit Omasium before rollback")
+                marker = profile / ".omasium-build"
+                if marker.exists() and marker.read_text().split()[0] != data["version"]:
+                    parser.error("Restore the compatible profile first with omasium-local --restore-backup=ID")
+                if not marker.exists() and (profile / "omasium.sqlite").exists() and tuple(map(int, data["version"].split("."))) >= (0, 4, 2):
+                    parser.error("No compatible build marker for this profile")
+                switch(opt, dest, current)
+        else:
+            switch(opt, dest, current)
+        print(f"Switched omasium-local to {dest.name}")
+        return
     version = source["version"]
     if previous and tuple(map(int, previous["version"].split("."))) > tuple(map(int, version.split("."))):
         parser.error("Refusing to downgrade the installed browser")
@@ -142,9 +179,9 @@ def main():
                 link.symlink_to(target)
         if staged != dest:
             staged.rename(dest)
-        new = Path(tmp) / "current"
-        new.symlink_to(dest)
-        new.replace(current)
+        if current.is_symlink() and old != dest:
+            switch(opt, old, prior)
+        switch(opt, dest, current)
     print("Installed omasium-local. Quit Omasium and back up your profile before switching engines.")
 
 

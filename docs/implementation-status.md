@@ -1,8 +1,28 @@
-# Omasium v0.4.1
+# Omasium v0.4.2
 
-[21 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.1) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+[21 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.2) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
-v0.4.1 remembers the optional video engine on Arch and portable upgrades. Use **Ctrl+K** and type `>Check for updates` for a manual version check or `>Open Omasium releases` for downloads. Agent approvals, scoped snapshots and session recovery arrived in v0.3.0. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
+Omasium remembers the optional video engine on Arch and portable upgrades. Use **Ctrl+K** and type `>Check for updates` for a manual version check or `>Open Omasium releases` for downloads. Agent approvals, scoped snapshots and session recovery arrived in v0.3.0. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
+
+## Updates and profile rollback
+
+**Update ready** appears when the installed browser executable changes. Omasium checks local files every 30 seconds. Network release checks still run only on request. The project separately monitors new releases of the optional Magnetite engine each day. Engine updates require review, pinned hashes and playback checks.
+
+Before an update, save unsent forms and finish downloads. Choose **Ctrl+K** and type `>Quit and keep all windows`, then confirm. Reopen Omasium to use the installed build. Closing individual windows removes them from the current session. When automatic tab restore is off, use **Recover Windows** to open saved windows explicitly.
+
+Before the first normal launch of a new version or a changed bundled runtime, the browser copies the closed data directory to a private sibling directory, usually `~/.local/share/omasium-backups`. Existing profiles without a build marker get an initial backup. The three newest automatic copies are retained. The first launch can take longer and needs enough disk space for a copy. If the backup fails, resolve the reported problem before retrying or use `omasium --safe-mode` for a temporary window.
+
+The backup contains the session database and the standard Chromium profile, including sensitive site data. Protect this directory like the profile. External data directories, OS keyrings, configuration, downloads outside the profile, symlinks, sockets and disposable engine caches are excluded. Backups can retain data removed later from the live profile. Manual and undo backups remain until you remove them.
+
+With the browser closed, use `omasium --backup-profile` for an additional copy and `omasium --list-backups` to see IDs and versions. To roll back, run `omasium --restore-backup=ID` using the current executable and an ID from before the upgrade. Omasium checks the staged database and atomically exchanges directories. It retains the displaced profile under an `undo-` ID. Restored clients need new agent approvals. Use a matching earlier package and runtime before opening an older profile. For a managed portable upgrade, run the new extracted release's `scripts/install-user --rollback` after restoring the matching profile. This checks the retained bundle and switches only the local launchers. For a system installation use the distribution package manager and a previously verified package.
+
+## Tab icons, moves and site data
+
+The rail caches up to 1,024 small PNG icons in `$XDG_CACHE_HOME/omasium/favicons` or `~/.cache/omasium/favicons`. Existing cold tabs need one visit on v0.4.2 to acquire an icon. Restoring an icon does not load the site. Icons are keyed by ordinary profile and origin. Private tabs never write their icons to this cache.
+
+Drag an ordinary unpinned tab to **Move to Window** near the bottom of the rail. These targets work even when Wayland keeps pointer input in the source window. A drop into another window's rail also works when the compositor delivers it. Use **Ctrl+K** and type `>Undo tab move` for the latest move or reorder. Undo requires the tab and original workspace to be available. Moving the last tab out of a window closes it. Undo can detach the tab into a new window if the destination has another tab. The move history lasts for the current process.
+
+Open **Page details** with **Ctrl+Shift+D**. Check the origin and profile, choose one action, read its consequences, then confirm. Cancel with Esc. A page or profile change invalidates the preview. Clearing cookies can sign you out, including on related subdomains. Clearing persistent storage removes local storage, IndexedDB, file-system data, service workers and storage buckets. Clearing Cache Storage also forgets the site icon and leaves the shared HTTP cache alone. Reload to reflect changes. Open pages can recreate site data.
 
 ## Let a local agent keep working
 
@@ -21,6 +41,14 @@ omasium-ctl --json call tab.list --auth-kind external --client-id example-agent
 - **Esc** dismisses an unanswered request and returns focus to the page. A successful foreground owner tab switch cancels a pending request. A background open or failed navigation leaves it alone. Replacing the approval sheet with the address bar also cancels the request.
 
 The first pending response includes `decision_id` and `error.details` with `client_id`, `window_id`, `can_remember` and `status_action`. Pass `--window` with that ID if you switch windows. External `supervision.status` shows only the calling client's approval in that window and profile. Look for `approved`, `paused`, `pending_decision`, `requested_action`, `scope`, `granted_actions` and `next_step`. The scope is `none`, `connection`, `session` or `always`. A paused grant retains its scope while its allowed action list is empty.
+
+For a workflow that pauses for the owner, use a bounded, read-only wait. Supply the original window ID if the workflow targets a particular window.
+
+```sh
+omasium-ctl --json call supervision.status --auth-kind external --client-id example-agent --args '{"wait_ms":15000}' --timeout-ms 18000
+```
+
+The same `wait_ms` argument is available in MCP. The maximum wait is 60 seconds. While approval is pending, the owner has taken over, or a private step is active, only status is retried. A deadline can return a still-paused status or a private-step denial. Recheck `approved`, `handoff_state`, the target and document, then request a new snapshot. Never assume a previous submission failed. A rejection, grant revocation or profile change requires a new decision about how to proceed.
 
 ## Move a live tab with the CLI or MCP
 
@@ -96,7 +124,7 @@ Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The 
 
 The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with v0.4.1’s optional [Magnetite CEF 160 engine](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0) in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
 
-On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.1 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
+On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.2 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
 
 **Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
 
@@ -106,6 +134,10 @@ On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4
 2. In your own signed-in X feed, play two clips with sound, enter and exit fullscreen, switch tabs, then return and replay. Confirm audible output, picture and progress. The automated test covered three public posts, and a separate local clip passed decoded AAC, fullscreen and picture-in-picture checks.
 
 ## Recover windows
+
+With Omasium closed, use the launcher's **Recover Windows** action or run `omasium --recovery`. Select **Last session** or **Previous checkpoint**, then click the windows to keep. Keys 1–9 toggle the corresponding rows. Enter restores your selection and Esc cancels. Selecting only a subset of the latest session saves the full set in the previous checkpoint. A normal restart still restores automatically when enabled.
+
+**Open Safe Mode** or `omasium --safe-mode` starts with a temporary home, default settings, software page rendering, no extensions and no broker. It leaves the normal session untouched. Close it and open the ordinary browser to return.
 
 With Omasium closed, use `omasium --list-recovery` to see the previous checkpoint's window IDs and tab, workspace and pin counts. Listing uses a read-only database connection and leaves URLs and titles out of the result. If no checkpoint exists, the command exits with an explanation.
 
@@ -127,12 +159,12 @@ With Omasium closed, use `omasium --list-recovery` to see the previous checkpoin
 
 The middle column describes current behavior and test coverage. Each right-hand entry remains part of the corresponding acceptance criteria.
 
-| Item | v0.4.1 | Still open |
+| Item | v0.4.2 | Still open |
 | --- | --- | --- |
 | R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Exercise recovery from hardware device loss. Apple M1 Pro GPU frame delivery passed at 100%, 150% and 200% in private Sway. |
 | R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
 | R3 | One application session registry checkpoints all ordinary windows in a SQLite transaction. Four tabs in two windows retained IDs and order after forced termination. | Shared workspace changes across independently held window models, monitor placement and the full split and restore matrix. |
-| R4 | Background snapshots, writer lock, retry, clean-exit marker, transactional recovery checkpoint rotation, selective CLI restore and reversible fresh start. | Graphical recovery picker, extension-safe startup, full disk and power-loss tests. |
+| R4 | Background snapshots, writer lock, retry, clean-exit marker, transactional recovery checkpoint rotation, graphical and CLI selection, safe mode and reversible fresh start. | Full disk and power-loss tests. |
 | R5 | Lua shortcuts, unbinds, site passthrough and supported user commands use the live dispatchers. Corrected shortcut conflicts. | Complete action parity, generated labels and conflict checks for every binding. |
 | R6 | History retention and Save As are connected. CEF tests cover acceptance, cancellation and stale responses. | Desktop portal walkthrough, retention preview and complete settings audit. |
 | R7 | Window and tab targeting, move results and stale IDs use the live registry. CLI and MCP share approval checks and exercise detach, guarded reattachment, split changes, reordering and moves without reloading the document. Snapshots have scoped pagination, stable references and explicit stale element errors. | Additional cross-workspace and multi-monitor coverage. |
@@ -141,9 +173,9 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | M3 | Pinned opt-in runtime, isolated staging, provenance check, resource checksums and a strict media gate. | Distribution review for including a codec-enabled runtime in standard downloads. |
 | M4 | Native playback on three public X posts. H.264/AAC tests include seeking, decoded audio samples, fullscreen, picture-in-picture and [30 minutes of playback](media-playback-plan.md#arm64-sustained-playback-on-20-december-2026) with 60 tab or window changes. | Signed-in feeds, speaker routing and power use on physical hardware. |
 | D1 | Start page, selected bookmark sources, preview, atomic merge and conflict-aware undo. Reversible desktop commands. | Real portal and desktop routing, large-import progress and optional history migration. |
-| D2 | Exact-origin visit and permission review with profile and change checks. | Cookie, cache and storage controls, time ranges, active capture controls and global clearing. |
+| D2 | Site visits, permissions, cookies, persistent storage and Cache Storage with profile and document checks. | Time ranges, active capture controls and global clearing. |
 | D3 | Shared device writer, atomic bookmark and Reading List change tracking, incoming SQLite and search index rollback, two-device restart and retry tests. | Workspace and pin mutation journaling, complete live convergence, Markdown note conflicts and folder watcher. |
-| D4 | Peek and floating-tab promotion preserve the live view. Transfer rollback and stable IDs are exercised. | Cross-window drag, split and move undo across every layout. |
+| D4 | Peek and floating-tab promotion preserve the live view. Tests cover drag between windows, undo, stable IDs and multiple saved split pairs. | More layouts, pin moves and multi-monitor coverage. |
 | D5 | A playing VP9 or H.264 video fills the floating window with native controls. The same player keeps advancing both ways and restores its size and controls. | Cross-origin players, complex sites, audio continuity, camera, microphone, conferencing and screen-share qualification. |
 | D6 | Bounded navigation and download event streams with cancellation, stale document handling and explicit unsupported errors. | Remaining event categories, supported request routing and developer-tool coverage. |
 | D7 | URL and configurable search resolution, bangs and profile-filtered local recall. | Engine preview, full ranking and keyboard behavior matrix. |
@@ -180,8 +212,8 @@ Run these checks in the source checkout as a regular user with rootless Podman a
 
 ```sh
 arch=$(uname -m)
-old="omasium-0.4.0-linux-$arch"
-new="omasium-0.4.1-linux-$arch"
+old="omasium-0.4.1-linux-$arch"
+new="omasium-0.4.2-linux-$arch"
 scripts/test-native-upgrade debian "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu-26.04 "$old.deb" "$new.deb"
@@ -203,6 +235,7 @@ scripts/live-smoke
 scripts/startup-smoke
 scripts/presentation-smoke
 scripts/live-smoke --recovery
+scripts/reliability-smoke
 scripts/live-smoke --moves
 scripts/live-smoke --passkey
 scripts/live-smoke --approval

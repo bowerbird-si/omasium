@@ -56,7 +56,7 @@ unsafe extern "C" {
 // The Linux bindings use CEF's versioned stable API. Only the exact stock
 // runtime and the explicitly selected, pinned media build are qualified.
 const MEDIA_REVISION: &CStr = c"2ac1e63c992fa2987abb5eb247cd9a2c794cd526";
-const MEDIA_VERSION: [i32; 7] = [160, 1, 0, 160, 0, 8195, 78];
+const MEDIA_VERSION: [i32; 7] = [160, 1, 0, 160, 0, 8195, 80];
 const STOCK_VERSION: [i32; 7] = [
     sys::CEF_VERSION_MAJOR,
     sys::CEF_VERSION_MINOR,

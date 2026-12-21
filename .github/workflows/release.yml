@@ -244,13 +244,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           case "$(uname -m)" in
-            x86_64) sha=43df3c2a9ae3faf2d1a7140efa0a08bdde4d34c655af8099f09268fdd057f786 ;;
-            aarch64) sha=685630f51c84934eb9b4ebb5f881eedbcf7c394effd6797e0de880d9fb3e345c ;;
+            x86_64) sha=02f6b7a63a367afe665efda246d6aede16d5a93a3db6b442a78287e3a120408d ;;
+            aarch64) sha=ed411abc6dfde9985a11d026b01bcdc6820b7a343b8f7ca87534948f1f495cc8 ;;
             *) exit 2 ;;
           esac
-          archive="omasium-0.4.0-linux-$(uname -m).tar.zst"
+          archive="omasium-0.4.1-linux-$(uname -m).tar.zst"
           mkdir -p "$RUNNER_TEMP/previous"
-          gh release download v0.4.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
+          gh release download v0.4.1 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
           unset GH_TOKEN
           echo "$sha  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/previous" --strip-components=1

@@ -183,6 +183,7 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                     app: Some(launch),
                     reply: Some(envelope),
                     source: None,
+                    ..Default::default()
                 },
                 cx,
             );

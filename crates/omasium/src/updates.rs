@@ -53,7 +53,90 @@ pub(super) fn check() -> Result<String, &'static str> {
     Ok(describe(&current, &latest))
 }
 
+fn installation_changed(exe: &std::path::Path, current: Option<&std::path::Path>) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(running) = std::fs::metadata("/proc/self/exe") else {
+        return false;
+    };
+    let path = current.unwrap_or(exe);
+    std::fs::metadata(path)
+        .is_ok_and(|new| (running.dev(), running.ino()) != (new.dev(), new.ino()))
+}
+
 impl Shell {
+    pub(super) fn quit_and_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_private_step_active() || cx.try_global::<Session>().is_none() {
+            self.show_toast(
+                "Finish any private step and check session saving before quitting.",
+                window,
+                cx,
+            );
+            return;
+        }
+        let prompt = window.prompt(
+            gpui::PromptLevel::Info,
+            "Quit and keep all windows?",
+            Some("Save unfinished work first. Omasium will close all windows and save ordinary tabs. Private tabs and unsaved forms cannot be restored."),
+            &[gpui::PromptButton::cancel("Cancel"), gpui::PromptButton::ok("Save and quit")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if prompt.await == Ok(1) {
+                let _ = this.update(cx, |this, cx| {
+                    this.controller.save_session_snapshot();
+                    let Some(owner) = cx.try_global::<Session>() else {
+                        return;
+                    };
+                    owner.flush();
+                    if let Some(message) = owner.take_error() {
+                        this.show_timed_hint(message, Duration::from_secs(8), cx);
+                        return;
+                    }
+                    // Window close notifications during quit must not shrink the checkpoint.
+                    owner.pause();
+                    cx.quit();
+                });
+            }
+        })
+        .detach();
+    }
+
+    pub(super) fn watch_installation(&self, cx: &mut Context<Self>) {
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        let current = std::env::home_dir()
+            .map(|p| p.join(".local/opt/omasium-current/bin/omasium"))
+            .filter(|p| p.canonicalize().ok().as_ref() == Some(&exe));
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                let changed = installation_changed(&exe, current.as_deref());
+                if this
+                    .update(cx, |shell, cx| {
+                        if shell.restart_available != changed {
+                            shell.restart_available = changed;
+                            if changed {
+                                shell.show_timed_hint(
+                                    "An update is installed. Restart Omasium when ready.",
+                                    Duration::from_secs(12),
+                                    cx,
+                                );
+                            }
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     pub(super) fn check_updates(&mut self, cx: &mut Context<Self>) {
         if self.checking_updates {
             return;
@@ -78,6 +161,18 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detect_replaced_installations_and_switched_bundles() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("omasium");
+        let exe = std::env::current_exe().unwrap();
+        assert!(!installation_changed(&exe, None));
+        assert!(!installation_changed(&exe, Some(&other)));
+        std::fs::write(&other, "updated").unwrap();
+        assert!(installation_changed(&other, None));
+        assert!(installation_changed(&exe, Some(&other)));
+    }
 
     #[test]
     fn only_accept_stable_tagged_releases() {

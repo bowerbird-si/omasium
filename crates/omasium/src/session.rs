@@ -17,10 +17,11 @@ pub(crate) enum Startup {
     Normal,
     Fresh,
     RecoverAll,
+    Latest(BTreeSet<String>),
     Selected(BTreeSet<String>),
 }
 
-fn group_id(snapshot: &SessionSnapshot) -> Result<String, String> {
+pub(super) fn group_id(snapshot: &SessionSnapshot) -> Result<String, String> {
     snapshot
         .windows
         .first()
@@ -68,7 +69,7 @@ impl Startup {
                 return Err("Ambiguous recovery window IDs".into());
             }
         }
-        if let Self::Selected(ids) = self {
+        if let Self::Selected(ids) | Self::Latest(ids) = self {
             if !ids.is_subset(&seen) {
                 return Err("Unknown recovery window. Run --list-recovery again".into());
             }
@@ -126,10 +127,19 @@ impl Session {
         let preference = |key| store.get_preference(key).map_err(|e| e.to_string());
         let interrupted = preference("session.clean_exit")?.as_deref() == Some("0");
         let backup_key = "session.recovery.v1";
-        let recover = matches!(startup, Startup::RecoverAll | Startup::Selected(_));
+        let recover = matches!(
+            startup,
+            Startup::RecoverAll | Startup::Selected(_) | Startup::Latest(_)
+        );
         let restore = restore && startup != Startup::Fresh;
         let mut previous = None;
-        let groups = if recover {
+        let groups = if matches!(startup, Startup::Latest(_)) {
+            let all = store.load_session_groups().map_err(|e| e.to_string())?;
+            let raw = serde_json::to_string(&all).map_err(|e| e.to_string())?;
+            let selected = startup.recover(&raw)?;
+            previous = Some(raw);
+            selected
+        } else if recover {
             let raw = preference(backup_key)?.ok_or("No recovery checkpoint is available")?;
             startup.recover(&raw)?
         } else if restore {

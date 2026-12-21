@@ -12,8 +12,16 @@ Keywords=browser;web;internet;omarchy;wayland;
 MimeType=x-scheme-handler/http;x-scheme-handler/https;
 StartupNotify=true
 StartupWMClass=omasium
-Actions=new-window;
+Actions=new-window;recovery;safe-mode;
 
 [Desktop Action new-window]
 Name=New Window
 Exec=/usr/bin/omasium
+
+[Desktop Action recovery]
+Name=Recover Windows
+Exec=/usr/bin/omasium --recovery
+
+[Desktop Action safe-mode]
+Name=Open Safe Mode
+Exec=/usr/bin/omasium --safe-mode

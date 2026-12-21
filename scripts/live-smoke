@@ -816,7 +816,15 @@ def approval(out, env):
             )
             agent("tab.list", status="agent_paused")
             click_and_type("takeover")
-            toggle_control()
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                waiter = pool.submit(agent, "supervision.status", "--args", '{"wait_ms":4000}')
+                time.sleep(.45)
+                require(not waiter.done(), "wait returned during takeover")
+                toggle_control()
+                resumed = waiter.result(timeout=5)
+                require(resumed["handoff_state"] == "ready" and resumed["refresh_snapshot"], "handoff did not resume")
+                require(active() == "Typed takeover", "handoff repeated a page action")
             require(agent("supervision.status")["approved"], "Hand Back did not resume the agent")
             agent("page.eval", status="owner_only")
             agent("tab.list", client="different", status="approval_required")

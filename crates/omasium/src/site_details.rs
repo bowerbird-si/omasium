@@ -3,11 +3,46 @@ use super::*;
 use omasium_store::store::{SiteCategory, SiteRecords};
 use shell::cef_engine::origin_from_url;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Clear {
+    Saved(SiteCategory),
+    Cookies,
+    Storage,
+    Cache,
+}
+
+impl Clear {
+    fn storage_types(self) -> Option<&'static str> {
+        match self {
+            Self::Saved(_) => None,
+            Self::Cookies => Some("cookies"),
+            Self::Storage => {
+                Some("local_storage,indexeddb,file_systems,service_workers,storage_buckets")
+            }
+            Self::Cache => Some("cache_storage"),
+        }
+    }
+
+    fn warning(self) -> &'static str {
+        match self {
+            Self::Saved(_) => "Only the reviewed records will be removed.",
+            Self::Cookies => "You may be signed out on this site and related subdomains.",
+            Self::Storage => {
+                "Clears local data, offline files and service workers. Unsynced changes may be lost."
+            }
+            Self::Cache => {
+                "Removes the site icon and Cache Storage used by web apps. The shared HTTP cache stays intact."
+            }
+        }
+    }
+}
+
 pub(crate) struct SitePreview {
     view: ViewId,
     document: u64,
     records: SiteRecords,
-    confirm: Option<SiteCategory>,
+    confirm: Option<Clear>,
+    clearing: bool,
 }
 impl Shell {
     pub(crate) fn preview_site(&self) -> Option<SitePreview> {
@@ -26,6 +61,7 @@ impl Shell {
             document: self.active_view()?.document_id(),
             records,
             confirm: None,
+            clearing: false,
         })
     }
 
@@ -43,13 +79,16 @@ impl Shell {
 
     fn forget_site_records(
         &mut self,
-        category: SiteCategory,
+        category: Clear,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(preview) = self.current_site_preview() else {
             return;
         };
+        if preview.clearing {
+            return;
+        }
         if preview.confirm != Some(category) {
             if let Some(p) = &mut self.site_preview {
                 p.confirm = Some(category);
@@ -57,6 +96,61 @@ impl Shell {
             cx.notify();
             return;
         }
+        let Clear::Saved(category) = category else {
+            let origin = preview.records.origin().to_owned();
+            let view = preview.view;
+            let document = preview.document;
+            let profile = self.controller.active_profile_id();
+            let Some(sender) = self.host.as_ref().map(LiveHost::sender) else {
+                self.show_toast(
+                    "Cannot clear data while the engine is unavailable.",
+                    window,
+                    cx,
+                );
+                return;
+            };
+            let bridge = Arc::clone(&self.cdp_bridge);
+            let params =
+                serde_json::json!({"origin":origin, "storageTypes":category.storage_types()});
+            if let Some(p) = &mut self.site_preview {
+                p.clearing = true;
+            }
+            cx.notify();
+            cx.spawn(async move |this, cx| {
+                let result = cx
+                    .background_spawn(async move {
+                        bridge.call(
+                            &sender,
+                            view.raw(),
+                            "Storage.clearDataForOrigin",
+                            params,
+                            None,
+                            Duration::from_secs(8),
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |shell, cx| {
+                    if result.is_ok() && category == Clear::Cache {
+                        shell.clear_site_icon(profile, &origin);
+                    }
+                    if shell
+                        .current_site_preview()
+                        .is_some_and(|p| p.view == view && p.document == document && p.clearing)
+                    {
+                        shell.site_preview = shell.preview_site();
+                    }
+                    let message = if result.is_ok() {
+                        "Site data cleared. Reload the page to see changes."
+                    } else {
+                        "Could not confirm removal. Check the site before retrying."
+                    };
+                    shell.show_timed_hint(message, Duration::from_secs(6), cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+            return;
+        };
         let now = self.controller.state().now_wall_ms();
         let records = preview.records.clone();
         let Some(store) = self.controller.store_mut() else {
@@ -103,28 +197,45 @@ impl Shell {
         if !permissions.is_empty() {
             card = card.child(permissions);
         }
+        if p.clearing {
+            return card.child("Clearing site data…");
+        }
         for (category, count, id, label) in [
             (
-                SiteCategory::History,
-                p.records.visit_count(),
+                Clear::Saved(SiteCategory::History),
+                Some(p.records.visit_count()),
                 "forget-site-visits",
                 "Forget recent visits",
             ),
             (
-                SiteCategory::Permissions,
-                p.records.permissions().len(),
+                Clear::Saved(SiteCategory::Permissions),
+                Some(p.records.permissions().len()),
                 "forget-site-permissions",
                 "Reset saved permissions",
             ),
+            (Clear::Cookies, None, "clear-site-cookies", "Clear cookies"),
+            (
+                Clear::Storage,
+                None,
+                "clear-site-storage",
+                "Clear persistent storage",
+            ),
+            (
+                Clear::Cache,
+                None,
+                "clear-site-cache",
+                "Clear Cache Storage and icon",
+            ),
         ] {
-            if count == 0 {
+            if count == Some(0) {
                 continue;
             }
             let confirming = p.confirm == Some(category);
+            let label = count.map_or_else(|| label.to_owned(), |n| format!("{label} ({n})"));
             let text = if confirming {
-                format!("Confirm · {label} ({count})")
+                format!("Confirm · {label}")
             } else {
-                format!("{label} ({count})")
+                label
             };
             card = card.child(
                 div()
@@ -143,9 +254,10 @@ impl Shell {
                     })),
             );
         }
-        if p.confirm.is_some() {
-            card=card.child("Only the records shown here will be removed. Cookies, files and live sessions stay intact. Esc cancels.");
-        }
-        card
+        let hint = p.confirm.map_or_else(
+            || "Select an action to review its effect before clearing data.".to_owned(),
+            |action| format!("{} Press Esc to cancel.", action.warning()),
+        );
+        card.child(div().h(px(56.)).child(hint))
     }
 }

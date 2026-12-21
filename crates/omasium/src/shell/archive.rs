@@ -907,11 +907,7 @@ pub fn render_archive_page(
             let hhmm = format_hhmm(entry.timestamp_ms);
             let row_group: SharedString = format!("archive-row-group-{i}").into();
             let actions_group = row_group.clone();
-            let favicon = entry
-                .url
-                .as_deref()
-                .and_then(|u| shell.favicon_for_url(u))
-                .cloned();
+            let favicon = entry.url.as_deref().and_then(|u| shell.favicon_for_url(u));
             let lead_icon: AnyElement = if is_notes {
                 icon_svg(Icon::Note, 15., theme.muted).into_any_element()
             } else if is_download {

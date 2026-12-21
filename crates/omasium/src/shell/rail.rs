@@ -37,6 +37,7 @@ use super::views::{OverlayKind, RailFolderPrompt};
 #[derive(Clone, Debug)]
 pub enum RailDragItem {
     Tab {
+        source: omasium_core::WindowId,
         tab_id: TabId,
         label: String,
         bg: u32,
@@ -308,9 +309,7 @@ pub fn render_left_rail(
             .view_id
             .map(|vid| controller.view_audio_state(vid))
             .unwrap_or_default();
-        let favicon = shell
-            .favicon_for_tab(tab.view_id, &tab.current_url)
-            .cloned();
+        let favicon = shell.favicon_for_tab(tab.view_id, &tab.current_url, tab.profile_id);
         let tier = tab.tier();
         Some(TabRow {
             slot,
@@ -345,7 +344,7 @@ pub fn render_left_rail(
         let audio = view_id
             .map(|vid| controller.view_audio_state(vid))
             .unwrap_or_default();
-        let favicon = shell.favicon_for_tab(view_id, &pin.current_url).cloned();
+        let favicon = shell.favicon_for_tab(view_id, &pin.current_url, pin.profile_id);
         Some(PinRow {
             slot,
             pin_id,
@@ -600,8 +599,8 @@ pub fn render_left_rail(
                     .border_t_2()
                     .border_color(rgb(drag_accent))
             })
-            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
-                this.handle_rail_drop(item, RailDropTarget::PinnedZone, cx);
+            .on_drop(cx.listener(move |this, item: &RailDragItem, window, cx| {
+                this.handle_rail_drop(item, RailDropTarget::PinnedZone, window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -702,6 +701,7 @@ pub fn render_left_rail(
         let close_group = row_group.clone();
         let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
         let drag_tab = RailDragItem::Tab {
+            source: controller.window_id(),
             tab_id,
             label: label.clone(),
             bg: theme.field,
@@ -740,8 +740,8 @@ pub fn render_left_rail(
                     .border_t_2()
                     .border_color(rgb(drag_accent))
             })
-            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
-                this.handle_rail_drop(item, RailDropTarget::BeforeTab(tab_id), cx);
+            .on_drop(cx.listener(move |this, item: &RailDragItem, window, cx| {
+                this.handle_rail_drop(item, RailDropTarget::BeforeTab(tab_id), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Middle,
@@ -923,8 +923,8 @@ pub fn render_left_rail(
                     .border_1()
                     .border_color(rgb(folder_drag_accent))
             })
-            .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
-                this.handle_rail_drop(item, RailDropTarget::IntoFolder(folder_id), cx);
+            .on_drop(cx.listener(move |this, item: &RailDragItem, window, cx| {
+                this.handle_rail_drop(item, RailDropTarget::IntoFolder(folder_id), window, cx);
             }))
             .on_mouse_down(
                 MouseButton::Right,
@@ -1228,8 +1228,8 @@ pub fn render_left_rail(
                     let wash = theme.wash;
                     move |style, _, _, _| style.bg(rgb(wash)).border_t_2().border_color(rgb(accent))
                 })
-                .on_drop(cx.listener(|this, item: &RailDragItem, _, cx| {
-                    this.handle_rail_drop(item, RailDropTarget::OpenUnfiledZone, cx);
+                .on_drop(cx.listener(|this, item: &RailDragItem, window, cx| {
+                    this.handle_rail_drop(item, RailDropTarget::OpenUnfiledZone, window, cx);
                 }))
                 .flex()
                 .items_center()
@@ -1570,6 +1570,41 @@ pub fn render_left_rail(
                     cx,
                 ))
             },
+        )
+        .children(
+            shell
+                .drag_targets(cx)
+                .into_iter()
+                .enumerate()
+                .map(|(i, (to, label))| {
+                    let accent = theme.accent;
+                    div()
+                        .id(("drag-window", i))
+                        .mx(px(7.))
+                        .my(px(2.))
+                        .px(px(8.))
+                        .py(px(8.))
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.foreground))
+                        .rounded(px(6.))
+                        .bg(rgb(theme.field))
+                        .truncate()
+                        .child(format!("Move to {label}"))
+                        .drag_over::<RailDragItem>(move |d, _, _, _| {
+                            d.border_1().border_color(rgb(accent))
+                        })
+                        .on_drop(cx.listener(move |this, item: &RailDragItem, _, cx| {
+                            if let RailDragItem::Tab { source, tab_id, .. } = item {
+                                this.drop_between_windows(
+                                    *tab_id,
+                                    *source,
+                                    to,
+                                    RailDropTarget::OpenUnfiledZone,
+                                    cx,
+                                );
+                            }
+                        }))
+                }),
         )
         .child(footer)
 }

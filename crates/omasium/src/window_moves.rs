@@ -5,10 +5,239 @@ use omasium_protocol::{ActionResponse, ActionStatus};
 use serde_json::Value;
 use serde_json::json;
 
+use omasium_core::{FolderId, SplitPair};
+use shell::cef_engine::RailDropTarget;
+
+#[derive(Clone, Copy)]
+pub(super) struct ReturnSlot {
+    tab: TabId,
+    window: WindowId,
+    folder: Option<FolderId>,
+    index: usize,
+    split: Option<SplitPair>,
+}
+
+#[derive(Default)]
+struct LastMove(Option<(ReturnSlot, WindowId, bool)>);
+impl gpui::Global for LastMove {}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Drop(RailDropTarget),
+    Undo(ReturnSlot),
+}
+
+impl Shell {
+    pub(super) fn return_slot(&self, tab: TabId) -> Option<ReturnSlot> {
+        let t = self.controller.tab(tab)?;
+        if self.window_mode != WindowMode::Browser
+            || t.is_private
+            || t.pin_id.is_some()
+            || t.global_pin_id.is_some()
+        {
+            return None;
+        }
+        let window = self.controller.window_id();
+        Some(ReturnSlot {
+            tab,
+            window,
+            folder: t.folder_id,
+            index: self.controller.state().window(window)?.tab_index(tab)?,
+            split: t
+                .split_pair_id
+                .and_then(|id| self.controller.split_pair(id).copied()),
+        })
+    }
+
+    pub(super) fn remember_local(&self, slot: Option<ReturnSlot>, cx: &mut Context<Self>) {
+        if let Some(slot) = slot
+            && self
+                .return_slot(slot.tab)
+                .is_some_and(|new| new.folder != slot.folder || new.index != slot.index)
+        {
+            cx.set_global(LastMove(Some((slot, slot.window, false))));
+        }
+    }
+
+    fn restore_slot(&mut self, slot: ReturnSlot, window: &mut Window, cx: &mut Context<Self>) {
+        if slot.window != self.controller.window_id() {
+            return;
+        }
+        if self
+            .controller
+            .tab(slot.tab)
+            .is_some_and(|t| t.folder_id != slot.folder)
+        {
+            let _ = self.controller.move_tab_to_folder(slot.tab, slot.folder);
+        }
+        let _ = self.controller.reorder_tab(
+            slot.tab,
+            slot.index
+                .min(self.controller.tab_count().saturating_sub(1)),
+        );
+        if let Some(pair) = slot.split
+            && let Ok(fx) = self.controller.restore_pair(pair)
+        {
+            self.apply_engine_effects(fx, window, cx);
+            self.sync_active_native_page(window, cx);
+        }
+        self.controller.save_session_snapshot();
+        cx.notify();
+    }
+
+    pub(super) fn undo_move(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((slot, to, closed)) = cx.try_global::<LastMove>().and_then(|last| last.0) else {
+            self.show_toast("No recent tab move to undo.", window, cx);
+            return;
+        };
+        if self.is_private_step_active() || self.controller.is_private_workspace_active() {
+            return;
+        }
+        // Release the command palette's borrow before updating either window.
+        let caller = cx.entity().downgrade();
+        cx.defer(move |cx| {
+            let target = find_browser(to, cx);
+            let restored = target
+                .and_then(|(h, shell)| {
+                    h.update(cx, |_, win, cx| {
+                        shell.update(cx, |this, cx| {
+                            if this.is_private_step_active() || this.return_slot(slot.tab).is_none()
+                            {
+                                return false;
+                            }
+                            if closed {
+                                if this.controller.tab_count() <= 1 {
+                                    return false;
+                                }
+                                this.detach_into(slot.tab, WindowMode::Browser, None, win, cx);
+                            } else if slot.window == to {
+                                this.restore_slot(slot, win, cx);
+                            } else if !this.move_to_browser(
+                                slot.tab,
+                                Some(slot.window),
+                                None,
+                                Some(Placement::Undo(slot)),
+                                win,
+                                cx,
+                            ) {
+                                return false;
+                            }
+                            true
+                        })
+                    })
+                    .ok()
+                })
+                .unwrap_or(false);
+            if restored {
+                cx.set_global(LastMove::default());
+            } else {
+                let _ = caller.update(cx, |this, cx| {
+                    this.show_timed_hint(
+                        "The original tab or workspace is unavailable.",
+                        Duration::from_secs(5),
+                        cx,
+                    )
+                });
+            }
+        });
+    }
+
+    pub(super) fn drop_between_windows(
+        &self,
+        tab: TabId,
+        from: WindowId,
+        to: WindowId,
+        target: RailDropTarget,
+        cx: &mut Context<Self>,
+    ) {
+        if from == to {
+            return;
+        }
+        cx.defer(move |cx| {
+            if let Some((h, source)) = find_browser(from, cx) {
+                let _ = h.update(cx, |_, win, cx| {
+                    source.update(cx, |this, cx| {
+                        if this.return_slot(tab).is_none()
+                            || !this.move_to_browser(
+                                tab,
+                                Some(to),
+                                None,
+                                Some(Placement::Drop(target)),
+                                win,
+                                cx,
+                            )
+                        {
+                            this.show_toast(
+                                "Move unavailable. Choose an ordinary tab and window.",
+                                win,
+                                cx,
+                            );
+                        }
+                    })
+                });
+            }
+        });
+    }
+
+    pub(super) fn drag_targets(&self, cx: &Context<Self>) -> Vec<(WindowId, String)> {
+        if !cx.has_active_drag()
+            || self.is_private_step_active()
+            || self.controller.is_private_workspace_active()
+        {
+            return vec![];
+        }
+        let Some(reg) = cx.try_global::<OpenBrowserWindows>() else {
+            return vec![];
+        };
+        reg.entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, (_, weak))| {
+                let other = weak.upgrade()?;
+                if other == cx.entity() {
+                    return None;
+                }
+                let dest = other.read(cx);
+                if dest.window_mode != WindowMode::Browser
+                    || dest.is_private_step_active()
+                    || dest.controller.is_private_workspace_active()
+                {
+                    return None;
+                }
+                Some((
+                    dest.controller.window_id(),
+                    format!(
+                        "Window {} · {}",
+                        i + 1,
+                        dest.controller.workspace_chip_label()
+                    ),
+                ))
+            })
+            .collect()
+    }
+}
+
+fn find_browser(
+    id: WindowId,
+    cx: &App,
+) -> Option<(gpui::WindowHandle<gpui_base::Root>, Entity<Shell>)> {
+    cx.try_global::<OpenBrowserWindows>()?
+        .entries
+        .iter()
+        .find_map(|(h, weak)| {
+            let shell = weak.upgrade()?;
+            let valid = shell.read(cx).controller.window_id() == id
+                && shell.read(cx).window_mode == WindowMode::Browser;
+            valid.then_some((*h, shell))
+        })
+}
+
 type Payload = (DetachedTabTransfer, Option<DetachedSurfaceSnapshot>);
 
 #[derive(Default)]
 pub(super) struct Completion {
+    pub undo: Option<ReturnSlot>,
+    pub picker: Option<gpui::AnyWindowHandle>,
     pub app: Option<WebAppLaunch>,
     pub reply: Option<BrokerRequestEnvelope>,
     pub source: Option<(gpui::AnyWindowHandle, WeakEntity<Shell>)>,
@@ -56,6 +285,13 @@ impl Completion {
             fail(self.reply, "Could not open or adopt the requested tab");
             return;
         };
+        if let Some(slot) = self.undo {
+            let to = destination.read(cx).controller.window_id();
+            cx.set_global(LastMove(Some((slot, to, false))));
+        }
+        if let Some(picker) = self.picker {
+            let _ = picker.update(cx, |_, win, _cx| win.remove_window());
+        }
         if let Some(env) = self.reply {
             if let Some(fold) = env.request.args.get("fold_rail").and_then(Value::as_bool) {
                 destination.update(cx, |shell, cx| {
@@ -175,7 +411,9 @@ impl Shell {
             .ok()?;
         if req.action.as_str() == "tab.reorder" {
             let index = usize::try_from(args["index"].as_u64()?).ok()?;
+            let undo = self.return_slot(tab);
             self.controller.reorder_tab(tab, index).ok()?;
+            self.remember_local(undo, cx);
             let id = self.controller.window_id();
             return Some(
                 json!({"tab_id":tab.to_string(), "window_id":id.to_string(), "index":self.controller.state().window(id)?.tab_index(tab)}),
@@ -187,7 +425,9 @@ impl Shell {
                 return None;
             }
             let folder = folder.as_str()?.parse().ok()?;
+            let undo = self.return_slot(tab);
             self.controller.move_tab_to_folder(tab, Some(folder)).ok()?;
+            self.remember_local(undo, cx);
             return Some(
                 json!({"tab_id":tab.to_string(), "folder_id":folder.to_string(), "moved":true}),
             );
@@ -204,7 +444,7 @@ impl Shell {
         if split.is_none() && (args.get("axis").is_some() || args.get("ratio").is_some()) {
             return None;
         }
-        self.move_to_browser(tab, Some(destination), split, window, cx)
+        self.move_to_browser(tab, Some(destination), split, None, window, cx)
             .then(|| {
                 json!({
                     "tab_id":tab.to_string(), "view_id":view, "window_id":destination.to_string(),
@@ -295,6 +535,7 @@ impl Shell {
                         app: None,
                         reply: Some(env),
                         source: None,
+                        ..Default::default()
                     },
                     cx,
                 );
@@ -472,6 +713,9 @@ impl Shell {
             }
             self.open_page_in_new_tab(Page::Start, window, cx);
         }
+        let undo = (mode == WindowMode::Browser)
+            .then(|| self.return_slot(tab))
+            .flatten();
         let Some(payload) = self.take_transfer(tab, false, window, cx) else {
             fail(reply, "Tab unavailable for transfer");
             return;
@@ -490,7 +734,8 @@ impl Shell {
             Completion {
                 reply,
                 source,
-                app: None,
+                undo,
+                ..Default::default()
             },
             cx,
         );
@@ -502,7 +747,7 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.move_to_browser(tab, None, None, window, cx) {
+        if !self.move_to_browser(tab, None, None, None, window, cx) {
             self.detach_tab_to_new_window(tab, window, cx);
         }
     }
@@ -512,6 +757,7 @@ impl Shell {
         tab: TabId,
         requested: Option<WindowId>,
         split: Option<SplitOptions>,
+        placement: Option<Placement>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
@@ -525,6 +771,25 @@ impl Shell {
                 }
                 let shell = weak.upgrade()?;
                 let dest = shell.read(cx);
+                if let Some(Placement::Drop(target)) = placement {
+                    match target {
+                        RailDropTarget::BeforeTab(t) => {
+                            dest.controller
+                                .state()
+                                .window(dest.controller.window_id())?
+                                .tab_index(t)?;
+                        }
+                        RailDropTarget::IntoFolder(f) => {
+                            if dest.controller.state().folder(f)?.kind
+                                == omasium_core::FolderKind::Pinned
+                            {
+                                return None;
+                            }
+                        }
+                        RailDropTarget::PinnedZone => return None,
+                        RailDropTarget::OpenUnfiledZone => {}
+                    }
+                }
                 let pair = if let Some(options) = split {
                     let primary = dest.controller.active_tab_id()?;
                     if dest.controller.tab(primary)?.split_pair_id.is_some() {
@@ -544,13 +809,27 @@ impl Shell {
         let Some((handle, entity, pair)) = target else {
             return false;
         };
+        let undo = self.return_slot(tab);
+        let to = entity.read(cx).controller.window_id();
         let Some(payload) = self.take_transfer(tab, requested.is_some(), window, cx) else {
             return false;
         };
         let moved = handle
             .update(cx, |_, win, cx| {
                 let accepted = entity.update(cx, |shell, cx| {
-                    shell.receive_transfer(&payload, pair, win, cx)
+                    if !shell.receive_transfer(&payload, pair, win, cx) {
+                        return false;
+                    }
+                    match placement {
+                        Some(Placement::Drop(target)) => {
+                            if let Ok(fx) = shell.controller.handle_rail_tab_drop(tab, target) {
+                                shell.apply_engine_effects(fx, win, cx);
+                            }
+                        }
+                        Some(Placement::Undo(slot)) => shell.restore_slot(slot, win, cx),
+                        None => {}
+                    }
+                    true
                 });
                 if accepted {
                     win.activate_window();
@@ -579,6 +858,11 @@ impl Shell {
             }
             session.resume();
         }
+        if let Some(slot) = undo
+            && !matches!(placement, Some(Placement::Undo(_)))
+        {
+            cx.set_global(LastMove(Some((slot, to, close_source))));
+        }
         if close_source {
             window.remove_window();
         }
@@ -598,7 +882,7 @@ impl Shell {
             return false;
         }
         if let Some(tab) = self.controller.active_tab_id()
-            && self.move_to_browser(tab, None, None, window, cx)
+            && self.move_to_browser(tab, None, None, None, window, cx)
         {
             return true;
         }

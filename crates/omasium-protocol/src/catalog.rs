@@ -2099,6 +2099,7 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::SessionRead,
         )
         .targets(&[TargetKind::Session, TargetKind::Window, TargetKind::Tab])
+        .param("wait_ms",ParamType::Integer,false,"Wait up to 60000 ms during approval, takeover or a private step. Returns status only. Refresh the page snapshot before continuing")
         .example("omasium-ctl --json call supervision.status --auth-kind external --client-id my-agent")
         .build(),
         SpecBuilder::new(

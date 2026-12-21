@@ -70,6 +70,15 @@ path.write_text(json.dumps(data))
     install("0.4.3")
     assert current.resolve().name == "omasium-0.4.3-magnetite"
     install("0.4.2", ok=False)
+    profile = home / "data/omasium"
+    profile.mkdir()
+    marker = profile / ".omasium-build"
+    marker.write_text("0.4.3")
+    install("0.4.3", "--rollback", ok=False)
+    marker.write_text("0.4.2")
+    install("0.4.3", "--rollback")
+    assert current.resolve().name == "omasium-0.4.2-magnetite"
+    install("0.4.3")
     helper.write_text("#!/bin/sh\nexit 1\n")
     install("0.4.4", ok=False)
     install("0.4.4", "--engine", "stock")

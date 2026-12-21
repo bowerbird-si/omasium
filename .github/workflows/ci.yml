@@ -254,6 +254,7 @@ jobs:
           scripts/startup-smoke --cycles 3
           scripts/presentation-smoke
           scripts/live-smoke --recovery
+          scripts/reliability-smoke
           scripts/live-smoke --passkey
           scripts/live-smoke --moves
           scripts/live-smoke --approval

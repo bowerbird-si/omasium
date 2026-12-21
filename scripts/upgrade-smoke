@@ -87,7 +87,14 @@ def exercise(index, out, env):
         with sqlite3.connect(db) as conn:
             require(conn.execute("PRAGMA integrity_check").fetchone() == ("ok",), "bad database")
             require(not conn.execute("PRAGMA foreign_key_check").fetchall(), "broken relationships")
+    backups = run(options.new, "--list-backups").decode().splitlines()
+    require(len(backups) == 1 and backups[0].startswith("auto-"), "upgrade must create exactly one backup")
+    original_id = backups[0].split()[0]
+    run(options.new, "--restore-backup=" + original_id)
+    require(query("bookmarks") == bookmarks and query("tabs") == tabs, "profile rollback lost saved work")
+    require(b"undo-" in run(options.new, "--list-backups"), "rollback lost its undo backup")
     return {
+        "backup_and_restore": True,
         "binary_sha256": versions,
         "bookmark_retained": True,
         "tab_retained": True,

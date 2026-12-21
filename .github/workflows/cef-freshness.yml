@@ -102,14 +102,25 @@ jobs:
           ]
           chromium_behind = any(m > pinned_major for m in upstream_chromium_majors)
 
-          update_needed = crate_behind or chromium_behind
+          media = pathlib.Path("scripts/media-engine").read_text()
+          magnetite_pin = re.search(r'^TAG = "([0-9.-]+)"$', media, re.M)[1]
+          url = "https://api.github.com/repos/magnetite-browser/magnetite-cef/releases/latest"
+          request = urllib.request.Request(url, headers={"User-Agent": "omasium-cef-freshness-monitor"})
+          with urllib.request.urlopen(request, timeout=30) as resp:
+              release = json.load(resp)
+          magnetite_latest = release["tag_name"].removeprefix("v")
+          if release["draft"] or release["prerelease"] or not re.fullmatch(r"[0-9]+(?:[.][0-9]+){2}(?:-[0-9]+)?", magnetite_latest):
+              raise ValueError("Invalid Magnetite stable release")
+          media_behind = parse_nums(magnetite_latest) > parse_nums(magnetite_pin)
+          update_needed = crate_behind or chromium_behind or media_behind
 
           lines = [
               f"Locked `cef` crate: `{pinned_crate}` (manifest `={manifest_pin}`, `cef-dll-sys` `{pinned_sys}`)",
               f"Latest crates.io `cef`: `{latest_crate}`",
               f"Latest Spotify CEF `linux64`: `{latest_spotify.get('linux64', {})}`",
               f"Latest Spotify CEF `linuxarm64`: `{latest_spotify.get('linuxarm64', {})}`",
-              f"Update needed: `{update_needed}` (crate_behind={crate_behind}, chromium_behind={chromium_behind})",
+              f"Magnetite pinned {magnetite_pin}, upstream {magnetite_latest}",
+              f"Update needed: `{update_needed}` (crate_behind={crate_behind}, chromium_behind={chromium_behind}, media_behind={media_behind})",
           ]
           print("\n".join(lines))
 
@@ -119,12 +130,14 @@ jobs:
 
           | Component | Pinned in Omasium | Latest Upstream |
           | --- | --- | --- |
+          | Magnetite optional media engine | `{magnetite_pin}` | `{magnetite_latest}` |
           | `cef` crate (`Cargo.lock`) | `{pinned_crate}` | `{latest_crate}` |
           | `cef-dll-sys` (`Cargo.lock`) | `{pinned_sys}` | — |
           | Spotify CEF `linux64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linux64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linux64', {}).get('chromium', 'n/a')}`) |
           | Spotify CEF `linuxarm64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linuxarm64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linuxarm64', {}).get('chromium', 'n/a')}`) |
 
           ### Security Update Checklist (Phase 12.3 / `SECURITY.md`)
+          - [ ] Check the optional Magnetite build, attestations and H.264/AAC on both architectures
           - [ ] Review upstream Chromium release notes for High/Critical CVEs (48–72 h SLA)
           - [ ] Bump `cef` pin in `crates/omasium/Cargo.toml` and refresh `Cargo.lock`
           - [ ] Verify `omasium-cef` builds and passes `cargo test --locked -p omasium --features cef` on both `x86_64` and `aarch64` (Asahi 16 KiB pages)
@@ -154,7 +167,7 @@ jobs:
           if [ "$UPDATE_NEEDED" = "true" ]; then
             gh label create "security" --color "d73a4a" --description "Security boundary or CVE fix" 2>/dev/null || true
             gh label create "cef-update" --color "0052cc" --description "Chromium / CEF engine update" 2>/dev/null || true
-            TITLE="security(cef): upstream CEF/Chromium update available (pinned ${PINNED_CRATE} -> latest ${LATEST_CRATE})"
+            TITLE="security(cef): review upstream CEF, Chromium and Magnetite updates"
 
             if [ -n "$EXISTING" ]; then
               gh issue edit "$EXISTING" --title "$TITLE" --body-file /tmp/cef-freshness-report.md

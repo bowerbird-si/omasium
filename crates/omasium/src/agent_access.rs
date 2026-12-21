@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use shell::trust_surfaces::{ConnectedAgentSession, TrustModalState};
 use std::cell::RefCell;
 
-const PREF: &str = "supervision.trusted_clients.v1";
+pub(super) const PREF: &str = "supervision.trusted_clients.v1";
 const ACTIONS: &[&str] = &[
     "tab.list",
     "tab.open",
@@ -108,7 +108,7 @@ impl Peer {
 
 #[derive(Default)]
 struct CurrentAccess {
-    transient: BTreeSet<String>,
+    transient: BTreeMap<String, String>,
     paused: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -168,8 +168,28 @@ impl Shell {
                 return;
             }
         };
-        let session_count = book(cx).borrow().transient.len();
+        let bindings = book(cx).borrow();
+        let names = |grants: &Saved| {
+            let names = grants
+                .iter()
+                .map(|(key, name)| {
+                    if bindings.paused.contains(key) {
+                        format!("{name} (paused)")
+                    } else {
+                        name.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            if names.is_empty() {
+                "None".to_owned()
+            } else {
+                names
+            }
+        };
+        let session_count = bindings.transient.len();
         if saved.is_empty() && session_count == 0 {
+            drop(bindings);
             self.show_toast(
                 "No agent approvals. Start a request from your CLI or MCP client.",
                 window,
@@ -177,11 +197,13 @@ impl Shell {
             );
             return;
         }
-        let names = saved.values().cloned().collect::<Vec<_>>().join(", ");
         let details = format!(
-            "Until quit · {session_count}\nAlways allowed · {}\nDisconnect all to clear approvals across profiles.",
-            if names.is_empty() { "None" } else { &names }
+            "Session · {}\nAlways allowed · {}\n\nOrdinary tabs only · {}\n\nUse Take Over to pause and Hand Back to resume. Disconnect all removes approvals across profiles.",
+            names(&bindings.transient),
+            names(&saved),
+            actions().join(", ")
         );
+        drop(bindings);
         let prompt = window.prompt(
             gpui::PromptLevel::Info,
             "Agent approvals",
@@ -256,18 +278,22 @@ impl Shell {
             self.show_toast("The target changed. Request access again.", window, cx);
             return false;
         }
+        let grant_label = format!("{} · {}", p.label, self.controller.active_profile_name());
         if remember {
             if p.executable.is_none() {
                 return false;
             }
             if let Err(e) = self.save_access(|map| {
-                map.insert(p.key.clone(), p.label.clone());
+                map.insert(p.key.clone(), grant_label);
             }) {
                 self.show_toast(format!("Could not remember access. {e}"), window, cx);
                 return false;
             }
         } else {
-            book(cx).borrow_mut().transient.insert(p.key.clone());
+            book(cx)
+                .borrow_mut()
+                .transient
+                .insert(p.key.clone(), grant_label);
         }
         self.access.sessions.insert(format!("sess-{}", p.id), p.key);
         self.access.pending = None;
@@ -310,7 +336,7 @@ impl Shell {
             return false;
         }
         let mut active = book(cx).borrow_mut();
-        active.transient.retain(|k| !remove(k));
+        active.transient.retain(|k, _| !remove(k));
         active.paused.retain(|k| !remove(k));
         self.access.sessions.retain(|_, k| !remove(k));
         if id.is_none() {
@@ -365,7 +391,7 @@ impl Shell {
             let grants = book(cx).borrow();
             (
                 grants.paused.contains(&key),
-                grants.transient.contains(&key),
+                grants.transient.contains_key(&key),
             )
         };
         let remembered = env.peer.is_some()
@@ -407,13 +433,23 @@ impl Shell {
             let next_step = if paused {
                 "Wait for the owner to choose Hand Back in Omasium."
             } else if granted {
-                "Run the action with the same client ID, executable and profile."
+                "Check the target and refresh the page snapshot before continuing with the same client ID, executable and profile."
             } else if pending.is_some() {
                 "Choose Approve session or Always allow in Omasium, then retry with the same client ID."
             } else {
                 "Call supervision.request_grant or retry with --request-approval using the same client ID."
             };
+            let state = if paused {
+                "paused"
+            } else if granted {
+                "ready"
+            } else if pending.is_some() {
+                "pending"
+            } else {
+                "unapproved"
+            };
             serde_json::json!({
+                "handoff_state":state,"refresh_snapshot":granted && req.args.get("wait_ms").is_some(),
                 "client_id":client_id, "window_id":self.controller.window_id().to_string(),
                 "profile_id":profile_key, "scope":scope, "approved":granted,
                 "remembered":remembered, "paused":paused, "pending_decision":pending.is_some(),

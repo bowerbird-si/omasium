@@ -491,36 +491,90 @@ fn handle_connection(
                     .timeout_ms
                     .map(Duration::from_millis)
                     .unwrap_or(DEFAULT_DISPATCH_TIMEOUT);
-                let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-                let envelope = BrokerRequestEnvelope {
-                    peer: peer.clone(),
-                    caller: caller.clone(),
-                    request: *req.clone(),
-                    reply_tx,
-                };
-                let resp = if request_tx.send_blocking(envelope).is_err() {
-                    ActionResponse::err(
-                        &req,
-                        ActionStatus::Disconnected,
-                        "shell_disconnected",
-                        "Omasium browser window is shutting down",
-                    )
+                // The worker can wait for a human without occupying the UI thread.
+                // Only a read-only status request can ever be repeated.
+                let started = std::time::Instant::now();
+                let wait = if req.action.as_str() == "supervision.status"
+                    && !req.dry_run
+                    && matches!(caller, CallerIdentity::ExternalClient { .. })
+                {
+                    req.args
+                        .get("wait_ms")
+                        .and_then(Value::as_u64)
+                        .unwrap_or_default()
+                        .min(60_000)
                 } else {
-                    match reply_rx.recv_timeout(timeout) {
-                        Ok(r) => r,
-                        Err(mpsc::RecvTimeoutError::Timeout) => ActionResponse::err(
-                            &req,
-                            ActionStatus::Timeout,
-                            "dispatch_timeout",
-                            "browser UI did not reply before request timeout",
-                        ),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => ActionResponse::err(
+                    0
+                };
+                let timeout = if req.timeout_ms.is_none() && wait > 0 {
+                    Duration::from_millis(wait + 1500)
+                } else {
+                    timeout
+                };
+                let limit = Duration::from_millis(wait)
+                    .min(timeout.saturating_sub(Duration::from_millis(250)));
+                let mut scope = None;
+                let resp = loop {
+                    let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+                    let envelope = BrokerRequestEnvelope {
+                        peer: peer.clone(),
+                        caller: caller.clone(),
+                        request: *req.clone(),
+                        reply_tx,
+                    };
+                    let resp = if request_tx.send_blocking(envelope).is_err() {
+                        ActionResponse::err(
                             &req,
                             ActionStatus::Disconnected,
                             "shell_disconnected",
-                            "browser UI closed before completing request",
-                        ),
+                            "Omasium browser window is shutting down",
+                        )
+                    } else {
+                        match reply_rx.recv_timeout(timeout.saturating_sub(started.elapsed())) {
+                            Ok(r) => r,
+                            Err(mpsc::RecvTimeoutError::Timeout) => ActionResponse::err(
+                                &req,
+                                ActionStatus::Timeout,
+                                "dispatch_timeout",
+                                "browser UI did not reply before request timeout",
+                            ),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => ActionResponse::err(
+                                &req,
+                                ActionStatus::Disconnected,
+                                "shell_disconnected",
+                                "browser UI closed before completing request",
+                            ),
+                        }
+                    };
+                    if wait == 0 || shutdown.load(Ordering::SeqCst) {
+                        break resp;
                     }
+                    let waiting = resp
+                        .result
+                        .as_ref()
+                        .is_some_and(|r| r["pending_decision"] == true || r["paused"] == true)
+                        || resp
+                            .error
+                            .as_ref()
+                            .is_some_and(|e| e.code == "private_step_suspended");
+                    if let Some(result) = &resp.result {
+                        let current = (result["profile_id"].clone(), result["window_id"].clone());
+                        if scope.as_ref().is_some_and(|old| old != &current) {
+                            break ActionResponse::err(
+                                &req,
+                                ActionStatus::StaleTarget,
+                                "handoff_target_changed",
+                                "Window or profile changed. Select the intended target again.",
+                            );
+                        }
+                        scope = Some(current);
+                    }
+                    if !waiting || started.elapsed() >= limit {
+                        break resp;
+                    }
+                    thread::sleep(
+                        Duration::from_millis(180).min(limit.saturating_sub(started.elapsed())),
+                    );
                 };
                 if write_json_line(&mut writer, &WireServerMessage::Response(Box::new(resp)))
                     .is_err()

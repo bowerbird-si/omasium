@@ -223,6 +223,7 @@ pub fn render_top_bar(
     right_panel_open: bool,
     has_note: bool,
     show_lowered_shield: bool,
+    restart_available: bool,
     download_pill: Option<DownloadPillSnapshot>,
     audio_pill: Option<AudioPillSnapshot>,
     downloads_panel_open: bool,
@@ -978,6 +979,23 @@ pub fn render_top_bar(
                     .when(pill.audible_count > 1, |el| {
                         el.child(pill.audible_count.to_string())
                     }),
+            )
+        })
+        .when(restart_available, |cluster| {
+            cluster.child(
+                div()
+                    .id("restart-available")
+                    .text_color(rgb(theme.accent))
+                    .text_size(px(theme.text_meta()))
+                    .child("Update ready")
+                    .role(Role::Button)
+                    .cursor_pointer()
+                    .tooltip(keybind_tooltip(
+                        "Quit and keep all windows, then reopen to update",
+                        None,
+                        theme,
+                    ))
+                    .on_click(cx.listener(|shell, _, window, cx| shell.quit_and_save(window, cx))),
             )
         })
         .when_some(download_pill, |cluster, pill| {

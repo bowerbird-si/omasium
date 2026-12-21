@@ -184,9 +184,7 @@ pub fn collect_overview_sections(
                 if !matches_query(&title, &display_host, &tab.current_url, None) {
                     continue;
                 }
-                let favicon = shell
-                    .favicon_for_tab(tab.view_id, &tab.current_url)
-                    .cloned();
+                let favicon = shell.favicon_for_tab(tab.view_id, &tab.current_url, tab.profile_id);
                 let thumbnail = if tab.is_private {
                     None
                 } else {
@@ -240,7 +238,7 @@ pub fn collect_overview_sections(
                     continue;
                 }
                 let view_id = linked_tab.and_then(|t| t.view_id);
-                let favicon = shell.favicon_for_tab(view_id, &pin.current_url).cloned();
+                let favicon = shell.favicon_for_tab(view_id, &pin.current_url, pin.profile_id);
                 let thumbnail = view_id.and_then(|vid| shell.thumbnail_for_view(vid));
                 sections.pins_and_folders.push(OverviewCard {
                     target: OverviewTarget::Pin(pin_id),
