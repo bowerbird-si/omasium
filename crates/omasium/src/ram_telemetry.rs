@@ -1676,6 +1676,46 @@ drm-purgeable-system:\t2048 KiB
     }
 
     #[test]
+    fn parses_intel_i915_multi_region_fdinfo_with_client_dedup() {
+        let i915_fd = "\
+pos:\t0
+flags:\t02100002
+mnt_id:\t30
+ino:\t398
+drm-driver:\ti915
+drm-client-id:\t555
+drm-pdev:\t0000:00:02.0
+drm-total-system0:\t50904 KiB
+drm-shared-system0:\t30192 KiB
+drm-active-system0:\t0
+drm-resident-system0:\t48856 KiB
+drm-purgeable-system0:\t160 KiB
+drm-total-stolen-system0:\t0
+drm-resident-stolen-system0:\t0
+drm-engine-render:\t238472 ns
+";
+        let a = parse_drm_fdinfo(i915_fd).expect("i915 fdinfo");
+        let b = parse_drm_fdinfo(i915_fd).expect("duplicate i915 fdinfo");
+        assert_eq!(a.driver.as_deref(), Some("i915"));
+        assert_eq!(a.client_id.as_deref(), Some("555"));
+        assert_eq!(a.pdev.as_deref(), Some("0000:00:02.0"));
+        assert_eq!(a.regions["system0"].total_bytes, 50_904 * 1024);
+        assert_eq!(a.regions["system0"].resident_bytes, 48_856 * 1024);
+        assert_eq!(a.regions["system0"].shared_bytes, 30_192 * 1024);
+        assert_eq!(a.regions["system0"].purgeable_bytes, 160 * 1024);
+        assert_eq!(a.regions["stolen-system0"].total_bytes, 0);
+
+        let snap = aggregate_drm_fdinfo(&[(200, 34, a), (200, 87, b)], 20, 0);
+        assert_eq!(snap.duplicate_drm_fds_skipped, 1);
+        assert_eq!(snap.clients.len(), 1);
+        assert_eq!(
+            snap.totals_by_driver_region["i915:system0"].resident_bytes,
+            48_856 * 1024
+        );
+        assert_eq!(snap.total_all_regions.resident_bytes, 48_856 * 1024);
+    }
+
+    #[test]
     fn ignores_non_drm_fdinfo() {
         let regular = "pos:\t0\nflags:\t0100000\nmnt_id:\t23\nino:\t9912\n";
         assert!(parse_drm_fdinfo(regular).is_none());

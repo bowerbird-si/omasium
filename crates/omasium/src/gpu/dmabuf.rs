@@ -17,6 +17,15 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// `DRM_FORMAT_MOD_LINEAR`.
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// `I915_FORMAT_MOD_X_TILED` (Intel single-plane X-tiled).
+pub const I915_FORMAT_MOD_X_TILED: u64 = 0x0100_0000_0000_0001;
+
+/// `I915_FORMAT_MOD_Y_TILED` (Intel single-plane Y-tiled).
+pub const I915_FORMAT_MOD_Y_TILED: u64 = 0x0100_0000_0000_0002;
+
+/// `I915_FORMAT_MOD_4_TILED` (Intel Gen12.5+ / DG2 / MTL / Xe single-plane Tile4).
+pub const I915_FORMAT_MOD_4_TILED: u64 = 0x0100_0000_0000_0009;
+
 /// `DRM_FORMAT_MOD_APPLE_GPU_TILED`.
 pub const DRM_FORMAT_MOD_APPLE_GPU_TILED: u64 = 0x0c00_0000_0000_0001;
 
@@ -234,13 +243,7 @@ pub fn open_fd_snapshot() -> io::Result<FdSnapshot> {
 
 /// Human-readable label for common DRM format modifiers.
 pub fn modifier_name(modifier: u64) -> String {
-    match modifier {
-        DRM_FORMAT_MOD_INVALID => "DRM_FORMAT_MOD_INVALID".into(),
-        DRM_FORMAT_MOD_LINEAR => "DRM_FORMAT_MOD_LINEAR".into(),
-        DRM_FORMAT_MOD_APPLE_GPU_TILED => "DRM_FORMAT_MOD_APPLE_GPU_TILED".into(),
-        DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED => {
-            "DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED".into()
-        }
-        other => format!("0x{other:016x}"),
-    }
+    crate::diagnostics::drm_modifier_name(modifier)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("0x{modifier:016x}"))
 }

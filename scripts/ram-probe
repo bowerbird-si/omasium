@@ -15,7 +15,10 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 BIN = ROOT / "target/debug/omasium-cef"
-DEFAULT_CEF_CACHE = Path("/home/ruttydm/Projects/omarchy-browser/target/cef/158.0.7/cef_linux_aarch64")
+SHARED_CEF_CANDIDATES = (
+    ROOT / "target/cef",
+    Path.home() / ".cache/omasium/cef",
+)
 
 
 def sha256(path: Path) -> str:
@@ -26,9 +29,37 @@ def sha256(path: Path) -> str:
 def detect_cef_path() -> str | None:
     if os.environ.get("CEF_PATH"):
         return os.environ["CEF_PATH"]
-    if DEFAULT_CEF_CACHE.is_dir():
-        return str(DEFAULT_CEF_CACHE)
+    arch = "aarch64" if platform.machine() == "aarch64" else "x86_64"
+    for base in SHARED_CEF_CANDIDATES:
+        candidate = base / f"158.0.7/cef_linux_{arch}"
+        if candidate.is_dir():
+            return str(candidate)
     return None
+
+
+def apply_wayland_intel_gpu_env(env: dict[str, str]) -> None:
+    keep_ccs = env.get("OMASIUM_KEEP_INTEL_CCS", "").strip()
+    if keep_ccs and keep_ccs != "0":
+        return
+    drm_root = Path("/sys/class/drm")
+    has_intel = False
+    if drm_root.is_dir():
+        for entry in drm_root.iterdir():
+            if not (entry.name.startswith("card") or entry.name.startswith("renderD")):
+                continue
+            vendor_path = entry / "device/vendor"
+            try:
+                if vendor_path.read_text().strip().lower() == "0x8086":
+                    has_intel = True
+                    break
+            except OSError:
+                continue
+    if not has_intel:
+        return
+    tokens = [t.strip() for t in env.get("INTEL_DEBUG", "").split(",") if t.strip()]
+    if not any(t.lower() == "noccs" for t in tokens):
+        tokens.append("noccs")
+    env["INTEL_DEBUG"] = ",".join(tokens)
 
 
 def systemd_run_works() -> bool:
@@ -82,7 +113,9 @@ def run_probe_cmd(
         env["XDG_STATE_HOME"] = str(root / "state")
         env["LANGUAGE"] = "en_US"
         env.pop("DISPLAY", None)
-        if not keep_wayland:
+        if keep_wayland:
+            apply_wayland_intel_gpu_env(env)
+        else:
             env.pop("WAYLAND_DISPLAY", None)
             env.pop("WAYLAND_SOCKET", None)
 
