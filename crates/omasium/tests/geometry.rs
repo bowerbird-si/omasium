@@ -74,6 +74,7 @@ impl LiveHarness {
                 "--no-first-run",
             ]);
         if let Some((runtime_dir, display)) = wayland_dir {
+            omasium::apply_wayland_cef_gpu_env(&mut cmd);
             cmd.env("XDG_RUNTIME_DIR", runtime_dir)
                 .env("WAYLAND_DISPLAY", display)
                 .arg("--ozone-platform=wayland");

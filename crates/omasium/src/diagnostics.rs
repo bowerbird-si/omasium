@@ -599,6 +599,19 @@ pub fn drm_modifier_name(modifier: u64) -> Option<&'static str> {
     match modifier {
         0x0000_0000_0000_0000 => Some("DRM_FORMAT_MOD_LINEAR"),
         0x00ff_ffff_ffff_ffff => Some("DRM_FORMAT_MOD_INVALID"),
+        0x0100_0000_0000_0001 => Some("I915_FORMAT_MOD_X_TILED"),
+        0x0100_0000_0000_0002 => Some("I915_FORMAT_MOD_Y_TILED"),
+        0x0100_0000_0000_0003 => Some("I915_FORMAT_MOD_Yf_TILED"),
+        0x0100_0000_0000_0006 => Some("I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS"),
+        0x0100_0000_0000_0007 => Some("I915_FORMAT_MOD_Y_TILED_GEN12_MC_CCS"),
+        0x0100_0000_0000_0008 => Some("I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS_CC"),
+        0x0100_0000_0000_0009 => Some("I915_FORMAT_MOD_4_TILED"),
+        0x0100_0000_0000_000a => Some("I915_FORMAT_MOD_4_TILED_DG2_RC_CCS"),
+        0x0100_0000_0000_000b => Some("I915_FORMAT_MOD_4_TILED_DG2_MC_CCS"),
+        0x0100_0000_0000_000c => Some("I915_FORMAT_MOD_4_TILED_DG2_RC_CCS_CC"),
+        0x0100_0000_0000_000d => Some("I915_FORMAT_MOD_4_TILED_MTL_RC_CCS"),
+        0x0100_0000_0000_000e => Some("I915_FORMAT_MOD_4_TILED_MTL_MC_CCS"),
+        0x0100_0000_0000_000f => Some("I915_FORMAT_MOD_4_TILED_MTL_RC_CCS_CC"),
         0x0c00_0000_0000_0001 => Some("DRM_FORMAT_MOD_APPLE_GPU_TILED"),
         0x0c00_0000_0000_0002 => Some("DRM_FORMAT_MOD_APPLE_GPU_TILED_COMPRESSED"),
         _ => None,
@@ -1485,5 +1498,17 @@ mod tests {
         assert!(!json.contains("Frame production diagnostic"));
         assert_eq!(format_unix_utc(0), "1970-01-01T00:00:00Z");
         assert_eq!(format_unix_utc(1_797_415_370), "2026-12-16T10:02:50Z");
+        assert_eq!(
+            drm_modifier_name(0x0100_0000_0000_0001),
+            Some("I915_FORMAT_MOD_X_TILED")
+        );
+        assert_eq!(
+            drm_modifier_name(0x0100_0000_0000_0002),
+            Some("I915_FORMAT_MOD_Y_TILED")
+        );
+        assert_eq!(
+            drm_modifier_name(0x0100_0000_0000_0006),
+            Some("I915_FORMAT_MOD_Y_TILED_GEN12_RC_CCS")
+        );
     }
 }

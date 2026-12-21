@@ -52,6 +52,92 @@ pub const FRAME_SESSION_ID_ENV: &str = "OMASIUM_FRAME_SESSION_ID";
 /// helper process so off-screen rendering matches the active display refresh.
 pub const FRAME_RATE_ENV: &str = "OMASIUM_FRAME_RATE";
 
+/// Opt-out environment variable to keep Intel Gen12+ CCS compression modifiers
+/// enabled when spawning the Wayland CEF helper (for re-testing upstream fixes).
+pub const KEEP_INTEL_CCS_ENV: &str = "OMASIUM_KEEP_INTEL_CCS";
+
+/// Returns `true` when Linux sysfs (`/sys/class/drm`) reports an Intel GPU (`0x8086`).
+pub fn has_intel_drm_gpu() -> bool {
+    has_intel_drm_gpu_in(std::path::Path::new("/sys/class/drm"))
+}
+
+fn has_intel_drm_gpu_in(drm_root: &std::path::Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(drm_root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !(name.starts_with("card") || name.starts_with("renderD")) {
+            continue;
+        }
+        if let Ok(vendor) = std::fs::read_to_string(entry.path().join("device/vendor"))
+            && vendor.trim().eq_ignore_ascii_case("0x8086")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Append `noccs` to a comma-separated `INTEL_DEBUG` value if not already present.
+pub fn intel_debug_with_noccs(existing: Option<&str>) -> String {
+    let mut tokens: Vec<&str> = existing
+        .unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .collect();
+    if !tokens
+        .iter()
+        .any(|token| token.eq_ignore_ascii_case("noccs"))
+    {
+        tokens.push("noccs");
+    }
+    tokens.join(",")
+}
+
+/// Pure policy check deciding the `INTEL_DEBUG` override for a Wayland CEF helper.
+pub fn wayland_cef_intel_debug_override(
+    has_intel_gpu: bool,
+    keep_intel_ccs: Option<&str>,
+    existing_intel_debug: Option<&str>,
+) -> Option<String> {
+    if !has_intel_gpu {
+        return None;
+    }
+    if keep_intel_ccs.is_some_and(|v| {
+        let trimmed = v.trim();
+        !trimmed.is_empty() && trimmed != "0"
+    }) {
+        return None;
+    }
+    Some(intel_debug_with_noccs(existing_intel_debug))
+}
+
+/// Configure `INTEL_DEBUG=noccs` on a Wayland `omasium-cef` child `Command` when
+/// running on an Intel GPU, unless opted out via [`KEEP_INTEL_CCS_ENV`].
+///
+/// On Intel Gen12+ (Tiger Lake / Iris Xe and newer) with Mesa `iris` under
+/// Wayland compositors advertising multi-plane CCS modifiers via
+/// `zwp_linux_dmabuf_v1`, Chromium/CEF off-screen `FrameSinkVideoCapturerImpl`
+/// fails single-plane `BGRA_8888` DMA-BUF allocation with OOM. Disabling CCS
+/// in the CEF subprocess lets GBM allocate single-plane tiled DMA-BUFs (such as
+/// `I915_FORMAT_MOD_Y_TILED`) that GPUI Vulkan imports zero-copy.
+pub fn apply_wayland_cef_gpu_env(command: &mut std::process::Command) {
+    let keep_ccs = std::env::var(KEEP_INTEL_CCS_ENV).ok();
+    let existing = std::env::var("INTEL_DEBUG").ok();
+    if let Some(value) = wayland_cef_intel_debug_override(
+        has_intel_drm_gpu(),
+        keep_ccs.as_deref(),
+        existing.as_deref(),
+    ) {
+        command.env("INTEL_DEBUG", value);
+    }
+}
+
 /// Fallback off-screen frame rate when display refresh cadence is unavailable.
 pub const DEFAULT_FRAME_RATE: u32 = 60;
 
@@ -1158,6 +1244,54 @@ mod tests {
             frame_rate_from_interval(Some(Duration::from_millis(100))),
             30
         );
+    }
+
+    #[test]
+    fn intel_debug_noccs_merges_without_duplicates_and_respects_opt_out() {
+        assert_eq!(intel_debug_with_noccs(None), "noccs");
+        assert_eq!(intel_debug_with_noccs(Some("")), "noccs");
+        assert_eq!(intel_debug_with_noccs(Some("perf")), "perf,noccs");
+        assert_eq!(intel_debug_with_noccs(Some("perf, noccs")), "perf,noccs");
+        assert_eq!(intel_debug_with_noccs(Some("NOCCS")), "NOCCS");
+
+        assert_eq!(wayland_cef_intel_debug_override(false, None, None), None);
+        assert_eq!(
+            wayland_cef_intel_debug_override(true, Some("1"), None),
+            None
+        );
+        assert_eq!(
+            wayland_cef_intel_debug_override(true, Some("0"), None),
+            Some("noccs".to_owned())
+        );
+        assert_eq!(
+            wayland_cef_intel_debug_override(true, Some(""), Some("perf")),
+            Some("perf,noccs".to_owned())
+        );
+        assert_eq!(
+            wayland_cef_intel_debug_override(true, None, Some("perf,noccs")),
+            Some("perf,noccs".to_owned())
+        );
+    }
+
+    #[test]
+    fn detects_intel_vendor_in_drm_sysfs_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!has_intel_drm_gpu_in(dir.path()));
+
+        let amd = dir.path().join("card0/device");
+        std::fs::create_dir_all(&amd).unwrap();
+        std::fs::write(amd.join("vendor"), "0x1002\n").unwrap();
+        assert!(!has_intel_drm_gpu_in(dir.path()));
+
+        let ignored = dir.path().join("version/device");
+        std::fs::create_dir_all(&ignored).unwrap();
+        std::fs::write(ignored.join("vendor"), "0x8086\n").unwrap();
+        assert!(!has_intel_drm_gpu_in(dir.path()));
+
+        let intel = dir.path().join("renderD128/device");
+        std::fs::create_dir_all(&intel).unwrap();
+        std::fs::write(intel.join("vendor"), "0x8086\n").unwrap();
+        assert!(has_intel_drm_gpu_in(dir.path()));
     }
 }
 

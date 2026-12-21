@@ -110,6 +110,7 @@ impl LiveHelperHarness {
             ]);
 
         if let Some((runtime_dir, display)) = wayland_env {
+            omasium::apply_wayland_cef_gpu_env(&mut command);
             command
                 .env("XDG_RUNTIME_DIR", runtime_dir)
                 .env("WAYLAND_DISPLAY", display)

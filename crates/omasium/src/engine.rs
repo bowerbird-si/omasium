@@ -106,6 +106,7 @@ fn launch(mode: &str) -> io::Result<(Command, tempfile::TempDir)> {
             "--enable-features=OverlayScrollbar",
         ]);
     if env::var_os("WAYLAND_DISPLAY").is_some_and(|s| !s.is_empty()) {
+        omasium::apply_wayland_cef_gpu_env(&mut command);
         command.args([
             "--ozone-platform=wayland",
             // Windowless CEF has no native Wayland surface (GetNativeView() is

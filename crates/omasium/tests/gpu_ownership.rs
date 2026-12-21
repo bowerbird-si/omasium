@@ -408,7 +408,9 @@ fn cef_accelerated_paint_ownership_over_1000_paints_on_hardware_gpu() {
         .unwrap();
     let root = home.path();
 
-    let output = Command::new(helper)
+    let mut cmd = Command::new(helper);
+    omasium::apply_wayland_cef_gpu_env(&mut cmd);
+    let output = cmd
         .env("HOME", root)
         .env("TMPDIR", root)
         .env("XDG_CONFIG_HOME", root.join("config"))
