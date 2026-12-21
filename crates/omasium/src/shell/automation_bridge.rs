@@ -4424,7 +4424,7 @@ mod tests {
             msg.contains("https://auth.idp.example/oauth2/login"),
             "{msg}"
         );
-        for leaked in [
+        for (idx, marker) in [
             "alice",
             "hunter2",
             "SECRET_999",
@@ -4432,8 +4432,14 @@ mod tests {
             "STATE_XYZ",
             "TOK_123",
             "NO_ECHO",
-        ] {
-            assert!(!msg.contains(leaked), "leaked '{leaked}' in: {msg}");
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                !msg.contains(marker),
+                "page.wait timeout leaked disallowed test marker #{idx}"
+            );
         }
 
         // 2. page.origin returns only redacted origin.
@@ -4525,16 +4531,19 @@ mod tests {
         assert!(serialized.contains("SMART test running: 65%"));
         assert!(serialized.contains("2 x 960 GB NVMe"));
         assert!(res["redacted_count"].as_u64().unwrap() >= 3);
-        for secret in [
+        for (idx, marker) in [
             "SUPER_SECRET_BEARER",
             "MIIEvAIBADANBgkqhkiG9w0",
             "LEAKED_KEY",
             "SECRET_Q",
             "user:pass",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert!(
-                !serialized.contains(secret),
-                "page.read_text leaked '{secret}': {serialized}"
+                !serialized.contains(marker),
+                "page.read_text leaked disallowed test marker #{idx}"
             );
         }
     }

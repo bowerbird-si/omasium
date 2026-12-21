@@ -2037,7 +2037,7 @@ fn wait_for_url_timeout_redacts_query_fragment_and_userinfo() {
         rendered.contains("https://auth.idp.example/login"),
         "expected redacted origin+path in timeout error: {rendered}"
     );
-    for secret in [
+    for (idx, marker) in [
         "alice",
         "hunter2",
         "SUPER_SECRET_CODE",
@@ -2045,10 +2045,13 @@ fn wait_for_url_timeout_redacts_query_fragment_and_userinfo() {
         "NONCE_999",
         "TOK_XYZ",
         "SHOULD_NOT_ECHO",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         assert!(
-            !rendered.contains(secret),
-            "timeout error leaked '{secret}': {rendered}"
+            !rendered.contains(marker),
+            "timeout error leaked disallowed test marker #{idx}"
         );
     }
 }
