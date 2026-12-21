@@ -747,7 +747,7 @@ fn cmd_call<W1: Write, W2: Write>(
         }
     };
 
-    let parsed_args: Value = match serde_json::from_str::<Value>(&args.args) {
+    let mut parsed_args: Value = match serde_json::from_str::<Value>(&args.args) {
         Ok(val) if val.is_object() => val,
         Ok(_) => {
             return emit_error(
@@ -786,7 +786,7 @@ fn cmd_call<W1: Write, W2: Write>(
         format!("cli-{}-{seq}", std::process::id())
     });
 
-    let target = TargetRef {
+    let mut target = TargetRef {
         window_id: args.window.clone(),
         tab_id: args.tab.clone(),
         workspace_id: args.workspace.clone(),
@@ -801,6 +801,14 @@ fn cmd_call<W1: Write, W2: Write>(
         use_focused: args.focused,
     };
 
+    // With an explicit destination in --args, --window remains a source guard.
+    if matches!(action_id.as_str(), "tab.move" | "tab.attach")
+        && parsed_args.get("window_id").is_none()
+        && parsed_args.get("folder_id").is_none()
+        && let Some(destination) = target.window_id.take()
+    {
+        parsed_args["window_id"] = Value::String(destination);
+    }
     let mut req = ActionRequest::new(request_id, action_id)
         .with_target(target)
         .with_args(parsed_args)

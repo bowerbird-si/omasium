@@ -7,6 +7,7 @@ if grep -q SKIP PKGBUILD; then
 fi
 tmp=$(mktemp .SRCINFO.XXXXXX)
 trap 'rm -f "$tmp"' EXIT
-makepkg --printsrcinfo > "$tmp"
+# Published metadata must be independent of the build host.
+OMASIUM_MEDIA_ENGINE=${OMASIUM_MEDIA_ENGINE:-stock} makepkg --printsrcinfo > "$tmp"
 chmod 644 "$tmp"
 mv "$tmp" .SRCINFO

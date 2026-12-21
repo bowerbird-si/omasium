@@ -297,6 +297,63 @@ def broker(env, action, *options, succeeds=True):
     return response["result"] if succeeds else response["error"]["code"]
 
 
+def mcp_call(env, action, arguments, expected_error=None, *, owner=False):
+    import select
+
+    command = [APP.with_name("omasium-mcp"), "--client-id", "test-agent"]
+    if owner:
+        # Only the disposable browser's own broker, never the desktop session.
+        runtime = Path(env["XDG_RUNTIME_DIR"])
+        require(runtime == Path(env["HOME"]) and runtime.name.startswith("omasium-wl."), "expected fixture")
+        command.extend(["--token", runtime / "omasium/broker.sock.token"])
+    with sp.Popen(
+        command,
+        stdin=sp.PIPE,
+        stdout=sp.PIPE,
+        stderr=sp.DEVNULL,
+        env=env,
+    ) as client:
+
+        def send(payload):
+            client.stdin.write(json.dumps(dict(jsonrpc="2.0", **payload)).encode() + b"\n")
+            client.stdin.flush()
+
+        def read():
+            require(select.select([client.stdout], [], [], 8)[0], "MCP response timed out")
+            data = json.loads(client.stdout.readline())
+            require("result" in data, f"Bad MCP reply {str(data)[:320]}")
+            return data["result"]
+
+        try:
+            send(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {},
+                        "clientInfo": {"name": "live-smoke", "version": "1"},
+                    },
+                }
+            )
+            read()
+            send({"method": "notifications/initialized"})
+            send({"id": 2, "method": "tools/call", "params": {"name": action, "arguments": arguments}})
+            result = read()
+            data = result.get("structuredContent", {})
+            require(
+                data and (data.get("error") or {}).get("code") == expected_error,
+                f"MCP {action} returned {str(result)[:320]}",
+            )
+            return data.get("result")
+        finally:
+            client.stdin.close()
+            try:
+                client.wait(timeout=4)
+            except sp.TimeoutExpired:
+                client.kill()
+
+
 def approval(out, env):
     """Separate external CLI processes, browser-owned consent, then real input."""
     import runpy
@@ -360,55 +417,7 @@ def approval(out, env):
         return payload.get("result")
 
     def mcp(action, arguments, expected_error=None):
-        import select
-
-        # The stdio client starts unprivileged and must use its own approval.
-        with sp.Popen(
-            [APP.with_name("omasium-mcp"), "--client-id", "test-agent"],
-            stdin=sp.PIPE,
-            stdout=sp.PIPE,
-            stderr=sp.DEVNULL,
-            env=env,
-        ) as client:
-
-            def send(payload):
-                client.stdin.write(json.dumps(dict(jsonrpc="2.0", **payload)).encode() + b"\n")
-                client.stdin.flush()
-
-            def read():
-                require(select.select([client.stdout], [], [], 8)[0], "MCP response timed out")
-                data = json.loads(client.stdout.readline())
-                require("result" in data, f"Bad MCP reply {str(data)[:320]}")
-                return data["result"]
-
-            try:
-                send(
-                    {
-                        "id": 1,
-                        "method": "initialize",
-                        "params": {
-                            "protocolVersion": "2025-06-18",
-                            "capabilities": {},
-                            "clientInfo": {"name": "live-smoke", "version": "1"},
-                        },
-                    }
-                )
-                read()
-                send({"method": "notifications/initialized"})
-                send({"id": 2, "method": "tools/call", "params": {"name": action, "arguments": arguments}})
-                result = read()
-                data = result.get("structuredContent", {})
-                require(
-                    data and (data.get("error") or {}).get("code") == expected_error,
-                    f"MCP {action} returned {str(result)[:320]}",
-                )
-                return data.get("result")
-            finally:
-                client.stdin.close()
-                try:
-                    client.wait(timeout=4)
-                except sp.TimeoutExpired:
-                    client.kill()
+        return mcp_call(env, action, arguments, expected_error)
 
     def request():
         decision = agent(
@@ -850,12 +859,20 @@ def passkey(out, env):
 
     fixture = b"""<!doctype html><title>Passkey fixture</title><script>
     async function run() {
-      for (let i=1; i<=2; ++i) {
+      for (let i=1; i<=3; ++i) {
         const abort = new AbortController();
         const timer = setTimeout(() => abort.abort(), 3300);
         document.title = "Request " + i;
         try {
-          await navigator.credentials.get({publicKey: {
+          if (i === 3) {
+            await navigator.credentials.create({publicKey: {
+              rp: {name: "Omasium test", id: "localhost"},
+              user: {name: "fixture", displayName: "Fixture", id: crypto.getRandomValues(new Uint8Array(16))},
+              challenge: crypto.getRandomValues(new Uint8Array(32)),
+              pubKeyCredParams: [{type: "public-key", alg: -7}],
+              authenticatorSelection: {authenticatorAttachment: "cross-platform"}, timeout: 60000
+            }, signal: abort.signal});
+          } else await navigator.credentials.get({publicKey: {
             rpId: "localhost", challenge: crypto.getRandomValues(new Uint8Array(32)),
             userVerification: "preferred", timeout: 60000
           }, signal: abort.signal});
@@ -901,7 +918,9 @@ def passkey(out, env):
         names = titles()
         observed.update(names)
         for name in names:
-            if "Passkeys & Security Keys" in name or name == "Use your security key with localhost":
+            if "Passkeys & Security Keys" in name or (
+                "localhost" in name and ("security key" in name.lower() or "passkey" in name.lower())
+            ):
                 dialogs.add(name)
                 return True
         return False
@@ -916,7 +935,7 @@ def passkey(out, env):
             start_new_session=True,
         )
         try:
-            for index in (1, 2):
+            for index in (1, 2, 3):
                 until(native, "native WebAuthn dialog missing", 10)
                 require(
                     broker(env, "tab.list", succeeds=False) == "private_step_suspended",
@@ -938,7 +957,7 @@ def passkey(out, env):
             if app.poll() is None:
                 os.killpg(app.pid, signal.SIGTERM)
                 app.wait(timeout=5)
-    return {"native_dialog": True, "dialogs": sorted(dialogs), "abort": True, "retry": True}
+    return {"native_dialog": True, "get_and_create": True, "dialogs": sorted(dialogs), "abort": True, "retry": True}
 
 
 def playback_soak(env, out, app, video_tab, other_tab, position, original, seconds):
@@ -1014,7 +1033,7 @@ def moves(out, env):
     mime = b"video/mp4" if avc else b"video/webm"
     codec = (
         [
-            "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo:d=30",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=30",
             "-c:v", "libx264", "-profile:v", "high", "-g", "10",
             "-c:a", "aac", "-movflags", "+frag_keyframe+empty_moov+default_base_moof",
             "-f", "mp4",
@@ -1052,7 +1071,21 @@ def moves(out, env):
             player.requestVideoFrameCallback(frame);
           });
           player.onclick = event => {
-            if (event.isTrusted && navigator.userActivation.isActive) player.muted = false;
+            if (!event.isTrusted || !navigator.userActivation.isActive) return;
+            // Sample actual decoded AAC without playing the tone on a user's speakers.
+            const ctx = new AudioContext();
+            const analyser = ctx.createAnalyser();
+            const silent = ctx.createGain();
+            silent.gain.value = 0;
+            ctx.createMediaElementSource(player).connect(analyser).connect(silent).connect(ctx.destination);
+            const samples = new Float32Array(analyser.fftSize);
+            window.audioPeak = () => {
+              analyser.getFloatTimeDomainData(samples);
+              return Math.max(...samples);
+            };
+            ctx.resume();
+            player.muted = false;
+            player.requestFullscreen();
           };
           player.ontimeupdate = () => { if(player.currentTime > .4) document.title = "Playing"; };
         </script>"""
@@ -1140,6 +1173,49 @@ def moves(out, env):
             broker(env, "pip.toggle", "--window", floated["window_id"])
             until(lambda: same_view(False), "return from floating tab lost draft")
             require(len(rows()) == 2, "wrong final tab count")
+            tab = original["tab_id"]
+            home = start["window_id"]
+
+            def mcp(action, args, error=None):
+                return mcp_call(env, action, args, error, owner=True)
+
+            require(
+                broker(env, "tab.detach", "--tab", tab, "--dry-run", succeeds=False) == "dry_run_unavailable",
+                "a dry run moved a tab",
+            )
+            mcp("tab.detach", {"tab_id": tab, "document_id": 999999}, "stale_document")
+            require(same_view(False), "stale move changed source")
+            detached = mcp("tab.detach", {"tab_id": tab, "fold_rail": True})
+            require(detached["rail_folded"] and detached["view_id"] == original["view_id"], "detach failed")
+            away = detached["window_id"]
+            until(lambda: same_view(True), "detach changed the view")
+            move = {"tab_id": tab, "window_id": home}
+            mcp("tab.attach", {**move, "target": {"window_id": home}}, "window_unavailable")
+            mcp("tab.attach", {**move, "mode": "split", "ratio": "bad"}, "window_action_failed")
+            require(same_view(True), "invalid attach moved the tab")
+            attached = mcp("tab.attach", {**move, "target": {"window_id": away}, "mode": "split",
+                                          "axis": "vertical", "ratio": .65})
+            require(attached["split"] and attached["view_id"] == original["view_id"], "attach reloaded view")
+            until(lambda: same_view(False), "MCP attach lost tab")
+            split = broker(env, "tab.flip_split", "--window", home)
+            require(split["axis"] == "horizontal" and abs(split["ratio"] - .65) < .001, "split lost options")
+            require(mcp("tab.split_ratio", {"window_id": home, "ratio": .1})["ratio"] == .25, "ratio unclamped")
+            require(mcp("tab.focus_pane", {"window_id": home, "pane": "primary"})["focused"] == "primary",
+                    "wrong pane")
+            require(mcp("tab.swap_panes", {"window_id": home})["primary_tab_id"] == tab, "swap failed")
+            broker(env, "tab.unsplit", "--window", home)
+            mcp("tab.split", {"primary_tab_id":start["tab_id"], "secondary_tab_id":tab})
+            mcp("tab.unsplit", {"window_id": home})
+            broker(env, "tab.detach", "--tab", tab)
+            until(lambda: same_view(True), "second detach failed")
+            broker(env, "tab.move", "--tab", tab, "--window", home)
+            until(lambda: same_view(False), "CLI tab.move reloaded draft")
+            require(len(rows()) == 2, "tab duplicated")
+            require(mcp("tab.reorder", {"tab_id":tab, "index":0})["index"] == 0, "reorder failed")
+            broker(env, "tab.reorder", "--tab", tab, "--args", '{"index":1}')
+            broker(env, "tab.activate", "--tab", start["tab_id"])
+            require(mcp("tab.reload", {"tab_id":tab})["tab_id"] == tab, "reload targeted a different tab")
+            until(lambda: same_view(False) and not draft()[0]["is_loading"], "reload changed tab identity")
             vid = broker(
                 env, "tab.open", "--args", json.dumps({"url": f"http://127.0.0.1:{http.server_port}/player"})
             )["tab_id"]
@@ -1152,6 +1228,7 @@ def moves(out, env):
             def position():
                 expression = """({ id:window.marker, time:player.currentTime, paused:player.paused,
                     frames:window.presented, muted:player.muted, widthPx:player.videoWidth,
+                    fullscreen:document.fullscreenElement===player, peak:window.audioPeak?.() || 0,
                     dropped:player.getVideoPlaybackQuality().droppedVideoFrames,
                     total:player.getVideoPlaybackQuality().totalVideoFrames,
                     controls:player.controls, players:document.querySelectorAll('video').length,
@@ -1164,6 +1241,14 @@ def moves(out, env):
             if avc:
                 broker(env, "page.click", "--tab", vid, "--args", '{"selector":"video"}')
                 until(lambda: not position()["muted"], "trusted unmute failed")
+                until(lambda: position()["fullscreen"], "fullscreen entry failed")
+                full = position()
+                until(lambda: position()["peak"] > .02, "no decoded AAC samples")
+                until(lambda: position()["frames"] > full["frames"], "fullscreen video stalled")
+                # Clicking the center of the native fullscreen player toggles pause.
+                broker(env, "page.eval", "--tab", vid, "--args",
+                       json.dumps({"expression": "document.exitFullscreen().then(() => true)"}))
+                until(lambda: not position()["fullscreen"] and position()["width"] == 160, "fullscreen exit failed")
             before = position()
             require(before["widthPx"] == (640 if soak else 128) and before["frames"] > 0, "missing decoded frames")
             floating = broker(env, "pip.toggle", "--tab", vid)
@@ -1184,6 +1269,7 @@ def moves(out, env):
             require(before["frames"] < during["frames"] < after["frames"], "video frames stalled")
             if avc:
                 require(not during["muted"] and not after["muted"], "unmute lost across transfers")
+                until(lambda: position()["peak"] > .02, "AAC stopped after PiP")
             require(
                 all(
                     p["id"] == before["id"] and not p["paused"] and p["players"] == 1 for p in (during, after)
@@ -1344,6 +1430,8 @@ printf '%s' "$item"
                 app.wait(timeout=5)
     return {
         "live_peek": True,
+        "cli_mcp_moves_and_splits": True,
+        "fullscreen_and_aac_samples": avc,
         "floating_round_trip": True,
         "playing_video": True,
         "video_format": "H.264 + AAC" if avc else "VP9",

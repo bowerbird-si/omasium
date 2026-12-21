@@ -208,6 +208,11 @@ pub fn build_input_schema(spec: &ActionSpec, caller_is_owner: bool) -> Value {
                 has_target_fields = true;
                 insert_default_prop(
                     &mut properties,
+                    "window_id",
+                    json!({ "type": "string", "description": "Optional source window containing this tab" }),
+                );
+                insert_default_prop(
+                    &mut properties,
                     "tab_id",
                     json!({ "type": "string", "description": "Target stable TabId" }),
                 );
@@ -373,20 +378,22 @@ fn insert_default_prop(map: &mut Map<String, Value>, key: &str, schema: Value) {
     map.entry(key.to_owned()).or_insert(schema);
 }
 
+const TARGET_IDS: &[(&str, &str)] = &[
+    ("window_id", "Target WindowId"),
+    ("tab_id", "Target TabId"),
+    ("workspace_id", "Target WorkspaceId"),
+    ("profile_id", "Target ProfileId"),
+    ("folder_id", "Target FolderId"),
+    ("pin_id", "Target PinId"),
+    ("split_pair_id", "Target SplitPairId"),
+    ("batch_id", "Target BatchId"),
+    ("host", "Target hostname"),
+    ("session_id", "Target SessionId"),
+];
+
 fn build_target_ref_schema(caller_is_owner: bool) -> Value {
     let mut props = Map::new();
-    for (name, desc) in [
-        ("window_id", "Target WindowId"),
-        ("tab_id", "Target TabId"),
-        ("workspace_id", "Target WorkspaceId"),
-        ("profile_id", "Target ProfileId"),
-        ("folder_id", "Target FolderId"),
-        ("pin_id", "Target PinId"),
-        ("split_pair_id", "Target SplitPairId"),
-        ("batch_id", "Target BatchId"),
-        ("host", "Target hostname"),
-        ("session_id", "Target SessionId"),
-    ] {
+    for &(name, desc) in TARGET_IDS {
         props.insert(
             name.to_owned(),
             json!({ "type": "string", "description": desc }),
@@ -404,7 +411,8 @@ fn build_target_ref_schema(caller_is_owner: bool) -> Value {
     }
     json!({
         "type": "object",
-        "description": "Explicit structured Omasium TargetRef",
+        "description": "Source target. For tab.attach and tab.move, pass the destination window_id outside target.",
+        "additionalProperties": false,
         "properties": Value::Object(props),
     })
 }
@@ -620,63 +628,8 @@ pub fn build_action_request_from_tool_call(
         Some(_) => return Err(ToolCallParamError::ArgumentsNotObject),
     };
 
-    // Extract optional explicit TargetRef first, then overlay top-level target keys.
-    let mut target = match arg_map.remove("target") {
-        None | Some(Value::Null) => TargetRef::default(),
-        Some(val) => serde_json::from_value::<TargetRef>(val)
-            .map_err(|e| ToolCallParamError::InvalidTarget(e.to_string()))?,
-    };
-
-    apply_optional_string_target(&arg_map, "window_id", &mut target.window_id)?;
-    apply_optional_string_target(&arg_map, "tab_id", &mut target.tab_id)?;
-    apply_optional_string_target(&arg_map, "workspace_id", &mut target.workspace_id)?;
-    apply_optional_string_target(&arg_map, "profile_id", &mut target.profile_id)?;
-    apply_optional_string_target(&arg_map, "folder_id", &mut target.folder_id)?;
-    apply_optional_string_target(&arg_map, "pin_id", &mut target.pin_id)?;
-    apply_optional_string_target(&arg_map, "split_pair_id", &mut target.split_pair_id)?;
-    apply_optional_string_target(&arg_map, "batch_id", &mut target.batch_id)?;
-    apply_optional_string_target(&arg_map, "host", &mut target.host)?;
-    apply_optional_string_target(&arg_map, "session_id", &mut target.session_id)?;
-
-    if let Some(doc_val) = arg_map.remove("document_id") {
-        match doc_val {
-            Value::Null => {}
-            Value::Number(n) => {
-                let doc_id = n
-                    .as_u64()
-                    .ok_or_else(|| ToolCallParamError::InvalidControlField {
-                        field: "document_id",
-                        message: "must be a non-negative integer".to_owned(),
-                    })?;
-                if target.document_id.is_none() {
-                    target.document_id = Some(doc_id);
-                }
-            }
-            _ => {
-                return Err(ToolCallParamError::InvalidControlField {
-                    field: "document_id",
-                    message: "must be a non-negative integer".to_owned(),
-                });
-            }
-        }
-    }
-
-    if let Some(foc_val) = arg_map.remove("use_focused") {
-        match foc_val {
-            Value::Null => {}
-            Value::Bool(b) => {
-                if b {
-                    target.use_focused = true;
-                }
-            }
-            _ => {
-                return Err(ToolCallParamError::InvalidControlField {
-                    field: "use_focused",
-                    message: "must be a boolean".to_owned(),
-                });
-            }
-        }
-    }
+    let spec = catalog.get(&action_id);
+    let target = extract_target(&mut arg_map, spec)?;
 
     let request_id = match arg_map.remove("request_id") {
         None | Some(Value::Null) => default_request_id,
@@ -689,7 +642,6 @@ pub fn build_action_request_from_tool_call(
         }
     };
 
-    let spec = catalog.get(&action_id);
     let declares_timeout_ms = spec.is_some_and(|s| s.params.iter().any(|p| p.name == "timeout_ms"));
     let timeout_ms = match arg_map.get("timeout_ms") {
         None | Some(Value::Null) => {
@@ -750,10 +702,6 @@ pub fn build_action_request_from_tool_call(
         }
     };
 
-    // Strip envelope-only target fields that are not action parameters.
-    arg_map.remove("split_pair_id");
-    arg_map.remove("session_id");
-
     let mut req = ActionRequest::new(request_id, action_id)
         .with_target(target)
         .with_args(Value::Object(arg_map))
@@ -770,26 +718,115 @@ pub fn build_action_request_from_tool_call(
     Ok(req)
 }
 
-fn apply_optional_string_target(
-    map: &Map<String, Value>,
-    key: &'static str,
-    slot: &mut Option<String>,
-) -> Result<(), ToolCallParamError> {
-    if let Some(val) = map.get(key) {
-        match val {
-            Value::Null => {}
-            Value::String(s) => {
-                if slot.is_none() && !s.is_empty() {
-                    *slot = Some(s.clone());
-                }
-            }
-            _ => {
+// A declared action parameter (e.g. the destination of tab.attach) is
+// independent of the source target. Never silently override an explicit guard.
+fn extract_target(
+    args: &mut Map<String, Value>,
+    spec: Option<&ActionSpec>,
+) -> Result<TargetRef, ToolCallParamError> {
+    let mut fields = match args.remove("target") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map,
+        _ => {
+            return Err(ToolCallParamError::InvalidTarget(
+                "expected an object".into(),
+            ));
+        }
+    };
+    let keys = TARGET_IDS
+        .iter()
+        .map(|&(key, _)| key)
+        .chain(["document_id", "use_focused"]);
+    for key in fields.keys() {
+        if !keys.clone().any(|name| name == key) {
+            return Err(ToolCallParamError::InvalidTarget(format!(
+                "unknown target field {key}"
+            )));
+        }
+    }
+    for key in keys {
+        let declared = spec.is_some_and(|s| s.params.iter().any(|p| p.name == key));
+        if !declared && let Some(value) = args.remove(key) {
+            if fields.get(key).is_some_and(|nested| *nested != value) {
                 return Err(ToolCallParamError::InvalidControlField {
                     field: key,
-                    message: "must be a string".to_owned(),
+                    message: "conflicts with explicit target".into(),
+                });
+            }
+            fields.insert(key.into(), value);
+        }
+        if let Some(value) = fields.get(key) {
+            let valid = match key {
+                "document_id" => value.is_u64(),
+                "use_focused" => value.is_boolean(),
+                _ => value.as_str().is_some_and(|v| !v.trim().is_empty()),
+            };
+            if !valid {
+                return Err(ToolCallParamError::InvalidControlField {
+                    field: key,
+                    message: "invalid or empty target field".into(),
                 });
             }
         }
     }
-    Ok(())
+    serde_json::from_value(Value::Object(fields))
+        .map_err(|e| ToolCallParamError::InvalidTarget(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(action: &str, args: Value) -> Result<ActionRequest, ToolCallParamError> {
+        build_action_request_from_tool_call(
+            action,
+            Some(args),
+            "test".into(),
+            ActionCatalog::standard(),
+        )
+    }
+
+    #[test]
+    fn separate_source_guards_from_action_parameters() {
+        for action in ["tab.attach", "tab.move"] {
+            let req = request(
+                action,
+                json!({"tab_id":"t1", "target":{"window_id":"w1"}, "window_id":"w2"}),
+            )
+            .unwrap();
+            assert_eq!(req.target.tab_id.as_deref(), Some("t1"));
+            assert_eq!(req.target.window_id.as_deref(), Some("w1"));
+            assert_eq!(req.args, json!({"window_id":"w2"}));
+            assert_eq!(
+                request(action, json!({"tab_id":"t1","window_id":"w2"}))
+                    .unwrap()
+                    .target
+                    .window_id,
+                None
+            );
+        }
+        let req = request(
+            "page.snapshot",
+            json!({"target":{"document_id":1},"document_id":1, "window_id":"w1","tab_id":"t1"}),
+        )
+        .unwrap();
+        assert_eq!(req.target.window_id.as_deref(), Some("w1"));
+        assert_eq!(req.target.document_id, Some(1));
+        assert_eq!(req.args, json!({}));
+    }
+
+    #[test]
+    fn reject_ambiguous_or_malformed_targets() {
+        for args in [
+            json!({"tab_id":"t1","target":{"tab_id":"t2"}}),
+            json!({"use_focused":true,"target":{"use_focused":false}}),
+            json!({"document_id":1,"target":{"document_id":2}}),
+            json!({"target":{"tab":"t1"}}),
+            json!({"target":{"window_id":" "}}),
+            json!({"tab_id":""}),
+            json!({"target":{"document_id":-1}}),
+        ] {
+            assert!(request("page.snapshot", args.clone()).is_err(), "{args}");
+        }
+    }
 }

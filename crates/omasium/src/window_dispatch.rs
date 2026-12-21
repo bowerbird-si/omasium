@@ -44,6 +44,16 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
         ));
         return;
     }
+    // A live request must never perform a real action when asked for a preview.
+    if request.dry_run {
+        let _ = envelope.reply_tx.send(ActionResponse::err(
+            request,
+            ActionStatus::Unsupported,
+            "dry_run_unavailable",
+            "The live browser cannot preview this request. No action was performed.",
+        ));
+        return;
+    }
     if owner && let Some(alias) = request.action.as_str().strip_prefix("user.") {
         let cmd = live
             .iter()
@@ -223,12 +233,33 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
             .and_then(|v| v.as_str())
             .map(str::to_owned);
     }
+    if let Some(raw) = request.args.get("tab_id")
+        && (raw.as_str().is_none()
+            || request
+                .target
+                .tab_id
+                .as_deref()
+                .is_some_and(|id| Some(id) != raw.as_str()))
+    {
+        let _ = envelope.reply_tx.send(ActionResponse::err(
+            request,
+            ActionStatus::StaleTarget,
+            "invalid_tab_id",
+            "Invalid or conflicting tab target",
+        ));
+        return;
+    }
     let requested_window = request.target.window_id.as_deref();
     let requested_tab = request
         .target
         .tab_id
         .as_deref()
         .or_else(|| request.args.get("tab_id").and_then(|v| v.as_str()));
+    let requested_tab = requested_tab.or_else(|| {
+        (action == "tab.split")
+            .then(|| request.args.get("primary_tab_id")?.as_str())
+            .flatten()
+    });
     let explicit = requested_window.is_some() || requested_tab.is_some();
     let candidates: Vec<_> = live
         .iter()
@@ -294,6 +325,26 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
         ));
         return;
     };
+    if owner
+        && !is_live_automation_action(action)
+        && let Some(expected) = request.target.document_id
+    {
+        let shell = entity.read(cx);
+        let ctrl = &shell.controller;
+        let tab = requested_tab.map_or_else(|| ctrl.active_tab_id(), |id| id.parse().ok());
+        let revision = tab
+            .and_then(|id| ctrl.tab(id)?.view_id)
+            .map(|view| shell.views.get(&view).map_or(1, |v| v.document_id().max(1)));
+        if revision != Some(expected) {
+            let _ = envelope.reply_tx.send(ActionResponse::err(
+                request,
+                ActionStatus::StaleTarget,
+                "stale_document",
+                "The requested document is no longer current",
+            ));
+            return;
+        }
+    }
     if owner && action == "window.focus" {
         let id = entity.read(cx).controller.window_id().to_string();
         let response = match handle.update(cx, |_, window, _| window.activate_window()) {

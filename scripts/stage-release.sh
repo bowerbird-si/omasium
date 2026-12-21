@@ -146,7 +146,7 @@ install -Dm644 docs/implementation-status.md "${BUNDLE}/docs/implementation-stat
 install -m644 docs/{implementation-roadmap,media-playback-plan,auth-extensions}.md "${BUNDLE}/docs/"
 install -m644 SECURITY.md "${BUNDLE}/SECURITY.md"
 # A local opt-in build verifies and tests the separately obtained engine.
-install -Dm755 scripts/media-engine scripts/media-playback -t "$BUNDLE/scripts"
+install -Dm755 scripts/media-engine scripts/media-playback scripts/install-user -t "$BUNDLE/scripts"
 install -Dm644 fixtures/compat-probe/{media-webgl-pdf.html,playback.js,compute.wasm,sample.pdf,tone.wav} -t "$BUNDLE/fixtures/compat-probe"
 if [[ ! -f LICENSE ]]; then
   echo "Missing repository root LICENSE file" >&2

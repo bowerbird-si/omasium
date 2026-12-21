@@ -211,8 +211,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # v0.3.0 on x86_64 imports GLIBC_2.43. Test its upgrade on a compatible
-  # runner while keeping both new builds on the Ubuntu 24.04 baseline.
+  # Exercise upgrades from the previous stable release on the supported baseline.
   upgrade-linux:
     needs: build-linux
     runs-on: ${{ matrix.runner }}
@@ -223,7 +222,7 @@ jobs:
       matrix:
         include:
           - arch: x86_64
-            runner: ubuntu-26.04
+            runner: ubuntu-24.04
           - arch: aarch64
             runner: ubuntu-24.04-arm
     steps:
@@ -245,13 +244,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           case "$(uname -m)" in
-            x86_64) sha=6ce8c7d05d76093acda9049402bd845ce19448273f2da98899ed0d9211c4ae27 ;;
-            aarch64) sha=f5908f3935e9e990f96779a4d4e076819c8f87177df792b85201fc962a2a5443 ;;
+            x86_64) sha=43df3c2a9ae3faf2d1a7140efa0a08bdde4d34c655af8099f09268fdd057f786 ;;
+            aarch64) sha=685630f51c84934eb9b4ebb5f881eedbcf7c394effd6797e0de880d9fb3e345c ;;
             *) exit 2 ;;
           esac
-          archive="omasium-0.3.0-linux-$(uname -m).tar.zst"
+          archive="omasium-0.4.0-linux-$(uname -m).tar.zst"
           mkdir -p "$RUNNER_TEMP/previous"
-          gh release download v0.3.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
+          gh release download v0.4.0 -R bowerbird-si/omasium -p "$archive" -D "$RUNNER_TEMP"
           unset GH_TOKEN
           echo "$sha  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar --zstd -xf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP/previous" --strip-components=1

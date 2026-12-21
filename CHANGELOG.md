@@ -1,5 +1,13 @@
 # Omasium changelog
 
+## v0.4.1 (2026-12-21)
+
+- Keep your media engine on upgrades with the Arch recipe or the new portable `scripts/install-user` installer. New installations default to stock CEF 158. For H.264 and AAC select [Magnetite CEF 160](https://github.com/bowerbird-si/omasium/blob/v0.4.1/docs/media-playback-plan.md#using-the-optional-media-engine). The third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching.
+- Check for stable releases with **Ctrl+K → >Check for updates** or `omasium --check-updates`. The check runs on request and does not install software.
+- Move and reattach live tabs, manage splits and reorder tabs from the CLI and MCP. Source window and document checks prevent stale moves. Reload and history commands act on the specified tab.
+- Verify H.264 video frames and AAC samples through fullscreen and picture-in-picture. Three public X posts played and resumed after tab switches on ARM64 with the optional engine.
+- Exercise native WebAuthn sign-in and registration prompts, cancellation, retry and broker suspension. [Physical iPhone sign-in and signed-in X playback](https://github.com/bowerbird-si/omasium/blob/v0.4.1/docs/implementation-status.md#hands-on-checks-still-needed) still need hands-on verification.
+
 ## v0.4.0 (2026-12-20)
 
 - Enable native H.264 and AAC with the optional [Magnetite CEF 160 build](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0). Three public X posts that failed in v0.3.0 played in this build on ARM64. The standard downloads still use stock CEF 158.

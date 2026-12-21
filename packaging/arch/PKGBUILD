@@ -1,7 +1,7 @@
 # Maintainer: Bowerbird / Omasium Maintainers <https://github.com/bowerbird-si/omasium>
 pkgname=omasium-bin
-pkgver=0.4.0
-_tagver=0.4.0
+pkgver=0.4.1
+_tagver=0.4.1
 # Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
 epoch=1
 pkgrel=1
@@ -49,8 +49,15 @@ source_aarch64=("https://github.com/bowerbird-si/omasium/releases/download/v${_t
 sha256sums_x86_64=('SKIP')
 sha256sums_aarch64=('SKIP')
 
-# Opt in at build time. The public Omasium archive always contains stock CEF.
-_engine=${OMASIUM_MEDIA_ENGINE:-stock}
+# Only an earlier system-wide opt-in carries forward. An explicit choice wins.
+_installed_engine() {
+  if [[ -r $1 ]] && grep -Eq '"url":[[:space:]]*"https://github[.]com/magnetite-browser/magnetite-cef/releases/download/' "$1"; then
+    echo magnetite
+  else
+    echo stock
+  fi
+}
+_engine=${OMASIUM_MEDIA_ENGINE:-$(_installed_engine "/usr/share/doc/$pkgname/BUILD_MANIFEST.json")}
 if [[ $_engine == magnetite ]]; then
   makedepends=('python' 'ffmpeg')
   _media_base="https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0"
@@ -70,8 +77,13 @@ build() {
     magnetite)
       local archive=$_x86
       if [[ $CARCH == aarch64 ]]; then archive=$_arm; fi
+      local tmp
+      tmp=$(mktemp -d "$srcdir/omasium-stage.XXXXXXXX")
       "${srcdir}/omasium-${_tagver}-linux-${CARCH}/scripts/media-engine" \
-        --archive "$srcdir/$archive" --output "$srcdir/omasium-media"
+        --archive "$srcdir/$archive" --output "$tmp/bundle" || return 1
+      rm -rf -- "${srcdir:?}/omasium-media"
+      mv "$tmp/bundle" "$srcdir/omasium-media"
+      rmdir "$tmp"
       ;;
     *) echo "Choose stock or magnetite for OMASIUM_MEDIA_ENGINE" >&2; return 1 ;;
   esac

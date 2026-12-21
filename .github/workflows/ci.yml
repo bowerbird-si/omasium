@@ -99,6 +99,9 @@ jobs:
           grep -q 'with SHA-256' "$RUNNER_TEMP/error"
           [[ ! -e $RUNNER_TEMP/result ]]
 
+      - name: Check portable upgrades and engine persistence
+        run: scripts/test-install-user
+
       - name: Check Arch upgrades and generated metadata
         run: |
           docker run --rm -v "$PWD:/work:ro" -w /work archlinux:base-devel \

@@ -1,0 +1,84 @@
+#!/usr/bin/env python3
+"""Check portable updates in a disposable home with tiny, offline release fixtures."""
+
+import hashlib
+import json
+import os
+import platform
+import shutil
+import subprocess as sp
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+with tempfile.TemporaryDirectory() as tmp:
+    home = Path(tmp) / "Test Home"
+    local = home / ".local"
+    bundle = Path(tmp) / "archive"
+    current = local / "opt/omasium-current"
+    desktop = home / "data/applications/omasium-local.desktop"
+    env = dict(os.environ, HOME=str(home), XDG_DATA_HOME=str(home / "data"))
+    for folder in ("scripts", "bin", "lib/omasium", "docs", "share/applications"):
+        (bundle / folder).mkdir(parents=True)
+    shutil.copy2(ROOT / "scripts/install-user", bundle / "scripts")
+    shutil.copy2(ROOT / "packaging/omasium.desktop", bundle / "share/applications")
+    names = ("bin/omasium", "bin/omasium-ctl", "bin/omasium-mcp", "lib/omasium/omasium-cef")
+    for path in (*names, "README.md", "SECURITY.md", "lib/omasium/libcef.so"):
+        (bundle / path).write_bytes(b"fixture")
+    digest = hashlib.sha256(b"fixture").hexdigest()
+    helper = bundle / "scripts/media-engine"
+    helper.write_text("""#!/usr/bin/env python3
+import sys, json, shutil
+from pathlib import Path
+assert "--download" in sys.argv
+dest = Path(sys.argv[sys.argv.index("--output") + 1])
+shutil.copytree(Path(__file__).resolve().parents[1], dest)
+path = dest / "BUILD_MANIFEST.json"
+data = json.loads(path.read_text())
+data["engine_source"] = {"url":"https://github.com/magnetite-browser/magnetite-cef/releases/download/fixture",
+                         "attestation_verified": "--attest" in sys.argv}
+data["media"]["h264_aac_playback"] = True
+path.write_text(json.dumps(data))
+""")
+    helper.chmod(0o755)
+
+    def install(version, *flags, ok=True):
+        manifest = {
+            "arch": platform.machine(), "name": "omasium", "version": version, "binary_version": version,
+            "git_sha": version, "dirty_checkout": False, "engine_source": None,
+            "media": {"libcef_sha256": digest}, "executables": dict.fromkeys(names, digest),
+        }
+        (bundle / "BUILD_MANIFEST.json").write_text(json.dumps(manifest))
+        before = current.resolve()
+        run = sp.run([bundle / "scripts/install-user", *flags], env=env, capture_output=True, text=True)
+        assert (run.returncode == 0) == ok, run.stderr
+        if not ok:
+            assert current.resolve() == before
+
+    install("0.4.1")
+    assert current.resolve().name == "omasium-0.4.1-stock"
+    assert (local / "bin/omasium-local").read_bytes() == b"fixture"
+    assert "MimeType=" not in desktop.read_text() and "/usr/bin/omasium" not in desktop.read_text()
+    if shutil.which("desktop-file-validate"):
+        sp.run(["desktop-file-validate", desktop], check=True)
+    install("0.4.1")
+    install("0.4.1", "--engine", "magnetite")
+    install("0.4.1", "--engine", "stock")
+    assert current.resolve().name == "omasium-0.4.1-stock"
+    install("0.4.2", "--engine", "magnetite", "--attest")
+    assert current.resolve().name == "omasium-0.4.2-magnetite"
+    install("0.4.3")
+    assert current.resolve().name == "omasium-0.4.3-magnetite"
+    install("0.4.2", ok=False)
+    helper.write_text("#!/bin/sh\nexit 1\n")
+    install("0.4.4", ok=False)
+    install("0.4.4", "--engine", "stock")
+    assert current.resolve().name == "omasium-0.4.4-stock"
+    (bundle / "bin/omasium-ctl").write_bytes(b"modified")
+    install("0.4.5", ok=False)
+    (bundle / "bin/omasium-ctl").write_bytes(b"fixture")
+    desktop.unlink()
+    desktop.write_text("unmanaged")
+    install("0.4.5", ok=False)
+    assert desktop.read_text() == "unmanaged"
+    print("Portable upgrade, engine selection, rollback on failure and launcher checks passed.")

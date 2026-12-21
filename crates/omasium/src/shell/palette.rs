@@ -879,6 +879,18 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
         shortcut: None,
     },
     ShellCommandDef {
+        id: "updates.check",
+        title: "Check for updates",
+        subtitle: "Compare this version with the latest stable Omasium release on GitHub",
+        shortcut: None,
+    },
+    ShellCommandDef {
+        id: "updates.open",
+        title: "Open Omasium releases",
+        subtitle: "View release notes and installation options on GitHub",
+        shortcut: None,
+    },
+    ShellCommandDef {
         id: "passkey.check_phone",
         title: "Check phone passkeys",
         subtitle: "Check Bluetooth before using an iPhone or Android passkey",

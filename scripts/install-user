@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Install a verified portable Omasium release, retaining the selected engine."""
+
+import argparse
+import hashlib
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PROGRAMS = ("omasium", "omasium-ctl", "omasium-mcp")
+DESKTOP = Path("share/applications/omasium-local.desktop")
+UPSTREAM = "https://github.com/magnetite-browser/magnetite-cef/releases/download/"
+
+
+def manifest(root):
+    data = json.loads((root / "BUILD_MANIFEST.json").read_text())
+    if (data["name"] != "omasium" or data["arch"] != platform.machine()
+            or data["dirty_checkout"] is not False or data["version"] != data["binary_version"]
+            or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", data["version"])):
+        raise SystemExit("Expected a clean stable release for this machine")
+    return data
+
+
+def engine(data):
+    source = data["engine_source"]
+    if source is None:
+        return "stock"
+    if source["url"].startswith(UPSTREAM) and data["media"]["h264_aac_playback"] is True:
+        return "magnetite"
+    raise SystemExit("Unrecognized runtime. Cannot determine the previous engine choice.")
+
+
+def verify(root, data):
+    expected = {f"bin/{app}" for app in PROGRAMS} | {"lib/omasium/omasium-cef"}
+    if set(data["executables"]) != expected:
+        raise SystemExit("Unexpected executable list")
+    files = {**data["executables"], "lib/omasium/libcef.so": data["media"]["libcef_sha256"]}
+    for name, digest in files.items():
+        path = root / name
+        if not path.resolve(strict=True).is_relative_to(root.resolve()):
+            raise SystemExit(f"File outside release directory: {name}")
+        with path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise SystemExit(f"Modified release file: {name}")
+
+
+def desktop(dest, current):
+    path = current / "bin/omasium"
+    # Exec has its own quoting rules. Avoid interpreting path characters as field codes.
+    if any(c in str(path) for c in '%"\\`$\n\r'):
+        raise SystemExit("Unsupported launcher path")
+    template = (dest / "share/applications/omasium.desktop").read_text()
+    lines = []
+    for line in template.splitlines():
+        if line.startswith("MimeType="):
+            continue
+        if line == "Name=Omasium":
+            line = "Name=Omasium (local)"
+        elif line == "Icon=omasium":
+            line = f"Icon={current}/share/icons/hicolor/scalable/apps/omasium.svg"
+        elif line.startswith("Exec=/usr/bin/omasium"):
+            line = line.replace("/usr/bin/omasium", f'"{path}"', 1)
+        lines.append(line)
+    (dest / DESKTOP).write_text("\n".join(lines) + "\n")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--engine", choices=["stock", "magnetite"], help="override the previous choice")
+    parser.add_argument("--archive", type=Path, help="local pinned Magnetite archive instead of downloading")
+    parser.add_argument("--attest", action="store_true", help="also verify Magnetite provenance using gh")
+    args = parser.parse_args()
+    if platform.system() != "Linux":
+        parser.error("Linux is required")
+    source = manifest(ROOT)
+    if engine(source) != "stock":
+        parser.error("Run from an extracted, verified Omasium release")
+    local = Path.home() / ".local"
+    opt = local / "opt"
+    current = opt / "omasium-current"
+    previous = None
+    if current.is_symlink():
+        old = current.resolve(strict=True)
+        previous = manifest(old)
+        if old != opt.resolve() / f"omasium-{previous['version']}-{engine(previous)}" or not (old / DESKTOP).is_file():
+            parser.error(f"Existing link is unmanaged: {current}")
+    elif current.exists():
+        parser.error(f"Refusing to replace {current}")
+    elif (opt / "omasium-0.4.0/BUILD_MANIFEST.json").is_file():
+        previous = manifest(opt / "omasium-0.4.0")
+    version = source["version"]
+    if previous and tuple(map(int, previous["version"].split("."))) > tuple(map(int, version.split("."))):
+        parser.error("Refusing to downgrade the installed browser")
+    choice = args.engine or (engine(previous) if previous else "stock")
+    if choice == "stock" and (args.archive or args.attest):
+        parser.error("Choose --engine magnetite to use --archive or --attest")
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or local / "share")
+    links = {local / f"bin/{app}-local": current / "bin" / app for app in PROGRAMS}
+    links[data_home / "applications" / DESKTOP.name] = current / DESKTOP
+    for link, target in links.items():
+        if os.path.lexists(link) and (not link.is_symlink() or link.readlink() != target):
+            parser.error(f"Refusing to replace unmanaged launcher {link}")
+    dest = opt / f"omasium-{version}-{choice}"
+    if os.path.lexists(dest) and (dest.is_symlink() or not (dest / DESKTOP).is_file()
+                                 or (dest / DESKTOP).is_symlink()):
+        parser.error(f"Unmanaged destination already exists: {dest}")
+    print(f"Installing Omasium {version} ({choice}) into {dest}", flush=True)
+    verify(ROOT, source)
+    opt.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=opt) as tmp:
+        staged = Path(tmp) / "bundle"
+        if dest.exists():
+            staged = dest
+        elif choice == "magnetite":
+            flags = ["--archive", args.archive] if args.archive else ["--download"]
+            if args.attest:
+                flags.append("--attest")
+            subprocess.run([ROOT / "scripts/media-engine", *flags, "--output", staged], check=True)
+        else:
+            for folder in ("bin", "lib", "docs", "share"):
+                shutil.copytree(ROOT / folder, staged / folder, symlinks=True)
+            for doc in ("BUILD_MANIFEST.json", "README.md", "SECURITY.md"):
+                shutil.copy2(ROOT / doc, staged / doc)
+        installed = manifest(staged)
+        if (engine(installed) != choice or installed["version"] != version
+                or installed["git_sha"] != source["git_sha"]
+                or installed["executables"] != source["executables"]
+                or (args.attest and not installed["engine_source"]["attestation_verified"])):
+            parser.error("Installed build does not match the selected release and engine")
+        verify(staged, installed)
+        if staged != dest:
+            desktop(staged, current)
+        for link, target in links.items():
+            link.parent.mkdir(parents=True, exist_ok=True)
+            if not link.is_symlink():
+                link.symlink_to(target)
+        if staged != dest:
+            staged.rename(dest)
+        new = Path(tmp) / "current"
+        new.symlink_to(dest)
+        new.replace(current)
+    print("Installed omasium-local. Quit Omasium and back up your profile before switching engines.")
+
+
+if __name__ == "__main__":
+    main()

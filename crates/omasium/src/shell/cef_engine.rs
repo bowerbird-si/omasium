@@ -2248,6 +2248,12 @@ impl ShellController {
         Ok(())
     }
 
+    pub fn reorder_tab(&mut self, tab: TabId, index: usize) -> Result<(), CoreError> {
+        self.state.reorder_tab(self.window_id, tab, index)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
     /// Move an open tab into `target_folder` (or back to ungrouped tabs when `None`).
     pub fn move_tab_to_folder(
         &mut self,
@@ -3350,6 +3356,25 @@ impl ShellController {
             effects.extend(self.engine.drain_effects());
         }
         Ok((secondary, effects))
+    }
+
+    /// Pair two specific existing tabs without substituting a focused tab.
+    pub fn split_existing_tabs(
+        &mut self,
+        primary: TabId,
+        secondary: TabId,
+        options: SplitOptions,
+    ) -> Result<Vec<EngineEffect>, CoreError> {
+        self.state.split_tabs(
+            self.window_id,
+            primary,
+            secondary,
+            options,
+            &mut self.engine,
+        )?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.show_all_visible_views_in_active_window();
+        Ok(self.engine.drain_effects())
     }
 
     /// Pair `target_tab_id` with the active tab in a 2-pane split (replacing any prior split

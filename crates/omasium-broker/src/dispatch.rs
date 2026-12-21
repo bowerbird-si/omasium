@@ -1388,6 +1388,7 @@ impl<E: Engine> BrokerHost<E> {
             "tab.split_ratio" => self.exec_tab_split_ratio(req),
             "tab.detach" => self.exec_tab_detach(req),
             "tab.attach" => self.exec_tab_attach(req),
+            "tab.move" if caller.is_owner() => self.exec_tab_attach(req),
 
             // --- Organization ---
             "organization.stash" | "workspace.stash_tabs" => {
@@ -2175,9 +2176,64 @@ impl<E: Engine> BrokerHost<E> {
             Ok(id) => id,
             Err(resp) => return *resp,
         };
-        let target_win_id = match resolve_window_id(&self.state, req, false) {
-            Ok(id) => id,
-            Err(resp) => return *resp,
+        let moving = req.action.as_str() == "tab.move";
+        let folder = req.args.get("folder_id");
+        let destination = req.args.get("window_id");
+        if (folder.is_some() || destination.is_some())
+            && let Some(source) = &req.target.window_id
+            && self
+                .state
+                .tab(tab_id)
+                .is_none_or(|t| t.window_id.to_string() != *source)
+        {
+            return ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "window_unavailable",
+                "Tab changed windows",
+            );
+        }
+        if let Some(value) = folder {
+            if !moving || destination.is_some() {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Unsupported,
+                    "invalid_destination",
+                    "Choose one destination",
+                );
+            }
+            let Some(id) = value.as_str().and_then(|id| id.parse::<FolderId>().ok()) else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "invalid_folder_id",
+                    "Invalid destination folder",
+                );
+            };
+            if let Err(e) = self.state.move_tab_to_folder(tab_id, Some(id)) {
+                return map_core_error(req, e);
+            }
+            return ActionResponse::ok(
+                req,
+                json!({"tab_id":tab_id.to_string(), "folder_id":id.to_string(), "moved":true}),
+            );
+        }
+        let target_win_id = if let Some(value) = destination {
+            let Some(id) = value.as_str().and_then(|id| id.parse::<WindowId>().ok()) else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "invalid_window_id",
+                    "Invalid destination window",
+                );
+            };
+            id
+        } else {
+            // Compatibility for pre-0.4.1 callers that supplied only target.window_id.
+            match resolve_window_id(&self.state, req, false) {
+                Ok(id) => id,
+                Err(resp) => return *resp,
+            }
         };
         let mode = match req.args.get("mode").and_then(Value::as_str) {
             Some("split") => {
@@ -2206,7 +2262,7 @@ impl<E: Engine> BrokerHost<E> {
             "window_id": target_win_id.to_string(),
         });
         let evt = self.emit_event(
-            "tab.attached",
+            if moving { "tab.moved" } else { "tab.attached" },
             Some(&req.request_id),
             TargetRef::tab(tab_id.to_string()),
             payload.clone(),

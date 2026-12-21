@@ -1,6 +1,8 @@
 //! Live moves preserve the browser's ViewId, document and profile.
 use super::*;
+use omasium_core::{SplitOptions, WindowId};
 use omasium_protocol::{ActionResponse, ActionStatus};
+use serde_json::Value;
 use serde_json::json;
 
 type Payload = (DetachedTabTransfer, Option<DetachedSurfaceSnapshot>);
@@ -55,6 +57,12 @@ impl Completion {
             return;
         };
         if let Some(env) = self.reply {
+            if let Some(fold) = env.request.args.get("fold_rail").and_then(Value::as_bool) {
+                destination.update(cx, |shell, cx| {
+                    shell.controller.set_rail_folded(fold);
+                    cx.notify();
+                });
+            }
             let shell = destination.read(cx);
             let ctrl = &shell.controller;
             let _ = env.reply_tx.send(ActionResponse::ok(
@@ -66,13 +74,145 @@ impl Completion {
                     "view_id":ctrl.active_view_id().map(ViewId::raw),
                     "url":ctrl.active_tab().map(|t| &t.current_url),
                     "detached": payload.is_some(),
+                    "rail_folded":ctrl.rail_folded(),
                 }),
             ));
         }
     }
 }
 
+fn pane(value: &Value) -> Option<SplitPane> {
+    match value.as_str()? {
+        "primary" => Some(SplitPane::Primary),
+        "secondary" => Some(SplitPane::Secondary),
+        _ => None,
+    }
+}
+
+fn split_options(args: &Value) -> Option<SplitOptions> {
+    let mut options = SplitOptions::default();
+    if let Some(axis) = args.get("axis") {
+        options.axis = match axis.as_str()? {
+            "horizontal" => SplitAxis::Horizontal,
+            "vertical" => SplitAxis::Vertical,
+            _ => return None,
+        };
+    }
+    if let Some(ratio) = args.get("ratio") {
+        options.ratio = omasium_core::clamp_split_ratio(ratio.as_f64()? as f32);
+    }
+    if let Some(focus) = args.get("focused") {
+        options.focused = pane(focus)?;
+    }
+    Some(options)
+}
+
 impl Shell {
+    fn broker_split(
+        &mut self,
+        action: &str,
+        args: &Value,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
+        let ctrl = &mut self.controller;
+        let fx = match action {
+            "tab.split" => ctrl
+                .split_existing_tabs(
+                    args["primary_tab_id"].as_str()?.parse().ok()?,
+                    args["secondary_tab_id"].as_str()?.parse().ok()?,
+                    split_options(args)?,
+                )
+                .ok()?,
+            "tab.focus_pane" => ctrl.focus_split_pane(pane(&args["pane"])?).ok()?,
+            "tab.unsplit" => ctrl.unsplit_active().ok()?,
+            "tab.swap_panes" => {
+                ctrl.swap_split_panes().ok()?;
+                vec![]
+            }
+            "tab.flip_split" => {
+                ctrl.flip_split_axis().ok()?;
+                vec![]
+            }
+            "tab.split_ratio" => {
+                ctrl.set_split_ratio(split_options(args)?.ratio).ok()?;
+                vec![]
+            }
+            _ => return None,
+        };
+        self.apply_engine_effects(fx, window, cx);
+        self.sync_active_native_page(window, cx);
+        self.sync_note_editor_for_active_tab(window, cx);
+        self.controller.save_session_snapshot();
+        let ctrl = &self.controller;
+        let Some(info) = ctrl.active_split() else {
+            return Some(json!({"window_id":ctrl.window_id().to_string(), "split":false}));
+        };
+        Some(json!({
+            "window_id":ctrl.window_id().to_string(), "split":true,
+            "pair_id": ctrl.tab(info.primary)?.split_pair_id?.to_string(),
+            "primary_tab_id":info.primary.to_string(), "secondary_tab_id":info.secondary.to_string(),
+            "focused":if info.focused == SplitPane::Primary {"primary"} else {"secondary"},
+            "axis":if info.axis == SplitAxis::Vertical {"vertical"} else {"horizontal"}, "ratio":info.ratio,
+        }))
+    }
+
+    fn broker_move(
+        &mut self,
+        req: &omasium_protocol::ActionRequest,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Value> {
+        // Moves require an explicit source tab. An invalid destination must not
+        // fall through to a different window, even when focus has changed.
+        let args = &req.args;
+        let tab: TabId = req
+            .target
+            .tab_id
+            .as_deref()
+            .or_else(|| args["tab_id"].as_str())?
+            .parse()
+            .ok()?;
+        if req.action.as_str() == "tab.reorder" {
+            let index = usize::try_from(args["index"].as_u64()?).ok()?;
+            self.controller.reorder_tab(tab, index).ok()?;
+            let id = self.controller.window_id();
+            return Some(
+                json!({"tab_id":tab.to_string(), "window_id":id.to_string(), "index":self.controller.state().window(id)?.tab_index(tab)}),
+            );
+        }
+        let view = self.controller.tab(tab)?.view_id.map(ViewId::raw);
+        if let Some(folder) = args.get("folder_id") {
+            if req.action.as_str() != "tab.move" || args.get("window_id").is_some() {
+                return None;
+            }
+            let folder = folder.as_str()?.parse().ok()?;
+            self.controller.move_tab_to_folder(tab, Some(folder)).ok()?;
+            return Some(
+                json!({"tab_id":tab.to_string(), "folder_id":folder.to_string(), "moved":true}),
+            );
+        }
+        let destination: WindowId = args["window_id"].as_str()?.parse().ok()?;
+        let split = match args.get("mode") {
+            None => None,
+            Some(mode) if mode == "tab" => None,
+            Some(mode) if mode == "split" && req.action.as_str() == "tab.attach" => {
+                Some(split_options(args)?)
+            }
+            _ => return None,
+        };
+        if split.is_none() && (args.get("axis").is_some() || args.get("ratio").is_some()) {
+            return None;
+        }
+        self.move_to_browser(tab, Some(destination), split, window, cx)
+            .then(|| {
+                json!({
+                    "tab_id":tab.to_string(), "view_id":view, "window_id":destination.to_string(),
+                    "moved":true, "attached":true, "split":split.is_some(),
+                })
+            })
+    }
+
     pub(super) fn handle_window_broker_action(
         &mut self,
         env: BrokerRequestEnvelope,
@@ -97,6 +237,32 @@ impl Shell {
             .or_else(|| req.args.get("tab_id").and_then(|v| v.as_str()))
             .map_or_else(|| self.controller.active_tab_id(), |id| id.parse().ok());
         match req.action.as_str() {
+            "tab.attach" | "tab.move" | "tab.reorder"
+                if self.window_mode == WindowMode::Browser =>
+            {
+                if let Some(result) = self.broker_move(req, window, cx) {
+                    let _ = env.reply_tx.send(ActionResponse::ok(req, result));
+                } else {
+                    fail(
+                        Some(env),
+                        "Specify a tab and one compatible destination. A split needs an unpaired active tab.",
+                    );
+                }
+            }
+            "tab.split" | "tab.swap_panes" | "tab.flip_split" | "tab.unsplit"
+            | "tab.focus_pane" | "tab.split_ratio"
+                if self.window_mode == WindowMode::Browser =>
+            {
+                if let Some(result) = self.broker_split(req.action.as_str(), &req.args, window, cx)
+                {
+                    let _ = env.reply_tx.send(ActionResponse::ok(req, result));
+                } else {
+                    fail(Some(env), "Invalid split options or unavailable panes");
+                }
+            }
+            "tab.detach" if req.args.get("fold_rail").is_some_and(|v| !v.is_boolean()) => {
+                fail(Some(env), "fold_rail must be a boolean")
+            }
             "window.open" | "peek.open" | "pip.open" => {
                 let mode = match req.action.as_str() {
                     "peek.open" => WindowMode::Peek,
@@ -199,13 +365,14 @@ impl Shell {
     fn take_transfer(
         &mut self,
         tab: TabId,
+        allow_last: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<Payload> {
         if self.is_private_step_active() {
             return None;
         }
-        let (transfer, effects) = if self.window_mode.is_minimal_chrome() {
+        let (transfer, effects) = if allow_last || self.window_mode.is_minimal_chrome() {
             self.controller.take_for_promotion(tab)
         } else {
             self.controller.detach_tab_live(tab)
@@ -218,7 +385,7 @@ impl Shell {
             .view_id
             .and_then(|id| self.detach_view_surface_for_transfer(id, window, cx));
         self.apply_engine_effects(effects, window, cx);
-        if !self.window_mode.is_minimal_chrome() {
+        if !self.window_mode.is_minimal_chrome() && self.controller.tab_count() != 0 {
             self.sync_active_native_page(window, cx);
             self.sync_note_editor_for_active_tab(window, cx);
             self.controller.save_session_snapshot();
@@ -230,13 +397,24 @@ impl Shell {
     fn receive_transfer(
         &mut self,
         payload: &Payload,
+        split: Option<(TabId, SplitOptions)>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         let (transfer, surface) = payload;
-        let Ok((_, fx)) = self.controller.attach_detached_tab(transfer) else {
+        let Ok((_, mut fx)) = self.controller.attach_detached_tab(transfer) else {
             return false;
         };
+        if let Some((primary, options)) = split {
+            let Ok(split_fx) =
+                self.controller
+                    .split_existing_tabs(primary, transfer.tab_id, options)
+            else {
+                let _ = self.controller.take_for_promotion(transfer.tab_id);
+                return false;
+            };
+            fx.extend(split_fx);
+        }
         if let Some(snap) = surface
             && let Err(err) = self.attach_transferred_view_surface(snap.clone(), window, cx)
         {
@@ -254,7 +432,7 @@ impl Shell {
     }
 
     fn restore_transfer(&mut self, payload: &Payload, window: &mut Window, cx: &mut Context<Self>) {
-        let restored = self.receive_transfer(payload, window, cx);
+        let restored = self.receive_transfer(payload, None, window, cx);
         if restored && let Some(session) = cx.try_global::<Session>() {
             session.resume();
         }
@@ -294,7 +472,7 @@ impl Shell {
             }
             self.open_page_in_new_tab(Page::Start, window, cx);
         }
-        let Some(payload) = self.take_transfer(tab, window, cx) else {
+        let Some(payload) = self.take_transfer(tab, false, window, cx) else {
             fail(reply, "Tab unavailable for transfer");
             return;
         };
@@ -324,12 +502,19 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.move_to_browser(tab, window, cx) {
+        if !self.move_to_browser(tab, None, None, window, cx) {
             self.detach_tab_to_new_window(tab, window, cx);
         }
     }
 
-    fn move_to_browser(&mut self, tab: TabId, window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn move_to_browser(
+        &mut self,
+        tab: TabId,
+        requested: Option<WindowId>,
+        split: Option<SplitOptions>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
         let Some(private) = self.controller.tab(tab).map(|t| t.is_private) else {
             return false;
         };
@@ -340,22 +525,33 @@ impl Shell {
                 }
                 let shell = weak.upgrade()?;
                 let dest = shell.read(cx);
+                let pair = if let Some(options) = split {
+                    let primary = dest.controller.active_tab_id()?;
+                    if dest.controller.tab(primary)?.split_pair_id.is_some() {
+                        return None;
+                    }
+                    Some((primary, options))
+                } else {
+                    None
+                };
                 (dest.window_mode == WindowMode::Browser
+                    && requested.is_none_or(|id| dest.controller.window_id() == id)
                     && !dest.is_private_step_active()
                     && dest.controller.is_private_workspace_active() == private)
-                    .then_some((*h, shell))
+                    .then_some((*h, shell, pair))
             })
         });
-        let Some((handle, entity)) = target else {
+        let Some((handle, entity, pair)) = target else {
             return false;
         };
-        let Some(payload) = self.take_transfer(tab, window, cx) else {
+        let Some(payload) = self.take_transfer(tab, requested.is_some(), window, cx) else {
             return false;
         };
         let moved = handle
             .update(cx, |_, win, cx| {
-                let accepted =
-                    entity.update(cx, |shell, cx| shell.receive_transfer(&payload, win, cx));
+                let accepted = entity.update(cx, |shell, cx| {
+                    shell.receive_transfer(&payload, pair, win, cx)
+                });
                 if accepted {
                     win.activate_window();
                 }
@@ -366,13 +562,24 @@ impl Shell {
             self.restore_transfer(&payload, window, cx);
             return false;
         }
+        // An apparently empty window can still own tabs in other workspaces.
+        let close_source = self.window_mode.is_minimal_chrome()
+            || self
+                .controller
+                .state()
+                .windows()
+                .iter()
+                .all(|w| w.tabs.is_empty());
+        if !close_source && self.controller.tab_count() == 0 {
+            self.open_page_in_new_tab(Page::Start, window, cx);
+        }
         if let Some(session) = cx.try_global::<Session>() {
-            if self.window_mode.is_minimal_chrome() {
+            if close_source {
                 session.close(window.window_handle().window_id().as_u64());
             }
             session.resume();
         }
-        if self.window_mode.is_minimal_chrome() {
+        if close_source {
             window.remove_window();
         }
         true
@@ -391,7 +598,7 @@ impl Shell {
             return false;
         }
         if let Some(tab) = self.controller.active_tab_id()
-            && self.move_to_browser(tab, window, cx)
+            && self.move_to_browser(tab, None, None, window, cx)
         {
             return true;
         }

@@ -269,6 +269,7 @@ pub(crate) struct Shell {
     pub(crate) held_ctrl: HeldCtrlHints,
     pub(crate) ctrl_hint_task: Option<Task<()>>,
     pub(crate) switcher_delay_task: Option<Task<()>>,
+    checking_updates: bool,
     pub(crate) toast_task: Option<Task<()>>,
     pub(crate) download_pill_task: Option<Task<()>>,
     pub(crate) mpris: MprisBridge,
@@ -1354,6 +1355,7 @@ impl Shell {
             held_ctrl: HeldCtrlHints::new(),
             ctrl_hint_task: None,
             switcher_delay_task: None,
+            checking_updates: false,
             toast_task: None,
             download_pill_task: None,
             mpris,
@@ -1810,6 +1812,15 @@ impl Shell {
             action_name.as_str(),
             "window.open"
                 | "tab.detach"
+                | "tab.attach"
+                | "tab.move"
+                | "tab.reorder"
+                | "tab.split"
+                | "tab.swap_panes"
+                | "tab.flip_split"
+                | "tab.unsplit"
+                | "tab.focus_pane"
+                | "tab.split_ratio"
                 | "peek.open"
                 | "peek.promote"
                 | "peek.close"
@@ -3686,6 +3697,10 @@ impl Shell {
                 self.export_bookmarks_html_default(window, cx);
             }
             "config.reload" => self.reload_lua_config(window, cx),
+            "updates.check" => self.check_updates(cx),
+            "updates.open" => {
+                self.open_page_in_new_tab(Page::from_stored_url(updates::RELEASES), window, cx);
+            }
             "passkey.check_phone" => self.check_phone_passkeys(None, cx),
             other => {
                 self.show_toast(
@@ -7543,7 +7558,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
-    let usage = "Usage: omasium [--list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
@@ -7563,6 +7578,16 @@ fn main() {
         });
     let mut positional = Vec::new();
     let mut app_url = None;
+    if raw_args.len() == 1 && raw_args[0] == "--check-updates" {
+        match updates::check() {
+            Ok(msg) => println!("{msg} {}", updates::RELEASES),
+            Err(msg) => {
+                eprintln!("omasium: {msg}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if raw_args.len() == 1 && raw_args[0] == "--list-recovery" {
         if let Err(err) = shell::cef_engine::default_store_path()
             .ok_or_else(|| "No session database path".to_owned())
@@ -8001,6 +8026,7 @@ fn ensure_app_broker_started(cx: &mut App) {
 
 mod web_app;
 use web_app::WebAppLaunch;
+mod updates;
 mod window_dispatch;
 mod window_moves;
 use window_dispatch::dispatch as dispatch_broker_envelope_to_open_window;

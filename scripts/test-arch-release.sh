@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+unset OMASIUM_MEDIA_ENGINE
 dist=$(mktemp -d)
 trap 'rm -rf "$dist"' EXIT
 for version in 0.2.0-alpha.1 0.2.0; do
@@ -21,6 +22,11 @@ for version in 0.2.0-alpha.1 0.2.0; do
     stable="$epoch:$pkgver-$pkgrel"
   fi
 done
+[[ $(_installed_engine "$dist/missing") == stock ]]
+echo '{"engine_source":null}' > "$dist/manifest"
+[[ $(_installed_engine "$dist/manifest") == stock ]]
+echo '{"engine_source":{"url":"https://github.com/magnetite-browser/magnetite-cef/releases/download/160.1.0/cef.tar.bz2"}}' > "$dist/manifest"
+[[ $(_installed_engine "$dist/manifest") == magnetite ]]
 OMASIUM_MEDIA_ENGINE=magnetite scripts/generate-srcinfo.sh "$dist"
 for arch in x86_64 aarch64; do
   [[ $(grep -c "sha256sums_${arch} =" "$dist/.SRCINFO") == 2 ]]

@@ -978,94 +978,79 @@ pub fn dispatch_broker_action_with_private_step(
             },
             Err(resp) => *resp,
         },
-        "tab.navigate" => {
-            let Some(url) = req.args.get("url").and_then(Value::as_str) else {
-                return (
-                    ActionResponse::err(
-                        req,
-                        ActionStatus::Unsupported,
-                        "missing_parameter",
-                        "tab.navigate requires string parameter 'url'",
-                    ),
-                    effects,
-                );
+        "tab.navigate" | "tab.reload" | "tab.back" | "tab.forward" => {
+            let page = if action == "tab.navigate" {
+                let Some(url) = req.args.get("url").and_then(Value::as_str) else {
+                    return (
+                        ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "tab.navigate requires string parameter 'url'",
+                        ),
+                        effects,
+                    );
+                };
+                let Some(page) = Page::resolve(url) else {
+                    return (
+                        ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "invalid_url",
+                            format!("unnavigable URL '{url}'"),
+                        ),
+                        effects,
+                    );
+                };
+                Some(page)
+            } else {
+                None
             };
-            let Some(page) = Page::resolve(url) else {
-                return (
-                    ActionResponse::err(
-                        req,
-                        ActionStatus::Unsupported,
-                        "invalid_url",
-                        format!("unnavigable URL '{url}'"),
-                    ),
-                    effects,
-                );
+            // These controller methods act on the active tab. Never fall back
+            // to a different document when an explicit target cannot be reached.
+            let tab = match resolve_target_tab_id(controller, req, true) {
+                Ok(tab) => tab,
+                Err(response) => return (*response, effects),
             };
-            if let Ok(target_tid) = resolve_target_tab_id(controller, req, false)
-                && controller.active_tab_id() != Some(target_tid)
-                && let Ok(fx) = controller.activate_tab(target_tid)
-            {
-                effects.engine_effects.extend(fx);
+            if controller.active_tab_id() != Some(tab) {
+                match controller.activate_tab(tab) {
+                    Ok(fx) if controller.active_tab_id() == Some(tab) => {
+                        effects.engine_effects.extend(fx)
+                    }
+                    _ => {
+                        return (
+                            ActionResponse::err(
+                                req,
+                                ActionStatus::StaleTarget,
+                                "tab_unavailable",
+                                "Could not activate target tab",
+                            ),
+                            effects,
+                        );
+                    }
+                }
             }
-            match controller.navigate_active(page.clone()) {
+            let mut result = json!({"tab_id":tab.to_string(), "ok":true});
+            let (operation, error) = match page {
+                Some(page) => {
+                    result["url"] = json!(page.address());
+                    (controller.navigate_active(page), "navigate_failed")
+                }
+                None if action == "tab.reload" => (controller.reload_active(), "reload_failed"),
+                None if action == "tab.back" => (controller.go_back_active(), "back_failed"),
+                None => (controller.go_forward_active(), "forward_failed"),
+            };
+            match operation {
                 Ok(fx) => {
                     effects.engine_effects.extend(fx);
                     effects.save_session = true;
-                    ActionResponse::ok(
-                        req,
-                        json!({
-                            "tab_id": controller.active_tab_id().map(|t| t.to_string()),
-                            "url": page.address(),
-                        }),
-                    )
+                    ActionResponse::ok(req, result)
                 }
-                Err(err) => ActionResponse::err(
-                    req,
-                    ActionStatus::Unsupported,
-                    "navigate_failed",
-                    err.to_string(),
-                ),
+                Err(err) => {
+                    ActionResponse::err(req, ActionStatus::Unsupported, error, err.to_string())
+                }
             }
         }
-        "tab.reload" => match controller.reload_active() {
-            Ok(fx) => {
-                effects.engine_effects.extend(fx);
-                ActionResponse::ok(
-                    req,
-                    json!({ "tab_id": controller.active_tab_id().map(|t| t.to_string()) }),
-                )
-            }
-            Err(err) => ActionResponse::err(
-                req,
-                ActionStatus::Unsupported,
-                "reload_failed",
-                err.to_string(),
-            ),
-        },
-        "tab.back" => match controller.go_back_active() {
-            Ok(fx) => {
-                effects.engine_effects.extend(fx);
-                ActionResponse::ok(req, json!({ "ok": true }))
-            }
-            Err(err) => ActionResponse::err(
-                req,
-                ActionStatus::Unsupported,
-                "back_failed",
-                err.to_string(),
-            ),
-        },
-        "tab.forward" => match controller.go_forward_active() {
-            Ok(fx) => {
-                effects.engine_effects.extend(fx);
-                ActionResponse::ok(req, json!({ "ok": true }))
-            }
-            Err(err) => ActionResponse::err(
-                req,
-                ActionStatus::Unsupported,
-                "forward_failed",
-                err.to_string(),
-            ),
-        },
 
         // --- Right Panel (`panel.open`, `panel.close`, `panel.toggle`, `panel.maximize`, `panel.restore`) ---
         "panel.open" => {
