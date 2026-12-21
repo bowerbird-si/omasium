@@ -4279,7 +4279,7 @@ dependencies = [
 
 [[package]]
 name = "omasium"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "anyhow",
  "ash",
@@ -4323,7 +4323,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-automation"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -4344,7 +4344,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-broker"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "getrandom 0.4.4",
  "hex",
@@ -4360,7 +4360,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-cli"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "omasium-automation",
@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-config"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "mlua",
  "serde",
@@ -4394,7 +4394,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-core"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "omasium-engine",
  "serde",
@@ -4404,7 +4404,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-engine"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -4413,7 +4413,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-extensions"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64",
  "crc32fast",
@@ -4431,7 +4431,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-extract"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "html5ever 0.40.1",
  "markup5ever 0.40.0",
@@ -4443,7 +4443,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-library"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hex",
  "omasium-config",
@@ -4462,7 +4462,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-mcp"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "clap",
  "omasium-broker",
@@ -4477,7 +4477,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-notes"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "hex",
  "omasium-broker",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-omarchy"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "async-channel",
  "futures-lite",
@@ -4515,7 +4515,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-protocol"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "omasium-engine",
  "serde",
@@ -4525,7 +4525,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-ram"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "libc",
  "omasium-config",
@@ -4540,7 +4540,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-routing"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "omasium-config",
  "omasium-core",
@@ -4556,7 +4556,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-shield"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "adblock",
  "arc-swap",
@@ -4572,7 +4572,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-store"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "omasium-core",
  "omasium-engine",
@@ -4585,7 +4585,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-sync"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "base64",
  "hex",
@@ -4605,7 +4605,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-vault"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "libc",
  "omasium-broker",
@@ -4620,7 +4620,7 @@ dependencies = [
 
 [[package]]
 name = "omasium-webauthn"
-version = "0.4.2"
+version = "0.4.3"
 dependencies = [
  "addr",
  "base64",

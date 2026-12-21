@@ -48,7 +48,8 @@ use omasium_store::{
 };
 
 use super::host_protocol::{
-    HelperExtensionEvent, HostCommand, ShieldBlockedEntry, ShieldMode as WireShieldMode,
+    CHILD_VIEW_BASE, HelperExtensionEvent, HostCommand, POPUP_VIEW_BASE, ShieldBlockedEntry,
+    ShieldMode as WireShieldMode,
 };
 use super::origin::{canonical_url, host_from_url, tab_display_label};
 
@@ -216,7 +217,7 @@ struct ViewEntry {
 
 /// Live [`omasium_engine::Engine`] implementation translating `BrowserState`
 /// operations into typed [`EngineEffect`]s for the shared `omasium-cef` helper.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ShellEngine {
     next_context_id: u64,
     next_view_id: u64,
@@ -411,11 +412,11 @@ impl Engine for ShellEngine {
             self.next_view_id = view_id.raw().saturating_add(1);
         }
 
-        let page = spec
-            .initial_url
-            .as_deref()
-            .map(Page::from_stored_url)
-            .unwrap_or(Page::Start);
+        let page = match spec.initial_url.as_deref() {
+            Some("about:blank") if adopted.is_some() => Page::Web(Route::Web("about:blank".into())),
+            Some(url) => Page::from_stored_url(url),
+            None => Page::Start,
+        };
         let cef_backed = page.is_web();
         let last_document_id = adopted.and_then(|(_, doc)| doc);
 
@@ -2829,6 +2830,35 @@ impl ShellController {
         Ok((tab_id, self.engine.drain_effects()))
     }
 
+    /// Adopt a Chromium-created child. Never issue CreateView or Navigate here:
+    /// the original request may carry a body and a live window.opener.
+    pub fn adopt_browser_child(
+        &mut self,
+        opener: ViewId,
+        child: ViewId,
+        target: &str,
+        background: bool,
+    ) -> Option<(TabId, Vec<EngineEffect>)> {
+        if child.raw() < CHILD_VIEW_BASE
+            || self.engine.views.contains_key(&child)
+            || !self.is_view_visible(opener)
+            || !(target == "about:blank" || omasium::is_valid_http_url(target))
+        {
+            return None;
+        }
+        let parent = self.tab_by_view(opener)?;
+        let (tab_id, profile_id) = (parent.id, parent.profile_id);
+        self.engine.adopted_view_pending = Some((child, None));
+        let opened = self.open_new_tab_in_profile(
+            Page::Web(Route::Web(target.to_owned())),
+            Some(tab_id),
+            Some(profile_id),
+            !background,
+        );
+        self.engine.adopted_view_pending = None;
+        opened.ok()
+    }
+
     /// Switch focus to `tab_id`, retiring hidden GPU pools via `SetHidden(true)` and
     /// waking `T3: Frozen` tabs instantaneously via `Page.setWebLifecycleState("active")`.
     pub fn activate_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
@@ -3090,6 +3120,7 @@ impl ShellController {
     ) -> Result<(Option<TabId>, Vec<EngineEffect>), CoreError> {
         if let Some(tab) = self.state.tab(tab_id)
             && !tab.is_private
+            && !tab.view_id.is_some_and(|id| id.raw() >= POPUP_VIEW_BASE)
         {
             let former_index = self
                 .state
@@ -3723,10 +3754,21 @@ impl ShellController {
         if !self.persist_session {
             return;
         }
+        // A popup cannot complete its handshake after restart. Snapshot the
+        // normal close transition on a copy, preserving the opener and its split.
+        let mut filtered = None;
+        for (&vid, _) in self.engine.views.range(ViewId::new(POPUP_VIEW_BASE)..) {
+            if let Some(tab) = self.state.tab_by_view(vid) {
+                let (state, engine) =
+                    filtered.get_or_insert_with(|| (self.state.clone(), self.engine.clone()));
+                let _ = state.close_tab(tab.id, engine);
+            }
+        }
+        let state = filtered.as_ref().map_or(&self.state, |(state, _)| state);
         if let Some((owner, key)) = &self.session {
-            owner.publish(*key, &self.state);
+            owner.publish(*key, state);
         } else if let Some(store) = &mut self.store
-            && let Err(e) = store.save_session_snapshot(&self.state)
+            && let Err(e) = store.save_session_snapshot(state)
         {
             eprintln!("omasium: cannot save session: {e}");
         }
@@ -3761,7 +3803,7 @@ impl ShellController {
         let Some(tab) = self.state.tab_by_view(view_id) else {
             return;
         };
-        if tab.is_private {
+        if tab.is_private || view_id.raw() >= POPUP_VIEW_BASE {
             return;
         }
         let cleaned = canonical_url(raw_url);
@@ -4861,6 +4903,7 @@ impl ShellController {
             | HelperExtensionEvent::ContextMenuRequested(_)
             | HelperExtensionEvent::DomSnapshotReady { .. }
             | HelperExtensionEvent::ReaderImageReady { .. }
+            | HelperExtensionEvent::BrowserChildCreated { .. }
             | HelperExtensionEvent::DevToolsStateChanged { .. }
             | HelperExtensionEvent::FindResultUpdated { .. }
             | HelperExtensionEvent::PdfPrintFinished { .. }
@@ -5067,6 +5110,75 @@ mod tests {
         assert_eq!(
             ctrl.tab(reopened_id).unwrap().current_url,
             "omasium://draft/"
+        );
+    }
+
+    #[test]
+    fn popup_keeps_opener_profile_without_replaying_or_persisting_the_handshake() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium.sqlite");
+        let store = Store::open(&db, "local").unwrap();
+        let (mut ctrl, _) = ShellController::new_with_initial_page(Page::Start, Some(store));
+        let profile = ctrl.create_profile("Project").unwrap();
+        let source = Route::Web("https://site.test/login".into());
+        let (parent, _) = ctrl
+            .open_new_tab_in_profile(Page::Web(source.clone()), None, Some(profile), true)
+            .unwrap();
+        let opener = ctrl.active_view_id().unwrap();
+        ctrl.on_cef_committed(opener, 1, &source);
+        let id = ViewId::new(POPUP_VIEW_BASE + 5);
+        let (child, effects) = ctrl
+            .adopt_browser_child(opener, id, "about:blank", false)
+            .unwrap();
+        assert_eq!(ctrl.active_view_id(), Some(id));
+        assert_eq!(ctrl.active_profile_id(), profile);
+        assert!(ctrl.active_page().is_web());
+        assert_eq!(ctrl.active_tab().unwrap().opener_tab_id, Some(parent));
+        assert!(!effects.iter().any(|e| matches!(
+            e,
+            EngineEffect::CreateCefView { .. } | EngineEffect::NavigateCefView { .. }
+        )));
+        ctrl.on_cef_committed(id, 1, &Route::Web("https://provider.test/transform".into()));
+        ctrl.save_session_snapshot();
+        let saved = ctrl.store().unwrap().load_session_snapshot().unwrap();
+        assert_eq!(saved.tabs.len(), 2);
+        assert_eq!(saved.windows[0].active_tab_id, Some(parent));
+        assert_eq!(ctrl.active_view_id(), Some(id));
+        assert_eq!(ctrl.recent_visits(10).len(), 1);
+        assert_eq!(ctrl.close_tab(child).unwrap().0, Some(parent));
+        assert!(!ctrl.has_closed_tabs_to_reopen());
+    }
+
+    #[test]
+    fn private_children_reject_invalid_targets_and_retain_context_and_background_focus() {
+        let (mut ctrl, _) = ShellController::new_private_with_initial_page(Page::Web(Route::Web(
+            "https://site.test".into(),
+        )));
+        let opener = ctrl.active_view_id().unwrap();
+        let child = ViewId::new(CHILD_VIEW_BASE + 3);
+        for bad in [
+            "file:///etc/hosts",
+            "javascript:void(0)",
+            "omasium://start",
+            "view-source:https://example.com/",
+        ] {
+            assert!(
+                ctrl.adopt_browser_child(opener, child, bad, false)
+                    .is_none()
+            );
+        }
+        let target = "https://provider.test/";
+        assert!(
+            ctrl.adopt_browser_child(child, child, target, false)
+                .is_none()
+        );
+        ctrl.adopt_browser_child(opener, child, target, true)
+            .unwrap();
+        assert_eq!(ctrl.active_view_id(), Some(opener));
+        assert!(ctrl.view_is_private(child));
+        assert!(
+            ctrl.adopt_browser_child(opener, child, target, false)
+                .is_none()
         );
     }
 

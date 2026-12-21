@@ -198,7 +198,7 @@ impl HostRouter {
         owned
     }
 
-    fn bind_view(&mut self, view_id: u64, client_id: u64) {
+    pub(crate) fn bind_view(&mut self, view_id: u64, client_id: u64) {
         if let Some(prev) = self.view_owner.insert(view_id, client_id)
             && prev != client_id
             && let Some(prev_ep) = self.clients.get_mut(&prev)

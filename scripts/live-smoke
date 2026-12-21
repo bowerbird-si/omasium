@@ -860,6 +860,113 @@ def approval(out, env):
     return {"reconnect": True, "remember": True, "revoke": True, "clicks": True, "typing": True, "mcp": True}
 
 
+def popup(out, env):
+    """Sign-in style popup, cross-site iframe, postMessage and script-initiated close."""
+    import runpy
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from threading import Thread
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_POST(self):
+            if self.path != "/choose" or self.rfile.read(int(self.headers["Content-Length"])) != b"choice=demo":
+                self.send_error(400)
+                return
+            self.send_response(303)
+            self.send_header("Location", "/gsi/transform")
+            self.end_headers()
+
+        def do_GET(self):
+            if self.path == "/":
+                body = f"""<!doctype html><title>Login</title>
+                    <iframe style="position:fixed;inset:0;width:100%;height:100%" src="{provider}/button"></iframe>
+                    <script>
+                    window.addEventListener("message", e => {{
+                        if (e.origin === "{provider}" && e.source === frames[0] && e.data === "finished")
+                            document.title = "Returned";
+                    }});
+                    </script>"""
+            elif self.path == "/button":
+                body = f"""<!doctype html>
+                    <button style="position:fixed;inset:0">Continue</button>
+                    <script>
+                    let child;
+                    document.querySelector("button").onclick = () => {{
+                        child = window.open("/account", "login", "width=500,height=600");
+                    }};
+                    window.onmessage = e => {{
+                        if (e.origin === location.origin && e.source === child && e.data === "done")
+                            parent.postMessage("finished", "{site}");
+                    }};
+                    </script>"""
+            elif self.path == "/account":
+                body = """<!doctype html><title>Provider</title>
+                    <form method="post" action="/choose">
+                      <button name="choice" value="demo" style="position:fixed;inset:0">Choose account</button>
+                    </form>
+                    <script>if (!opener) document.title = 'Lost opener'</script>"""
+            elif self.path == "/gsi/transform":
+                body = """<!doctype html><script>
+                    window.opener.postMessage("done", location.origin);
+                    window.close();
+                    </script>"""
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html")
+            if self.path == "/":
+                self.send_header("Cross-Origin-Opener-Policy", "same-origin-allow-popups")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
+        def log_message(self, *args):
+            pass
+
+    def tabs():
+        return broker(env, "tab.list")["tabs"]
+
+    def click():
+        pointer.move_abs(620, 368, 960, 640)
+        time.sleep(0.15)
+        pointer.left_click()
+
+    def active(title):
+        return any(t["is_active"] and t["title"] == title for t in tabs())
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as http, (out / "popup.log").open("wb") as stream:
+        site = f"http://127.0.0.1:{http.server_port}"
+        provider = f"http://localhost:{http.server_port}"
+        Thread(target=http.serve_forever, daemon=True).start()
+        pointer = runpy.run_path(str(ROOT / "scripts/record-demo"))["WaylandVirtualPointer"](
+            str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
+        )
+        mode = "--accelerated" if env.get("OMASIUM_TEST_RENDER_DEVICE") else "--software"
+        app = sp.Popen([APP, mode, site + "/"], start_new_session=True, env=env, stdout=stream, stderr=sp.STDOUT)
+        try:
+            until((Path(env["XDG_RUNTIME_DIR"]) / "omasium/broker.sock").is_socket, "missing browser")
+            until(lambda: active("Login"), "login page missing")
+            original = tabs()[0]["tab_id"]
+            time.sleep(0.9)
+            click()
+            until(lambda: active("Provider"), "provider lost its opener or failed to appear")
+            require(len(tabs()) == 2, "popup replaced the login tab")
+            time.sleep(0.45)
+            click()
+            until(lambda: active("Returned") and len(tabs()) == 1, "popup did not return and close")
+            require(tabs()[0]["tab_id"] == original, "returned to a different tab")
+            require(
+                broker(env, "page.eval", "--tab", original, "--args", '{"expression":"document.hasFocus()"}')["value"],
+                "opener did not regain focus",
+            )
+            close_test_browser(app, env)
+            check_gpu_frames(env, out / "popup.log", 2)
+        finally:
+            if app.poll() is None:
+                os.killpg(app.pid, signal.SIGTERM)
+                app.wait(timeout=8)
+    return {"iframe_popup": True, "post_redirect": True, "message": True, "closed": True, "focus": True}
+
+
 def passkey(out, env):
     """Observe the native dialog in disposable CEF. Never capture QR pixels."""
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1703,6 +1810,9 @@ def main(exercise=exercise, indices=(1, 2, 3)):
                 return
             if "--moves" in os.sys.argv:
                 print(moves(out, env), flush=True)
+                return
+            if "--popup" in os.sys.argv:
+                print(popup(out, env), flush=True)
                 return
             if "--passkey" in os.sys.argv:
                 print(passkey(out, env), flush=True)

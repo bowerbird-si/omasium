@@ -1,6 +1,6 @@
-# Omasium v0.4.2
+# Omasium v0.4.3
 
-[21 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.2) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+[21 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.3) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
 Omasium remembers the optional video engine on Arch and portable upgrades. Use **Ctrl+K** and type `>Check for updates` for a manual version check or `>Open Omasium releases` for downloads. Agent approvals, scoped snapshots and session recovery arrived in v0.3.0. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
 
@@ -118,13 +118,21 @@ widget_call page.snapshot '{"selector":"#hosts"}'
 - Detection depends on visible chip labels, removal controls and accessibility attributes. A summary contains up to 16 distinct labels of 120 characters each. Check `selected_items_truncated` and inspect the scoped option rows when the summary is incomplete. Custom widgets can omit selection information or change it asynchronously. Verify the original values before saving.
 - Lua workflows can use `page:snapshot({selector="#hosts", limit=100, offset=0})` with the same node state and continuation fields.
 
+## Sign-in popups
+
+When a site opens a sign-in popup, Omasium shows it in a separate tab in the same profile. Leave the original tab open. Chromium keeps the original navigation and applies the site's opener policy. When the popup sends its reply and closes, focus returns to the site. Temporary sign-in popups are excluded from the session snapshot, browsing history and the reopen stack.
+
+If an older build replaced Claude with a blank Google page, quit and relaunch the updated browser. Open [Claude sign-in](https://claude.ai/login) and choose **Continue with Google** again. Reloading the blank page cannot recreate the opener.
+
+The signed-out check reached Google's identifier screen with Claude still open. The local test uses a cross-site frame, a popup, a return message and script-initiated close. It runs without a Google account.
+
 ## Phone sign-in and playback
 
 Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The old in-window QR had no working phone connection. On an older build choose **Use Chromium dialog…** and scan the fresh code. Use **Ctrl+K** and type `>Check phone passkeys` to check the Bluetooth service, adapters and power state. A pending request can show guidance after 12 seconds. The new flow passed launch, cancellation, retry and broker suspension checks. Physical completion on a phone and hardware key remains open.
 
 The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with the optional engine in v0.4.1. In v0.4.2 with [Magnetite 160.1.0-3](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-3) and Chromium 160.0.8195.80, all three started and resumed after switching tabs in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
 
-On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.2 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
+On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.3 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
 
 **Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
 
@@ -159,7 +167,7 @@ With Omasium closed, use `omasium --list-recovery` to see the previous checkpoin
 
 The middle column describes current behavior and test coverage. Each right-hand entry remains part of the corresponding acceptance criteria.
 
-| Item | v0.4.2 | Still open |
+| Item | v0.4.3 | Still open |
 | --- | --- | --- |
 | R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Exercise recovery from hardware device loss. Apple M1 Pro GPU frame delivery passed at 100%, 150% and 200% in private Sway. |
 | R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
@@ -214,7 +222,7 @@ The ARM64 Nix package built from the new archive and launched in private Sway wi
 
 Ubuntu can restrict unprivileged user namespaces. The Debian package supplies an [AppArmor profile](../packaging/ubuntu/omasium-cef) that permits the installed Chromium helper to create its sandbox, following the [Ubuntu application profile guidance](https://documentation.ubuntu.com/release-notes/24.04/#unprivileged-user-namespace-restrictions). On a system with this restriction use the installed package. The profile only matches `/usr/lib/omasium/omasium-cef`. Portable archives at other paths may fail to start there.
 
-The v0.4.2 release builds test startup and migration from v0.4.1 with disposable data. An earlier ARM64 migration from stock v0.3.0 to the optional v0.4.1 media build preserved the bookmark and tab through a second launch. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
+The v0.4.3 release builds test startup and migration from v0.4.2 with disposable data. An earlier ARM64 migration from stock v0.3.0 to the optional v0.4.1 media build preserved the bookmark and tab through a second launch. Run `scripts/upgrade-smoke --old /path/to/old/bin/omasium --new /path/to/new/bin/omasium` to verify a saved bookmark, restored tab, SQLite integrity and a second restart. Each browser needs its own matching helper and runtime.
 
 The RPM requires `atk` and `at-spi2-atk` for Chromium on Fedora. Release builds run `scripts/test-linux-packages VERSION ARCH DIST` to compare the native payloads, desktop integration and engine against the tested portable archive. Local execution needs libarchive’s `bsdtar` and the RPM CLI to check RPM metadata.
 
@@ -224,8 +232,8 @@ Run these checks in the source checkout as a regular user with rootless Podman a
 
 ```sh
 arch=$(uname -m)
-old="omasium-0.4.1-linux-$arch"
-new="omasium-0.4.2-linux-$arch"
+old="omasium-0.4.2-linux-$arch"
+new="omasium-0.4.3-linux-$arch"
 scripts/test-native-upgrade debian "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu-26.04 "$old.deb" "$new.deb"
@@ -249,6 +257,7 @@ scripts/presentation-smoke
 scripts/live-smoke --recovery
 scripts/reliability-smoke
 scripts/live-smoke --moves
+scripts/live-smoke --popup
 scripts/live-smoke --passkey
 scripts/live-smoke --approval
 scripts/live-smoke --automation

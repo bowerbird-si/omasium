@@ -241,7 +241,7 @@ fn extract_explicit_scheme(input: &str) -> Option<&str> {
     Some(prefix)
 }
 
-fn is_valid_http_url(url: &str) -> bool {
+pub fn is_valid_http_url(url: &str) -> bool {
     if url.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return false;
     }

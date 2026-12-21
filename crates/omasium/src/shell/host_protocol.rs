@@ -12,6 +12,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use omasium::{Control, Event, PageLayout, Route};
 use serde::{Deserialize, Serialize};
 
+/// CEF allocates child views independently from the shell's ordinary and
+/// DevTools IDs. Keep all three ranges exactly representable in JSON clients.
+pub const CHILD_VIEW_BASE: u64 = 1 << 48;
+pub const POPUP_VIEW_BASE: u64 = 1 << 49;
+
 /// Maximum accepted raw Reader Mode figure image payload (8 MiB).
 #[allow(dead_code)]
 pub const MAX_READER_IMAGE_BYTES: usize = 8 * 1024 * 1024;
@@ -629,6 +634,14 @@ pub enum HelperExtensionEvent {
     BeforeUnloadRequested { view_id: u64, is_reload: bool },
     /// Emitted when a `beforeunload` dialog cancels close/hibernation to protect an unsaved draft.
     BeforeUnloadCancelled { view_id: u64 },
+    /// CEF owns the new browsing context. Adopt it without navigating either page.
+    BrowserChildCreated {
+        opener_view_id: u64,
+        opener_document: u64,
+        background: bool,
+        view_id: u64,
+        target: String,
+    },
 }
 
 impl HelperPacket {
@@ -669,6 +682,7 @@ impl HelperPacket {
                 | HelperExtensionEvent::WebLifecycleStateApplied { view_id, .. }
                 | HelperExtensionEvent::BeforeUnloadRequested { view_id, .. }
                 | HelperExtensionEvent::BeforeUnloadCancelled { view_id } => *view_id,
+                HelperExtensionEvent::BrowserChildCreated { opener_view_id, .. } => *opener_view_id,
                 HelperExtensionEvent::ContextMenuRequested(req) => req.view_id,
                 HelperExtensionEvent::DevToolsStateChanged { target_view_id, .. } => {
                     *target_view_id
@@ -948,6 +962,26 @@ pub enum HelperPacket {
 mod tests {
     use super::*;
     use omasium::{receive, send};
+
+    #[test]
+    fn browser_child_first_packet_routes_to_opener() {
+        for view_id in [CHILD_VIEW_BASE + 1, POPUP_VIEW_BASE + 1] {
+            let mut buf = Vec::new();
+            send(
+                &mut buf,
+                &HelperExtensionEvent::BrowserChildCreated {
+                    opener_view_id: 7,
+                    opener_document: 15,
+                    background: false,
+                    view_id,
+                    target: "about:blank".into(),
+                },
+            )
+            .unwrap();
+            let packet: HelperPacket = receive(&mut buf.as_slice()).unwrap();
+            assert_eq!(packet.route_view_id(), 7);
+        }
+    }
 
     #[test]
     fn helper_packet_roundtrips_core_and_extended_wire_frames() {

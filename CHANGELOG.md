@@ -1,5 +1,10 @@
 # Omasium changelog
 
+## v0.4.3 (2026-12-21)
+
+- Fix sign-in popups that left Claude on a blank Google page. Each popup opens in a separate tab with its original Chromium context and can return a result to the site. Closing it returns focus to the opener.
+- Keep temporary popups out of session restore, browsing history and recently closed tabs. If a Google page is already stuck, restart Omasium and try **Continue with Google** from Claude again.
+
 ## v0.4.2 (2026-12-21)
 
 - Keep site icons on restored and sleeping tabs. Omasium remembers ordinary icons by profile and origin after the first visit on this build. Restoring an icon works offline. Private icons stay in memory.

@@ -248,10 +248,10 @@ wrap_life_span_handler! {
     impl LifeSpanHandler {
         fn on_before_popup(
             &self,
-            browser: Option<&mut Browser>,
+            _browser: Option<&mut Browser>,
             _frame: Option<&mut Frame>,
             _popup_id: i32,
-            target_url: Option<&CefString>,
+            _target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
             _target_disposition: WindowOpenDisposition,
             _user_gesture: i32,
@@ -262,17 +262,7 @@ wrap_life_span_handler! {
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            if let (Some(browser), Some(target_url)) = (browser, target_url)
-                && let Some(main_frame) = browser.main_frame()
-            {
-                let current_url = CefString::from(&main_frame.url()).to_string();
-                let target = target_url.to_string();
-                if matches!(Route::resolve_navigable(&current_url), Some(Route::Web(_)))
-                    && matches!(Route::resolve_navigable(&target), Some(Route::Web(_)))
-                {
-                    main_frame.load_url(Some(&target.as_str().into()));
-                }
-            }
+            // The one-view test harness has no UI for a second browser.
             1
         }
         fn on_before_close(&self, _browser: Option<&mut Browser>) {
@@ -2278,6 +2268,110 @@ struct MultiTabContext {
 }
 
 impl MultiTabContext {
+    fn new_bridge(
+        self: &Arc<Self>,
+        view_id: u64,
+        layout: PageLayout,
+        child: Option<BrowserChild>,
+    ) -> Arc<MultiViewBridge> {
+        let a11y_socket = Arc::clone(&self.socket);
+        let a11y = A11yBridge::new(Arc::new(move |document, kind| {
+            let msg = HelperMessage::ViewEvent {
+                view_id,
+                event: Event { document, kind },
+            };
+            write_helper_message(&a11y_socket, &msg, &[]);
+        }));
+        Arc::new(MultiViewBridge {
+            view_id,
+            devtools_target: None,
+            child,
+            ctx: Arc::clone(self),
+            state: Mutex::new(LayoutState::new(layout)),
+            popup: Mutex::new(PopupState::default()),
+            cursor: Mutex::new(CursorKind::Default),
+            document: AtomicU64::new(0),
+            ime: Mutex::new(input::ImeTracker::default()),
+            a11y,
+            last_favicon_key: Mutex::new(None),
+        })
+    }
+
+    fn register_browser(
+        &self,
+        bridge: Arc<MultiViewBridge>,
+        browser: &Browser,
+        url: &str,
+        initially_hidden: bool,
+        a11y_enabled: bool,
+        is_private: bool,
+    ) {
+        let view_id = bridge.view_id;
+        let (scheme_dark, scheme_bg_rgb) = *self.color_scheme.lock().unwrap();
+        let bid = browser.identifier();
+        let (
+            cdp_observer,
+            shield_cdp_observer,
+            media_cdp_observer,
+            webauthn_cdp_observer,
+            reader_cdp_observer,
+            automation_cdp_observer,
+        ) = match browser.host() {
+            Some(host) => {
+                apply_color_scheme_cdp(&host, &self.next_cdp_id, scheme_dark, scheme_bg_rgb);
+                let obs = bridge.a11y.attach_observer(&host);
+                let shield_obs = self.shield.attach_cdp_observer(view_id, &host);
+                let media_obs = self.downloads_media.attach_media_observer(view_id, &host);
+                let webauthn_obs = self.webauthn.attach_observer(view_id, url, &host);
+                let reader_obs = self.reader.attach_observer(view_id, &host);
+                let automation_obs = self.cdp.attach_observer(view_id, &host);
+                self.shield.register_view(view_id, url, Some(&host));
+                if a11y_enabled {
+                    bridge.a11y.set_enabled(&host, true);
+                }
+                host.notify_screen_info_changed();
+                if initially_hidden {
+                    host.was_hidden(1);
+                    host.set_focus(0);
+                } else {
+                    host.set_focus(1);
+                }
+                (
+                    obs,
+                    shield_obs,
+                    media_obs,
+                    webauthn_obs,
+                    reader_obs,
+                    automation_obs,
+                )
+            }
+            None => {
+                self.shield.register_view(view_id, url, None);
+                (None, None, None, None, None, None)
+            }
+        };
+        bridge.schedule_fallback_check(bid, bridge.layout());
+        {
+            let mut reg = self.registry.lock().unwrap();
+            reg.views.insert(
+                view_id,
+                LiveViewEntry {
+                    browser_id: bid,
+                    bridge,
+                    _cdp_observer: cdp_observer,
+                    _shield_cdp_observer: shield_cdp_observer,
+                    _media_cdp_observer: media_cdp_observer,
+                    _webauthn_cdp_observer: webauthn_cdp_observer,
+                    _reader_cdp_observer: reader_cdp_observer,
+                    _automation_cdp_observer: automation_cdp_observer,
+                },
+            );
+            if is_private {
+                reg.private_views.insert(view_id);
+            }
+        }
+    }
+
     fn apply_styles(
         &self,
         vid: u64,
@@ -2496,7 +2590,15 @@ wrap_context_menu_handler! {
     }
 }
 
+struct BrowserChild {
+    opener_view_id: u64,
+    opener_document: u64,
+    background: bool,
+    target: String,
+}
+
 struct MultiViewBridge {
+    child: Option<BrowserChild>,
     view_id: u64,
     devtools_target: Option<u64>,
     ctx: Arc<MultiTabContext>,
@@ -2892,29 +2994,79 @@ wrap_life_span_handler! {
             _popup_id: i32,
             target_url: Option<&CefString>,
             _target_frame_name: Option<&CefString>,
-            _target_disposition: WindowOpenDisposition,
-            _user_gesture: i32,
+            disposition: WindowOpenDisposition,
+            user_gesture: i32,
             _popup_features: Option<&PopupFeatures>,
-            _window_info: Option<&mut WindowInfo>,
-            _client: Option<&mut Option<Client>>,
+            window_info: Option<&mut WindowInfo>,
+            client: Option<&mut Option<Client>>,
             _settings: Option<&mut BrowserSettings>,
             _extra_info: Option<&mut Option<DictionaryValue>>,
             _no_javascript_access: Option<&mut i32>,
         ) -> i32 {
-            if let (Some(browser), Some(target_url)) = (browser, target_url)
-                && let Some(main_frame) = browser.main_frame()
+            // Keep Chromium's original navigation, opener rules and request context.
+            // Replaying the URL in the opener destroys postMessage and POST handoffs.
+            let (Some(info), Some(slot), Some(main)) =
+                (window_info, client, browser.and_then(|b| b.main_frame())) else { return 1 };
+            let current = CefString::from(&main.url()).to_string();
+            let target = target_url.map(ToString::to_string).unwrap_or_default();
+            if user_gesture == 0 || !self.state.ctx.extended_events.load(Ordering::Acquire)
+                || self.state.devtools_target.is_some() || !omasium::is_valid_http_url(&current)
+                || !(target.is_empty() || target == "about:blank" || omasium::is_valid_http_url(&target))
+                || !matches!(disposition, WindowOpenDisposition::NEW_POPUP
+                    | WindowOpenDisposition::NEW_FOREGROUND_TAB | WindowOpenDisposition::NEW_WINDOW
+                    | WindowOpenDisposition::NEW_BACKGROUND_TAB)
             {
-                let current_url = CefString::from(&main_frame.url()).to_string();
-                let target = target_url.to_string();
-                if matches!(Route::resolve_navigable(&current_url), Some(Route::Web(_)))
-                    && matches!(Route::resolve_navigable(&target), Some(Route::Web(_)))
-                {
-                    main_frame.load_url(Some(&target.as_str().into()));
-                }
+                return 1;
             }
-            1
+            static NEXT_CHILD: AtomicU64 = AtomicU64::new(1);
+            let transient = disposition == WindowOpenDisposition::NEW_POPUP
+                || target.is_empty() || target == "about:blank";
+            let base = if transient { host_protocol::POPUP_VIEW_BASE } else { host_protocol::CHILD_VIEW_BASE };
+            let view_id = base + NEXT_CHILD.fetch_add(1, Ordering::Relaxed);
+            let child = BrowserChild {
+                opener_view_id: self.state.view_id,
+                opener_document: self.state.document(),
+                background: disposition == WindowOpenDisposition::NEW_BACKGROUND_TAB,
+                target: if target.is_empty() { "about:blank".into() } else { target },
+            };
+            info.windowless_rendering_enabled = 1;
+            info.parent_window = 0;
+            info.runtime_style = RuntimeStyle::ALLOY;
+            info.shared_texture_enabled = i32::from(self.state.ctx.shared_texture_enabled);
+            *slot = Some(MultiClient::new(self.state.ctx.new_bridge(view_id, self.state.layout(), Some(child))));
+            0
         }
         fn on_after_created(&self, browser: Option<&mut Browser>) {
+            if let Some(child) = &self.state.child {
+                let Some(browser) = browser else { return };
+                let ctx = &self.state.ctx;
+                let view_id = self.state.view_id;
+                let valid = {
+                    let reg = ctx.registry.lock().unwrap();
+                    !reg.shutting_down && reg.views.get(&child.opener_view_id)
+                        .is_some_and(|parent| parent.bridge.document() == child.opener_document)
+                };
+                if !valid {
+                    if let Some(host) = browser.host() { host.close_browser(1); }
+                    return;
+                }
+                let private = ctx.downloads_media.is_view_private(child.opener_view_id);
+                ctx.downloads_media.set_view_private(view_id, private);
+                #[cfg(target_os = "linux")]
+                if let Some(accel) = &ctx.accel {
+                    accel.lock().unwrap().register_view(view_id, GeometryRevision(self.state.layout().revision), true);
+                }
+                // Route the child before registering observers that can send events.
+                write_extension_event_force(&ctx.socket, &HelperExtensionEvent::BrowserChildCreated {
+                    opener_view_id: child.opener_view_id,
+                    opener_document: child.opener_document,
+                    background: child.background,
+                    view_id,
+                    target: child.target.clone(),
+                });
+                ctx.register_browser(self.state.clone(), browser, &child.target, true, false, private);
+                return;
+            }
             let Some(target_view_id) = self.state.devtools_target else {
                 return;
             };
@@ -3087,7 +3239,9 @@ wrap_request_handler! {
                 return i32::from(!dt_allowed);
             }
             let is_main = frame.is_main() != 0;
-            let allowed = if is_main {
+            let allowed = if is_main && self.state.child.is_some() {
+                url == "about:blank" || omasium::is_valid_http_url(&url)
+            } else if is_main {
                 Route::resolve_navigable(&url).is_some()
             } else {
                 matches!(Route::resolve_navigable(&url), Some(Route::Web(_)))
@@ -3231,7 +3385,8 @@ wrap_load_handler! {
                 .shield
                 .on_load_start_main_frame(self.state.view_id, frame, &url);
             self.state.ctx.apply_styles(self.state.view_id, frame, &url, &Default::default());
-            let resolved = if self.state.devtools_target.is_some()
+            let resolved = if (self.state.child.is_some() && url == "about:blank")
+                || self.state.devtools_target.is_some()
                 && (url.starts_with("devtools://")
                     || url.starts_with("chrome-devtools://")
                     || url == "about:blank")
@@ -3913,26 +4068,7 @@ wrap_task! {
                         }, &[]);
                         return;
                     }
-                    let a11y_socket = Arc::clone(&self.ctx.socket);
-                    let a11y = A11yBridge::new(Arc::new(move |document, kind| {
-                        let msg = HelperMessage::ViewEvent {
-                            view_id,
-                            event: Event { document, kind },
-                        };
-                        write_helper_message(&a11y_socket, &msg, &[]);
-                    }));
-                    let bridge = Arc::new(MultiViewBridge {
-                        view_id,
-                        devtools_target: None,
-                        ctx: Arc::clone(&self.ctx),
-                        state: Mutex::new(LayoutState::new(*layout)),
-                        popup: Mutex::new(PopupState::default()),
-                        cursor: Mutex::new(CursorKind::Default),
-                        document: AtomicU64::new(0),
-                        ime: Mutex::new(input::ImeTracker::default()),
-                        a11y,
-                        last_favicon_key: Mutex::new(None),
-                    });
+                    let bridge = self.ctx.new_bridge(view_id, *layout, None);
                     #[cfg(target_os = "linux")]
                     if let Some(accel) = &self.ctx.accel {
                         accel.lock().unwrap().register_view(
@@ -3945,7 +4081,7 @@ wrap_task! {
                     let mut window_info = WindowInfo::default().set_as_windowless(0);
                     window_info.shared_texture_enabled = i32::from(self.ctx.shared_texture_enabled);
                     let fps = (*target_fps).clamp(1, MAX_FRAME_RATE) as i32;
-                    let (scheme_dark, scheme_bg_rgb) = *self.ctx.color_scheme.lock().unwrap();
+                    let (_, scheme_bg_rgb) = *self.ctx.color_scheme.lock().unwrap();
                     let initial_bg_argb = 0xFF00_0000 | (scheme_bg_rgb & 0x00FF_FFFF);
                     match browser_host_create_browser_sync(
                         Some(&window_info),
@@ -3960,86 +4096,7 @@ wrap_task! {
                         custom_ctx.as_mut(),
                     ) {
                         Some(browser) => {
-                            let bid = browser.identifier();
-                            let (
-                                cdp_observer,
-                                shield_cdp_observer,
-                                media_cdp_observer,
-                                webauthn_cdp_observer,
-                                reader_cdp_observer,
-                                automation_cdp_observer,
-                            ) = match browser.host() {
-                                Some(host) => {
-                                    apply_color_scheme_cdp(
-                                        &host,
-                                        &self.ctx.next_cdp_id,
-                                        scheme_dark,
-                                        scheme_bg_rgb,
-                                    );
-                                    let obs = bridge.a11y.attach_observer(&host);
-                                    let shield_obs =
-                                        self.ctx.shield.attach_cdp_observer(view_id, &host);
-                                    let media_obs = self
-                                        .ctx
-                                        .downloads_media
-                                        .attach_media_observer(view_id, &host);
-                                    let webauthn_obs = self
-                                        .ctx
-                                        .webauthn
-                                        .attach_observer(view_id, route.url(), &host);
-                                    let reader_obs =
-                                        self.ctx.reader.attach_observer(view_id, &host);
-                                    let automation_obs =
-                                        self.ctx.cdp.attach_observer(view_id, &host);
-                                    self.ctx.shield.register_view(
-                                        view_id,
-                                        route.url(),
-                                        Some(&host),
-                                    );
-                                    if *a11y_enabled {
-                                        bridge.a11y.set_enabled(&host, true);
-                                    }
-                                    host.notify_screen_info_changed();
-                                    if *initially_hidden {
-                                        host.was_hidden(1);
-                                        host.set_focus(0);
-                                    } else {
-                                        host.set_focus(1);
-                                    }
-                                    (
-                                        obs,
-                                        shield_obs,
-                                        media_obs,
-                                        webauthn_obs,
-                                        reader_obs,
-                                        automation_obs,
-                                    )
-                                }
-                                None => {
-                                    self.ctx.shield.register_view(view_id, route.url(), None);
-                                    (None, None, None, None, None, None)
-                                }
-                            };
-                            bridge.schedule_fallback_check(bid, *layout);
-                            {
-                                let mut reg = self.ctx.registry.lock().unwrap();
-                                reg.views.insert(
-                                    view_id,
-                                    LiveViewEntry {
-                                        browser_id: bid,
-                                        bridge,
-                                        _cdp_observer: cdp_observer,
-                                        _shield_cdp_observer: shield_cdp_observer,
-                                        _media_cdp_observer: media_cdp_observer,
-                                        _webauthn_cdp_observer: webauthn_cdp_observer,
-                                        _reader_cdp_observer: reader_cdp_observer,
-                                        _automation_cdp_observer: automation_cdp_observer,
-                                    },
-                                );
-                                if is_private {
-                                    reg.private_views.insert(view_id);
-                                }
-                            }
+                            self.ctx.register_browser(bridge, &browser, route.url(), *initially_hidden, *a11y_enabled, is_private);
                             write_helper_message(
                                 &self.ctx.socket,
                                 &HelperMessage::ViewCreated { view_id },

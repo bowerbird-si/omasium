@@ -255,6 +255,7 @@ jobs:
           scripts/presentation-smoke
           scripts/live-smoke --recovery
           scripts/reliability-smoke
+          scripts/live-smoke --popup
           scripts/live-smoke --passkey
           scripts/live-smoke --moves
           scripts/live-smoke --approval
@@ -268,6 +269,7 @@ jobs:
           scripts/ci-cef-profile "$output/lib/omasium/omasium-cef"
           export OMASIUM_TEST_BIN_DIR="$output/bin"
           scripts/live-smoke --moves --avc
+          scripts/live-smoke --popup
           scripts/live-smoke --passkey
           scripts/live-smoke --automation
 

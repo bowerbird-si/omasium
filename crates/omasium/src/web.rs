@@ -46,7 +46,9 @@ use super::shell::archive::{ArchiveScope, query_profile_archive};
 use super::shell::cef_engine::{
     EngineEffect, store_to_wire_shield_mode, wire_to_store_shield_mode,
 };
-use super::shell::host_protocol::{HelperExtensionEvent, HelperMessage, HelperPacket, HostCommand};
+use super::shell::host_protocol::{
+    CHILD_VIEW_BASE, HelperExtensionEvent, HelperMessage, HelperPacket, HostCommand,
+};
 use super::shell::layout::{ChromeLayout, ChromeLayoutInput, compute_chrome_layout};
 use super::shell::origin::host_from_url;
 use super::shell::panel::{ReaderOutlineSummary, RightPanelInfo, config_shield_to_store};
@@ -1343,21 +1345,42 @@ impl Shell {
             let control_rx = channels.control;
             let control_router = Arc::clone(&router);
             let control_closed = Arc::clone(&closed);
+            let control_sender = session.sender();
             cx.background_executor()
                 .spawn(async move {
                     while let Some(batch) = control_rx.recv_batch().await {
                         let mut routed: Vec<(Arc<ClientControlMailbox>, engine::HostMessage)> =
                             Vec::with_capacity(batch.len());
+                        let mut orphans = Vec::new();
                         {
-                            let guard = control_router.lock().unwrap();
+                            let mut guard = control_router.lock().unwrap();
                             for msg in batch {
                                 let vid = msg.packet.route_view_id();
+                                // Bind synchronously: the first child commit (or close)
+                                // may already be queued behind this very packet.
+                                if let HelperPacket::Extended(
+                                    HelperExtensionEvent::BrowserChildCreated { view_id, .. },
+                                ) = &msg.packet
+                                {
+                                    if let Some(&cid) = guard.view_owner.get(&vid) {
+                                        guard.bind_view(*view_id, cid);
+                                    } else {
+                                        orphans.push(*view_id);
+                                        continue;
+                                    }
+                                }
                                 if let Some(&cid) = guard.view_owner.get(&vid)
                                     && let Some(ep) = guard.clients.get(&cid)
                                 {
                                     routed.push((Arc::clone(&ep.control_mailbox), msg));
                                 }
                             }
+                        }
+                        for view_id in orphans {
+                            control_sender.send(&HostCommand::CloseView {
+                                view_id,
+                                forced: true,
+                            });
                         }
                         for (mailbox, msg) in routed {
                             mailbox.push(msg);
@@ -1838,11 +1861,12 @@ impl Shell {
         let next_rev = snap.layout_revision.saturating_add(1).max(2);
         let layout = PageLayout::new(next_rev, bounds, scale);
         let a11y_enabled = window.is_a11y_active();
+        let hidden = !self.controller.is_view_visible(snap.view_id);
         let mut surface = TabSurface::new(
             snap.view_id,
             layout,
             snap.mode,
-            false,
+            hidden,
             self.surface_registry.as_ref(),
             wake_tx.as_ref(),
             host_unavail,
@@ -1859,7 +1883,7 @@ impl Shell {
                 let _ = consumer.set_document(DocumentId(snap.document));
             }
             let _ = consumer.set_geometry(GeometryRevision(layout.revision));
-            consumer.set_visible(true);
+            consumer.set_visible(!hidden);
         }
         let a11y_cmd = surface.a11y.sync_active(a11y_enabled);
         if let Some(favicon) = snap.favicon {
@@ -1875,13 +1899,13 @@ impl Shell {
                 .send_view(snap.view_id.raw(), Control::Resize(layout));
             host.session.send(&HostCommand::SetHidden {
                 view_id: snap.view_id.raw(),
-                hidden: false,
+                hidden,
             });
             host.session.send(&HostCommand::SetFloatingVideo {
                 view_id: snap.view_id.raw(),
                 active: self.window_mode == crate::WindowMode::Pip,
             });
-            if snap.mode == RenderMode::Accelerated {
+            if !hidden && snap.mode == RenderMode::Accelerated {
                 host.session
                     .send_frame_control(&ConsumerMessage::RequestPoolRebuild {
                         session: SessionId(snap.view_id.raw()),
@@ -2669,6 +2693,18 @@ impl Shell {
                     view.clear_popup(window);
                     view.clear_surface(self.host.as_ref(), window);
                 }
+                // window.close() on a script-created browser must retire the
+                // child tab, not leave it as a hibernated sign-in page.
+                if view_id >= CHILD_VIEW_BASE
+                    && let Some(tab) = self.controller.tab_by_view(vid)
+                    && !matches!(
+                        tab.lifecycle.pending,
+                        Some(omasium_core::PendingLifecycleOp::ClosingForHibernation { .. })
+                    )
+                {
+                    self.close_tab_by_id(tab.id, window, cx);
+                    return true;
+                }
                 let fx = self.controller.on_cef_view_closed_ack(vid);
                 if !fx.is_empty() {
                     self.apply_engine_effects(fx, window, cx);
@@ -3388,6 +3424,69 @@ impl Shell {
                 height,
                 error,
             ),
+            HelperExtensionEvent::BrowserChildCreated {
+                opener_view_id,
+                opener_document,
+                background,
+                view_id,
+                target,
+            } => {
+                let opener = ViewId::new(opener_view_id);
+                let child = ViewId::new(view_id);
+                let parent = self
+                    .views
+                    .get(&opener)
+                    .filter(|v| v.surface.document == opener_document && !v.hidden)
+                    .map(|v| (v.surface.layout.revision, v.mode));
+                let Some((layout_revision, mode, tab, effects)) =
+                    parent.and_then(|(revision, mode)| {
+                        self.controller
+                            .adopt_browser_child(opener, child, &target, background)
+                            .map(|(tab, effects)| (revision, mode, tab, effects))
+                    })
+                else {
+                    if let Some(host) = &self.host {
+                        host.unbind_view(child);
+                        host.send_command(&HostCommand::CloseView {
+                            view_id,
+                            forced: true,
+                        });
+                    }
+                    return false;
+                };
+                if !background {
+                    self.address_editing = false;
+                    self.chrome.fullscreen_bar_revealed = false;
+                }
+                self.ensure_shield_override_synced_for_host(&host_from_url(&target));
+                let snap = DetachedSurfaceSnapshot {
+                    view_id: child,
+                    document: 0,
+                    layout_revision,
+                    title: String::new(),
+                    back: false,
+                    forward: false,
+                    busy: true,
+                    zoom_level: 0.0,
+                    mode,
+                    favicon: None,
+                };
+                if self
+                    .attach_transferred_view_surface(snap, window, cx)
+                    .is_err()
+                {
+                    self.close_tab_by_id(tab, window, cx);
+                    return true;
+                }
+                self.apply_engine_effects(effects, window, cx);
+                if !background {
+                    self.sync_active_native_page(window, cx);
+                    self.sync_note_editor_for_active_tab(window, cx);
+                    self.restore_address(window, cx);
+                    self.focus_page(window, cx);
+                }
+                true
+            }
             HelperExtensionEvent::DevToolsStateChanged {
                 target_view_id,
                 devtools_view_id,
