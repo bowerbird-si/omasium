@@ -330,13 +330,18 @@ impl Host {
             return true;
         }
         let _ = app.borrow_mut().with_window(id, |window, cx| {
-            let display = window
-                .native
-                .as_ref()
+            let native = window.native.as_ref();
+            let display = native
                 .and_then(|n| n.display())
                 .and_then(|d| d.name.clone());
-            if display != window.display {
-                window.display = display;
+            // `Display` has no rate, but the window under Rune's handle does.
+            let refresh = native
+                .and_then(|n| n.native_window())
+                .and_then(|w| w.current_monitor()?.refresh_rate_millihertz())
+                .filter(|rate| *rate > 0)
+                .map(|rate| Duration::from_secs_f64(1000.0 / f64::from(rate)));
+            if (&display, refresh) != (&window.display, window.refresh) {
+                (window.display, window.refresh) = (display, refresh);
                 window.signal(WindowSignal::Display, cx);
             }
             if window.title != window.told_title {
