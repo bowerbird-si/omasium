@@ -356,7 +356,11 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
             (s.inset[1], s.inset[3]) = (Some(px(GUTTER + CORNER)), Some(px(GUTTER + CORNER)));
         }
         "find-in-page-bar" => s.inset[1] = Some(px(GUTTER + 10.0)),
-        "split-pane-divider" => s.bg = None,
+        // The gap between two cards needs no line, and dragging it moves both.
+        "split-pane-divider" => {
+            s.bg = None;
+            part.children.clear();
+        }
         "shell-status-toast" => {
             s.inset[1] = Some(px(GUTTER + 14.0));
             s.inset[2] = Some(px(GUTTER + 14.0));

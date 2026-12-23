@@ -30,15 +30,24 @@ The first prototype redrew a small part of the shell by hand. This one runs the 
 
 ## Its own look
 
-![The Rune shell with its right panel, and with the search panel open](images/rune-shell.png)
+![The Rune shell with its right panel open, and with two pages side by side](images/rune-shell.png)
 
-Rune makes some things easy that take work in GPUI, so the Rune shell uses them:
+The shell is one quiet surface with the pages on it as rounded cards. This is a layer over the unchanged source:
+`compat/gpui` passes every element through `shell/look.rs` before Rune draws it, and that file restyles it, mostly by what it
+is (its colours, shape and role) and by name only where needed.
 
-- The page is a rounded card inside a quiet frame. In fullscreen the frame goes away.
-- The highlight behind the selected tab, menu row or search result glides to the next one. Tabs slide when reordered.
-- The rail and right panel slide in and out. Menus and dialogs open with a small spring and a softer, two-part shadow.
+- **Fewer lines:** the boxes around bars, panels and rows are gone, and so are the accent bars. Edges that remain are faint.
+- **Selection:** the highlight behind the chosen tab, menu row, search result, settings page or segment glides to the next one.
+- **Switches:** settings that said "On" or "Off" in a box are switches with a knob that slides.
+- **Pages:** settings, archive, overview, reader and start page sit in the same card as a web page. In fullscreen the frame goes away.
+- **Movement:** the rail and right panel slide, menus and dialogs open with a small spring, small buttons give when pressed, and long
+  lists fade at their ends.
+- **Room:** the top bar is 42 px instead of 30. In a narrow window the address field makes way for the buttons beside it.
 
-`OMASIUM_RUNE_LOOK=plain` turns this off, to compare the shells pixel by pixel. The settings are in `shell/look.rs`.
+It follows the Omarchy theme, light ones included. It costs no measurable speed: with and without the last round of polish, scrolling
+on the GPU takes 8.2 ms per frame (p50), and the shell uses 7 to 9 % of a core.
+
+`OMASIUM_RUNE_LOOK=plain` turns all of it off, to compare the shells pixel by pixel.
 
 ## Parity
 
@@ -56,8 +65,9 @@ Rune makes some things easy that take work in GPUI, so the Rune shell uses them:
 | Power-saver mode | GPUI drops to 30 fps, Rune doesn't |
 | Text weight | Rune draws the medium and semibold the source asks for; GPUI often shows regular |
 
-Known differences, all from the framed look: the page is 14 px narrower and shorter. `live-smoke` checks the exact size, so that one
-suite runs with the plain look.
+Known differences, all from the look: the page is 16 px narrower and 20 px shorter, and the top bar's buttons sit lower. Two suites
+expect GPUI's exact layout and run with the plain look: plain `live-smoke` checks the page size, and `live-smoke --approval` clicks
+at a fixed height. With that click moved down, the second one passes on the new look too.
 
 ## Results
 
@@ -112,14 +122,19 @@ and a normal window opens.
 
 ## Checked, and not checked
 
-Run on the final code with `scripts/smoke`, against the installed engine:
+Run with `scripts/smoke`, against the installed engine. One small change came after the full round: the line between split pages
+went away. After it I ran the unit tests, `live-smoke --moves` (which covers splits), `--popup`, `input-smoke` and `presentation-smoke` again.
 
 - **On the GPU:** `live-smoke` (page and idle checks, popups, moves, passkeys, recovery, approvals, inspect, automation), `input-smoke`,
   `presentation-smoke` and `reliability-smoke` pass.
 - **In software mode:** the same `live-smoke` modes, `input-smoke`, `presentation-smoke`, `a11y-smoke` and `startup-smoke` pass.
 - **Unit tests:** Omasium's 242 shell tests pass on the Rune crates, plus 4 for the crates themselves.
-- **By eye:** 40-odd panels, menus and modes next to the GPUI build.
+- **By eye:** 40-odd panels, menus and modes next to the GPUI build, before the last round of polish. After it, 23 of them on their own.
+  Not looked at again since: the passkey dialog, the agent banner and the floating video bar. The suites cover what they do.
 - **One failed round:** three GPU suites failed when five ran at once and the machine ran out of GPU memory (draft 15). They passed one or two at a time.
+- **Two failed runs:** `live-smoke --moves` failed twice on the GPU and passed four times. The second time the machine had about 1 GB of memory
+  free, the window got "Vulkan out of memory" at its very start and never recovered (draft 15). The first time a release build was
+  running; its cause was not traced.
 - **Simulated only:** all touchpad scrolling, with a virtual pointer, and the hold gesture, with a Wayland proxy that sends it. No hand on a real touchpad.
 - **Not tested:** a real input method, moving between real displays, Orca, a full day of use, x86.
 - **Not run:** `upgrade-smoke` and `record-demo`.
@@ -158,6 +173,7 @@ Nothing outside the new crate was changed for these.
 6. **A page that sets no background is black text on dark grey.** Chromium shows white there.
 7. **Finger scrolling may be slower than in Chromium.** GPUI multiplies touchpad movement by 3. Rune uses 12 and its
    source says Chromium does too; I did not check Chromium itself. The Rune shell matches GPUI's feel.
+8. **In a narrow window the address field covers the forward and reload buttons.** The Rune shell's look fixes this for itself.
 
 ## Upstream issue drafts for `anomalyco/rune`
 

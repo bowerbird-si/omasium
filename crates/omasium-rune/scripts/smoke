@@ -5,8 +5,9 @@
 #   scripts/smoke [--gpu] live-smoke --popup
 #   scripts/smoke [--gpu] a11y-smoke
 #
-# The engine and command-line tools come from OMASIUM_LIB, or else the installed Omasium. Plain
-# `live-smoke` compares pages with the exact size GPUI gives them, so use OMASIUM_RUNE_LOOK=plain.
+# The engine and command-line tools come from OMASIUM_LIB, or else the installed Omasium. Set
+# OMASIUM_RUNE_LOOK=plain for plain `live-smoke`, which compares pages with the exact size GPUI gives
+# them, and for `live-smoke --approval`, which clicks at a fixed height in GPUI's shorter top bar.
 set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 lib=${OMASIUM_LIB:-/usr/lib/omasium}
