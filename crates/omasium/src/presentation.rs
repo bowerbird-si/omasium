@@ -412,6 +412,10 @@ mod tests {
         }
         for raw in [
             "https://www.vrt.be/vrtnws/nl/",
+            "https://www.vrt.be/vrtnws/nl/net-binnen/",
+            "https://www.vrt.be/vrtnws/nl/regio/",
+            "https://www.vrt.be/vrtnws/nl/rubrieken/binnenland/",
+            "https://www.vrt.be/vrtnws/nl/dossiers/2026/07/natuurbranden/",
             "https://www.tijd.be/",
             "https://www.bbc.co.uk/news",
         ] {

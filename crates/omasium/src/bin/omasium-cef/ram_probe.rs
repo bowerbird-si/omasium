@@ -756,6 +756,17 @@ wrap_render_handler! {
                     && vh > 0
                     && info.format == ColorType::BGRA_8888
                 {
+                    let mut extra_planes = [None; 3];
+                    let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+                    for idx in 1..n.min(4) {
+                        let p = &info.planes[idx];
+                        extra_planes[idx - 1] = Some(BorrowedDmaBufPlane {
+                            fd: p.fd,
+                            offset: p.offset,
+                            stride: p.stride,
+                            size: p.size,
+                        });
+                    }
                     let borrowed = BorrowedDmaBufFrame {
                         format: PixelFormat::Bgra8888,
                         coded_width: cw,
@@ -774,6 +785,7 @@ wrap_render_handler! {
                             stride: info.planes[0].stride,
                             size: info.planes[0].size,
                         },
+                        extra_planes,
                     };
                     match producer.copy_from_borrowed(&borrowed) {
                         Ok(published) => {

@@ -2295,3 +2295,96 @@ fn page_and_workflow_automation_actions_mcp_catalog_and_invocation_parity() {
         );
     }
 }
+
+#[test]
+fn mcp_shell_ui_tree_owner_succeeds_and_external_is_hidden_and_denied() {
+    let TestBrokerFixture {
+        tmp: _tmp,
+        server: broker_server,
+        shared: _shared,
+        pairing_id: _pairing_id,
+        owner_token,
+    } = start_test_broker();
+    let owner_transport = UnixBrokerTransport::connect(
+        broker_server.socket_path(),
+        ClientHandshake::Owner { token: owner_token },
+    )
+    .expect("connect owner");
+    let owner_mcp = McpServer::new(owner_transport);
+
+    let (owner_resps, _, _) = run_batch(
+        &owner_mcp,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": MCP_PROTOCOL_LATEST } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "window.open", "arguments": {} }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "shell.ui_tree", "arguments": { "use_focused": true } }
+            }),
+        ],
+    );
+    let owner_tools = owner_resps[1]["result"]["tools"].as_array().unwrap();
+    let ui_tree_tool = owner_tools
+        .iter()
+        .find(|t| t["name"] == "shell.ui_tree")
+        .expect("owner MCP tools/list must include shell.ui_tree");
+    assert_eq!(ui_tree_tool["annotations"]["readOnlyHint"], json!(true));
+    assert_eq!(ui_tree_tool["_meta"]["omasium"]["access"], json!("granted"));
+
+    let call_result = &owner_resps[3]["result"];
+    assert_eq!(call_result["isError"], json!(false));
+    assert_eq!(
+        call_result["structuredContent"]["result"]["schema_version"],
+        json!(1)
+    );
+    assert_eq!(
+        call_result["structuredContent"]["result"]["root"]["id"],
+        json!("window-root")
+    );
+
+    // External client must neither see `shell.ui_tree` in `tools/list` nor be able to invoke it.
+    let ext_transport = UnixBrokerTransport::connect(
+        broker_server.socket_path(),
+        ClientHandshake::External {
+            client_id: "mcp-chrome-tree-external".into(),
+        },
+    )
+    .expect("connect external");
+    let ext_mcp = McpServer::new(ext_transport);
+    let (ext_resps, _, _) = run_batch(
+        &ext_mcp,
+        &[
+            json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": MCP_PROTOCOL_LATEST } }),
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "shell.ui_tree", "arguments": {} }
+            }),
+        ],
+    );
+    let ext_tools = ext_resps[1]["result"]["tools"].as_array().unwrap();
+    assert!(
+        !ext_tools.iter().any(|t| t["name"] == "shell.ui_tree"),
+        "external MCP tools/list must hide owner-only shell.ui_tree"
+    );
+    assert_eq!(ext_resps[2]["result"]["isError"], json!(true));
+    assert_eq!(
+        ext_resps[2]["result"]["structuredContent"]["exit_code"],
+        json!(EXIT_DENIED)
+    );
+    drop(ext_mcp);
+    drop(owner_mcp);
+    broker_server.shutdown();
+}

@@ -1,6 +1,7 @@
 //! Serve the embedded fixtures under real, distinct main-frame origins.
 use cef::*;
 use omasium::Route;
+use omasium::gpu_probe::{LinuxCefGpuBackend, probe_linux_gpu_backend};
 use std::sync::{Arc, Mutex};
 
 /// Default bounded Chromium GPU & renderer memory limits tuned for 16 GiB Linux hosts.
@@ -60,10 +61,41 @@ wrap_app! {
     impl App {
         fn on_before_command_line_processing(
             &self,
-            _process_type: Option<&CefString>,
+            process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(cmd) = command_line {
+                let is_browser_process = process_type
+                    .map(|p| p.to_string())
+                    .is_none_or(|s| s.is_empty());
+                if is_browser_process
+                    && cmd.has_switch(Some(&"disable-gpu".into())) == 0
+                    && cmd.has_switch(Some(&"use-angle".into())) == 0
+                    && cmd.has_switch(Some(&"use-gl".into())) == 0
+                {
+                    let probe = probe_linux_gpu_backend();
+                    if probe.backend != LinuxCefGpuBackend::AngleVulkan
+                        || std::env::var_os("OMASIUM_GPU_TRACE").is_some()
+                    {
+                        eprintln!(
+                            "omasium-gpu-probe: backend={:?} ({})",
+                            probe.backend, probe.reason
+                        );
+                    }
+                    for (switch_name, value) in probe.cef_switches {
+                        if cmd.has_switch(Some(&switch_name.as_str().into())) == 0 {
+                            if let Some(val) = value {
+                                cmd.append_switch_with_value(
+                                    Some(&switch_name.as_str().into()),
+                                    Some(&val.as_str().into()),
+                                );
+                            } else {
+                                cmd.append_switch(Some(&switch_name.as_str().into()));
+                            }
+                        }
+                    }
+                }
+
                 let current = CefString::from(&cmd.switch_value(Some(&"enable-features".into())))
                     .to_string();
                 let initial_dark = std::env::var("OMASIUM_INITIAL_DARK_MODE")

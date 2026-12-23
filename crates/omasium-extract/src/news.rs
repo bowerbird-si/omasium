@@ -24,10 +24,22 @@ pub fn news_page(url: &Url) -> Option<NewsPage> {
     let host = host.strip_prefix("www.").unwrap_or(host);
     let path = url.path().trim_end_matches('/');
     let front = match host {
-        "vrt.be" => matches!(
-            path,
-            "/vrtnws/nl" | "/vrtnws/fr" | "/vrtnws/en" | "/vrtnws/de"
-        ),
+        "vrt.be" => {
+            matches!(
+                path,
+                "/vrtnws/nl" | "/vrtnws/fr" | "/vrtnws/en" | "/vrtnws/de"
+            ) || matches!(
+                path.strip_prefix('/')
+                    .map(|p| p.split('/').collect::<Vec<_>>())
+                    .as_deref(),
+                Some([
+                    "vrtnws",
+                    "nl" | "fr" | "en" | "de",
+                    "net-binnen" | "regio" | "rubrieken" | "thema" | "dossiers" | "kort" | "tag",
+                    ..
+                ])
+            )
+        }
         "bbc.com" | "bbc.co.uk" => path == "/news",
         "theguardian.com" => matches!(path, "/international" | "/uk" | "/us" | "/au" | "/europe"),
         "tijd.be" | "lecho.be" | "hln.be" | "demorgen.be" | "nos.nl" | "nu.nl" | "tweakers.net" => {

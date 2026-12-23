@@ -895,3 +895,120 @@ fn page_and_workflow_automation_actions_contract_parity_via_cli() {
 
     server.shutdown();
 }
+
+#[test]
+fn shell_ui_tree_is_owner_only_and_returns_structured_chrome_snapshot() {
+    let desc = cli_bin()
+        .args(["describe", "shell.ui_tree", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(desc.status.code(), Some(EXIT_OK));
+    let desc_json = parse_stdout_json(&desc);
+    assert_eq!(desc_json["spec"]["id"], "shell.ui_tree");
+    assert_eq!(desc_json["spec"]["authority"], "owner_only");
+    assert_eq!(desc_json["spec"]["forbids_external_clients"], true);
+
+    let tmp = TempDir::new().unwrap();
+    let sock = tmp.path().join("broker.sock");
+    let clock = Arc::new(FakeClock::default());
+    let state = BrowserState::with_clock(clock);
+    let engine = FakeEngine::new();
+    let mut host = BrokerHost::new(state, engine);
+    let (_pairing_id, owner_token) = host
+        .issue_owner_pairing("chrome-tree-owner", OwnerScope::default())
+        .unwrap();
+    let (_org_id, org_token) = host
+        .issue_organize_grant("chrome-tree-org", OrganizeGrantScope::default())
+        .unwrap();
+    let shared = Arc::new(Mutex::new(host));
+    let server = BrokerServer::bind(&sock, Arc::clone(&shared)).unwrap();
+
+    // Open a window and tab first as owner.
+    let w_open = cli_bin()
+        .args([
+            "call",
+            "window.open",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(w_open.status.code(), Some(EXIT_OK));
+    let win_id = parse_stdout_json(&w_open)["result"]["window_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let t_open = cli_bin()
+        .args([
+            "call",
+            "tab.open",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--window",
+            &win_id,
+            "--args",
+            r#"{"url":"https://omasium.dev/inspect"}"#,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(t_open.status.code(), Some(EXIT_OK));
+
+    // Owner call to `shell.ui_tree` succeeds with deterministic chrome snapshot.
+    let owner_tree = cli_bin()
+        .args([
+            "call",
+            "shell.ui_tree",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            owner_token.as_str(),
+            "--window",
+            &win_id,
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(owner_tree.status.code(), Some(EXIT_OK));
+    let tree_json = parse_stdout_json(&owner_tree);
+    assert_eq!(tree_json["status"], "ok");
+    assert_eq!(tree_json["result"]["schema_version"], 1);
+    assert_eq!(tree_json["result"]["window"]["window_id"], win_id);
+    assert_eq!(tree_json["result"]["root"]["id"], "window-root");
+    assert_eq!(tree_json["result"]["tabs"].as_array().unwrap().len(), 1);
+
+    // External caller & OrganizeGrant caller are strictly denied `shell.ui_tree`.
+    let ext_denied = cli_bin()
+        .args([
+            "call",
+            "shell.ui_tree",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(ext_denied.status.code(), Some(EXIT_DENIED));
+
+    let org_denied = cli_bin()
+        .args([
+            "call",
+            "shell.ui_tree",
+            "--socket",
+            sock.to_str().unwrap(),
+            "--token",
+            org_token.as_str(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(org_denied.status.code(), Some(EXIT_DENIED));
+
+    server.shutdown();
+}

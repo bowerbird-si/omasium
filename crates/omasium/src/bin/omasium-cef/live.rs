@@ -1628,20 +1628,7 @@ impl MultiTabAccel {
         if !extent_matches_layout_multi(visible_rect.width, visible_rect.height, layout) {
             return None;
         }
-        let borrowed = BorrowedDmaBufFrame {
-            format: GpuPixelFormat::Bgra8888,
-            coded_width,
-            coded_height,
-            visible_rect,
-            modifier: info.modifier,
-            plane_count: info.plane_count,
-            plane: BorrowedDmaBufPlane {
-                fd: info.planes[0].fd,
-                offset: info.planes[0].offset,
-                stride: info.planes[0].stride,
-                size: info.planes[0].size,
-            },
-        };
+        let borrowed = borrowed_frame_from_cef_multi(info, coded_width, coded_height, visible_rect);
 
         if let Err(err) = self.ensure_view_producer(view_id, coded_width, coded_height) {
             if let GpuError::Vulkan { code, .. } = err
@@ -1818,20 +1805,7 @@ impl MultiTabAccel {
         if !matches_logical && !matches_scaled {
             return;
         }
-        let borrowed = BorrowedDmaBufFrame {
-            format: GpuPixelFormat::Bgra8888,
-            coded_width,
-            coded_height,
-            visible_rect,
-            modifier: info.modifier,
-            plane_count: info.plane_count,
-            plane: BorrowedDmaBufPlane {
-                fd: info.planes[0].fd,
-                offset: info.planes[0].offset,
-                stride: info.planes[0].stride,
-                size: info.planes[0].size,
-            },
-        };
+        let borrowed = borrowed_frame_from_cef_multi(info, coded_width, coded_height, visible_rect);
         let Some(producer) = v.producer.as_mut() else {
             return;
         };
@@ -2140,6 +2114,41 @@ fn extent_matches_layout_multi(width: u32, height: u32, layout: PageLayout) -> b
 }
 
 #[cfg(target_os = "linux")]
+fn borrowed_frame_from_cef_multi(
+    info: &AcceleratedPaintInfo,
+    coded_width: u32,
+    coded_height: u32,
+    visible_rect: CropRect,
+) -> BorrowedDmaBufFrame {
+    let mut extra_planes = [None; 3];
+    let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+    for idx in 1..n.min(4) {
+        let p = &info.planes[idx];
+        extra_planes[idx - 1] = Some(BorrowedDmaBufPlane {
+            fd: p.fd,
+            offset: p.offset,
+            stride: p.stride,
+            size: p.size,
+        });
+    }
+    BorrowedDmaBufFrame {
+        format: GpuPixelFormat::Bgra8888,
+        coded_width,
+        coded_height,
+        visible_rect,
+        modifier: info.modifier,
+        plane_count: info.plane_count,
+        plane: BorrowedDmaBufPlane {
+            fd: info.planes[0].fd,
+            offset: info.planes[0].offset,
+            stride: info.planes[0].stride,
+            size: info.planes[0].size,
+        },
+        extra_planes,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn to_wire_device_identity_multi(id: &GpuDeviceIdentity) -> DeviceIdentity {
     DeviceIdentity {
         vendor_id: id.vendor_id,
@@ -2174,6 +2183,7 @@ fn build_pool_allocation_multi(
                 layout: ImageLayoutContract::General,
             },
             fd,
+            extra_planes: Vec::new(),
         })
         .collect();
     Ok(PoolAllocation {
@@ -2210,6 +2220,7 @@ fn build_popup_pool_allocation_multi(
                 layout: ImageLayoutContract::General,
             },
             fd,
+            extra_planes: Vec::new(),
         })
         .collect();
     Ok(PoolAllocation {

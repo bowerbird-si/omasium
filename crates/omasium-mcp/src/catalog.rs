@@ -85,6 +85,7 @@ pub fn is_hard_forbidden_for_external(spec: &ActionSpec) -> bool {
                 | "route"
                 | "peek"
                 | "panel"
+                | "shell"
         )
         || spec.id.as_str() == "window.open_private"
         || spec.id.as_str() == "supervision.decision_approve"
@@ -457,6 +458,7 @@ fn build_tool_annotations(spec: &ActionSpec) -> ToolAnnotations {
         || id.ends_with(".list")
         || id.ends_with(".status")
         || id.ends_with(".snapshot")
+        || id.ends_with(".ui_tree")
         || id.ends_with(".origin")
         || id.ends_with(".read_text")
         || id.ends_with(".canvas_view")

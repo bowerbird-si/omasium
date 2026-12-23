@@ -25,7 +25,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "0.4.3"
+version = "0.4.4"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT"
@@ -43,7 +43,7 @@ opt-level = 3
 opt-level = 3
 
 # Small isolated patches to pinned GPUI 0.3.0 crates:
-# - gpui_renderer_wgpu: external GPU surface registration & single-plane DMA-BUF import
+# - gpui_renderer_wgpu: external GPU surface registration, multi-plane (1..=4) DMA-BUF import & sync_file fences
 # - gpui_platform_linux: Wayland pointer hold gesture (zwp_pointer_gesture_hold_v1)
 #   and wl_pointer::AxisStop forwarding for instant two-finger kinetic scroll braking
 [patch.crates-io]

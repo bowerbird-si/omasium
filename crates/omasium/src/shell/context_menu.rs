@@ -29,6 +29,7 @@ pub const CONTEXT_MENU_EDGE_MARGIN: f32 = 8.0;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContextMenuAction {
     OpenUrlNewTab(String),
+    OpenUrlBackgroundTab(String),
     OpenUrlSplitView(String),
     OpenUrlPrivate(String),
     CopyText {
@@ -390,6 +391,15 @@ pub fn build_context_menu_entries(target: ContextMenuTarget) -> Vec<ContextMenuE
                             enabled: true,
                             destructive: false,
                             action: ContextMenuAction::OpenUrlNewTab(link_url.to_owned()),
+                        },
+                        ContextMenuItem {
+                            id: "ctx-link-background-tab",
+                            label: "Open link in background tab".into(),
+                            icon: Icon::Plus,
+                            shortcut: None,
+                            enabled: true,
+                            destructive: false,
+                            action: ContextMenuAction::OpenUrlBackgroundTab(link_url.to_owned()),
                         },
                         ContextMenuItem {
                             id: "ctx-link-split-view",
@@ -1853,6 +1863,7 @@ mod tests {
         assert!(plain_ids.contains(&"ctx-page-copy-url"));
         assert!(plain_ids.contains(&"ctx-page-details"));
         assert!(!plain_ids.contains(&"ctx-link-new-tab"));
+        assert!(!plain_ids.contains(&"ctx-link-background-tab"));
         assert!(!plain_ids.contains(&"ctx-img-save"));
 
         // Link + selection + editable + image combined
@@ -1883,8 +1894,18 @@ mod tests {
             inspect_document: None,
         });
         let rich_ids = action_ids(&rich);
-        assert!(rich_ids.contains(&"ctx-link-new-tab"));
-        assert!(rich_ids.contains(&"ctx-link-split-view"));
+        assert_eq!(rich_ids[0], "ctx-link-new-tab");
+        assert_eq!(rich_ids[1], "ctx-link-background-tab");
+        assert_eq!(rich_ids[2], "ctx-link-split-view");
+        assert!(matches!(
+            &rich[1],
+            ContextMenuEntry::Action(item)
+                if item.label == "Open link in background tab"
+                    && item.action
+                        == ContextMenuAction::OpenUrlBackgroundTab(
+                            "https://example.com/docs".into()
+                        )
+        ));
         assert!(rich_ids.contains(&"ctx-link-copy"));
         assert!(rich_ids.contains(&"ctx-sel-search"));
         // Editable provides Copy so no duplicate selection Copy row is added.

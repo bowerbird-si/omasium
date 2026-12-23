@@ -69,3 +69,118 @@
   color: var(--omasium-muted) !important;
   font-family: var(--omasium-prose) !important;
 }
+
+/* VRT NWS: remap HSL --palette-* tokens across the whole shell (header, rail, cards, sidebar, footer)
+   while keeping photo-overlay text white and cookie consent modals untouched. */
+html:has(body.bg-surface-default, [data-sentry-source-file="Header.tsx"]),
+html:has(body.bg-surface-default, [data-sentry-source-file="Header.tsx"]) :is(.light, .dark, [data-theme="light"], [data-theme="dark"]) {
+  --palette-background-default: var(--omasium-bg-hsl) !important;
+  --palette-surface-default: var(--omasium-bg-hsl) !important;
+  --palette-surface-lowest: var(--omasium-surface-hsl) !important;
+  --palette-surface-low: var(--omasium-surface-hsl) !important;
+  --palette-surface-default-elevated: var(--omasium-surface-hsl) !important;
+  --palette-surface-high: var(--omasium-surface-high-hsl) !important;
+  --palette-surface-highest: var(--omasium-surface-high-hsl) !important;
+  --palette-background-gradient: var(--omasium-surface-hsl) !important;
+  --palette-background-gradient-shade: var(--omasium-bg-hsl) !important;
+  --palette-background-elections: var(--omasium-surface-hsl) !important;
+  --palette-background-elections-light: var(--omasium-surface-hsl) !important;
+  --palette-on-surface-default: var(--omasium-fg-hsl) !important;
+  --palette-on-surface-weak: var(--omasium-muted-hsl) !important;
+  --palette-on-surface-weakest: var(--omasium-muted-hsl) !important;
+  --palette-inverse-surface: var(--omasium-fg-hsl) !important;
+  --palette-inverse-on-surface: var(--omasium-bg-hsl) !important;
+  --palette-primary: var(--omasium-link-hsl) !important;
+  --palette-primary-hover: var(--omasium-link-hsl) !important;
+  --palette-primary-active: var(--omasium-link-hsl) !important;
+  --palette-primary-lower: var(--omasium-link-hsl) !important;
+  --palette-primary-inverse: var(--omasium-link-hsl) !important;
+  --palette-on-primary: var(--omasium-on-link-hsl) !important;
+  --palette-on-primary-hover: var(--omasium-on-link-hsl) !important;
+  --palette-on-primary-active: var(--omasium-on-link-hsl) !important;
+  --palette-primary-container-subtle: var(--omasium-surface-high-hsl) !important;
+  --palette-primary-container-elevated: var(--omasium-surface-high-hsl) !important;
+  --palette-on-primary-container-subtle: var(--omasium-fg-hsl) !important;
+  --palette-on-primary-container-elevated: var(--omasium-fg-hsl) !important;
+  --palette-functional-info: var(--omasium-link-hsl) !important;
+  --palette-functional-on-info: var(--omasium-on-link-hsl) !important;
+  --palette-functional-a11y-focus: var(--omasium-link-hsl) !important;
+  --palette-functional-danger: var(--omasium-danger-hsl) !important;
+  --background: var(--omasium-bg) !important;
+  --foreground: var(--omasium-fg) !important;
+}
+
+html:has(body.bg-surface-default, [data-sentry-source-file="Header.tsx"]) {
+  & :is(header, aside, nav, footer) {
+    font-family: var(--omasium-sans) !important;
+  }
+  & :is(header, aside, nav) {
+    border-color: var(--omasium-line) !important;
+  }
+  /* Neutralize purple base64 BMP cluster backdrops, hardcoded violet gradients & language button. */
+  & [data-sentry-component="Section"] > div.z-negative[style*="data:image/bmp"] {
+    background-image: none !important;
+    background-color: var(--omasium-surface) !important;
+    border: 1px solid var(--omasium-line) !important;
+    border-radius: 12px !important;
+  }
+  & [class*="rgba(175,162,255"],
+  & [class*="rgba(29,0,255"],
+  & [class*="bg-[#15103A]"] {
+    background-image: none !important;
+    background-color: var(--omasium-surface) !important;
+    border-color: var(--omasium-line) !important;
+  }
+  /* Meest gelezen rank numbers use a hardcoded #5541F0 text gradient. */
+  & span.bg-clip-text.text-transparent {
+    background-image: none !important;
+    color: var(--omasium-link) !important;
+    -webkit-text-fill-color: var(--omasium-link) !important;
+  }
+  /* Keep sidebar/article cards clearly distinct from page canvas on dark and light themes. */
+  & article .shadow-highlight-s.bg-surface-default,
+  & aside .bg-surface-default-elevated {
+    background-color: var(--omasium-surface) !important;
+    border: 1px solid var(--omasium-line) !important;
+  }
+  /* Keep teaser headlines & navigation links readable foreground instead of link accent. */
+  & :is([data-sentry-component="TeaserText"], [data-sentry-component="Anchor"], [data-sentry-component="ClusterTeaserList"]) :is(a:link, a:visited, p, span):not(.text-on-surface-weak):not(.text-primary):not(.text-on-primary):not(.text-on-primary *):not(.bg-primary):not(.bg-primary *):not(.text-fixed-on-surface-dark):not(.text-fixed-on-surface-dark *) {
+    color: var(--omasium-fg) !important;
+  }
+  & :is([data-sentry-component="TeaserText"], [data-sentry-component="Anchor"], [data-sentry-component="ClusterTeaserList"]) a:hover :is(p, span, h2, h3):not(.text-on-surface-weak):not(.text-on-primary):not(.text-on-primary *):not(.bg-primary):not(.bg-primary *):not(.text-fixed-on-surface-dark *) {
+    color: var(--omasium-link) !important;
+  }
+  & :is([data-sentry-component="TeaserText"], [data-sentry-component="Anchor"]) :is(.text-on-surface-weak, time) {
+    color: var(--omasium-muted) !important;
+  }
+  /* Preserve crisp white copy over dark photo-scrim teaser cards on both dark and light themes. */
+  & .text-fixed-on-surface-dark,
+  & .text-fixed-on-surface-dark :is(a, a:link, a:visited, p, span, h1, h2, h3, time) {
+    color: #ffffff !important;
+  }
+  /* Apply active Sans / Serif / Mono preference cleanly across VRT NWS prose and headlines. */
+  & :is(.prose-article-h1, .prose-article-h2, .prose-article-h3,
+        .prose-article-body-r, .prose-article-body-m, .prose-article-body-sb,
+        .prose-article-body-small-r, .prose-article-body-small-m, .prose-article-body-small-sb,
+        .prose-article-quote, .prose-intro,
+        .prose-h1-b, .prose-h2-b, .prose-h3-b, .prose-teaser-title-m,
+        .prose-body-r, .prose-body-sb, .prose-body-small-r, .prose-body-small-sb):not(:where(header *, nav *, button *, [role="dialog"] *, [aria-modal="true"] *)) {
+    font-family: var(--omasium-prose) !important;
+  }
+  & :is(.prose-label-r, .prose-label-m, .prose-teaser-info-m, .prose-teaser-info-b, .prose-button-b) {
+    font-family: var(--omasium-sans) !important;
+  }
+  /* Keep inline article links clearly underlined and accent-tinted. */
+  & article :is(.prose-article-body-r, .prose-article-body-m, .prose-article-body-small-r) a:link {
+    color: var(--omasium-inline) !important;
+    text-decoration: underline !important;
+  }
+  /* Keep primary buttons and badges crisp contrasting ink on accent. */
+  & :is(.bg-primary, .text-on-primary),
+  & :is(.bg-primary, .text-on-primary) :is(a, span, p, svg) {
+    color: var(--omasium-on-link) !important;
+  }
+  & .fill-on-primary {
+    fill: var(--omasium-on-link) !important;
+  }
+}

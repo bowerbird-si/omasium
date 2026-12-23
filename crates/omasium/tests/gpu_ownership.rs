@@ -27,6 +27,7 @@ fn valid_borrowed(fd: i32) -> BorrowedDmaBufFrame {
             stride: 800 * 4,
             size: 800 * 600 * 4,
         },
+        extra_planes: [None; 3],
     }
 }
 
@@ -56,6 +57,63 @@ fn rejects_non_single_plane_layouts() {
             }) if actual == count
         ));
     }
+}
+
+#[test]
+fn accepts_valid_multi_plane_layouts_and_rejects_malformed_extra_planes() {
+    let mut two_plane = valid_borrowed(3);
+    two_plane.plane_count = 2;
+    two_plane.extra_planes[0] = Some(BorrowedDmaBufPlane {
+        fd: 4,
+        offset: 800 * 600 * 4,
+        stride: 128,
+        size: 16_384,
+    });
+    let validated = validate_borrowed_layout(&two_plane).expect("valid 2-plane Intel CCS layout");
+    assert_eq!(validated.plane_count, 2);
+    assert_eq!(validated.extra_planes.len(), 1);
+    assert_eq!(validated.extra_planes[0].stride, 128);
+
+    // 4 planes valid; 5 planes rejected.
+    let mut four_plane = two_plane;
+    four_plane.plane_count = 4;
+    four_plane.extra_planes[1] = Some(BorrowedDmaBufPlane {
+        fd: 5,
+        offset: 0,
+        stride: 64,
+        size: 4096,
+    });
+    four_plane.extra_planes[2] = Some(BorrowedDmaBufPlane {
+        fd: 6,
+        offset: 0,
+        stride: 64,
+        size: 4096,
+    });
+    assert_eq!(
+        validate_borrowed_layout(&four_plane).unwrap().plane_count,
+        4
+    );
+
+    four_plane.plane_count = 5;
+    assert!(matches!(
+        validate_borrowed_layout(&four_plane),
+        Err(GpuError::UnsupportedPlaneCount { actual: 5, .. })
+    ));
+
+    // Negative fd or zero stride on auxiliary plane fails closed.
+    let mut bad_extra_fd = two_plane;
+    bad_extra_fd.extra_planes[0].as_mut().unwrap().fd = -1;
+    assert!(matches!(
+        validate_borrowed_layout(&bad_extra_fd),
+        Err(GpuError::InvalidLayout(_))
+    ));
+
+    let mut bad_extra_stride = two_plane;
+    bad_extra_stride.extra_planes[0].as_mut().unwrap().stride = 0;
+    assert!(matches!(
+        validate_borrowed_layout(&bad_extra_stride),
+        Err(GpuError::InvalidLayout(_))
+    ));
 }
 
 #[test]

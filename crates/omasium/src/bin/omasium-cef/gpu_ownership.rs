@@ -744,6 +744,17 @@ wrap_render_handler! {
                 }
             };
 
+            let mut extra_planes = [None; 3];
+            let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+            for idx in 1..n.min(4) {
+                let p = &info.planes[idx];
+                extra_planes[idx - 1] = Some(BorrowedDmaBufPlane {
+                    fd: p.fd,
+                    offset: p.offset,
+                    stride: p.stride,
+                    size: p.size,
+                });
+            }
             let borrowed = BorrowedDmaBufFrame {
                 format: pixel_format,
                 coded_width: coded_w,
@@ -757,6 +768,7 @@ wrap_render_handler! {
                     stride: info.planes[0].stride,
                     size: info.planes[0].size,
                 },
+                extra_planes,
             };
 
             let copy_res = st
@@ -951,6 +963,17 @@ wrap_render_handler! {
                 }
                 return;
             };
+            let mut extra_planes = [None; 3];
+            let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+            for idx in 1..n.min(4) {
+                let p = &info.planes[idx];
+                extra_planes[idx - 1] = Some(BorrowedDmaBufPlane {
+                    fd: p.fd,
+                    offset: p.offset,
+                    stride: p.stride,
+                    size: p.size,
+                });
+            }
             let borrowed = BorrowedDmaBufFrame {
                 format: PixelFormat::Bgra8888,
                 coded_width: info.extra.coded_size.width.max(0) as u32,
@@ -969,6 +992,7 @@ wrap_render_handler! {
                     stride: info.planes[0].stride,
                     size: info.planes[0].size,
                 },
+                extra_planes,
             };
             match st
                 .immediate_close_producer
