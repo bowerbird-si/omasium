@@ -470,14 +470,10 @@ fn view(host: &Host, cx: &mut Cx<Host>) -> El {
     drawn.unwrap_or_else(|_| el())
 }
 
-/// Whether what the GPU can do is known, or it is taking so long that there may be none.
+/// Whether what the GPU can do is known, or it is taking so long that there may be none. Rune
+/// doesn't tell an app that a window stays on the CPU, so without a usable GPU this waits it out.
 fn gpu_known(started: Instant) -> bool {
-    let wait = match rune::native_surface::linux::device_uuid() {
-        // There is a GPU, and the window turns out not to be drawn on it.
-        Some(_) => GPU_WAIT / 4,
-        None => GPU_WAIT,
-    };
-    crate::surfaces::adapter().is_some() || started.elapsed() > wait
+    crate::surfaces::adapter().is_some() || started.elapsed() > GPU_WAIT
 }
 
 fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
