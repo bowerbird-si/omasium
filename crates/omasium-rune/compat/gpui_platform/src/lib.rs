@@ -5,10 +5,19 @@ use gpui::{App, AssetSource};
 
 pub struct Application {
     assets: Rc<dyn AssetSource>,
+    headless: bool,
 }
 pub fn application() -> Application {
     Application {
         assets: Rc::new(()),
+        headless: false,
+    }
+}
+/// An app whose windows are never drawn, for tests.
+pub fn headless() -> Application {
+    Application {
+        headless: true,
+        ..application()
     }
 }
 impl Application {
@@ -17,6 +26,10 @@ impl Application {
         self
     }
     pub fn run(self, start: impl FnOnce(&mut App) + 'static) {
-        gpui::run(self.assets, start);
+        if self.headless {
+            gpui::run_headless(self.assets, start);
+        } else {
+            gpui::run(self.assets, start);
+        }
     }
 }

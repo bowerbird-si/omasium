@@ -54,6 +54,25 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
     *handle.borrow_mut() = Some(app.handle());
     app.windowless().on_clipboard_change(read_clipboard).run();
 }
+/// Runs the app with no display until it quits. Its windows have views and are never drawn.
+pub fn run_headless(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) {
+    let app = App::new_cell(assets);
+    let foreground = app.borrow().foreground().clone();
+    app.borrow_mut().update(start);
+    loop {
+        let ops = std::mem::take(&mut *app.borrow().ops.borrow_mut());
+        for op in ops {
+            match op {
+                Op::Open(id, _) => app.borrow_mut().build(id),
+                Op::Quit => return,
+                _ => {}
+            }
+        }
+        if !foreground.run_ready() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
 /// The window class for `app_id`. Beside the installed browser, this one has its own.
 fn class(app_id: &str) -> String {
     match (

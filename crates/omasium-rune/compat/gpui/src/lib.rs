@@ -32,7 +32,7 @@ pub use executor::{BackgroundExecutor, ForegroundExecutor, Task};
 pub use field::TextField;
 pub use geometry::*;
 pub use gpui_macros::IntoElement;
-pub use host::{Host, run, rune_key};
+pub use host::{Host, run, run_headless, rune_key};
 pub use platform::*;
 pub use rune;
 pub use shared_string::SharedString;
