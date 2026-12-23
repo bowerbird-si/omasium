@@ -21,7 +21,9 @@ anyhow = "1"
 async-task = "4.7"
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
-# The same libwayland-client Rune opens, for what Rune doesn't ask the compositor. See src/hold.rs.
+# The same libwayland-client Rune opens, for what Rune doesn't ask the compositor. See src/hold.rs
+# and src/class.rs.
+rune-window = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false }
 wayland-client = { version = "0.31", features = ["system", "dlopen"] }
 wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 serde = { version = "1", features = ["derive"] }

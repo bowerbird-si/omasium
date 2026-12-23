@@ -569,6 +569,7 @@ dependencies = [
  "gpui-macros",
  "image",
  "rune",
+ "rune-window",
  "serde",
  "wayland-client",
  "wayland-protocols",

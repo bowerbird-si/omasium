@@ -77,7 +77,7 @@ pub fn run_headless(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 
     }
 }
 /// The window class for `app_id`. Beside the installed browser, this one has its own.
-fn class(app_id: &str) -> String {
+pub(crate) fn class(app_id: &str) -> String {
     match (
         std::env::var("OMASIUM_RUNE_CLASS"),
         app_id.strip_prefix("omasium"),
@@ -300,18 +300,20 @@ impl Host {
             };
             h.event(id, tx, |window, _| window.remove_window());
         });
-        if let Some(app_id) = options.app_id {
-            // Shared windows have no app id of their own; they take the process's as they open.
-            rune::set_app_id(class(&app_id));
+        let class = options.app_id.as_deref().map(class);
+        if let Some(class) = &class {
+            // What the compositor hears first. The first window's is every later one's as well,
+            // until `tell_class`.
+            rune::set_app_id(class.clone());
         }
         if let Some(min) = options.window_min_size {
             spec = spec.min_size((min.width.0, min.height.0));
         }
         let native = self.handle.open_shared_window(spec);
-        let _ = self
-            .app
-            .borrow_mut()
-            .with_window(id, |window, _| window.native = Some(native));
+        let _ = self.app.borrow_mut().with_window(id, |window, _| {
+            window.native = Some(native);
+            window.class = class;
+        });
     }
 
     /// Before every frame of a window: the requests that need its own `Tx`.
@@ -320,6 +322,9 @@ impl Host {
             return false;
         };
         let app = self.app.clone();
+        let _ = app
+            .borrow_mut()
+            .with_window(id, |window, _| window.tell_class());
         if app.borrow().is_unbuilt(id) {
             tx.wake_after(Duration::from_millis(4));
             return true;
@@ -458,6 +463,7 @@ fn view(host: &Host, cx: &mut Cx<Host>) -> El {
         return el();
     };
     let mut app = host.app.borrow_mut();
+    let _ = app.with_window(id, |window, _| window.tell_class());
     let (width, height) = cx.window_size();
     if let Some(gpu) = cx.gpu_adapter_info() {
         crate::surfaces::set_adapter(GpuSpecs {

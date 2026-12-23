@@ -309,6 +309,8 @@ pub struct Window {
     pub(crate) active: bool,
     pub(crate) visible: bool,
     pub(crate) native: Option<rune::WindowHandle>,
+    /// The class it should get and hasn't yet.
+    pub(crate) class: Option<String>,
     pub(crate) signals: Subscribers<WindowSignal, SignalListener>,
     pub(crate) focus_signals: Subscribers<(FocusSignal, FocusId), SignalListener>,
     pub(crate) title: Option<String>,
@@ -366,6 +368,7 @@ impl Window {
             active: true,
             visible: true,
             native: None,
+            class: None,
             signals: Default::default(),
             focus_signals: Default::default(),
             title: options
@@ -494,8 +497,18 @@ impl Window {
             self.dirty = true;
         }
     }
-    /// Rune fixes a window's app id when it opens.
-    pub fn set_app_id(&mut self, _app_id: &str) {}
+    pub fn set_app_id(&mut self, app_id: &str) {
+        self.class = Some(crate::host::class(app_id));
+        self.tell_class();
+    }
+    /// Sends the window's class once there is a window to send it for.
+    pub(crate) fn tell_class(&mut self) {
+        if let (Some(native), Some(class)) = (&self.native, &self.class)
+            && crate::class::set(native, class)
+        {
+            self.class = None;
+        }
+    }
     pub fn mouse_position(&self) -> Point<Pixels> {
         self.pointer
     }

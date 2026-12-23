@@ -12,6 +12,7 @@
 
 mod a11y;
 mod app;
+mod class;
 mod color;
 mod elements;
 mod events;
