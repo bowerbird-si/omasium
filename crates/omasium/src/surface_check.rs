@@ -12,6 +12,7 @@ use gpui_renderer_wgpu::OffscreenSurfaceRenderer;
 use serde::Serialize;
 
 use crate::frame_protocol::ConsumerCapabilities;
+use crate::gpu_probe::{LinuxGpuProbeReport, probe_linux_gpu_backend};
 use crate::gpu_surface::{create_synthetic_checkerboard_surface, to_consumer_capabilities};
 
 #[derive(Clone, Debug, Serialize)]
@@ -26,6 +27,7 @@ pub struct SurfaceCheckReport {
     pub frames_submitted: u64,
     pub gpu_completions: u64,
     pub capabilities: ConsumerCapabilities,
+    pub linux_gpu_probe: LinuxGpuProbeReport,
     pub notes: Vec<String>,
 }
 
@@ -195,6 +197,7 @@ pub fn run_synthetic_checkerboard_check() -> Result<SurfaceCheckReport, String> 
         frames_submitted: counters.frames_submitted,
         gpu_completions: counters.gpu_completions,
         capabilities: caps,
+        linux_gpu_probe: probe_linux_gpu_backend(),
         notes,
     };
 

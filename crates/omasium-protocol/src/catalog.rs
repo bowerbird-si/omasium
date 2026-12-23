@@ -385,6 +385,34 @@ fn register_window_and_tab_actions() -> Vec<ActionSpec> {
         .example("omasium call rail.toggle --window w1")
         .build(),
         SpecBuilder::new(
+            "shell.ui_tree",
+            ActionDomain::Window,
+            "Inspect a structured JSON snapshot of the live GPUI browser chrome tree",
+            AuthorityRequirement::OwnerOnly,
+        )
+        .desc("Returns deterministic window layout geometry, active overlays/modals, tab summaries, and a hierarchical GPUI chrome node tree for owner-only testing and diagnostics.")
+        .targets(&[TargetKind::Window, TargetKind::Browser])
+        .param(
+            "include_tabs",
+            ParamType::Boolean,
+            false,
+            "Include per-tab summaries in the chrome snapshot (default true)",
+        )
+        .result(json!({
+            "type": "object",
+            "properties": {
+                "schema_version": { "type": "integer" },
+                "source": { "type": "string" },
+                "window": { "type": "object" },
+                "layout": { "type": "object" },
+                "overlays": { "type": "object" },
+                "tabs": { "type": "array" },
+                "root": { "type": "object" }
+            }
+        }))
+        .example("omasium call shell.ui_tree --json")
+        .build(),
+        SpecBuilder::new(
             "tab.open",
             ActionDomain::Tab,
             "Open a new tab in a window and navigate to a URL",

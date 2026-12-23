@@ -368,6 +368,7 @@ fn software_caps() -> ConsumerCapabilities {
         has_external_memory_dma_buf: false,
         has_drm_format_modifier: false,
         has_external_semaphore_fd: false,
+        has_queue_family_foreign: false,
         supported_bgra8_modifiers: Vec::new(),
         missing_guarantees: vec!["software adapter".into()],
     }
@@ -427,6 +428,7 @@ fn accelerated_live_fails_closed_on_device_uuid_mismatch_without_cpu_fallback() 
         has_external_memory_dma_buf: true,
         has_drm_format_modifier: true,
         has_external_semaphore_fd: false,
+        has_queue_family_foreign: false,
         supported_bgra8_modifiers: vec![ModifierCapability {
             modifier: 0,
             plane_count: 1,

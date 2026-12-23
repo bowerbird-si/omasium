@@ -760,6 +760,9 @@ impl Shell {
             ContextMenuAction::OpenUrlNewTab(url) => {
                 self.open_page_in_new_tab(Page::from_stored_url(&url), window, cx);
             }
+            ContextMenuAction::OpenUrlBackgroundTab(url) => {
+                self.open_page_in_background_tab(Page::from_stored_url(&url), window, cx);
+            }
             ContextMenuAction::OpenUrlSplitView(url) => {
                 if let Ok((_, effects)) = self.controller.open_url_in_split_view(&url) {
                     self.apply_engine_effects(effects, window, cx);

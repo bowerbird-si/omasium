@@ -1,5 +1,14 @@
 # Omasium changelog
 
+## v0.4.4 (2026-12-23)
+
+- Add **Open link in background tab** as the second option in the link context menu so you can queue links without leaving the current page.
+- Fix live theme styling on VRT NWS (`vrt.be/vrtnws`) across dark and light Omarchy themes by remapping its HSL palette tokens cleanly, preserving dark scrim text and button contrast, and recognizing regional/section routes.
+- Upgrade Linux zero-copy DMA-BUF presentation to support multi-plane (`1..=4`) modifiers (Intel CCS and AMD DCC, both shared-fd and disjoint allocations), explicit `VK_QUEUE_FAMILY_FOREIGN_EXT`/`EXTERNAL` ownership barriers, and `sync_file` acquire fences.
+- Add zero-link Linux GPU backend probing via `dlopen("libvulkan.so.1")` before CEF initializes, rejecting software/virtual Vulkan ICDs (`llvmpipe`, `lavapipe`, `swiftshader`, `softpipe`, `dozen`) and safely falling back under WSL or `LIBGL_ALWAYS_SOFTWARE=1` (overridable via `OMASIUM_LINUX_GPU`, reported by `--check-surface`).
+- Upgrade the embedded Agent terminal tab (`Ctrl+Alt+A`) to a full 2D VT100/xterm/DEC/Kitty terminal emulator with alternate screen (`1049`), `DECSTBM` scroll regions, synchronized output (`2026`), wide/combining grapheme cells (`2027`), bracketed paste (`2004`), focus events (`1004`), SGR mouse (`1006`), in-band resize (`2048`), OSC 0/2/8/52, 256/TrueColor SGR, Kitty keyboard encoding, scrollback viewport, copy (`Ctrl+Shift+C`), bracketed paste (`Ctrl+Shift+V`), and in-terminal search (`Ctrl+Shift+F`).
+- Add owner-only headless Chrome inspection via the `shell.ui_tree` CLI/MCP broker action (strictly hidden and denied to external clients) and `omasium --dump-chrome-tree[=<path>]` for deterministic GPUI chrome snapshots.
+
 ## v0.4.3 (2026-12-21)
 
 - Fix sign-in popups that left Claude on a blank Google page. Each popup opens in a separate tab with its original Chromium context and can return a result to the site. Closing it returns focus to the opener.

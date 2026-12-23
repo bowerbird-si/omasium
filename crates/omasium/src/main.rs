@@ -1677,6 +1677,37 @@ impl Shell {
             self.handle_choose_file_broker_request(envelope, window, cx);
             return;
         }
+        if action_name == "shell.ui_tree" {
+            if !envelope.caller.is_owner() {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::Denied,
+                        "owner_authority_required",
+                        "shell.ui_tree is strictly owner-only",
+                    ));
+                return;
+            }
+            let include_tabs = envelope
+                .request
+                .args
+                .get("include_tabs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let snapshot = chrome_tree::capture_chrome_tree(self, window, cx, include_tabs);
+            let resp = match serde_json::to_value(&snapshot) {
+                Ok(val) => omasium_protocol::ActionResponse::ok(&envelope.request, val),
+                Err(err) => omasium_protocol::ActionResponse::err(
+                    &envelope.request,
+                    omasium_protocol::ActionStatus::Unsupported,
+                    "serialization_failed",
+                    err.to_string(),
+                ),
+            };
+            let _ = envelope.reply_tx.send(resp);
+            return;
+        }
 
         let approved_browser_access = match self.external_access(&envelope, window, cx) {
             Ok(allowed) => allowed,
@@ -3327,8 +3358,11 @@ impl Shell {
         self.agent_tab.write_bytes(bytes);
     }
 
-    pub(crate) fn poll_agent_status(&mut self) {
+    pub(crate) fn poll_agent_status(&mut self, cx: &mut Context<Self>) {
         self.agent_tab.poll_exit();
+        if let Some(clip) = self.agent_tab.take_pending_clipboard() {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3460,6 +3494,24 @@ impl Shell {
         self.sync_note_editor_for_active_tab(window, cx);
         self.controller.save_session_snapshot();
         self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_page_in_background_tab(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.address_editing = false;
+        let opener = self.controller.active_tab_id();
+        if let Ok((_, effects)) = self.controller.open_new_tab(page, opener, false) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.controller.save_session_snapshot();
         self.focus_page(window, cx);
         cx.notify();
     }
@@ -6679,6 +6731,32 @@ impl Render for Shell {
             );
         }
 
+        if let Some(dump_req) = cx.try_global::<DumpChromeTreeRequest>().cloned() {
+            cx.remove_global::<DumpChromeTreeRequest>();
+            let out_path = dump_req.0;
+            let weak_shell = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                if let Some(entity) = weak_shell.upgrade() {
+                    let snapshot = entity.update(cx, |shell, cx| {
+                        chrome_tree::capture_chrome_tree(shell, window, cx, true)
+                    });
+                    if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+                        if let Some(path) = out_path {
+                            if let Err(err) = std::fs::write(&path, format!("{json}\n")) {
+                                eprintln!(
+                                    "omasium: failed writing chrome tree to {}: {err}",
+                                    path.display()
+                                );
+                            }
+                        } else {
+                            println!("{json}");
+                        }
+                    }
+                }
+                cx.quit();
+            });
+        }
+
         let active_page = self.controller.active_page();
         let rail_open = !self.controller.rail_folded();
         let viewport_size = window.viewport_size();
@@ -7617,7 +7695,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
-    let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [--dump-chrome-tree[=<path>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
@@ -7680,6 +7758,7 @@ fn main() {
     let picker = raw_args.len() == 1 && raw_args[0] == "--recovery";
     let mut startup = Startup::Normal;
     let mut profile = None;
+    let mut dump_chrome_tree: Option<Option<std::path::PathBuf>> = None;
     for arg in raw_args {
         if picker {
             break;
@@ -7717,6 +7796,17 @@ fn main() {
             render_preference = RenderPreference::Accelerated;
         } else if arg == "--software" {
             render_preference = RenderPreference::Software;
+        } else if arg == "--dump-chrome-tree" {
+            dump_chrome_tree = Some(None);
+        } else if let Some(path) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--dump-chrome-tree="))
+        {
+            if path.trim().is_empty() {
+                eprintln!("omasium: --dump-chrome-tree=<path> requires a non-empty path");
+                std::process::exit(2);
+            }
+            dump_chrome_tree = Some(Some(std::path::PathBuf::from(path)));
         } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--app=")) {
             app_url = Some(raw.to_owned());
         } else if let Some(name) = arg.to_str().and_then(|s| s.strip_prefix("--profile=")) {
@@ -7840,6 +7930,7 @@ fn main() {
         && startup == Startup::Normal
         && (!positional.is_empty() || window_mode == WindowMode::Browser)
         && preview_passkey.is_none()
+        && dump_chrome_tree.is_none()
     {
         let forward_urls: Vec<String> = pages.iter().map(|p| p.address().to_owned()).collect();
         let sock = shell::broker_bridge::resolve_broker_socket_path();
@@ -7877,6 +7968,9 @@ fn main() {
                 std::process::exit(1);
             }
             gpui_base::init(cx);
+            if let Some(out_path) = dump_chrome_tree {
+                cx.set_global(DumpChromeTreeRequest(out_path));
+            }
             theme::init(cx);
             confirmation::install(cx);
             // Note: `ctrl-space` is deliberately left unbound for Wayland IME (Mozc).
@@ -8116,8 +8210,13 @@ fn ensure_app_broker_started(cx: &mut App) {
     .detach();
 }
 
+mod chrome_tree;
 mod web_app;
 use web_app::WebAppLaunch;
+
+#[derive(Clone, Debug)]
+struct DumpChromeTreeRequest(Option<std::path::PathBuf>);
+impl gpui::Global for DumpChromeTreeRequest {}
 mod updates;
 mod window_dispatch;
 mod window_moves;

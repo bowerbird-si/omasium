@@ -1,6 +1,6 @@
-# Omasium v0.4.3
+# Omasium v0.4.4
 
-[21 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.3) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
+[23 December 2026](https://github.com/bowerbird-si/omasium/releases/tag/v0.4.4) · [Roadmap and acceptance criteria](implementation-roadmap.md) · [Media plan](media-playback-plan.md) · [Phone sign-in](auth-extensions.md#42-phone-and-security-key-sign-in)
 
 Omasium remembers the optional video engine on Arch and portable upgrades. Use **Ctrl+K** and type `>Check for updates` for a manual version check or `>Open Omasium releases` for downloads. Agent approvals, scoped snapshots and session recovery arrived in v0.3.0. A warm launch forwards work to the running browser. Quit it before starting a different build. Keep the executable, helper, clients and CEF resources from the same archive together. Back up your profile before trying a new release. Wait until your current work is saved to quit the older browser.
 
@@ -132,7 +132,7 @@ Use the separate Chromium **Passkeys & Security Keys** window for passkeys. The 
 
 The stock helper rejects H.264 and AAC, including fragmented MP4 through Media Source Extensions. VP9, Opus and AV1 controls play. On an ARM64 MacBook Pro, three [public X videos](media-playback-plan.md#using-the-optional-media-engine) returned media error 4 and zero decoded frames in v0.3.0. All three played with the optional engine in v0.4.1. In v0.4.2 with [Magnetite 160.1.0-3](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-3) and Chromium 160.0.8195.80, all three started and resumed after switching tabs in isolated Wayland profiles. Signed-in feeds and protected streams remain unverified.
 
-On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.3 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
+On Arch, use `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si` with the verified v0.4.4 recipe. This third-party engine runs all tabs and can migrate profile data. Back up your closed profile before switching. See the [installation and rollback instructions](media-playback-plan.md#using-the-optional-media-engine). The optional build must pass `scripts/compat-probe media-playback --helper /path/to/omasium-cef --require-avc` or the equivalent strict playback check. A stock build is expected to fail that check.
 
 **Ctrl+Shift+D** opens Page details with playback diagnostics and an explicit **Open in Chrome** or other installed browser option. Only the page address is handed over. The other browser uses its own sign-in. Private and internal pages have no handoff.
 
@@ -167,7 +167,7 @@ With Omasium closed, use `omasium --list-recovery` to see the previous checkpoin
 
 The middle column describes current behavior and test coverage. Each right-hand entry remains part of the corresponding acceptance criteria.
 
-| Item | v0.4.3 | Still open |
+| Item | v0.4.4 | Still open |
 | --- | --- | --- |
 | R1 | CEF test constructors repaired. CI compiles, lints and exercises CEF and live scenarios on both architectures. | Exercise recovery from hardware device loss. Apple M1 Pro GPU frame delivery passed at 100%, 150% and 200% in private Sway. |
 | R2 | Wayland keyboard initialization handles late maps. Local startup passed 50 cycles with a persistent keyboard and 50 without. Accessible browser chrome stays mounted. AT-SPI checks cover focus and recovery. | Orca walkthrough and physical compositor and GPU recovery. |
@@ -201,6 +201,10 @@ The middle column describes current behavior and test coverage. Each right-hand 
 | P4 | Updated passkey and workflow guidance, desktop metadata, icon and demo validation. | Record and review new demos, update screenshots and complete the release support matrix. |
 
 ## Package and upgrade checks
+
+### v0.4.4
+
+Multi-plane (`1..=4`) DMA-BUF import, explicit `VK_QUEUE_FAMILY_FOREIGN_EXT`/`EXTERNAL` barriers, `sync_file` acquire fences, zero-link `dlopen("libvulkan.so.1")` GPU backend probing, the full 2D VT100/xterm/DEC/Kitty Agent terminal emulator, owner-only `shell.ui_tree` + `--dump-chrome-tree` headless Chrome inspection, background-tab link opening, and VRT NWS live theming were verified locally across the full workspace, CEF builds, CLI/MCP contract suites, and private Wayland sessions before release.
 
 ### v0.4.3
 
@@ -238,8 +242,8 @@ Run these checks in the source checkout as a regular user with rootless Podman a
 
 ```sh
 arch=$(uname -m)
-old="omasium-0.4.2-linux-$arch"
-new="omasium-0.4.3-linux-$arch"
+old="omasium-0.4.3-linux-$arch"
+new="omasium-0.4.4-linux-$arch"
 scripts/test-native-upgrade debian "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu "$old.deb" "$new.deb"
 scripts/test-native-upgrade ubuntu-26.04 "$old.deb" "$new.deb"

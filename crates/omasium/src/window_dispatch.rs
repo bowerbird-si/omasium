@@ -280,7 +280,7 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                 "peek.promote" | "peek.close" => mode == WindowMode::Peek,
                 "pip.close" => mode == WindowMode::Pip,
                 "pip.toggle" => matches!(mode, WindowMode::Browser | WindowMode::Pip),
-                "window.list" | "tabs.list" | "tab.list" | "capabilities" => true,
+                "window.list" | "tabs.list" | "tab.list" | "capabilities" | "shell.ui_tree" => true,
                 _ => explicit || mode == WindowMode::Browser,
             };
             let cross_workspace = owner

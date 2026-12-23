@@ -7,6 +7,7 @@ pub mod frame_protocol;
 pub mod geometry;
 #[cfg(target_os = "linux")]
 pub mod gpu;
+pub mod gpu_probe;
 pub mod gpu_surface;
 pub mod pointer;
 pub mod ram_telemetry;
