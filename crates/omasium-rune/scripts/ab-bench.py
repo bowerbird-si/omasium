@@ -214,7 +214,7 @@ class Session:
 def launch(session, name, binary, args, run, url, trace):
     env = dict(session.env)
     data = f"{session.home}/data-{name}-{run}"
-    env.update(XDG_DATA_HOME=data, OMASIUM_RUNE_TRACE=f"{data}.jsonl")
+    env.update(XDG_DATA_HOME=data, OMASIUM_RUNE_DIRS="1")
     if trace:
         env["WAYLAND_DEBUG"] = "client"
     log = f"{data}.log"
@@ -339,7 +339,7 @@ def main():
     shells = [s.split("=", 1) for s in options.shell]
     server, session = Server(), Session(options.scale)
     if options.software:
-        session.env.update(OMASIUM_RUNE_SOFTWARE="1", OMASIUM_RENDER_MODE="software")
+        session.env.update(OMASIUM_RENDER_MODE="software")
     try:
         runs = {name: [] for name, _ in shells}
         for run in range(options.runs if options.only != "scroll" else 0):
