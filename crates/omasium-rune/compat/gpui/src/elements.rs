@@ -1795,10 +1795,10 @@ struct OwnSurface {
     image: Option<ImageId>,
     frames: u64,
 }
-impl Default for OwnSurface {
-    fn default() -> Self {
+impl OwnSurface {
+    fn new(window: &Option<rune::WindowHandle>) -> Self {
         Self {
-            surface: crate::surfaces::new_surface(),
+            surface: crate::surfaces::new_surface(window),
             plain: None,
             image: None,
             frames: 0,
@@ -1842,7 +1842,7 @@ impl Canvas {
         let painted = std::mem::take(&mut state.next);
         state
             .own
-            .resize_with(painted.images.len(), OwnSurface::default);
+            .resize_with(painted.images.len(), || OwnSurface::new(&window.native));
         let images = painted
             .images
             .iter()
@@ -1854,7 +1854,7 @@ impl Canvas {
                     [size.width.0, size.height.0]
                 });
                 if own.image != Some(op.image.id) {
-                    own.push(&op.image);
+                    own.push(&op.image, &window.native);
                 }
                 ShownImage {
                     clip: op.clip,
@@ -1876,7 +1876,7 @@ impl Canvas {
     }
 }
 impl OwnSurface {
-    fn push(&mut self, image: &RenderImage) {
+    fn push(&mut self, image: &RenderImage, window: &Option<rune::WindowHandle>) {
         self.frames += 1;
         self.image = Some(image.id);
         if crate::surfaces::size(image.id).is_some() {
@@ -1896,7 +1896,7 @@ impl OwnSurface {
             self.plain
                 .get_or_insert_with(rune::Pixels::new)
                 .set(width, height, rgba);
-            return;
+            return crate::surfaces::redraw(window);
         }
         self.plain = None;
         let frame = crate::surfaces::bgra_frame(width, height, bytes);

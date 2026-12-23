@@ -344,6 +344,8 @@ pub struct Window {
     pub(crate) canvases: HashMap<ElementKey, CanvasState>,
     /// Views that draw nothing but a canvas, which repaint without the rest of the window.
     pub(crate) canvas_views: HashMap<EntityId, (AnyView, ElementKey)>,
+    /// What last scrolled under the fingers, as it was drawn then.
+    pub(crate) scrolling: Option<(Rc<Frame>, usize)>,
     /// The boxes with a side panel in them, or that had one.
     pub(crate) pushed: HashSet<ElementKey>,
     /// The boxes in which an unnamed child has had a named one next to it.
@@ -405,6 +407,7 @@ impl Window {
             next_frame: Vec::new(),
             canvases: HashMap::new(),
             canvas_views: HashMap::new(),
+            scrolling: None,
             pushed: HashSet::new(),
             mixed: HashSet::new(),
             canvas_dirty: HashSet::new(),
@@ -926,6 +929,25 @@ impl Window {
             window.run(&node.on.scroll, event, cx)
         });
         heard || !more
+    }
+    pub(crate) fn pointer(&self) -> Point<Pixels> {
+        self.pointer
+    }
+    /// Fingers rest on the touchpad again: whatever glides on from the last scroll stops.
+    pub(crate) fn rest(&mut self, cx: &mut App) {
+        let Some((frame, node)) = self.scrolling.take() else {
+            return;
+        };
+        let event = ScrollEvent {
+            position: self.pointer,
+            delta: ScrollDelta::Pixels(Point::default()),
+            modifiers: self.modifiers,
+            touch_phase: TouchPhase::Started,
+            source: ScrollSource::Pointer,
+        };
+        let now = std::mem::replace(&mut self.frame, frame);
+        self.scroll(node, &event, cx);
+        self.frame = now;
     }
     pub(crate) fn pinch(&mut self, node: usize, event: &PinchEvent, cx: &mut App) {
         self.bubble(node, event, cx, |window, node, cx| {

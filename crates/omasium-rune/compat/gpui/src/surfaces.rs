@@ -49,7 +49,6 @@ struct Picture {
     failed: OnFailed,
 }
 static PICTURES: LazyLock<Mutex<HashMap<ImageId, Picture>>> = LazyLock::new(Mutex::default);
-static WAKER: Mutex<Option<rune::Waker>> = Mutex::new(None);
 static ADAPTER: Mutex<Option<GpuSpecs>> = Mutex::new(None);
 
 /// Draws `source` wherever image `id` is painted. `released` runs after [`unregister`] and the
@@ -108,15 +107,18 @@ pub(crate) fn push(id: ImageId, surface: &NativeSurface, frame: u64) {
     }
 }
 
-pub(crate) fn set_waker(waker: rune::Waker) {
-    *lock(&WAKER) = Some(waker);
-}
-/// A surface whose frames wake the app.
-pub(crate) fn new_surface() -> NativeSurface {
-    let surface = NativeSurface::new();
-    if let Some(waker) = lock(&WAKER).clone() {
-        surface.set_waker(waker);
+/// Draws `window` again. It isn't enough to wake the app: windows that share its state each
+/// have a waker of their own, and only that makes them look at their surfaces.
+pub(crate) fn redraw(window: &Option<rune::WindowHandle>) {
+    if let Some(window) = window {
+        window.wake_app();
     }
+}
+/// A surface whose frames draw `window` again.
+pub(crate) fn new_surface(window: &Option<rune::WindowHandle>) -> NativeSurface {
+    let surface = NativeSurface::new();
+    let window = window.clone();
+    surface.set_waker(Arc::new(move || redraw(&window)));
     surface
 }
 

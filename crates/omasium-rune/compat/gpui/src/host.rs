@@ -52,7 +52,10 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
         started: Instant::now(),
     });
     *handle.borrow_mut() = Some(app.handle());
-    app.windowless().on_clipboard_change(read_clipboard).run();
+    app.windowless()
+        .on_clipboard_change(read_clipboard)
+        .on_display_close(crate::hold::forget)
+        .run();
 }
 /// Runs the app with no display until it quits. Its windows have views and are never drawn.
 pub fn run_headless(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) {
@@ -94,8 +97,7 @@ fn window_id(name: Option<&str>) -> Option<WindowId> {
 }
 
 impl Host {
-    fn setup(&mut self, waker: rune::Waker) {
-        crate::surfaces::set_waker(waker);
+    fn setup(&mut self, _: rune::Waker) {
         let handle = self.handle.clone();
         let queued = Arc::new(AtomicBool::new(false));
         let foreground = self.app.borrow().foreground().clone();
@@ -116,6 +118,12 @@ impl Host {
 
     /// Runs tasks that are ready and what they asked for. Whether a window has to draw.
     fn pump(&mut self, tx: &mut Tx) -> bool {
+        if crate::hold::began() {
+            let gliding = self.app.borrow().scrolled;
+            if let Some(id) = gliding {
+                let _ = self.app.borrow_mut().with_window(id, Window::rest);
+            }
+        }
         // Until its first window has a view, the app would find it has none.
         if !self.app.borrow().is_opening() {
             let foreground = self.app.borrow().foreground().clone();
@@ -771,10 +779,14 @@ fn phase(phase: rune::GesturePhase, cancelled: bool) -> TouchPhase {
         _ => TouchPhase::Moved,
     }
 }
+/// Rune moves 12 points for what a touchpad calls one, and GPUI 3.
+const FINGER_GAIN: f32 = 3.0 / 12.0;
+
 pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
     e.on_wheel(move |h: &mut Host, wheel, tx| {
         let delta = if wheel.precise {
-            ScrollDelta::Pixels(point(px(wheel.dx), px(wheel.dy)))
+            let gain = if wheel.touch { 1.0 } else { FINGER_GAIN };
+            ScrollDelta::Pixels(point(px(wheel.dx * gain), px(wheel.dy * gain)))
         } else {
             let lines = |ticks: Option<f32>, points: f32| {
                 ticks.unwrap_or(if points == 0.0 { 0.0 } else { points.signum() })
@@ -785,9 +797,17 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
             ))
         };
         h.event(window, tx, |window, cx| {
+            if wheel.precise {
+                cx.scrolled = Some(window.id());
+                window.scrolling = Some((window.frame.clone(), node));
+                if let Some(native) = &window.native {
+                    crate::hold::listen(native);
+                }
+            }
             window.modifiers = Modifiers::from_rune(wheel.mods);
             let event = ScrollEvent {
-                position: point(px(wheel.x), px(wheel.y)),
+                // `wheel` has it from the element's corner.
+                position: window.pointer(),
                 delta,
                 modifiers: window.modifiers,
                 touch_phase: phase(wheel.phase, wheel.cancelled),
@@ -810,7 +830,7 @@ pub(crate) fn magnify(e: El, window: WindowId, node: usize) -> El {
         }
         h.event(window, tx, |window, cx| {
             let event = PinchEvent {
-                position: point(px(pinch.x), px(pinch.y)),
+                position: window.pointer(),
                 delta: pinch.delta,
                 modifiers: window.modifiers,
                 phase: phase(pinch.phase, pinch.cancelled),

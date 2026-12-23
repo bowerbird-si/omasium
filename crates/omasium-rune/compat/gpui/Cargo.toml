@@ -21,4 +21,7 @@ anyhow = "1"
 async-task = "4.7"
 futures = "0.3"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+# The same libwayland-client Rune opens, for what Rune doesn't ask the compositor. See src/hold.rs.
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
 serde = { version = "1", features = ["derive"] }

@@ -313,6 +313,8 @@ pub struct App {
     pub(crate) windows: BTreeMap<WindowId, Option<Box<Window>>>,
     /// The window each view was last drawn in.
     pub(crate) drawn_in: HashMap<EntityId, WindowId>,
+    /// The window fingers last scrolled in.
+    pub(crate) scrolled: Option<WindowId>,
     effects: VecDeque<Effect>,
     updates: usize,
     flushing: bool,
@@ -351,6 +353,7 @@ impl App {
                 globals: HashMap::new(),
                 windows: BTreeMap::new(),
                 drawn_in: HashMap::new(),
+                scrolled: None,
                 effects: VecDeque::new(),
                 updates: 0,
                 flushing: false,
