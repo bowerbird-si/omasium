@@ -11,7 +11,9 @@ use rune::tok::motion::{GLIDE, GLIDE_EXIT, POP, POP_EXIT, SNAP};
 use rune::{Anim, Curve, Easing, Edge, El, Spring, Transition, Vec2, el};
 
 use crate::color::rune_color;
-use crate::{Background, ElementId, Hsla, Length, StyleRefinement};
+use crate::{
+    AnyElement, App, Background, ElementId, Hsla, Length, Role, SharedString, StyleRefinement,
+};
 
 /// How an element with a certain id comes and goes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,7 +26,23 @@ pub enum Entrance {
     Drop,
 }
 
+/// An element about to be drawn, for a look to change.
+pub struct Part<'a> {
+    pub id: Option<&'a ElementId>,
+    pub role: Option<Role>,
+    pub label: &'a mut Option<SharedString>,
+    pub style: &'a mut StyleRefinement,
+    pub hover: Option<&'a mut StyleRefinement>,
+    pub children: &'a mut Vec<AnyElement>,
+    /// The choice this is an option of. Its fill then glides over from the option chosen before.
+    pub option_of: Option<SharedString>,
+    /// Shows this as a page, on a rounded card in a frame of this colour.
+    pub framed: Option<Hsla>,
+}
+
 pub struct Look {
+    /// Restyles every element, whether or not it has an id.
+    pub restyle: fn(&mut Part, &App),
     /// What a drag source stands for, so that it keeps its identity as it moves in a list.
     pub identity: fn(&dyn Any) -> Option<(&'static str, u64)>,
     pub entrances: &'static [(&'static str, Entrance)],
@@ -88,6 +106,14 @@ const FADE_OUT: Curve = Curve::Tween {
     duration: 0.1,
     easing: Easing::EASE_IN,
 };
+/// Hovered fills are there at once, so that nothing feels late, and leave softly.
+pub(crate) const HOVER: (Anim, Curve) = (
+    Anim::INSTANT,
+    Curve::Tween {
+        duration: 0.16,
+        easing: Easing::EASE_OUT,
+    },
+);
 /// Rows that move past each other.
 const ROWS: Spring = SNAP;
 
@@ -146,15 +172,15 @@ pub(crate) fn pushed(child: El) -> El {
         .hold_landing_width()
         .frame_motion(GLIDE)
 }
-/// The selected row's highlight, which moves from row to row.
-pub(crate) fn highlight(fill: Hsla, radius: f32) -> El {
+/// The chosen option's highlight, which moves from one to the next.
+pub(crate) fn highlight(of: &str, fill: Hsla, radius: f32) -> El {
     el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .paint_order(-1)
         .radius(radius)
         .fill(rune_color(fill))
         .key("highlight")
         .animated_changes()
-        .matched("highlight")
+        .matched(format!("highlight-{of}"))
         .matched_in_place()
         .matched_motion(ROWS)
 }

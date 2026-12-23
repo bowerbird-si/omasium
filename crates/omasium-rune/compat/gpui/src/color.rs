@@ -106,7 +106,7 @@ impl From<Hsla> for Rgba {
     }
 }
 /// GPUI's solid colours, as Rune's.
-pub(crate) fn rune_color(c: Hsla) -> rune::Color {
+pub fn rune_color(c: Hsla) -> rune::Color {
     let c = Rgba::from(c);
     let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     rune::Color::srgba_u8(byte(c.r), byte(c.g), byte(c.b), byte(c.a))
@@ -114,6 +114,11 @@ pub(crate) fn rune_color(c: Hsla) -> rune::Color {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Background(pub(crate) Hsla);
+impl Background {
+    pub fn color(self) -> Hsla {
+        self.0
+    }
+}
 impl From<Hsla> for Background {
     fn from(c: Hsla) -> Self {
         Self(c)

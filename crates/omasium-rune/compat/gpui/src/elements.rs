@@ -253,7 +253,22 @@ impl Element for AnyView {
         };
         (cx.scope, cx.place) = (scope, place);
         match self.style {
-            Some(style) => size_el(el(), &style, cx).child(out),
+            Some(mut style) => {
+                if let Some(look) = look::installed() {
+                    let mut part = look::Part {
+                        id: None,
+                        role: None,
+                        label: &mut None,
+                        style: &mut style,
+                        hover: None,
+                        children: &mut Vec::new(),
+                        option_of: None,
+                        framed: None,
+                    };
+                    (look.restyle)(&mut part, cx.app);
+                }
+                size_el(el(), &style, cx).child(out)
+            }
             None => out,
         }
     }
@@ -730,13 +745,17 @@ fn shadows(mut e: El, s: &StyleRefinement) -> El {
             inset: shadow.inset,
         });
     }
-    if look::installed().is_some() && s.shadow.iter().flatten().any(|s| !s.inset) {
+    if look::installed().is_some() && floats(s) {
         // A wide shadow alone leaves a card hovering; a tight one shows where its edge is.
         e = e
             .box_shadow(shadow(1.0, 4.0, 0.0, rune::Color::BLACK.alpha(0.28)))
             .continuous_corners();
     }
     e
+}
+/// Whether this lies above what is around it.
+fn floats(s: &StyleRefinement) -> bool {
+    s.shadow.iter().flatten().any(|s| !s.inset)
 }
 fn shadow(y: f32, blur: f32, spread: f32, color: rune::Color) -> Shadow {
     Shadow {
@@ -748,8 +767,8 @@ fn shadow(y: f32, blur: f32, spread: f32, color: rune::Color) -> Shadow {
         inset: false,
     }
 }
-/// Everything about how `e` itself looks.
-fn paint_el(mut e: El, s: &StyleRefinement) -> El {
+/// Everything about how `e` itself looks, with its edge `lit` from above or not.
+fn paint_el(mut e: El, s: &StyleRefinement, lit: bool) -> El {
     for (value, set) in s
         .padding
         .iter()
@@ -764,8 +783,12 @@ fn paint_el(mut e: El, s: &StyleRefinement) -> El {
     }
     let widths = s.border.map(|w| w.unwrap_or(0.0));
     if widths.iter().any(|w| *w > 0.0) {
-        let color = rune_color(s.border_color.unwrap_or_default());
-        e = if widths.iter().all(|w| *w == widths[0]) {
+        let border = s.border_color.unwrap_or_default();
+        let color = rune_color(border);
+        let even = widths.iter().all(|w| *w == widths[0]);
+        e = if even && lit {
+            e.border_gradient(widths[0], rune_color(border.alpha(border.a * 1.8)), color)
+        } else if even {
             e.border(widths[0], color)
         } else {
             e.border_sides(widths, color)
@@ -798,7 +821,7 @@ impl Element for Div {
     }
 }
 impl Interactivity {
-    fn lower(mut self, children: Vec<AnyElement>, cx: &mut Lower) -> El {
+    fn lower(mut self, mut children: Vec<AnyElement>, cx: &mut Lower) -> El {
         if self.style.hidden {
             return hidden();
         }
@@ -842,24 +865,43 @@ impl Interactivity {
         }
 
         let mut style = std::mem::take(&mut self.style);
+        let (mut option_of, mut framed) = (None, None);
+        if let Some(look) = look {
+            let mut part = look::Part {
+                id: self.id.as_ref(),
+                role: self.role,
+                label: &mut self.label,
+                style: &mut style,
+                hover: self.hover.as_deref_mut(),
+                children: &mut children,
+                option_of: None,
+                framed: None,
+            };
+            (look.restyle)(&mut part, cx.app);
+            (option_of, framed) = (part.option_of, part.framed);
+        }
         let clips = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Hidden));
         let hint =
             look.and_then(|l| l.hint(self.id.as_ref(), &style, self.occlude, identity.is_some()));
-        let page = look
-            .filter(|_| self.role == Some(accesskit::Role::WebView) && !cx.window.is_fullscreen());
+        let page = look.zip(framed).filter(|_| !cx.window.is_fullscreen());
         // Rune's rounded clip takes the element's own shadow with it, so that goes on a box around.
         let mut frame = None;
-        if let Some(look) = page {
+        // What floats catches the light on its upper edge.
+        let lit = look.is_some() && floats(&style);
+        if let Some((look, chrome)) = page {
             let edge = rune_color(cx.text.color);
-            let lit = rune::col()
+            // On a light frame the same shadow looks dirty.
+            let depth = if chrome.l > 0.5 { 0.09 } else { 0.22 };
+            let card = rune::col()
                 .items_stretch()
                 .grow(1.0)
                 .min_w(0.0)
                 .min_h(0.0)
                 .radius(look.page_radius)
                 .box_shadow(shadow(0.0, 0.0, 1.0, edge.alpha(0.1)))
-                .box_shadow(shadow(3.0, 14.0, 0.0, rune::Color::BLACK.alpha(0.22)));
-            frame = Some((size_el(rune::col().items_stretch(), &style, cx), Some(lit)));
+                .box_shadow(shadow(3.0, 14.0, 0.0, rune::Color::BLACK.alpha(depth)));
+            let around = size_el(rune::col().items_stretch(), &style, cx).fill(rune_color(chrome));
+            frame = Some((around, Some(card)));
             style.radius = [Some(look.page_radius); 4];
         }
         if clips == [true, true] && style.shadow.as_ref().is_some_and(|s| !s.is_empty()) {
@@ -867,13 +909,13 @@ impl Interactivity {
             frame = Some((shadows(size_el(around, &style, cx), &style), None));
             style.shadow = None;
         }
-        // The selected row's highlight is on its own, to move to the next one.
+        // The chosen option's highlight is on its own, to move to the next one.
         let mut highlight = None;
-        if hint == Some(Hint::Row)
+        if let Some(of) = &option_of
             && let Some(Background(color)) = style.bg.take()
         {
             let radius = style.radius[0].unwrap_or(0.0);
-            highlight = Some(look::highlight(color, radius));
+            highlight = Some(look::highlight(of, color, radius));
         }
         let flex = style.flex == Some(true);
         let column = !flex || style.column == Some(true);
@@ -883,7 +925,7 @@ impl Interactivity {
         } else {
             size_el(e, &style, cx)
         };
-        e = paint_el(e, &style);
+        e = paint_el(e, &style, lit);
         if flex {
             e = match style.align {
                 Some(AlignItems::Start) => e.items_start(),
@@ -932,6 +974,9 @@ impl Interactivity {
         let mut text_style = cx.text.refined(&style.text);
         let mut group = self.group;
         if let Some(hover) = &self.hover {
+            if look.is_some() {
+                e = e.hover_motion(look::HOVER.0, look::HOVER.1);
+            }
             if let Some(Background(color)) = hover.bg {
                 e = e.hover_fill(rune_color(color));
             }
@@ -941,6 +986,13 @@ impl Interactivity {
             if let Some(color) = hover.text.color {
                 text_style.group_color = Some(color);
                 group = true;
+            }
+        }
+        if look.is_some() && self.role == Some(accesskit::Role::Button) {
+            // Icon buttons give a little. A wide row that shrinks would only look unsteady.
+            let small = |v| matches!(v, Some(Length::Px(v)) if v <= 32.0);
+            if small(style.width) && small(style.height) {
+                e = e.press_scale(0.9);
             }
         }
         if let Some(Background(color)) = self.active.as_ref().and_then(|a| a.bg) {
@@ -1103,6 +1155,9 @@ impl Interactivity {
         if scroll_view {
             if look.is_some() {
                 e = e.mount_whole();
+                if self.role != Some(accesskit::Role::TextInput) {
+                    e = e.scroll_edge_fade(18.0);
+                }
             }
             e = match scrolls {
                 [true, true] => e.scroll_xy(),
@@ -1146,7 +1201,7 @@ impl Interactivity {
             e = e.key(name.clone());
         }
         if highlight.is_some() {
-            // It passes behind the other rows.
+            // It passes behind the other options.
             e = e.paint_order(-1);
         }
         e = e.children(highlight).children(lowered);
@@ -1161,9 +1216,9 @@ impl Interactivity {
                     around
                 }
             }
-            Some((around, Some(lit))) => {
+            Some((around, Some(card))) => {
                 let inset = look.map_or(0.0, |l| l.page_inset);
-                around.pr(inset).pb(inset).pl(inset).child(lit.child(e))
+                around.pr(inset).pb(inset).pl(inset).child(card.child(e))
             }
         }
     }
@@ -1548,7 +1603,7 @@ impl Element for Svg {
         if let Some(color) = style.group_color {
             e = e.group_color(rune_color(color));
         }
-        paint_el(size_el(e, &self.style, cx), &self.style)
+        paint_el(size_el(e, &self.style, cx), &self.style, false)
     }
 }
 
@@ -1604,7 +1659,7 @@ impl Element for Img {
         {
             return live(image.clone(), size, self.fit, self.style).lower(cx);
         }
-        let mut e = paint_el(size_el(el(), &self.style, cx), &self.style);
+        let mut e = paint_el(size_el(el(), &self.style, cx), &self.style, false);
         let fit = match self.fit {
             ObjectFit::Contain => SurfaceFit::Fit,
             ObjectFit::Cover => SurfaceFit::Fill,
@@ -1945,7 +2000,7 @@ impl Element for Canvas {
         let style = std::mem::take(&mut self.style);
         self.run(key, cx.window, cx.app);
         let state = &cx.window.canvases[&key];
-        let mut e = state.draw(paint_el(size_el(el(), &style, cx), &style));
+        let mut e = state.draw(paint_el(size_el(el(), &style, cx), &style, false));
         if state.takes_pointer {
             let hovered = state.hovered.clone();
             e = e.on_hover_change(move |h: &mut Host, inside, tx| {
