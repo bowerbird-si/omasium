@@ -126,6 +126,10 @@ impl Host {
         }
         // Until its first window has a view, the app would find it has none.
         if !self.app.borrow().is_opening() {
+            let scrolled = self.app.borrow().scrolled;
+            if let Some(id) = scrolled {
+                let _ = self.app.borrow_mut().with_window(id, Window::play_fingers);
+            }
             let foreground = self.app.borrow().foreground().clone();
             foreground.run_ready();
         }
@@ -580,7 +584,7 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
     window.canvases.retain(|_, c| c.live);
     window.tracked = app.accessed.borrow().clone();
     // The root hears what nothing else did, and every move.
-    e = wheel(pointer(e, id, 0), id, 0);
+    e = magnify(wheel(pointer(e, id, 0), id, 0), id, 0);
     // Rune asks what is around an element, never the element itself, about a screen reader's action.
     e.on_a11y_action(move |h: &mut Host, key, action, tx| {
         h.event(id, tx, |window, cx| {
@@ -792,15 +796,20 @@ fn phase(phase: rune::GesturePhase, cancelled: bool) -> TouchPhase {
 }
 /// Rune moves 12 points for what a touchpad calls one, and GPUI 3.
 const FINGER_GAIN: f32 = 3.0 / 12.0;
+/// What GPUI makes of a notch on Linux.
+const LINES_PER_NOTCH: f32 = 3.0;
+/// The next notch after this long is not of the same turn of the wheel.
+const NOTCH_GAP: Duration = Duration::from_secs(1);
 
 pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
     e.on_wheel(move |h: &mut Host, wheel, tx| {
+        let clock = tx.clock();
         let delta = if wheel.precise {
             let gain = if wheel.touch { 1.0 } else { FINGER_GAIN };
             ScrollDelta::Pixels(point(px(wheel.dx * gain), px(wheel.dy * gain)))
         } else {
             let lines = |ticks: Option<f32>, points: f32| {
-                ticks.unwrap_or(if points == 0.0 { 0.0 } else { points.signum() })
+                ticks.unwrap_or(if points == 0.0 { 0.0 } else { points.signum() }) * LINES_PER_NOTCH
             };
             ScrollDelta::Lines(point(
                 lines(wheel.ticks_x, wheel.dx),
@@ -808,16 +817,55 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
             ))
         };
         h.event(window, tx, |window, cx| {
+            // `wheel` counts from the element's corner, which only for the root is the window's.
+            // So the first time, whoever is under the pointer leaves it to the root to answer.
+            if node != 0 {
+                if !window.pointer_known {
+                    window
+                        .wheel_to
+                        .get_or_insert_with(|| (window.frame.clone(), node, Instant::now()));
+                    return false;
+                }
+                window.wheel_to = None;
+            } else if !window.pointer_known {
+                window.point_at(point(px(wheel.x), px(wheel.y)));
+            } else if wheel.precise && wheel.phase == rune::GesturePhase::Began {
+                window.wheel_to = None;
+            }
+            // Rune keeps sending a gesture where it was first taken, and quick notches are one.
+            let now = Instant::now();
+            window.wheel_to.take_if(|(_, _, at)| now - *at > NOTCH_GAP);
+            let (frame, node) = match &mut window.wheel_to {
+                Some((frame, node, at)) => {
+                    *at = now;
+                    (frame.clone(), *node)
+                }
+                None => (window.frame.clone(), node),
+            };
             if wheel.precise {
                 cx.scrolled = Some(window.id());
-                window.scrolling = Some((window.frame.clone(), node));
+                window.scrolling = Some((frame.clone(), node));
                 if let Some(native) = &window.native {
                     crate::hold::listen(native);
                 }
             }
             window.modifiers = Modifiers::from_rune(wheel.mods);
+            if let ScrollDelta::Pixels(delta) = delta
+                && !wheel.touch
+                && !wheel.cancelled
+            {
+                let heard = window.hears_scroll(&frame, node);
+                if heard {
+                    let ago = wheel
+                        .time
+                        .map_or(0.0, |time| (clock - time).clamp(0.0, 0.1));
+                    let time = now - Duration::from_secs_f64(ago);
+                    let lifted = wheel.phase == rune::GesturePhase::Ended;
+                    window.fingers_moved((frame, node), delta, time, lifted, cx);
+                }
+                return heard;
+            }
             let event = ScrollEvent {
-                // `wheel` has it from the element's corner.
                 position: window.pointer(),
                 delta,
                 modifiers: window.modifiers,
@@ -828,7 +876,7 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
                     ScrollSource::Pointer
                 },
             };
-            window.scroll(node, &event, cx)
+            window.scroll_in(frame, node, &event, cx)
         })
         .unwrap_or(false)
     })
@@ -840,6 +888,13 @@ pub(crate) fn magnify(e: El, window: WindowId, node: usize) -> El {
             return false;
         }
         h.event(window, tx, |window, cx| {
+            // As in `wheel`, except that the rest of the pinch will do.
+            if !window.pointer_known {
+                if node == 0 {
+                    window.point_at(point(px(pinch.x), px(pinch.y)));
+                }
+                return false;
+            }
             let event = PinchEvent {
                 position: window.pointer(),
                 delta: pinch.delta,
@@ -847,8 +902,9 @@ pub(crate) fn magnify(e: El, window: WindowId, node: usize) -> El {
                 phase: phase(pinch.phase, pinch.cancelled),
             };
             window.pinch(node, &event, cx);
-        });
-        true
+            true
+        })
+        .unwrap_or(false)
     })
 }
 

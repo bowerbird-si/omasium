@@ -9,7 +9,7 @@ use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use futures::channel::oneshot;
 
@@ -337,6 +337,11 @@ pub struct Window {
     pub(crate) keyboard_focus: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) pointer: Point<Pixels>,
+    /// Whether `pointer` is where it is now. A window that opens under a pointer at rest, or that
+    /// it comes back to, isn't told until it moves.
+    pub(crate) pointer_known: bool,
+    /// What the root scrolls instead of itself, for the gesture that told where the pointer is.
+    pub(crate) wheel_to: Option<(Rc<Frame>, usize, Instant)>,
     pub(crate) pressed: Option<MouseButton>,
     pub(crate) down: Option<MouseDownEvent>,
     pub(crate) drag_over: Option<ElementKey>,
@@ -348,6 +353,7 @@ pub struct Window {
     pub(crate) canvas_views: HashMap<EntityId, (AnyView, ElementKey)>,
     /// What last scrolled under the fingers, as it was drawn then.
     pub(crate) scrolling: Option<(Rc<Frame>, usize)>,
+    pub(crate) fingers: Option<crate::fingers::Fingers>,
     /// The boxes with a side panel in them, or that had one.
     pub(crate) pushed: HashSet<ElementKey>,
     /// The boxes in which an unnamed child has had a named one next to it.
@@ -402,6 +408,8 @@ impl Window {
             keyboard_focus: false,
             modifiers: Modifiers::default(),
             pointer: Point::default(),
+            pointer_known: false,
+            wheel_to: None,
             pressed: None,
             down: None,
             drag_over: None,
@@ -411,6 +419,7 @@ impl Window {
             canvases: HashMap::new(),
             canvas_views: HashMap::new(),
             scrolling: None,
+            fingers: None,
             pushed: HashSet::new(),
             mixed: HashSet::new(),
             canvas_dirty: HashSet::new(),
@@ -785,7 +794,7 @@ impl Window {
         self.tooltip = None;
         self.prevent_default = false;
         self.pressed = Some(event.button);
-        self.pointer = event.position;
+        self.point_at(event.position);
         self.bubble(node, event, cx, |window, node, cx| {
             for (button, listener) in &node.on.mouse_down {
                 if button.is_none_or(|b| b == event.button) {
@@ -816,7 +825,7 @@ impl Window {
         cx: &mut App,
     ) {
         self.pressed = None;
-        self.pointer = event.position;
+        self.point_at(event.position);
         // Released elsewhere, only the root still knows the pointer is over it.
         let from = if inside { node } else { 0 };
         self.bubble(from, event, cx, |window, node, cx| {
@@ -856,8 +865,8 @@ impl Window {
     }
     /// The pointer moved, as the root sees it. A press that is held reports each move twice.
     pub(crate) fn moved(&mut self, position: Point<Pixels>, cx: &mut App) {
-        if self.pointer != position {
-            self.pointer = position;
+        if self.pointer != position || !self.pointer_known {
+            self.point_at(position);
             self.move_again(cx);
         }
     }
@@ -868,7 +877,7 @@ impl Window {
     }
     /// The pointer moved over `node`.
     pub(crate) fn moved_over(&mut self, node: usize, position: Point<Pixels>, cx: &mut App) {
-        self.pointer = position;
+        self.point_at(position);
         let event = self.move_event();
         let on = self.frame.nodes.borrow().get(node).map(|n| n.on.clone());
         if let Some(on) = on {
@@ -932,6 +941,13 @@ impl Window {
         self.bubble(0, &event, cx, |window, node, cx| {
             window.run(&node.on.mouse_exit, &event, cx)
         });
+        self.pointer_known = false;
+    }
+    /// Whether `node` or something around it wants to hear of scrolling.
+    pub(crate) fn hears_scroll(&self, frame: &Frame, node: usize) -> bool {
+        let nodes = frame.nodes.borrow();
+        std::iter::successors(nodes.get(node), |node| nodes.get(node.parent?))
+            .any(|node| !node.on.scroll.is_empty())
     }
     /// Whether something took the event.
     pub(crate) fn scroll(&mut self, node: usize, event: &ScrollEvent, cx: &mut App) -> bool {
@@ -946,6 +962,22 @@ impl Window {
     pub(crate) fn pointer(&self) -> Point<Pixels> {
         self.pointer
     }
+    pub(crate) fn point_at(&mut self, position: Point<Pixels>) {
+        (self.pointer, self.pointer_known) = (position, true);
+    }
+    /// [`Self::scroll`] for a node of a frame that may have been replaced since.
+    pub(crate) fn scroll_in(
+        &mut self,
+        frame: Rc<Frame>,
+        node: usize,
+        event: &ScrollEvent,
+        cx: &mut App,
+    ) -> bool {
+        let now = std::mem::replace(&mut self.frame, frame);
+        let heard = self.scroll(node, event, cx);
+        self.frame = now;
+        heard
+    }
     /// Fingers rest on the touchpad again: whatever glides on from the last scroll stops.
     pub(crate) fn rest(&mut self, cx: &mut App) {
         let Some((frame, node)) = self.scrolling.take() else {
@@ -958,9 +990,7 @@ impl Window {
             touch_phase: TouchPhase::Started,
             source: ScrollSource::Pointer,
         };
-        let now = std::mem::replace(&mut self.frame, frame);
-        self.scroll(node, &event, cx);
-        self.frame = now;
+        self.scroll_in(frame, node, &event, cx);
     }
     pub(crate) fn pinch(&mut self, node: usize, event: &PinchEvent, cx: &mut App) {
         self.bubble(node, event, cx, |window, node, cx| {
