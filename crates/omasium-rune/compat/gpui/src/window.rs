@@ -258,6 +258,8 @@ impl Node {
 }
 #[derive(Default)]
 pub(crate) struct Frame {
+    /// What a screen reader can press, by its element's key.
+    pub a11y: RefCell<HashMap<String, (usize, Option<A11yListener>)>>,
     pub nodes: RefCell<Vec<Rc<Node>>>,
 }
 impl Frame {

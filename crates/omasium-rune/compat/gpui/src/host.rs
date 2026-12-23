@@ -52,7 +52,7 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
         started: Instant::now(),
     });
     *handle.borrow_mut() = Some(app.handle());
-    app.windowless().run();
+    app.windowless().on_clipboard_change(read_clipboard).run();
 }
 /// The window class for `app_id`. Beside the installed browser, this one has its own.
 fn class(app_id: &str) -> String {
@@ -97,8 +97,11 @@ impl Host {
 
     /// Runs tasks that are ready and what they asked for. Whether a window has to draw.
     fn pump(&mut self, tx: &mut Tx) -> bool {
-        let foreground = self.app.borrow().foreground().clone();
-        foreground.run_ready();
+        // Until its first window has a view, the app would find it has none.
+        if !self.app.borrow().is_opening() {
+            let foreground = self.app.borrow().foreground().clone();
+            foreground.run_ready();
+        }
         self.settle(None, tx)
     }
 
@@ -327,12 +330,7 @@ impl Host {
             return;
         };
         if focused {
-            tx.read_clipboard(
-                |host: &mut Host, content: &rune::ClipboardContent, tx: &mut Tx| {
-                    host.app.borrow_mut().clipboard = clipboard_item(content);
-                    tx.live_only();
-                },
-            );
+            read_clipboard(self, tx);
         }
         self.event(id, tx, |window, cx| {
             window.active = focused;
@@ -392,6 +390,16 @@ impl Host {
     }
 }
 
+/// Keeps what is on the clipboard at hand: the shell reads it without waiting, Rune answers later.
+fn read_clipboard(_: &mut Host, tx: &mut Tx) {
+    tx.read_clipboard(
+        |host: &mut Host, content: &rune::ClipboardContent, tx: &mut Tx| {
+            host.app.borrow_mut().clipboard = clipboard_item(content);
+            tx.live_only();
+        },
+    );
+    tx.live_only();
+}
 fn clipboard_item(content: &rune::ClipboardContent) -> Option<ClipboardItem> {
     if let Some(image) = content.image() {
         let image = Image::from_bytes(ImageFormat::Png, image.png().to_vec());
@@ -438,6 +446,7 @@ fn view(host: &Host, cx: &mut Cx<Host>) -> El {
             return el();
         }
         app.build(id);
+        app.foreground().wake();
     }
     let drawn = app.with_window(id, |window, app| {
         let now = size(px(width), px(height));
@@ -478,6 +487,7 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
     window.canvas_views.clear();
     window.input = None;
     window.next_nodes = Rc::new(Frame::default());
+    crate::a11y::forget(id);
     for canvas in window.canvases.values_mut() {
         canvas.live = false;
     }
@@ -534,7 +544,14 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
     window.tracked = app.accessed.borrow().clone();
     // The root hears what nothing else did, and every move.
     e = wheel(pointer(e, id, 0), id, 0);
-    e.on_pointer_move_local(move |h: &mut Host, p, tx| {
+    // Rune asks what is around an element, never the element itself, about a screen reader's action.
+    e.on_a11y_action(move |h: &mut Host, key, action, tx| {
+        h.event(id, tx, |window, cx| {
+            crate::a11y::act(window, key, action, cx)
+        })
+        .unwrap_or(false)
+    })
+    .on_pointer_move_local(move |h: &mut Host, p, tx| {
         h.event(id, tx, |window, cx| {
             window.moved(point(px(p.window_x), px(p.window_y)), cx);
         });

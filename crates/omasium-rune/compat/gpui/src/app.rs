@@ -697,10 +697,14 @@ impl App {
             Ok(handle)
         })
     }
-    /// Makes the view of a window that has none yet.
+    /// Whether there are windows, and none of them has a view yet.
+    pub(crate) fn is_opening(&self) -> bool {
+        !self.unbuilt.is_empty() && self.unbuilt.len() == self.windows.len()
+    }
     pub(crate) fn is_unbuilt(&self, id: WindowId) -> bool {
         self.unbuilt.contains_key(&id)
     }
+    /// Makes the view of a window that has none yet.
     pub(crate) fn build(&mut self, id: WindowId) {
         if let Some(build) = self.unbuilt.remove(&id) {
             let _ = self.with_window(id, build);

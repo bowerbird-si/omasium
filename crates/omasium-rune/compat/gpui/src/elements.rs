@@ -288,7 +288,8 @@ pub trait ParentElement: Sized {
 
 type TooltipFn = Rc<dyn Fn(&mut Window, &mut App) -> AnyView>;
 type DragOver = Box<dyn Fn(StyleRefinement, &dyn Any, &mut Window, &mut App) -> StyleRefinement>;
-type A11yListener = RefCell<Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>>;
+pub(crate) type A11yListener =
+    RefCell<Box<dyn FnMut(Option<&accesskit::ActionData>, &mut Window, &mut App)>>;
 type Subtree = Box<dyn FnOnce(&mut A11ySubtreeBuilder)>;
 
 /// Something being dragged within the app.
@@ -911,9 +912,6 @@ impl Interactivity {
                     tx.live_only();
                 });
             }
-            if self.focus.as_ref().is_some_and(|f| f.is_focused(cx.window)) {
-                e = e.a11y_focused();
-            }
         }
         if !on.hover.is_empty() || tooltip.is_some() {
             let (node, anchor) = (cx.node, name.clone());
@@ -936,23 +934,26 @@ impl Interactivity {
         e = crate::a11y::describe(e, self.role, self.label.as_ref(), !on.click.is_empty());
         if cx.window.a11y {
             let listener = self.a11y_click.take();
+            let mut actions = Vec::new();
             if !on.click.is_empty() || listener.is_some() {
-                let node = cx.node;
-                e = e.a11y_actions(&[rune::a11y::Action::Click]).on_a11y_action(
-                    move |h: &mut Host, _, action, tx| {
-                        let click = action == rune::a11y::Action::Click;
-                        if click {
-                            h.event(window, tx, |window, cx| match &listener {
-                                Some(f) => f.borrow_mut()(None, window, cx),
-                                None => window.click(node, &ClickEvent::default(), cx),
-                            });
-                        }
-                        click
-                    },
-                );
+                actions.push(rune::a11y::Action::Click);
             }
+            if self.focus.is_some() {
+                actions.push(rune::a11y::Action::Focus);
+            }
+            if !actions.is_empty() {
+                e = e.a11y_actions(&actions);
+                let frame = &cx.window.next_nodes;
+                frame
+                    .a11y
+                    .borrow_mut()
+                    .insert(name.clone(), (cx.node, listener));
+            }
+            let focused = self.focus.as_ref().is_some_and(|f| f.is_focused(cx.window));
             if let Some(subtree) = self.subtree.take() {
-                e = crate::a11y::subtree(e, window, subtree);
+                e = crate::a11y::subtree(e, window, focused, subtree);
+            } else if focused {
+                e = e.a11y_focused();
             }
         }
 

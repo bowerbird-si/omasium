@@ -104,15 +104,19 @@ impl A11ySubtreeBuilder {
     }
 }
 
+/// Begins the key of an element that stands for a node.
+const SYNTHETIC: &str = "a11y-";
 const ACTED_ON: [(Action, rune::a11y::Action); 2] = [
     (Action::Click, rune::a11y::Action::Click),
     (Action::Focus, rune::a11y::Action::Focus),
 ];
 
 /// Runs `build`, and puts what it made in the tree under `e` as elements that draw nothing.
+/// `has_focus` is whether `e` has the focus, which the nodes may say is on one of them.
 pub(crate) fn subtree(
     mut e: El,
     window: WindowId,
+    has_focus: bool,
     build: impl FnOnce(&mut A11ySubtreeBuilder),
 ) -> El {
     let mut builder = A11ySubtreeBuilder {
@@ -123,11 +127,13 @@ pub(crate) fn subtree(
     if builder.parent.is_modal() {
         e = e.a11y_modal();
     }
+    let focused = builder.parent.active_descendant();
+    if has_focus && focused.is_none() {
+        e = e.a11y_focused();
+    }
     if builder.nodes.is_empty() {
         return e;
     }
-    ACTIONS.with_borrow_mut(|actions| actions.retain(|(w, ..), _| *w != window));
-    let focused = builder.parent.active_descendant();
     let roots = builder.parent.children().to_vec();
     let mut children = Vec::new();
     for id in roots {
@@ -154,7 +160,7 @@ fn lower(
         el()
     };
     let mut e = e
-        .key(format!("a11y-{:x}", id.0))
+        .key(format!("{SYNTHETIC}{:x}", id.0))
         .role(role_name(node.role()));
     if let Some(b) = node.bounds() {
         e = e
@@ -191,12 +197,7 @@ fn lower(
         .collect();
     if !actions.is_empty() {
         let theirs: Vec<_> = actions.iter().map(|(_, a)| *a).collect();
-        e = e.a11y_actions(&theirs).on_a11y_action(
-            move |h: &mut Host, _: &str, action, tx: &mut Tx| {
-                let ours = actions.iter().find(|(_, theirs)| *theirs == action);
-                ours.is_some_and(|&(ours, _)| act(h, tx, (window, id, ours), None))
-            },
-        );
+        e = e.a11y_actions(&theirs);
     }
     if editable {
         e = e
@@ -206,7 +207,9 @@ fn lower(
                     return false;
                 };
                 let slot = (window, id, Action::SetValue);
-                act(h, tx, slot, Some(ActionData::Value(value.into())))
+                let data = ActionData::Value(value.into());
+                h.event(window, tx, |window, cx| call(slot, Some(&data), window, cx))
+                    .unwrap_or(false)
             });
     }
     let children: Vec<El> = node
@@ -218,13 +221,49 @@ fn lower(
 }
 
 /// Runs the listener for `slot`. Whether there was one.
-fn act(h: &mut Host, tx: &mut Tx, slot: Slot, data: Option<ActionData>) -> bool {
+fn call(slot: Slot, data: Option<&ActionData>, window: &mut Window, cx: &mut App) -> bool {
     let Some(mut f) = ACTIONS.with_borrow_mut(|a| a.remove(&slot)) else {
         return false;
     };
-    h.event(slot.0, tx, |window, cx| f(data.as_ref(), window, cx));
+    f(data, window, cx);
     ACTIONS.with_borrow_mut(|a| {
         a.entry(slot).or_insert(f);
     });
+    true
+}
+/// Drops the listeners of the window's last frame.
+pub(crate) fn forget(window: WindowId) {
+    ACTIONS.with_borrow_mut(|actions| actions.retain(|(w, ..), _| *w != window));
+}
+
+/// Does what a screen reader asked of the element with this key.
+pub(crate) fn act(
+    window: &mut Window,
+    key: &str,
+    action: rune::a11y::Action,
+    cx: &mut App,
+) -> bool {
+    if let Some(id) = key.strip_prefix(SYNTHETIC) {
+        let ours = ACTED_ON.iter().find(|(_, theirs)| *theirs == action);
+        let (Some((ours, _)), Ok(id)) = (ours, u64::from_str_radix(id, 16)) else {
+            return false;
+        };
+        return call((window.id(), NodeId(id), *ours), None, window, cx);
+    }
+    let frame = window.frame.clone();
+    let targets = frame.a11y.borrow();
+    let Some((node, listener)) = targets.get(key) else {
+        return false;
+    };
+    match (action, listener) {
+        (rune::a11y::Action::Click, Some(f)) => f.borrow_mut()(None, window, cx),
+        (rune::a11y::Action::Click, None) => window.click(*node, &ClickEvent::default(), cx),
+        (rune::a11y::Action::Focus, _) => {
+            let focus = frame.nodes.borrow()[*node].focus.clone();
+            let Some(focus) = focus else { return false };
+            focus.focus(window, cx);
+        }
+        _ => return false,
+    }
     true
 }
