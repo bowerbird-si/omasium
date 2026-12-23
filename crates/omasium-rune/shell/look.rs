@@ -51,13 +51,13 @@ fn hash(id: impl Hash) -> u64 {
 }
 
 /// The space between the page's card and what is around it.
-const GUTTER: f32 = 8.0;
+const GUTTER: f32 = 6.0;
 /// The corners of that card.
 const CORNER: f32 = 10.0;
 /// `TOP_BAR_HEIGHT`, and what it is here.
-const BAR: (f32, f32) = (30.0, 42.0);
+const BAR: (f32, f32) = (30.0, 32.0);
 /// The size of a button in the bar.
-const BUTTON: f32 = 28.0;
+const BUTTON: f32 = 24.0;
 /// Where the icons in the rail start, so that they and the bar's line up.
 const ICONS: f32 = 11.0;
 
@@ -265,7 +265,8 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
         "top-chrome-bar" => {
             s.border = [None; 4];
             s.padding[1] = Some(px(GUTTER));
-            s.padding[3] = Some(px(GUTTER));
+            // Its first icon stands above those in the rail.
+            s.padding[3] = Some(px(GUTTER + ICONS - (BUTTON - 14.0) / 2.0));
         }
         "rail-toggle"
         | "topbar-nav-back"
@@ -276,7 +277,7 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
         | "search-trigger"
         | "right-panel-toggle" => {
             (s.width, s.height) = (Some(px(BUTTON)), Some(px(BUTTON)));
-            s.radius = [Some(8.0); 4];
+            s.radius = [Some(7.0); 4];
         }
         "workspace-chip"
         | "top-bar-audio-pill"
@@ -287,11 +288,11 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
             s.radius = [Some(8.0); 4];
         }
         "origin-pill-shell" => {
-            s.height = Some(px(BUTTON + 2.0));
+            s.height = Some(px(BUTTON));
             // Shares a narrow bar with the buttons on both sides instead of covering them.
             (s.width, s.basis, s.max_width) = (None, Some(px(0.0)), Some(px(520.0)));
             s.grow = Some(1.6);
-            s.radius = [Some(9.0); 4];
+            s.radius = [Some(8.0); 4];
             if s.border_color == Some(c.line()) {
                 s.border_color = Some(NONE);
             }
@@ -302,7 +303,7 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
         | "origin-reader-toggle"
         | "origin-styler-font"
         | "origin-styler-toggle" => {
-            s.height = Some(px(22.0));
+            s.height = Some(px(20.0));
             s.radius = [Some(6.0); 4];
         }
 

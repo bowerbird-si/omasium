@@ -42,7 +42,8 @@ is (its colours, shape and role) and by name only where needed.
 - **Pages:** settings, archive, overview, reader and start page sit in the same card as a web page. In fullscreen the frame goes away.
 - **Movement:** the rail and right panel slide, menus and dialogs open with a small spring, small buttons give when pressed, and long
   lists fade at their ends.
-- **Room:** the top bar is 42 px instead of 30. In a narrow window the address field makes way for the buttons beside it.
+- **Compact:** the top bar is 32 px, against 30 in GPUI, and tab rows keep their height. The page has 6 px around it. In a narrow window the
+  address field makes way for the buttons beside it. At 350 px wide it still clips the reload button.
 
 It follows the Omarchy theme, light ones included. It costs no measurable speed: with and without the last round of polish, scrolling
 on the GPU takes 8.2 ms per frame (p50), and the shell uses 7 to 9 % of a core.
@@ -65,9 +66,8 @@ on the GPU takes 8.2 ms per frame (p50), and the shell uses 7 to 9 % of a core.
 | Power-saver mode | GPUI drops to 30 fps, Rune doesn't |
 | Text weight | Rune draws the medium and semibold the source asks for; GPUI often shows regular |
 
-Known differences, all from the look: the page is 16 px narrower and 20 px shorter, and the top bar's buttons sit lower. Two suites
-expect GPUI's exact layout and run with the plain look: plain `live-smoke` checks the page size, and `live-smoke --approval` clicks
-at a fixed height. With that click moved down, the second one passes on the new look too.
+Known differences, all from the look: the page is 12 px narrower and 8 px shorter. Plain `live-smoke` checks the exact size, so that
+one suite runs with the plain look.
 
 ## Results
 
@@ -122,8 +122,9 @@ and a normal window opens.
 
 ## Checked, and not checked
 
-Run with `scripts/smoke`, against the installed engine. One small change came after the full round: the line between split pages
-went away. After it I ran the unit tests, `live-smoke --moves` (which covers splits), `--popup`, `input-smoke` and `presentation-smoke` again.
+Run with `scripts/smoke`, against the installed engine. Two small changes came after the full round: the line between split
+pages went away, and the top bar became lower. After them I ran the unit tests again, and `live-smoke --moves`, `--popup`, `--approval`,
+`input-smoke`, `presentation-smoke` and `a11y-smoke` in software mode, plus `--moves` and `input-smoke` on the GPU.
 
 - **On the GPU:** `live-smoke` (page and idle checks, popups, moves, passkeys, recovery, approvals, inspect, automation), `input-smoke`,
   `presentation-smoke` and `reliability-smoke` pass.
@@ -132,7 +133,7 @@ went away. After it I ran the unit tests, `live-smoke --moves` (which covers spl
 - **By eye:** 40-odd panels, menus and modes next to the GPUI build, before the last round of polish. After it, 23 of them on their own.
   Not looked at again since: the passkey dialog, the agent banner and the floating video bar. The suites cover what they do.
 - **One failed round:** three GPU suites failed when five ran at once and the machine ran out of GPU memory (draft 15). They passed one or two at a time.
-- **Two failed runs:** `live-smoke --moves` failed twice on the GPU and passed four times. The second time the machine had about 1 GB of memory
+- **Two failed runs:** `live-smoke --moves` failed twice on the GPU and passed five times. The second time the machine had about 1 GB of memory
   free, the window got "Vulkan out of memory" at its very start and never recovered (draft 15). The first time a release build was
   running; its cause was not traced.
 - **Simulated only:** all touchpad scrolling, with a virtual pointer, and the hold gesture, with a Wayland proxy that sends it. No hand on a real touchpad.
@@ -173,7 +174,7 @@ Nothing outside the new crate was changed for these.
 6. **A page that sets no background is black text on dark grey.** Chromium shows white there.
 7. **Finger scrolling may be slower than in Chromium.** GPUI multiplies touchpad movement by 3. Rune uses 12 and its
    source says Chromium does too; I did not check Chromium itself. The Rune shell matches GPUI's feel.
-8. **In a narrow window the address field covers the forward and reload buttons.** The Rune shell's look fixes this for itself.
+8. **In a narrow window the address field covers the forward and reload buttons.** The Rune shell's look mostly avoids it.
 
 ## Upstream issue drafts for `anomalyco/rune`
 
