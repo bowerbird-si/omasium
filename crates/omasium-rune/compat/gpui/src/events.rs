@@ -102,7 +102,10 @@ impl Keystroke {
                 (key, Some(t.clone()))
             }
             K::Command(' ') => ("space".into(), None),
-            K::Command(c) => (c.to_lowercase().to_string(), None),
+            K::Command(c) => {
+                modifiers.shift &= c.is_alphanumeric();
+                (c.to_lowercase().to_string(), None)
+            }
             K::Enter => named("enter")?,
             K::Backspace => named("backspace")?,
             K::Delete => named("delete")?,
@@ -132,7 +135,14 @@ impl Keystroke {
     }
 
     pub(crate) fn matches(&self, binding: &Self) -> bool {
-        if self.key == binding.key && self.modifiers == binding.modifiers {
+        // A symbol says by itself whether shift was held, however the binding spells it.
+        let symbol = !binding.key.contains(char::is_alphanumeric);
+        let shift = symbol || self.modifiers.shift == binding.modifiers.shift;
+        let same = Modifiers {
+            shift: binding.modifiers.shift,
+            ..self.modifiers
+        } == binding.modifiers;
+        if self.key == binding.key && same && shift {
             return true;
         }
         // `ctrl-shift-=` reaches GPUI apps both as typed and as the `+` it draws.

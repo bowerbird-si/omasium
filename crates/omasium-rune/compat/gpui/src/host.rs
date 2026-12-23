@@ -619,22 +619,37 @@ pub(crate) fn pointer(e: El, window: WindowId, node: usize) -> El {
             };
             let at = point(px(drag.window[0]), px(drag.window[1]));
             let inside = (0.0..=drag.w).contains(&drag.x) && (0.0..=drag.h).contains(&drag.y);
-            h.event(window, tx, |window, cx| match drag.phase {
-                Phase::Down => {
-                    let down = down_event(window, button, at, drag.clicks);
-                    window.down = Some(down.clone());
-                    window.mouse_down(node, &down, cx);
-                }
-                Phase::Move => window.moved(at, cx),
-                Phase::Up => {
-                    if let Some(down) = window.down.take() {
-                        let up = up_event(&down, window, at);
-                        window.mouse_up(node, &down, &up, inside && !drag.cancelled, cx);
+            let (phase, clicks, cancelled) = (drag.phase, drag.clicks, drag.cancelled);
+            let deliver = move |h: &mut Host, tx: &mut Tx, node: usize| {
+                h.event(window, tx, |window, cx| match phase {
+                    Phase::Down => {
+                        let down = down_event(window, button, at, clicks);
+                        window.down = Some(down.clone());
+                        window.mouse_down(node, &down, cx);
                     }
-                }
+                    Phase::Move => window.moved(at, cx),
+                    Phase::Up => {
+                        if let Some(down) = window.down.take() {
+                            let up = up_event(&down, window, at);
+                            window.mouse_up(node, &down, &up, inside && !cancelled, cx);
+                        }
+                    }
+                });
+            };
+            if phase == Phase::Move || button == MouseButton::Left {
+                return deliver(h, tx, node);
+            }
+            // The other buttons come here before a drag source inside gets to hear of them.
+            tx.element_at(drag.window[0], drag.window[1], move |h: &mut Host, over, tx| {
+                let inner = over.and_then(|p| p.data::<Draggable>().map(|d| d.0));
+                deliver(h, tx, inner.map_or(node, |inner| inner.max(node)));
             });
+            tx.live_only();
         })
 }
+
+/// The node of a drag source, for whoever gets its presses.
+struct Draggable(usize);
 
 /// An element that can be dragged. Rune gives those no `on_drag`, only whole presses.
 pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSource) -> El {
@@ -650,6 +665,7 @@ pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSour
     };
     let files = source.files.clone();
     let mut e = e
+        .data(Draggable(node))
         .on_press(move |h: &mut Host, tx: &mut Tx| press(h, MouseButton::Left, tx))
         .on_middle_press(move |h: &mut Host, tx: &mut Tx| press(h, MouseButton::Middle, tx))
         .on_secondary_press_local(move |h: &mut Host, _, tx: &mut Tx| {

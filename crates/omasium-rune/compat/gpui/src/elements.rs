@@ -651,7 +651,12 @@ fn size_el(mut e: El, s: &StyleRefinement, cx: &Lower) -> El {
                 _ if grow > 0.0 => e = e.grow(grow),
                 _ => {}
             }
-            e = e.shrink_by(s.shrink.unwrap_or(1.0));
+            // Text in GPUI is never narrower than on one line, so neither is what is sized by it.
+            let by_content = !cx.column
+                && [s.width, s.min_width, s.basis].iter().all(Option::is_none)
+                && s.overflow_x.is_none()
+                && grow == 0.0;
+            e = e.shrink_by(s.shrink.unwrap_or(if by_content { 0.0 } else { 1.0 }));
             if let Some(align) = s.align_self {
                 e = match align {
                     AlignItems::Start => e.self_start(),
@@ -686,6 +691,28 @@ fn size_el(mut e: El, s: &StyleRefinement, cx: &Lower) -> El {
     e
 }
 
+/// Rounds `e` and lights it from above.
+fn shadows(mut e: El, s: &StyleRefinement) -> El {
+    let radius = s.radius.map(|r| r.unwrap_or(0.0));
+    if radius.iter().any(|r| *r > 0.0) {
+        e = if radius.iter().all(|r| *r == radius[0]) {
+            e.radius(radius[0])
+        } else {
+            e.corners(radius)
+        };
+    }
+    for shadow in s.shadow.iter().flatten() {
+        e = e.box_shadow(Shadow {
+            x: shadow.offset.x.0,
+            y: shadow.offset.y.0,
+            blur: shadow.blur_radius.0,
+            spread: shadow.spread_radius.0,
+            color: rune_color(shadow.color),
+            inset: shadow.inset,
+        });
+    }
+    e
+}
 /// Everything about how `e` itself looks.
 fn paint_el(mut e: El, s: &StyleRefinement) -> El {
     for (value, set) in s
@@ -713,24 +740,7 @@ fn paint_el(mut e: El, s: &StyleRefinement) -> El {
             e = e.border_dash(4.0, 3.0);
         }
     }
-    let radius = s.radius.map(|r| r.unwrap_or(0.0));
-    if radius.iter().any(|r| *r > 0.0) {
-        e = if radius.iter().all(|r| *r == radius[0]) {
-            e.radius(radius[0])
-        } else {
-            e.corners(radius)
-        };
-    }
-    for shadow in s.shadow.iter().flatten() {
-        e = e.box_shadow(Shadow {
-            x: shadow.offset.x.0,
-            y: shadow.offset.y.0,
-            blur: shadow.blur_radius.0,
-            spread: shadow.spread_radius.0,
-            color: rune_color(shadow.color),
-            inset: shadow.inset,
-        });
-    }
+    e = shadows(e, s);
     if let Some(opacity) = s.opacity {
         e = e.opacity(opacity);
     }
@@ -787,11 +797,23 @@ impl Interactivity {
             }
         }
 
-        let style = std::mem::take(&mut self.style);
+        let mut style = std::mem::take(&mut self.style);
+        let clips = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Hidden));
+        // Rune's rounded clip takes the element's own shadow with it, so that goes on a box around.
+        let mut frame = None;
+        if clips == [true, true] && style.shadow.as_ref().is_some_and(|s| !s.is_empty()) {
+            let around = rune::col().items_stretch();
+            frame = Some(shadows(size_el(around, &style, cx), &style));
+            style.shadow = None;
+        }
         let flex = style.flex == Some(true);
         let column = !flex || style.column == Some(true);
         let mut e = if column { rune::col() } else { row() };
-        e = size_el(e, &style, cx);
+        e = if frame.is_some() {
+            e.w_frac(1.0).h_frac(1.0).min_h(0.0).shrink_by(1.0)
+        } else {
+            size_el(e, &style, cx)
+        };
         e = paint_el(e, &style);
         if flex {
             e = match style.align {
@@ -821,7 +843,6 @@ impl Interactivity {
         }
 
         let scrolls = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Scroll));
-        let clips = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Hidden));
         let radius = style
             .radius
             .iter()
@@ -1011,7 +1032,11 @@ impl Interactivity {
         if self.id.is_some() || self.focus.is_some() || scroll_view {
             e = e.key(name);
         }
-        e.children(lowered)
+        e = e.children(lowered);
+        match frame {
+            Some(frame) => frame.child(e),
+            None => e,
+        }
     }
 }
 
@@ -1445,6 +1470,11 @@ impl Styled for Img {
 }
 impl Element for Img {
     fn lower(self: Box<Self>, cx: &mut Lower) -> El {
+        if let ImageSource::Render(image) = &self.source
+            && let Some(size) = crate::surfaces::size(image.id)
+        {
+            return live(image.clone(), size, self.fit, self.style).lower(cx);
+        }
         let mut e = paint_el(size_el(el(), &self.style, cx), &self.style);
         let fit = match self.fit {
             ObjectFit::Contain => SurfaceFit::Fit,
@@ -1469,6 +1499,37 @@ impl Element for Img {
         }
         e
     }
+}
+/// A picture that is on the GPU, such as a page's last frame.
+fn live(
+    image: Arc<RenderImage>,
+    [w, h]: [f32; 2],
+    fit: ObjectFit,
+    style: StyleRefinement,
+) -> Box<Canvas> {
+    let mut canvas = canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let (x, y) = (bounds.size.width.0 / w, bounds.size.height.0 / h);
+            let (x, y) = match fit {
+                ObjectFit::Contain => (x.min(y), x.min(y)),
+                ObjectFit::Cover => (x.max(y), x.max(y)),
+                ObjectFit::Fill => (x, y),
+            };
+            let drawn = size(px(w * x), px(h * y));
+            let origin = point(
+                bounds.origin.x + (bounds.size.width - drawn.width) / 2.0,
+                bounds.origin.y + (bounds.size.height - drawn.height) / 2.0,
+            );
+            let drawn = Bounds {
+                origin,
+                size: drawn,
+            };
+            let _ = window.paint_image(bounds, drawn, Default::default(), image, 0, false);
+        },
+    );
+    canvas.style = style;
+    Box::new(canvas)
 }
 enum Look {
     Pixels(rune::Pixels),
