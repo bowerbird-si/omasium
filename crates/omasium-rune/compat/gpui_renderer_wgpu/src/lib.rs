@@ -147,9 +147,11 @@ impl ExternalSurfaceRegistry {
         }
     }
     pub fn capabilities(&self) -> GpuSurfaceCapabilities {
-        let adapter = surfaces::adapter().unwrap_or_default();
+        // Without an adapter the window is on Rune's CPU renderer, which draws no dmabufs.
+        let adapter = surfaces::adapter();
         let modifiers: Vec<_> = import_formats()
             .into_iter()
+            .filter(|_| adapter.is_some())
             .filter(|&(fourcc, _)| fourcc == DRM_FORMAT_ARGB8888)
             // Rune lists no plane counts. Omasium's frames have one plane, and a modifier that
             // needs more fails to import, which falls back to software.
@@ -162,6 +164,7 @@ impl ExternalSurfaceRegistry {
             })
             .collect();
         let importable = !modifiers.is_empty();
+        let adapter = adapter.unwrap_or_default();
         let mut missing_guarantees = Vec::new();
         if !importable {
             missing_guarantees.push("Rune's GPU imports no BGRA8 DMA-BUF".to_owned());
@@ -197,7 +200,10 @@ impl ExternalSurfaceRegistry {
         if let Some(reason) = lock(&self.broken).clone() {
             return Err(SurfaceImportError::VulkanImportFailed(reason));
         }
-        if import.expected_device_uuid.is_some_and(|expected| Some(expected) != device_uuid()) {
+        if import
+            .expected_device_uuid
+            .is_some_and(|expected| Some(expected) != device_uuid())
+        {
             return Err(SurfaceImportError::DeviceMismatch);
         }
         let narrow = |value: u64| {
@@ -252,7 +258,10 @@ impl ExternalSurfaceRegistry {
         on_released: Option<ReleaseCallback>,
     ) -> Result<()> {
         let generation = self.device_generation();
-        anyhow::ensure!(texture.generation == generation, "texture of an earlier device");
+        anyhow::ensure!(
+            texture.generation == generation,
+            "texture of an earlier device"
+        );
         self.submitted.fetch_add(1, Relaxed);
         let completed = self.completed.clone();
         let released = move || {
@@ -275,7 +284,11 @@ impl ExternalSurfaceRegistry {
     /// Rune couldn't draw a buffer. The next pool the helper offers is refused with the reason,
     /// which makes the shell fall back to software.
     fn fail(&self, generation: u64, reason: String) {
-        if self.generation.compare_exchange(generation, generation + 1, Relaxed, Relaxed).is_err() {
+        if self
+            .generation
+            .compare_exchange(generation, generation + 1, Relaxed, Relaxed)
+            .is_err()
+        {
             return;
         }
         eprintln!("omasium: Rune couldn't import a page frame: {reason}");

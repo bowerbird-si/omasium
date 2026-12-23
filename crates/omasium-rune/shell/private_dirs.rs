@@ -30,7 +30,10 @@ pub fn enter() {
         let Some(real) = real else { continue };
         let private = real.join(NAME);
         if let Err(error) = mirror(&real, &private) {
-            eprintln!("omasium-rune: cannot prepare {}: {error}", private.display());
+            eprintln!(
+                "omasium-rune: cannot prepare {}: {error}",
+                private.display()
+            );
             std::process::exit(1);
         }
         set(name, &private);
@@ -48,7 +51,10 @@ fn set(name: &str, value: &Path) {
 /// Makes `private` show what `real` holds, except Omasium's own.
 fn mirror(real: &Path, private: &Path) -> io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, symlink};
-    fs::DirBuilder::new().recursive(true).mode(0o700).create(private)?;
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(private)?;
     for entry in fs::read_dir(private)? {
         let entry = entry?;
         // Links whose target is gone.

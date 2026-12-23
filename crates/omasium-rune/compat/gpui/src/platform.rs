@@ -221,7 +221,9 @@ impl RenderImage {
         }
     }
     pub fn as_bytes(&self, frame: usize) -> Option<&[u8]> {
-        self.frames.get(frame).map(|f| f.buffer().as_raw().as_slice())
+        self.frames
+            .get(frame)
+            .map(|f| f.buffer().as_raw().as_slice())
     }
     pub fn size(&self, frame: usize) -> Size<Pixels> {
         self.frames.get(frame).map_or_else(Size::default, |f| {
@@ -344,7 +346,11 @@ pub trait EntityInputHandler: 'static + Sized {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<UTF16Selection>;
-    fn marked_text_range(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Range<usize>>;
+    fn marked_text_range(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<Range<usize>>;
     fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(text) = item.text() {
@@ -432,8 +438,9 @@ impl<V: EntityInputHandler> InputHandler for ElementInputHandler<V> {
             .update(cx, |view, cx| view.accepts_text_input(window, cx))
     }
     fn commit(&self, text: &str, window: &mut Window, cx: &mut App) {
-        self.view
-            .update(cx, |view, cx| view.replace_text_in_range(None, text, window, cx));
+        self.view.update(cx, |view, cx| {
+            view.replace_text_in_range(None, text, window, cx)
+        });
     }
     fn mark(&self, text: &str, selected: Option<Range<usize>>, window: &mut Window, cx: &mut App) {
         self.view.update(cx, |view, cx| {

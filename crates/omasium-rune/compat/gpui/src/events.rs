@@ -117,13 +117,17 @@ impl Keystroke {
             K::PageUp => named("pageup")?,
             K::PageDown => named("pagedown")?,
             K::Insert => named("insert")?,
+            K::BrowserBack => named("back")?,
+            K::BrowserForward => named("forward")?,
+            K::ContextMenu => named("menu")?,
             K::Function(n) => (format!("f{n}"), None),
             _ => return None,
         };
         Some(Self {
             modifiers,
             key,
-            key_char: key_char.filter(|_| !modifiers.control && !modifiers.alt && !modifiers.platform),
+            key_char: key_char
+                .filter(|_| !modifiers.control && !modifiers.alt && !modifiers.platform),
         })
     }
 
@@ -133,7 +137,11 @@ impl Keystroke {
         }
         // `ctrl-shift-=` reaches GPUI apps both as typed and as the `+` it draws.
         binding.modifiers.shift
-            && self.modifiers == Modifiers { shift: false, ..binding.modifiers }
+            && self.modifiers
+                == Modifiers {
+                    shift: false,
+                    ..binding.modifiers
+                }
             && self.key_char.as_deref() == Some(binding.key.as_str())
     }
 }
@@ -414,7 +422,10 @@ pub struct KeystrokeEvent {
     pub context_stack: Vec<KeyContext>,
 }
 
-pub(crate) type ActionListener = (TypeId, Rc<dyn Fn(&dyn Any, &mut crate::Window, &mut crate::App)>);
+pub(crate) type ActionListener = (
+    TypeId,
+    Rc<dyn Fn(&dyn Any, &mut crate::Window, &mut crate::App)>,
+);
 
 #[cfg(test)]
 mod tests {
@@ -432,12 +443,30 @@ mod tests {
             shift: true,
             ..Mods::default()
         };
-        assert_eq!(stroke(Key::Text("A".into()), shift, Some('a')), ("a".into(), true, Some("A".into())));
-        assert_eq!(stroke(Key::Text("!".into()), shift, Some('1')), ("!".into(), false, Some("!".into())));
-        assert_eq!(stroke(Key::Text("ж".into()), Mods::default(), Some(';')), (";".into(), false, Some("ж".into())));
-        assert_eq!(stroke(Key::Text(" ".into()), Mods::default(), None), ("space".into(), false, Some(" ".into())));
-        assert_eq!(stroke(Key::Function(5), Mods::default(), None), ("f5".into(), false, None));
-        assert_eq!(Keystroke::from_rune(&Key::CapsLock, Mods::default(), None), None);
+        assert_eq!(
+            stroke(Key::Text("A".into()), shift, Some('a')),
+            ("a".into(), true, Some("A".into()))
+        );
+        assert_eq!(
+            stroke(Key::Text("!".into()), shift, Some('1')),
+            ("!".into(), false, Some("!".into()))
+        );
+        assert_eq!(
+            stroke(Key::Text("ж".into()), Mods::default(), Some(';')),
+            (";".into(), false, Some("ж".into()))
+        );
+        assert_eq!(
+            stroke(Key::Text(" ".into()), Mods::default(), None),
+            ("space".into(), false, Some(" ".into()))
+        );
+        assert_eq!(
+            stroke(Key::Function(5), Mods::default(), None),
+            ("f5".into(), false, None)
+        );
+        assert_eq!(
+            Keystroke::from_rune(&Key::CapsLock, Mods::default(), None),
+            None
+        );
     }
 
     #[test]

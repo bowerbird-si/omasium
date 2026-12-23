@@ -30,7 +30,10 @@ type OnFailed = Arc<dyn Fn(String) + Send + Sync>;
 pub enum Source {
     Dmabuf(Arc<DmabufBuffer>),
     /// Packed BGRA, for pictures made here rather than by a producer.
-    Pixels { size: [u32; 2], bgra: Arc<[u8]> },
+    Pixels {
+        size: [u32; 2],
+        bgra: Arc<[u8]>,
+    },
 }
 impl Source {
     pub fn size(&self) -> [u32; 2] {
@@ -53,7 +56,14 @@ static ADAPTER: Mutex<Option<GpuSpecs>> = Mutex::new(None);
 /// last read of the GPU; `failed` when it can't import the buffer.
 pub fn register(id: ImageId, source: Source, released: Option<OnReleased>, failed: OnFailed) {
     let lease = Arc::new(Lease(Mutex::new(released)));
-    let old = lock(&PICTURES).insert(id, Picture { source, lease, failed });
+    let old = lock(&PICTURES).insert(
+        id,
+        Picture {
+            source,
+            lease,
+            failed,
+        },
+    );
     drop(old); // Its callback may come back here.
 }
 pub fn unregister(id: ImageId) -> bool {
@@ -64,17 +74,24 @@ pub fn count() -> usize {
     lock(&PICTURES).len()
 }
 pub(crate) fn size(id: ImageId) -> Option<[f32; 2]> {
-    lock(&PICTURES).get(&id).map(|p| p.source.size().map(|v| v as f32))
+    lock(&PICTURES)
+        .get(&id)
+        .map(|p| p.source.size().map(|v| v as f32))
 }
 /// Shows picture `id` in `surface`, holding it until the GPU is through with it.
 pub(crate) fn push(id: ImageId, surface: &NativeSurface, frame: u64) {
     let picture = lock(&PICTURES)
         .get(&id)
         .map(|p| (p.source.clone(), p.lease.clone(), p.failed.clone()));
-    let Some((source, lease, failed)) = picture else { return };
+    let Some((source, lease, failed)) = picture else {
+        return;
+    };
     let buffer = match source {
         Source::Dmabuf(buffer) => buffer,
-        Source::Pixels { size: [width, height], bgra } => {
+        Source::Pixels {
+            size: [width, height],
+            bgra,
+        } => {
             let _ = surface.push_bytes(bgra_frame(width, height, &bgra), frame);
             return;
         }

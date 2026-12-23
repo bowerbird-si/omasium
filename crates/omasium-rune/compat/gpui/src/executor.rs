@@ -36,7 +36,9 @@ impl<T> Future for Task<T> {
     type Output = T;
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
         match &mut self.get_mut().0 {
-            TaskState::Ready(value) => Poll::Ready(value.take().expect("task polled after it finished")),
+            TaskState::Ready(value) => {
+                Poll::Ready(value.take().expect("task polled after it finished"))
+            }
             TaskState::Spawned(task) => Pin::new(task).poll(cx),
         }
     }

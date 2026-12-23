@@ -360,8 +360,16 @@ impl Window {
             native: None,
             signals: Default::default(),
             focus_signals: Default::default(),
-            title: options.titlebar.as_ref().and_then(|t| t.title.as_ref()).map(|t| t.to_string()),
-            told_title: options.titlebar.as_ref().and_then(|t| t.title.as_ref()).map(|t| t.to_string()),
+            title: options
+                .titlebar
+                .as_ref()
+                .and_then(|t| t.title.as_ref())
+                .map(|t| t.to_string()),
+            told_title: options
+                .titlebar
+                .as_ref()
+                .and_then(|t| t.title.as_ref())
+                .map(|t| t.to_string()),
             display: None,
             size: options
                 .window_bounds
@@ -565,7 +573,11 @@ impl Window {
     ) -> Result<()> {
         let clip = self.mask.map_or(clip, |mask| mask.intersect(&clip));
         if let Some(canvas) = self.painting_canvas() {
-            canvas.next.images.push(PaintedImage { clip, bounds, image });
+            canvas.next.images.push(PaintedImage {
+                clip,
+                bounds,
+                image,
+            });
         }
         Ok(())
     }
@@ -631,10 +643,15 @@ impl Window {
         })
     }
     pub(crate) fn focus_path(&self) -> Vec<FocusId> {
-        self.focus.as_ref().map_or_else(Vec::new, |f| self.path_of(f.id))
+        self.focus
+            .as_ref()
+            .map_or_else(Vec::new, |f| self.path_of(f.id))
     }
     pub(crate) fn own_focus(&mut self, key: ElementKey) -> FocusHandle {
-        self.own_focus.entry(key).or_insert_with(FocusHandle::new).clone()
+        self.own_focus
+            .entry(key)
+            .or_insert_with(FocusHandle::new)
+            .clone()
     }
     pub(crate) fn shows_focus(&self, focus: &FocusHandle) -> bool {
         self.keyboard_focus && self.focus.as_ref() == Some(focus)
@@ -653,7 +670,9 @@ impl Window {
         if stops.is_empty() {
             return false;
         }
-        let at = stops.iter().position(|(.., f)| self.focus.as_ref() == Some(f));
+        let at = stops
+            .iter()
+            .position(|(.., f)| self.focus.as_ref() == Some(f));
         let next = match (at, back) {
             (Some(at), false) => (at + 1) % stops.len(),
             (Some(at), true) => (at + stops.len() - 1) % stops.len(),
@@ -864,12 +883,18 @@ impl Window {
     }
     /// A canvas has its place, or a new one.
     pub(crate) fn canvas_laid_out(&mut self, key: ElementKey, bounds: Bounds<Pixels>) {
-        let Some(canvas) = self.canvases.get_mut(&key) else { return };
+        let Some(canvas) = self.canvases.get_mut(&key) else {
+            return;
+        };
         if canvas.bounds == Some(bounds) {
             return;
         }
         canvas.bounds = Some(bounds);
-        let view = self.canvas_views.iter().find(|(_, (_, k))| *k == key).map(|(id, _)| *id);
+        let view = self
+            .canvas_views
+            .iter()
+            .find(|(_, (_, k))| *k == key)
+            .map(|(id, _)| *id);
         match view {
             Some(view) => {
                 self.canvas_dirty.insert(view);
@@ -927,7 +952,11 @@ impl Window {
     pub(crate) fn key_down(&mut self, event: &KeyDownEvent, cx: &mut App) -> bool {
         self.tooltip = None;
         let chain = self.key_chain();
-        let contexts: Vec<KeyContext> = chain.iter().rev().filter_map(|n| n.context.clone()).collect();
+        let contexts: Vec<KeyContext> = chain
+            .iter()
+            .rev()
+            .filter_map(|n| n.context.clone())
+            .collect();
         let action = {
             let keymap = cx.keymap.borrow();
             // The deepest context wins, and a later binding over an earlier one.
@@ -1002,7 +1031,9 @@ impl Window {
         };
         if plain
             && let Some(button) = button
-            && let Some(node) = chain.first().filter(|n| n.focus.is_some() && !n.on.click.is_empty())
+            && let Some(node) = chain
+                .first()
+                .filter(|n| n.focus.is_some() && !n.on.click.is_empty())
         {
             let click = ClickEvent::Keyboard(KeyboardClickEvent {
                 button,
@@ -1035,7 +1066,12 @@ impl Window {
         }
     }
     /// Whether a listener for `action` handled it.
-    fn dispatch_action_from(&mut self, chain: &[Rc<Node>], action: &dyn Action, cx: &mut App) -> bool {
+    fn dispatch_action_from(
+        &mut self,
+        chain: &[Rc<Node>],
+        action: &dyn Action,
+        cx: &mut App,
+    ) -> bool {
         let kind = action.as_any().type_id();
         for node in chain {
             for (listens, listener) in &node.on.actions {

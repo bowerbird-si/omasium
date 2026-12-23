@@ -48,7 +48,11 @@ impl Element for TextField {
             parent: Some(cx.node),
             focus: Some(self.focus.clone()),
             tab: Some(self.focus.tab_index),
-            context: Some(KeyContext::from(if self.multiline { "Textarea" } else { "Input" })),
+            context: Some(KeyContext::from(if self.multiline {
+                "Textarea"
+            } else {
+                "Input"
+            })),
             on: Rc::new(Listeners::default()),
             occlude: false,
             text_field: true,
@@ -65,21 +69,27 @@ impl Element for TextField {
                 field.edit = TextEdit::new(self.text);
             }
             let end = field.edit.text.len();
-            field.edit.set_selection(if self.select_all { 0 } else { end }, end);
+            field
+                .edit
+                .set_selection(if self.select_all { 0 } else { end }, end);
         }
         let (on_text, on_enter) = (self.on_text, self.on_enter);
         let (focus, seen) = (self.focus.clone(), self.focus.clone());
         let mut e = text_input(&field.edit, font(&cx.text))
             .key(focus.key())
             .color(rune_color(cx.text.color))
-            .placeholder(String::from(self.placeholder), rune_color(self.placeholder_color))
+            .placeholder(
+                String::from(self.placeholder),
+                rune_color(self.placeholder_color),
+            )
             .caret_color(rune_color(self.caret_color))
             .no_focus_ring()
             .w_full()
             .min_w(0.0)
             .on_edit_opt(move |h: &mut Host| h.fields.get_mut().get_mut(&id).map(|f| &mut f.edit))
             .on_input_change(move |h: &mut Host, tx: &mut Tx| {
-                let Some(text) = h.fields.get_mut().get(&id).map(|f| f.edit.text.to_string()) else {
+                let Some(text) = h.fields.get_mut().get(&id).map(|f| f.edit.text.to_string())
+                else {
                     return;
                 };
                 h.event(window, tx, |window, cx| on_text(text, window, cx));

@@ -153,7 +153,9 @@ fn lower(
     } else {
         el()
     };
-    let mut e = e.key(format!("a11y-{:x}", id.0)).role(role_name(node.role()));
+    let mut e = e
+        .key(format!("a11y-{:x}", id.0))
+        .role(role_name(node.role()));
     if let Some(b) = node.bounds() {
         e = e
             .absolute(b.x0 as f32, b.y0 as f32)
@@ -189,12 +191,12 @@ fn lower(
         .collect();
     if !actions.is_empty() {
         let theirs: Vec<_> = actions.iter().map(|(_, a)| *a).collect();
-        e = e
-            .a11y_actions(&theirs)
-            .on_a11y_action(move |h: &mut Host, _: &str, action, tx: &mut Tx| {
+        e = e.a11y_actions(&theirs).on_a11y_action(
+            move |h: &mut Host, _: &str, action, tx: &mut Tx| {
                 let ours = actions.iter().find(|(_, theirs)| *theirs == action);
                 ours.is_some_and(|&(ours, _)| act(h, tx, (window, id, ours), None))
-            });
+            },
+        );
     }
     if editable {
         e = e

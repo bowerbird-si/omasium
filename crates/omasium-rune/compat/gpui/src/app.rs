@@ -117,7 +117,12 @@ impl<T: 'static> Entity<T> {
         cx.entities
             .get(&self.0.id)
             .and_then(|slot| slot.as_ref())
-            .unwrap_or_else(|| panic!("read {} while it is being updated", std::any::type_name::<T>()))
+            .unwrap_or_else(|| {
+                panic!(
+                    "read {} while it is being updated",
+                    std::any::type_name::<T>()
+                )
+            })
             .downcast_ref()
             .expect("entity type")
     }
@@ -208,14 +213,10 @@ impl<K, F> Clone for Subscribers<K, F> {
 impl<K: Ord + Clone + 'static, F: 'static> Subscribers<K, F> {
     pub fn insert(&self, key: K, callback: F) -> Subscription {
         let alive = Rc::new(Cell::new(true));
-        self.0
-            .borrow_mut()
-            .entry(key)
-            .or_default()
-            .push(Entry {
-                alive: alive.clone(),
-                callback: Some(callback),
-            });
+        self.0.borrow_mut().entry(key).or_default().push(Entry {
+            alive: alive.clone(),
+            callback: Some(callback),
+        });
         Subscription::new(move || alive.set(false))
     }
     /// Calls everything under `key`; a callback that returns false is dropped.
@@ -275,15 +276,30 @@ pub(crate) enum Op {
     Open(WindowId, Box<WindowOptions>),
     Copy(String),
     CopyImage(Arc<Image>),
-    OpenPaths(PathPromptOptions, oneshot::Sender<Result<Option<Vec<PathBuf>>>>),
-    SavePath(PathBuf, Option<String>, oneshot::Sender<Result<Option<PathBuf>>>),
+    OpenPaths(
+        PathPromptOptions,
+        oneshot::Sender<Result<Option<Vec<PathBuf>>>>,
+    ),
+    SavePath(
+        PathBuf,
+        Option<String>,
+        oneshot::Sender<Result<Option<PathBuf>>>,
+    ),
     OpenUrl(String),
     Quit,
 }
 
 type QuitObserver = Box<dyn FnMut(&mut App) -> Pin<Box<dyn Future<Output = ()>>>>;
 type PromptBuilder = Rc<
-    dyn Fn(PromptLevel, &str, Option<&str>, &[PromptButton], PromptHandle, &mut Window, &mut App) -> RenderablePromptHandle,
+    dyn Fn(
+        PromptLevel,
+        &str,
+        Option<&str>,
+        &[PromptButton],
+        PromptHandle,
+        &mut Window,
+        &mut App,
+    ) -> RenderablePromptHandle,
 >;
 type KeystrokeObserver = Box<dyn FnMut(&KeystrokeEvent, &mut Window, &mut App)>;
 
@@ -519,8 +535,7 @@ impl App {
             .unwrap_or_else(|| panic!("no global {}", std::any::type_name::<G>()))
     }
     pub fn global_mut<G: Global>(&mut self) -> &mut G {
-        self.effects
-            .push_back(Effect::Global(TypeId::of::<G>()));
+        self.effects.push_back(Effect::Global(TypeId::of::<G>()));
         self.globals
             .get_mut(&TypeId::of::<G>())
             .and_then(|g| g.as_mut())
@@ -615,8 +630,7 @@ impl App {
         &self,
         mut f: impl FnMut(&mut Self) -> F + 'static,
     ) -> Subscription {
-        self.quit
-            .insert((), Box::new(move |cx| Box::pin(f(cx))))
+        self.quit.insert((), Box::new(move |cx| Box::pin(f(cx))))
     }
     /// Starts every quit handler and returns what they still have to finish.
     pub(crate) fn begin_quit(&mut self) -> Vec<Pin<Box<dyn Future<Output = ()>>>> {
@@ -665,7 +679,8 @@ impl App {
         let handle = WindowHandle::new(id);
         let (built, opening) = oneshot::channel();
         self.update(|cx| {
-            cx.windows.insert(id, Some(Box::new(Window::new(id, &options))));
+            cx.windows
+                .insert(id, Some(Box::new(Window::new(id, &options))));
             // The view may ask what the GPU can do, which is known once a window was drawn on it.
             let build = move |window: &mut Window, cx: &mut Self| {
                 let root = build(window, cx);
@@ -676,7 +691,9 @@ impl App {
             cx.push_op(Op::Open(id, Box::new(options)));
         });
         self.spawn(async move |_| {
-            opening.await.map_err(|_| anyhow!("window closed before it opened"))?;
+            opening
+                .await
+                .map_err(|_| anyhow!("window closed before it opened"))?;
             Ok(handle)
         })
     }
@@ -732,15 +749,25 @@ impl App {
         name: Option<&str>,
     ) -> oneshot::Receiver<Result<Option<PathBuf>>> {
         let (tx, rx) = oneshot::channel();
-        self.push_op(
-            Op::SavePath(directory.to_owned(), name.map(str::to_owned), tx),
-        );
+        self.push_op(Op::SavePath(
+            directory.to_owned(),
+            name.map(str::to_owned),
+            tx,
+        ));
         rx
     }
     #[allow(clippy::type_complexity)]
     pub fn set_prompt_builder(
         &mut self,
-        f: impl Fn(PromptLevel, &str, Option<&str>, &[PromptButton], PromptHandle, &mut Window, &mut Self) -> RenderablePromptHandle
+        f: impl Fn(
+            PromptLevel,
+            &str,
+            Option<&str>,
+            &[PromptButton],
+            PromptHandle,
+            &mut Window,
+            &mut Self,
+        ) -> RenderablePromptHandle
         + 'static,
     ) {
         self.prompt_builder = Some(Rc::new(f));
@@ -855,12 +882,18 @@ impl AppContext for App {
         f: impl FnOnce(AnyView, &mut Window, &mut App) -> R,
     ) -> Result<R> {
         self.with_window(window.window_id(), |window, cx| {
-            let root = window.root.clone().ok_or_else(|| anyhow!("window has no view yet"))?;
+            let root = window
+                .root
+                .clone()
+                .ok_or_else(|| anyhow!("window has no view yet"))?;
             Ok(f(root, window, cx))
         })?
     }
     fn window_of(&self, entity: EntityId) -> Option<AnyWindowHandle> {
-        self.drawn_in.get(&entity).copied().map(AnyWindowHandle::new)
+        self.drawn_in
+            .get(&entity)
+            .copied()
+            .map(AnyWindowHandle::new)
     }
 }
 
@@ -1047,9 +1080,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let this = self.weak_entity();
         window.signals.insert(
             event,
-            Box::new(move |window, cx| {
-                this.update(cx, |this, cx| f(this, window, cx)).is_ok()
-            }),
+            Box::new(move |window, cx| this.update(cx, |this, cx| f(this, window, cx)).is_ok()),
         )
     }
     pub fn observe_window_bounds(
@@ -1092,9 +1123,7 @@ impl<'a, T: 'static> Context<'a, T> {
         let this = self.weak_entity();
         window.focus_signals.insert(
             (event, handle.id()),
-            Box::new(move |window, cx| {
-                this.update(cx, |this, cx| f(this, window, cx)).is_ok()
-            }),
+            Box::new(move |window, cx| this.update(cx, |this, cx| f(this, window, cx)).is_ok()),
         )
     }
     pub fn on_focus(
@@ -1269,11 +1298,19 @@ impl<T: Focusable> Focusable for Entity<T> {
 fn one_color(svg: &str) -> String {
     let mut out = String::with_capacity(svg.len() + 64);
     let mut rest = svg;
-    while let Some(at) = ["stroke=\"", "fill=\""].iter().filter_map(|a| Some(rest.find(a)? + a.len())).min() {
+    while let Some(at) = ["stroke=\"", "fill=\""]
+        .iter()
+        .filter_map(|a| Some(rest.find(a)? + a.len()))
+        .min()
+    {
         let (before, value) = rest.split_at(at);
         let end = value.find('"').unwrap_or(value.len());
         out.push_str(before);
-        out.push_str(if &value[..end] == "none" { "none" } else { "currentColor" });
+        out.push_str(if &value[..end] == "none" {
+            "none"
+        } else {
+            "currentColor"
+        });
         rest = &value[end..];
     }
     out + rest

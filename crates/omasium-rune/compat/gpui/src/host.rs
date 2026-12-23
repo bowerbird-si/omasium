@@ -56,7 +56,10 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
 }
 /// The window class for `app_id`. Beside the installed browser, this one has its own.
 fn class(app_id: &str) -> String {
-    match (std::env::var("OMASIUM_RUNE_CLASS"), app_id.strip_prefix("omasium")) {
+    match (
+        std::env::var("OMASIUM_RUNE_CLASS"),
+        app_id.strip_prefix("omasium"),
+    ) {
         (Ok(class), Some(rest)) => class + rest,
         _ => app_id.to_owned(),
     }
@@ -66,7 +69,9 @@ fn window_name(id: WindowId) -> String {
     format!("w{}", id.as_u64())
 }
 fn window_id(name: Option<&str>) -> Option<WindowId> {
-    Some(WindowId::from(name?.strip_prefix('w')?.parse::<u64>().ok()?))
+    Some(WindowId::from(
+        name?.strip_prefix('w')?.parse::<u64>().ok()?,
+    ))
 }
 
 impl Host {
@@ -132,7 +137,10 @@ impl Host {
         let stale: Vec<WindowId> = app
             .windows
             .iter()
-            .filter(|(_, w)| w.as_ref().is_some_and(|w| !w.dirty && !w.canvas_dirty.is_empty()))
+            .filter(|(_, w)| {
+                w.as_ref()
+                    .is_some_and(|w| !w.dirty && !w.canvas_dirty.is_empty())
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in stale {
@@ -149,11 +157,17 @@ impl Host {
             Op::Open(id, options) => self.open(id, *options),
             Op::Copy(text) => tx.copy(text),
             Op::CopyImage(image) => {
-                tx.copy_formats(rune::ClipboardOffer::new().mime(image.format.mime_type(), image.bytes.clone()));
+                tx.copy_formats(
+                    rune::ClipboardOffer::new().mime(image.format.mime_type(), image.bytes.clone()),
+                );
             }
             Op::OpenPaths(options, answer) => {
                 let ask = rune::FileDialogOptions {
-                    title: options.prompt.as_ref().map(|p| p.to_string()).unwrap_or_default(),
+                    title: options
+                        .prompt
+                        .as_ref()
+                        .map(|p| p.to_string())
+                        .unwrap_or_default(),
                     ..Default::default()
                 };
                 let many = move |_: &mut Host, paths: rune::FileDialogFilesResult, _: &mut Tx| {
@@ -163,9 +177,10 @@ impl Host {
                     (true, true) => tx.open_folders(ask, many),
                     (false, true) => tx.open_files(ask, many),
                     (folder, false) => {
-                        let one = move |host: &mut Host, path: rune::FileDialogResult, tx: &mut Tx| {
-                            many(host, path.map(|p| p.map(|p| vec![p])), tx);
-                        };
+                        let one =
+                            move |host: &mut Host, path: rune::FileDialogResult, tx: &mut Tx| {
+                                many(host, path.map(|p| p.map(|p| vec![p])), tx);
+                            };
                         if folder {
                             tx.open_folder(ask, one);
                         } else {
@@ -180,9 +195,14 @@ impl Host {
                     file_name: name,
                     ..Default::default()
                 };
-                tx.save_file(ask, move |_: &mut Host, path: rune::FileDialogResult, _: &mut Tx| {
-                    let _ = answer.send(path.map_err(|e| anyhow::anyhow!("{e:?}")) as Result<Option<PathBuf>>);
-                });
+                tx.save_file(
+                    ask,
+                    move |_: &mut Host, path: rune::FileDialogResult, _: &mut Tx| {
+                        let _ = answer
+                            .send(path.map_err(|e| anyhow::anyhow!("{e:?}"))
+                                as Result<Option<PathBuf>>);
+                    },
+                );
             }
             Op::OpenUrl(url) => {
                 let _ = tx.open_url_redacted(&url);
@@ -216,28 +236,40 @@ impl Host {
             };
             (window.title.clone().unwrap_or_default(), window.size)
         };
-        let mut spec =
-            rune::SharedWindowSpec::new(window_name(id), title, (size.width.0, size.height.0), view)
-                .poll(Host::poll)
-                .on_key_capture(|h, event, tx| h.key(event, true, tx))
-                .on_key_up_capture(|h, event, tx| h.key(event, false, tx))
-                .on_mods(|h, mods, tx| {
-                    let Some(id) = window_id(tx.window_key()) else { return };
-                    h.event(id, tx, |w, cx| w.modifiers_changed(Modifiers::from_rune(mods), cx));
-                })
-                .on_focus(Host::focused)
-                .on_visibility(|h, visible, tx| {
-                    let Some(id) = window_id(tx.window_key()) else { return };
-                    h.event(id, tx, |window, cx| {
-                        window.visible = visible;
-                        window.signal(WindowSignal::Visibility, cx);
-                    });
-                })
-                .on_ime(Host::ime)
-                .on_close(|h, tx| {
-                    let Some(id) = window_id(tx.window_key()) else { return };
-                    h.event(id, tx, |window, _| window.remove_window());
-                });
+        let mut spec = rune::SharedWindowSpec::new(
+            window_name(id),
+            title,
+            (size.width.0, size.height.0),
+            view,
+        )
+        .poll(Host::poll)
+        .on_key_capture(|h, event, tx| h.key(event, true, tx))
+        .on_key_up_capture(|h, event, tx| h.key(event, false, tx))
+        .on_mods(|h, mods, tx| {
+            let Some(id) = window_id(tx.window_key()) else {
+                return;
+            };
+            h.event(id, tx, |w, cx| {
+                w.modifiers_changed(Modifiers::from_rune(mods), cx)
+            });
+        })
+        .on_focus(Host::focused)
+        .on_visibility(|h, visible, tx| {
+            let Some(id) = window_id(tx.window_key()) else {
+                return;
+            };
+            h.event(id, tx, |window, cx| {
+                window.visible = visible;
+                window.signal(WindowSignal::Visibility, cx);
+            });
+        })
+        .on_ime(Host::ime)
+        .on_close(|h, tx| {
+            let Some(id) = window_id(tx.window_key()) else {
+                return;
+            };
+            h.event(id, tx, |window, _| window.remove_window());
+        });
         if let Some(app_id) = options.app_id {
             // Shared windows have no app id of their own; they take the process's as they open.
             rune::set_app_id(class(&app_id));
@@ -254,17 +286,20 @@ impl Host {
 
     /// Before every frame of a window: the requests that need its own `Tx`.
     fn poll(&mut self, _: f64, tx: &mut Tx) -> bool {
-        let Some(id) = window_id(tx.window_key()) else { return false };
+        let Some(id) = window_id(tx.window_key()) else {
+            return false;
+        };
         let app = self.app.clone();
         if app.borrow().is_unbuilt(id) {
-            if gpu_known(self.started) {
-                return true;
-            }
             tx.wake_after(Duration::from_millis(4));
-            return false;
+            return true;
         }
         let _ = app.borrow_mut().with_window(id, |window, cx| {
-            let display = window.native.as_ref().and_then(|n| n.display()).and_then(|d| d.name.clone());
+            let display = window
+                .native
+                .as_ref()
+                .and_then(|n| n.display())
+                .and_then(|d| d.name.clone());
             if display != window.display {
                 window.display = display;
                 window.signal(WindowSignal::Display, cx);
@@ -288,12 +323,16 @@ impl Host {
     }
 
     fn focused(&mut self, focused: bool, tx: &mut Tx) {
-        let Some(id) = window_id(tx.window_key()) else { return };
+        let Some(id) = window_id(tx.window_key()) else {
+            return;
+        };
         if focused {
-            tx.read_clipboard(|host: &mut Host, content: &rune::ClipboardContent, tx: &mut Tx| {
-                host.app.borrow_mut().clipboard = clipboard_item(content);
-                tx.live_only();
-            });
+            tx.read_clipboard(
+                |host: &mut Host, content: &rune::ClipboardContent, tx: &mut Tx| {
+                    host.app.borrow_mut().clipboard = clipboard_item(content);
+                    tx.live_only();
+                },
+            );
         }
         self.event(id, tx, |window, cx| {
             window.active = focused;
@@ -302,7 +341,9 @@ impl Host {
     }
 
     fn key(&mut self, event: &KeyEvent, down: bool, tx: &mut Tx) -> bool {
-        let Some(id) = window_id(tx.window_key()) else { return false };
+        let Some(id) = window_id(tx.window_key()) else {
+            return false;
+        };
         let Some(keystroke) = Keystroke::from_rune(&event.key, event.mods, tx.key_base()) else {
             return false;
         };
@@ -325,12 +366,16 @@ impl Host {
 
     /// Composition for whatever draws its own text; Rune's fields handle their own.
     fn ime(&mut self, ime: &Ime, tx: &mut Tx) -> bool {
-        let Some(id) = window_id(tx.window_key()) else { return false };
+        let Some(id) = window_id(tx.window_key()) else {
+            return false;
+        };
         self.event(id, tx, |window, cx| {
             if window.text_field() {
                 return false;
             }
-            let Some(handler) = window.input_handler() else { return false };
+            let Some(handler) = window.input_handler() else {
+                return false;
+            };
             match ime {
                 Ime::Preedit(text, cursor, _) => {
                     let utf16 = |at: usize| text.get(..at).map_or(0, |t| t.encode_utf16().count());
@@ -360,7 +405,9 @@ fn clipboard_item(content: &rune::ClipboardContent) -> Option<ClipboardItem> {
 /// on screen; anything else makes the window draw.
 fn repaint_canvases(window: &mut Window, cx: &mut App) {
     for id in std::mem::take(&mut window.canvas_dirty) {
-        let Some((view, key)) = window.canvas_views.get(&id).cloned() else { continue };
+        let Some((view, key)) = window.canvas_views.get(&id).cloned() else {
+            continue;
+        };
         let read = cx.accessed.take();
         let changed = match view.render(window, cx).into_canvas() {
             Some(canvas) => canvas.run(key, window, cx),
@@ -372,7 +419,9 @@ fn repaint_canvases(window: &mut Window, cx: &mut App) {
 }
 
 fn view(host: &Host, cx: &mut Cx<Host>) -> El {
-    let Some(id) = window_id(cx.window_key()) else { return el() };
+    let Some(id) = window_id(cx.window_key()) else {
+        return el();
+    };
     let mut app = host.app.borrow_mut();
     let (width, height) = cx.window_size();
     if let Some(gpu) = cx.gpu_adapter_info() {
@@ -414,7 +463,12 @@ fn view(host: &Host, cx: &mut Cx<Host>) -> El {
 
 /// Whether what the GPU can do is known, or it is taking so long that there may be none.
 fn gpu_known(started: Instant) -> bool {
-    rune::native_surface::linux::device_uuid().is_some() || started.elapsed() > GPU_WAIT
+    let wait = match rune::native_surface::linux::device_uuid() {
+        // There is a GPU, and the window turns out not to be drawn on it.
+        Some(_) => GPU_WAIT / 4,
+        None => GPU_WAIT,
+    };
+    crate::surfaces::adapter().is_some() || started.elapsed() > wait
 }
 
 fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
@@ -430,7 +484,9 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
     app.accessed.borrow_mut().clear();
     host.fields.borrow_mut().retain(|id, _| app.is_alive(*id));
 
-    let Some(root) = window.root.clone() else { return el() };
+    let Some(root) = window.root.clone() else {
+        return el();
+    };
     let mut cx = Lower::new(window, app, host);
     cx.push_node(Node::root());
     let content = root.into_any_element();
@@ -451,7 +507,11 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
             .child(prompt.grow(1.0));
         e = e.child(pointer(over, id, node));
     }
-    let tooltip = cx.window.tooltip.as_ref().and_then(|t| Some((t.anchor.clone(), t.view.clone()?)));
+    let tooltip = cx
+        .window
+        .tooltip
+        .as_ref()
+        .and_then(|t| Some((t.anchor.clone(), t.view.clone()?)));
     if let Some((anchor, tooltip)) = tooltip {
         let tooltip = cx.child(2, tooltip.into_any_element());
         e = e.child(
@@ -495,7 +555,12 @@ const OTHER_BUTTONS: [PointerButton; 4] = [
     PointerButton::Forward,
 ];
 
-fn down_event(window: &Window, button: MouseButton, position: Point<Pixels>, clicks: u32) -> MouseDownEvent {
+fn down_event(
+    window: &Window,
+    button: MouseButton,
+    position: Point<Pixels>,
+    clicks: u32,
+) -> MouseDownEvent {
     MouseDownEvent {
         button,
         position,
@@ -517,7 +582,9 @@ fn up_event(down: &MouseDownEvent, window: &Window, position: Point<Pixels>) -> 
 pub(crate) fn pointer(e: El, window: WindowId, node: usize) -> El {
     e.pointer_buttons(OTHER_BUTTONS)
         .on_drag(move |h: &mut Host, drag: &mut Drag, tx| {
-            let Some(button) = MouseButton::from_rune(tx.button()) else { return };
+            let Some(button) = MouseButton::from_rune(tx.button()) else {
+                return;
+            };
             let at = point(px(drag.window[0]), px(drag.window[1]));
             let inside = (0.0..=drag.w).contains(&drag.x) && (0.0..=drag.h).contains(&drag.y);
             h.event(window, tx, |window, cx| match drag.phase {
@@ -553,7 +620,9 @@ pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSour
     let mut e = e
         .on_press(move |h: &mut Host, tx: &mut Tx| press(h, MouseButton::Left, tx))
         .on_middle_press(move |h: &mut Host, tx: &mut Tx| press(h, MouseButton::Middle, tx))
-        .on_secondary_press_local(move |h: &mut Host, _, tx: &mut Tx| press(h, MouseButton::Right, tx))
+        .on_secondary_press_local(move |h: &mut Host, _, tx: &mut Tx| {
+            press(h, MouseButton::Right, tx)
+        })
         .on_drag_payload(|_: &Host| Some(elements::payload()))
         .on_payload_drag_start(move |h: &mut Host, _, tx| {
             h.event(window, tx, |window, cx| {
@@ -574,8 +643,12 @@ pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSour
             });
         })
         .drag_preview(move |h: &Host| {
-            let Ok(mut app) = h.app.try_borrow_mut() else { return el() };
-            let Some(view) = app.drag.as_ref().map(|d| d.view.clone()) else { return el() };
+            let Ok(mut app) = h.app.try_borrow_mut() else {
+                return el();
+            };
+            let Some(view) = app.drag.as_ref().map(|d| d.view.clone()) else {
+                return el();
+            };
             app.with_window(window, |window, app| {
                 let mut cx = Lower::new(window, app, h);
                 cx.child(3, view.into_any_element())
@@ -602,7 +675,13 @@ pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSour
 }
 
 /// Marks what is dragged over `e`, and drops it there, if it is one of `kinds`.
-pub(crate) fn drop_target(e: El, window: WindowId, node: usize, key: u64, kinds: Rc<[TypeId]>) -> El {
+pub(crate) fn drop_target(
+    e: El,
+    window: WindowId,
+    node: usize,
+    key: u64,
+    kinds: Rc<[TypeId]>,
+) -> El {
     let takes = move |cx: &App| {
         cx.drag
             .as_ref()
@@ -645,7 +724,10 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
             let lines = |ticks: Option<f32>, points: f32| {
                 ticks.unwrap_or(if points == 0.0 { 0.0 } else { points.signum() })
             };
-            ScrollDelta::Lines(point(lines(wheel.ticks_x, wheel.dx), lines(wheel.ticks, wheel.dy)))
+            ScrollDelta::Lines(point(
+                lines(wheel.ticks_x, wheel.dx),
+                lines(wheel.ticks, wheel.dy),
+            ))
         };
         h.event(window, tx, |window, cx| {
             window.modifiers = Modifiers::from_rune(wheel.mods);
@@ -654,7 +736,11 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
                 delta,
                 modifiers: window.modifiers,
                 touch_phase: phase(wheel.phase, wheel.cancelled),
-                source: if wheel.touch { ScrollSource::Touch } else { ScrollSource::Pointer },
+                source: if wheel.touch {
+                    ScrollSource::Touch
+                } else {
+                    ScrollSource::Pointer
+                },
             };
             window.scroll(node, &event, cx)
         })

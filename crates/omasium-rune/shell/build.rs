@@ -18,7 +18,10 @@ fn main() {
     overlay(&src, "lib.rs", &own);
     overlay(&src, "main.rs", &own);
     hash("OMASIUM_LOCK_SHA256", &here.join("../Cargo.lock"));
-    hash("OMASIUM_FRAMES_FIXTURE_SHA256", &root.join("fixtures/frames.html"));
+    hash(
+        "OMASIUM_FRAMES_FIXTURE_SHA256",
+        &root.join("fixtures/frames.html"),
+    );
 }
 
 fn overlay(src: &Path, name: &str, own: &dyn Fn(&str) -> Option<PathBuf>) {
@@ -29,16 +32,27 @@ fn overlay(src: &Path, name: &str, own: &dyn Fn(&str) -> Option<PathBuf>) {
         if line.starts_with("//!") {
             continue;
         }
-        let declared = line.strip_prefix("pub ").unwrap_or(line).strip_prefix("mod ");
+        let declared = line
+            .strip_prefix("pub ")
+            .unwrap_or(line)
+            .strip_prefix("mod ");
         if let Some(module) = declared.and_then(|rest| rest.strip_suffix(';')) {
             let file = own(module).unwrap_or_else(|| {
                 let file = src.join(format!("{module}.rs"));
-                if file.exists() { file } else { src.join(module).join("mod.rs") }
+                if file.exists() {
+                    file
+                } else {
+                    src.join(module).join("mod.rs")
+                }
             });
             writeln!(out, "#[path = {file:?}]").unwrap();
         }
         // The A/B binary has something to do first.
-        out.push_str(if line == "fn main() {" { "fn omasium_main() {" } else { line });
+        out.push_str(if line == "fn main() {" {
+            "fn omasium_main() {"
+        } else {
+            line
+        });
         out.push('\n');
     }
     fs::write(Path::new(&env::var("OUT_DIR").unwrap()).join(name), out).unwrap();

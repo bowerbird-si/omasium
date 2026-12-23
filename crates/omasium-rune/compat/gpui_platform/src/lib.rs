@@ -7,7 +7,9 @@ pub struct Application {
     assets: Rc<dyn AssetSource>,
 }
 pub fn application() -> Application {
-    Application { assets: Rc::new(()) }
+    Application {
+        assets: Rc::new(()),
+    }
 }
 impl Application {
     pub fn with_assets(mut self, assets: impl AssetSource) -> Self {

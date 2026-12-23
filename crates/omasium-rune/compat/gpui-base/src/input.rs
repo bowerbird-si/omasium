@@ -2,8 +2,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    RenderOnce, Role, SharedString, Subscription, TextField, Window,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, RenderOnce, Role,
+    SharedString, Subscription, TextField, Window,
 };
 
 use crate::Theme;
@@ -164,7 +164,9 @@ pub struct Input {
 }
 impl Input {
     pub fn new(state: &Entity<InputState>) -> Self {
-        Self { state: state.clone() }
+        Self {
+            state: state.clone(),
+        }
     }
 }
 impl RenderOnce for Input {
@@ -179,7 +181,9 @@ pub struct Textarea {
 }
 impl Textarea {
     pub fn new(state: &Entity<TextareaState>) -> Self {
-        Self { state: state.clone() }
+        Self {
+            state: state.clone(),
+        }
     }
 }
 impl RenderOnce for Textarea {

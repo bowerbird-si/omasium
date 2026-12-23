@@ -6,7 +6,9 @@ pub fn into_element(input: TokenStream) -> TokenStream {
     let mut tokens = input.into_iter();
     let name = loop {
         match tokens.next() {
-            Some(TokenTree::Ident(word)) if ["struct", "enum"].contains(&word.to_string().as_str()) => {
+            Some(TokenTree::Ident(word))
+                if ["struct", "enum"].contains(&word.to_string().as_str()) =>
+            {
                 break tokens.next().expect("a type has a name");
             }
             Some(_) => {}

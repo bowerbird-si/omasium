@@ -228,7 +228,9 @@ impl Element for AnyView {
         let out = match drawn.0.canvas() {
             true => {
                 let canvas = drawn.into_canvas().expect("checked");
-                cx.window.canvas_views.insert(id, ((*self).clone(), cx.place));
+                cx.window
+                    .canvas_views
+                    .insert(id, ((*self).clone(), cx.place));
                 Box::new(canvas).lower(cx)
             }
             false => drawn.lower(cx),
@@ -436,7 +438,10 @@ pub trait InteractiveElement: Sized {
         button: MouseButton,
         f: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.interactivity().on.mouse_down.push((Some(button), Rc::new(f)));
+        self.interactivity()
+            .on
+            .mouse_down
+            .push((Some(button), Rc::new(f)));
         self
     }
     fn on_any_mouse_down(
@@ -451,7 +456,10 @@ pub trait InteractiveElement: Sized {
         button: MouseButton,
         f: impl Fn(&MouseUpEvent, &mut Window, &mut App) + 'static,
     ) -> Self {
-        self.interactivity().on.mouse_up.push((Some(button), Rc::new(f)));
+        self.interactivity()
+            .on
+            .mouse_up
+            .push((Some(button), Rc::new(f)));
         self
     }
     fn on_action<A: Action>(mut self, f: impl Fn(&A, &mut Window, &mut App) + 'static) -> Self {
@@ -509,7 +517,10 @@ pub trait InteractiveElement: Sized {
         self
     }
     /// Nodes for assistive technology only, such as a web page's.
-    fn a11y_synthetic_children(mut self, f: impl FnOnce(&mut A11ySubtreeBuilder) + 'static) -> Self {
+    fn a11y_synthetic_children(
+        mut self,
+        f: impl FnOnce(&mut A11ySubtreeBuilder) + 'static,
+    ) -> Self {
         self.interactivity().subtree = Some(Box::new(f));
         self
     }
@@ -562,7 +573,9 @@ pub trait StatefulInteractiveElement: InteractiveElement {
     ) -> Self {
         if let Some(drag) = &mut self.interactivity().drag {
             let value = drag.value.clone();
-            drag.files = Some(Rc::new(move |window, cx| f(value.downcast_ref()?, window, cx)));
+            drag.files = Some(Rc::new(move |window, cx| {
+                f(value.downcast_ref()?, window, cx)
+            }));
         }
         self
     }
@@ -621,7 +634,11 @@ fn size_el(mut e: El, s: &StyleRefinement, cx: &Lower) -> El {
             // content's size is the start.
             match s.basis {
                 Some(Length::Px(v)) if v == 0.0 || grow == 0.0 => {
-                    e = if grow > 0.0 { e.grow(grow) } else { e.flex_basis(v) };
+                    e = if grow > 0.0 {
+                        e.grow(grow)
+                    } else {
+                        e.flex_basis(v)
+                    };
                 }
                 Some(Length::Px(v)) => e = e.grow(grow).flex_basis(v),
                 Some(Length::Fraction(v)) => {
@@ -670,12 +687,11 @@ fn size_el(mut e: El, s: &StyleRefinement, cx: &Lower) -> El {
 
 /// Everything about how `e` itself looks.
 fn paint_el(mut e: El, s: &StyleRefinement) -> El {
-    for (value, set) in s.padding.iter().zip([
-        El::pt as fn(El, f32) -> El,
-        El::pr,
-        El::pb,
-        El::pl,
-    ]) {
+    for (value, set) in s
+        .padding
+        .iter()
+        .zip([El::pt as fn(El, f32) -> El, El::pr, El::pb, El::pl])
+    {
         if let Some(Length::Px(v)) = value {
             e = set(e, *v);
         }
@@ -805,7 +821,11 @@ impl Interactivity {
 
         let scrolls = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Scroll));
         let clips = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Hidden));
-        let radius = style.radius.iter().flatten().fold(0.0_f32, |a, b| a.max(*b));
+        let radius = style
+            .radius
+            .iter()
+            .flatten()
+            .fold(0.0_f32, |a, b| a.max(*b));
         if clips == [true, true] {
             e = e.clip_rounded(radius);
         } else {
@@ -918,9 +938,8 @@ impl Interactivity {
             let listener = self.a11y_click.take();
             if !on.click.is_empty() || listener.is_some() {
                 let node = cx.node;
-                e = e
-                    .a11y_actions(&[rune::a11y::Action::Click])
-                    .on_a11y_action(move |h: &mut Host, _, action, tx| {
+                e = e.a11y_actions(&[rune::a11y::Action::Click]).on_a11y_action(
+                    move |h: &mut Host, _, action, tx| {
                         let click = action == rune::a11y::Action::Click;
                         if click {
                             h.event(window, tx, |window, cx| match &listener {
@@ -929,7 +948,8 @@ impl Interactivity {
                             });
                         }
                         click
-                    });
+                    },
+                );
             }
             if let Some(subtree) = self.subtree.take() {
                 e = crate::a11y::subtree(e, window, subtree);
@@ -970,7 +990,9 @@ impl Interactivity {
                     move |at| {
                         // A move not yet applied is where the handle already says it is.
                         if state.pending.borrow().is_none() {
-                            state.offset.set(point(px(-at.offset[0]), px(-at.offset[1])));
+                            state
+                                .offset
+                                .set(point(px(-at.offset[0]), px(-at.offset[1])));
                         }
                         state.max.set(point(px(at.max[0]), px(at.max[1])));
                     }
@@ -1060,7 +1082,9 @@ thread_local! {
 pub struct ScrollHandle(pub(crate) Rc<ScrollState>);
 impl std::fmt::Debug for ScrollHandle {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("ScrollHandle").field(&self.0.offset.get()).finish()
+        f.debug_tuple("ScrollHandle")
+            .field(&self.0.offset.get())
+            .finish()
     }
 }
 impl ScrollHandle {
@@ -1112,14 +1136,18 @@ impl ScrollHandle {
         let moved = MOVED.with_borrow_mut(std::mem::take);
         let mut later = Vec::new();
         for weak in moved {
-            let Some(state) = weak.upgrade() else { continue };
+            let Some(state) = weak.upgrade() else {
+                continue;
+            };
             let drawn = state.drawn.borrow().clone();
             let Some((_, name)) = drawn.filter(|(w, _)| *w == window) else {
                 // Not drawn yet, or in another window.
                 later.push(weak);
                 continue;
             };
-            let Some(to) = state.pending.borrow_mut().take() else { continue };
+            let Some(to) = state.pending.borrow_mut().take() else {
+                continue;
+            };
             let items = state.items.borrow();
             match to {
                 ScrollMove::To(at) => tx.scroll_to_instant(name, -at.x.0, -at.y.0),
@@ -1473,7 +1501,11 @@ impl Images {
             ImageSource::Render(image) => Arc::as_ptr(image) as usize,
         };
         // An address is only reused once its owner is gone.
-        if self.by_source.get(&address).is_some_and(|(s, _)| !s.alive()) {
+        if self
+            .by_source
+            .get(&address)
+            .is_some_and(|(s, _)| !s.alive())
+        {
             self.by_source.retain(|_, (s, _)| s.alive());
         }
         self.by_source
@@ -1557,6 +1589,7 @@ struct ShownImage {
     clip: Bounds<Pixels>,
     bounds: Bounds<Pixels>,
     exact: bool,
+    plain: bool,
 }
 #[derive(Default, PartialEq)]
 struct Shown {
@@ -1566,6 +1599,8 @@ struct Shown {
 }
 struct OwnSurface {
     surface: rune::NativeSurface,
+    /// The picture instead, on Rune's CPU renderer: that paints nothing where a surface is.
+    plain: Option<rune::Pixels>,
     image: Option<ImageId>,
     frames: u64,
 }
@@ -1573,6 +1608,7 @@ impl Default for OwnSurface {
     fn default() -> Self {
         Self {
             surface: crate::surfaces::new_surface(),
+            plain: None,
             image: None,
             frames: 0,
         }
@@ -1581,7 +1617,10 @@ impl Default for OwnSurface {
 #[allow(clippy::type_complexity)]
 #[derive(Default)]
 pub(crate) struct CanvasState {
-    pub listeners: Vec<(TypeId, Rc<RefCell<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>>)>,
+    pub listeners: Vec<(
+        TypeId,
+        Rc<RefCell<dyn FnMut(&dyn Any, DispatchPhase, &mut Window, &mut App)>>,
+    )>,
     pub hovered: Rc<Cell<bool>>,
     pub takes_pointer: bool,
     pub next: Painted,
@@ -1598,15 +1637,21 @@ impl Canvas {
         state.next = Painted::default();
         state.listeners.clear();
         state.live = true;
-        let Some(bounds) = state.bounds else { return true };
+        let Some(bounds) = state.bounds else {
+            return true;
+        };
         let outer = window.painting.replace(key);
         (self.paint)(bounds, window, cx);
         window.painting = outer;
 
         let scale = window.scale;
-        let Some(state) = window.canvases.get_mut(&key) else { return true };
+        let Some(state) = window.canvases.get_mut(&key) else {
+            return true;
+        };
         let painted = std::mem::take(&mut state.next);
-        state.own.resize_with(painted.images.len(), OwnSurface::default);
+        state
+            .own
+            .resize_with(painted.images.len(), OwnSurface::default);
         let images = painted
             .images
             .iter()
@@ -1623,6 +1668,7 @@ impl Canvas {
                 ShownImage {
                     clip: op.clip,
                     bounds: op.bounds,
+                    plain: own.plain.is_some(),
                     exact: (pixels[0] / scale - op.bounds.size.width.0).abs() < 1.0
                         && (pixels[1] / scale - op.bounds.size.height.0).abs() < 1.0,
                 }
@@ -1646,8 +1692,20 @@ impl OwnSurface {
             return crate::surfaces::push(image.id, &self.surface, self.frames);
         }
         let size = image.size(0);
-        let Some(bytes) = image.as_bytes(0) else { return };
-        let frame = crate::surfaces::bgra_frame(size.width.0 as u32, size.height.0 as u32, bytes);
+        let Some(bytes) = image.as_bytes(0) else {
+            return;
+        };
+        let (width, height) = (size.width.0 as u32, size.height.0 as u32);
+        if crate::surfaces::adapter().is_none() {
+            let mut rgba = bytes.to_vec();
+            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            self.plain
+                .get_or_insert_with(rune::Pixels::new)
+                .set(width, height, rgba);
+            return;
+        }
+        self.plain = None;
+        let frame = crate::surfaces::bgra_frame(width, height, bytes);
         let _ = self.surface.push_bytes(frame, self.frames);
     }
 }
@@ -1663,7 +1721,9 @@ impl CanvasState {
         }
         for (image, own) in self.shown.images.iter().zip(&self.own) {
             let mut picture = at(&image.bounds, image.clip.origin);
-            picture = if image.exact {
+            picture = if let Some(pixels) = &own.plain {
+                picture.pixels(pixels)
+            } else if image.exact {
                 picture
                     .native_surface(&own.surface, SurfaceFit::Fill)
                     .surface_anchor(rune::Align::Start, rune::Align::Start)
@@ -1671,7 +1731,12 @@ impl CanvasState {
             } else {
                 picture.native_surface(&own.surface, SurfaceFit::Stretch)
             };
-            e = e.child(at(&image.clip, bounds.origin).clip_x().clip_y().child(picture));
+            e = e.child(
+                at(&image.clip, bounds.origin)
+                    .clip_x()
+                    .clip_y()
+                    .child(picture),
+            );
         }
         if let Some(cursor) = self.shown.cursor {
             e = e.cursor(cursor.rune());
@@ -1695,9 +1760,12 @@ impl Element for Canvas {
             });
         }
         // Keyed, or another canvas in the same place never hears where it is.
-        e.key(key_name(key)).on_layout_tx(move |h: &mut Host, rect, tx| {
-            h.event(window, tx, |window, _| window.canvas_laid_out(key, Bounds::from_rect(rect)));
-        })
+        e.key(key_name(key))
+            .on_layout_tx(move |h: &mut Host, rect, tx| {
+                h.event(window, tx, |window, _| {
+                    window.canvas_laid_out(key, Bounds::from_rect(rect))
+                });
+            })
     }
     fn into_canvas(self: Box<Self>) -> Option<Canvas> {
         Some(*self)
