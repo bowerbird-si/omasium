@@ -106,7 +106,7 @@ impl Element for TextField {
                 });
             });
         if self.multiline {
-            e = e.h_full();
+            e = e.h_full().return_inserts_newline(true);
         } else {
             e = e.single_line().on_submit(move |h: &mut Host, tx: &mut Tx| {
                 h.event(window, tx, |window, cx| on_enter(window, cx));
