@@ -2,6 +2,14 @@
 //!
 //! The shell's sources compile against this crate unchanged. Layout, text, hit testing, scrolling
 //! and drawing are Rune's; the entity model, focus and event bubbling follow GPUI's rules.
+// The names, shapes and argument counts are GPUI's.
+#![allow(
+    clippy::new_ret_no_self,
+    clippy::wrong_self_convention,
+    clippy::too_many_arguments,
+    clippy::type_complexity
+)]
+
 mod a11y;
 mod app;
 mod color;
@@ -11,6 +19,7 @@ mod executor;
 mod field;
 mod geometry;
 mod host;
+pub mod look;
 mod platform;
 mod shared_string;
 mod style;

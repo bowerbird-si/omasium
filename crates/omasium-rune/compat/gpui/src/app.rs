@@ -569,13 +569,13 @@ impl App {
             .get_mut(&kind)
             .and_then(Option::take)
             .unwrap_or_else(|| panic!("no global {}", std::any::type_name::<G>()));
-        let result = self.update(|cx| {
+
+        self.update(|cx| {
             let result = f(global.downcast_mut().expect("global type"), cx);
             cx.globals.insert(kind, Some(global));
             cx.effects.push_back(Effect::Global(kind));
             result
-        });
-        result
+        })
     }
     pub fn observe_global<G: Global>(
         &mut self,
@@ -1229,8 +1229,8 @@ impl AppContext for AsyncApp {
             .app
             .upgrade()
             .ok_or_else(|| anyhow!("the app has quit"))?;
-        let result = cell.borrow_mut().update_window(window, f);
-        result
+
+        cell.borrow_mut().update_window(window, f)
     }
     fn window_of(&self, entity: EntityId) -> Option<AnyWindowHandle> {
         self.cell().borrow().window_of(entity)

@@ -122,7 +122,7 @@ fn timers() -> &'static Timers {
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct BackgroundExecutor;
 impl BackgroundExecutor {
     pub fn spawn<R: Send + 'static>(

@@ -169,7 +169,7 @@ impl FocusHandle {
     }
     /// Whether this or something inside it has focus.
     pub fn contains_focused(&self, window: &Window, _cx: &App) -> bool {
-        self.is_focused(window) || window.focus_path().iter().any(|id| *id == self.id)
+        self.is_focused(window) || window.focus_path().contains(&self.id)
     }
     /// Whether this or something around it has focus.
     pub fn within_focused(&self, window: &Window, _cx: &mut App) -> bool {
@@ -344,6 +344,10 @@ pub struct Window {
     pub(crate) canvases: HashMap<ElementKey, CanvasState>,
     /// Views that draw nothing but a canvas, which repaint without the rest of the window.
     pub(crate) canvas_views: HashMap<EntityId, (AnyView, ElementKey)>,
+    /// The boxes with a side panel in them, or that had one.
+    pub(crate) pushed: HashSet<ElementKey>,
+    /// The boxes in which an unnamed child has had a named one next to it.
+    pub(crate) mixed: HashSet<ElementKey>,
     pub(crate) canvas_dirty: HashSet<EntityId>,
     /// The canvas whose closures are running.
     pub(crate) painting: Option<ElementKey>,
@@ -401,6 +405,8 @@ impl Window {
             next_frame: Vec::new(),
             canvases: HashMap::new(),
             canvas_views: HashMap::new(),
+            pushed: HashSet::new(),
+            mixed: HashSet::new(),
             canvas_dirty: HashSet::new(),
             painting: None,
             mask: None,
@@ -528,7 +534,6 @@ impl Window {
     pub fn insert_hitbox(&mut self, bounds: Bounds<Pixels>, _behavior: HitboxBehavior) -> Hitbox {
         let hovered = self
             .painting
-            .clone()
             .and_then(|key| self.canvases.get_mut(&key))
             .map_or_else(Rc::default, |canvas| {
                 canvas.takes_pointer = true;
@@ -542,7 +547,7 @@ impl Window {
         }
     }
     fn painting_canvas(&mut self) -> Option<&mut CanvasState> {
-        let key = self.painting.clone()?;
+        let key = self.painting?;
         self.canvases.get_mut(&key)
     }
     pub fn with_content_mask<R>(
@@ -583,14 +588,12 @@ impl Window {
         }
         Ok(())
     }
-    pub fn handle_input<H: 'static>(
+    pub fn handle_input<H: EntityInputHandler>(
         &mut self,
         focus: &FocusHandle,
         handler: ElementInputHandler<H>,
         _cx: &App,
-    ) where
-        H: EntityInputHandler,
-    {
+    ) {
         if focus.is_focused(self) {
             self.input = Some((focus.id, Rc::new(handler)));
         }

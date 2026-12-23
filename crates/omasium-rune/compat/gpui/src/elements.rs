@@ -12,6 +12,7 @@ use rune::{DragPayload, El, Shadow, Span, SurfaceFit, el, icon, rich, row, text}
 
 use crate::color::rune_color;
 use crate::host::{self, Host};
+use crate::look::{self, Hint};
 use crate::platform::ImageFormat;
 use crate::window::{Listeners, Node, PaintedImage};
 use crate::*;
@@ -104,6 +105,10 @@ pub struct Lower<'a> {
     /// How the parent lays out: as a flex box, and in a column.
     flex: bool,
     column: bool,
+    /// How the element just lowered comes and goes.
+    pub(crate) hint: Option<Hint>,
+    /// Whether the element to lower moves as one, with nothing in it moving on its own.
+    still: bool,
 }
 impl<'a> Lower<'a> {
     pub(crate) fn new(window: &'a mut Window, app: &'a mut App, host: &'a Host) -> Self {
@@ -118,6 +123,8 @@ impl<'a> Lower<'a> {
             node: 0,
             flex: false,
             column: true,
+            hint: None,
+            still: false,
         }
     }
     pub(crate) fn push_node(&mut self, node: Node) -> usize {
@@ -132,7 +139,11 @@ impl<'a> Lower<'a> {
     /// Lowers `child` as this place's child number `index`.
     pub fn child(&mut self, index: usize, child: AnyElement) -> El {
         let place = self.place;
-        self.place = join(place, index);
+        self.place = match child.0.name() {
+            Some(name) => join(place, ("named", name)),
+            None => join(place, index),
+        };
+        self.hint = None;
         let el = child.0.lower(self);
         self.place = place;
         el
@@ -148,6 +159,11 @@ pub trait Element: 'static {
     #[doc(hidden)]
     fn canvas(&self) -> bool {
         false
+    }
+    /// What tells this from its siblings, for an element that has more than its place.
+    #[doc(hidden)]
+    fn name(&self) -> Option<u64> {
+        None
     }
 }
 pub struct AnyElement(Box<dyn Element>);
@@ -240,6 +256,9 @@ impl Element for AnyView {
             Some(style) => size_el(el(), &style, cx).child(out),
             None => out,
         }
+    }
+    fn name(&self) -> Option<u64> {
+        Some(join(1, self.entity_id()))
     }
 }
 pub trait FluentBuilder {
@@ -711,7 +730,23 @@ fn shadows(mut e: El, s: &StyleRefinement) -> El {
             inset: shadow.inset,
         });
     }
+    if look::installed().is_some() && s.shadow.iter().flatten().any(|s| !s.inset) {
+        // A wide shadow alone leaves a card hovering; a tight one shows where its edge is.
+        e = e
+            .box_shadow(shadow(1.0, 4.0, 0.0, rune::Color::BLACK.alpha(0.28)))
+            .continuous_corners();
+    }
     e
+}
+fn shadow(y: f32, blur: f32, spread: f32, color: rune::Color) -> Shadow {
+    Shadow {
+        x: 0.0,
+        y,
+        blur,
+        spread,
+        color,
+        inset: false,
+    }
 }
 /// Everything about how `e` itself looks.
 fn paint_el(mut e: El, s: &StyleRefinement) -> El {
@@ -758,16 +793,25 @@ impl Element for Div {
         let Self { inner, children } = *self;
         inner.lower(children, cx)
     }
+    fn name(&self) -> Option<u64> {
+        self.inner.id.as_ref().map(|id| join(2, id))
+    }
 }
 impl Interactivity {
     fn lower(mut self, children: Vec<AnyElement>, cx: &mut Lower) -> El {
         if self.style.hidden {
             return hidden();
         }
+        let still = std::mem::take(&mut cx.still);
         let (outer_scope, outer_node) = (cx.scope, cx.node);
-        let key = match &self.id {
-            Some(id) => join(outer_scope, id),
-            None => cx.place,
+        let look = look::installed();
+        let identity = look
+            .zip(self.drag.as_ref())
+            .and_then(|(look, drag)| (look.identity)(&*drag.value));
+        let key = match (&identity, &self.id) {
+            (Some(identity), _) => join(outer_scope, identity),
+            (None, Some(id)) => join(outer_scope, id),
+            (None, None) => cx.place,
         };
         if self.id.is_some() {
             cx.scope = key;
@@ -799,12 +843,37 @@ impl Interactivity {
 
         let mut style = std::mem::take(&mut self.style);
         let clips = [style.overflow_x, style.overflow_y].map(|o| o == Some(Overflow::Hidden));
+        let hint =
+            look.and_then(|l| l.hint(self.id.as_ref(), &style, self.occlude, identity.is_some()));
+        let page = look
+            .filter(|_| self.role == Some(accesskit::Role::WebView) && !cx.window.is_fullscreen());
         // Rune's rounded clip takes the element's own shadow with it, so that goes on a box around.
         let mut frame = None;
+        if let Some(look) = page {
+            let edge = rune_color(cx.text.color);
+            let lit = rune::col()
+                .items_stretch()
+                .grow(1.0)
+                .min_w(0.0)
+                .min_h(0.0)
+                .radius(look.page_radius)
+                .box_shadow(shadow(0.0, 0.0, 1.0, edge.alpha(0.1)))
+                .box_shadow(shadow(3.0, 14.0, 0.0, rune::Color::BLACK.alpha(0.22)));
+            frame = Some((size_el(rune::col().items_stretch(), &style, cx), Some(lit)));
+            style.radius = [Some(look.page_radius); 4];
+        }
         if clips == [true, true] && style.shadow.as_ref().is_some_and(|s| !s.is_empty()) {
             let around = rune::col().items_stretch();
-            frame = Some(shadows(size_el(around, &style, cx), &style));
+            frame = Some((shadows(size_el(around, &style, cx), &style), None));
             style.shadow = None;
+        }
+        // The selected row's highlight is on its own, to move to the next one.
+        let mut highlight = None;
+        if hint == Some(Hint::Row)
+            && let Some(Background(color)) = style.bg.take()
+        {
+            let radius = style.radius[0].unwrap_or(0.0);
+            highlight = Some(look::highlight(color, radius));
         }
         let flex = style.flex == Some(true);
         let column = !flex || style.column == Some(true);
@@ -982,15 +1051,59 @@ impl Interactivity {
         let outer_text = std::mem::replace(&mut cx.text, text_style);
         let outer_box = (cx.flex, cx.column);
         (cx.flex, cx.column) = (flex, column);
+        let place = cx.place;
+        // What has no name is told apart by its place among the others that don't.
+        let named: Vec<Option<u64>> = children.iter().map(|c| c.0.name()).collect();
+        let mixed = named.iter().any(Option::is_some) && named.contains(&None)
+            || cx.window.mixed.contains(&place);
+        if mixed {
+            cx.window.mixed.insert(place);
+        }
+        let pushed = cx.window.pushed.contains(&place);
+        let mut unnamed = 0;
+        let mut hints = Vec::with_capacity(children.len());
         let mut lowered: Vec<El> = children
             .into_iter()
-            .enumerate()
-            .map(|(i, child)| cx.child(i, child))
+            .zip(named)
+            .map(|(child, named)| {
+                cx.still = pushed;
+                let mut e = cx.child(unnamed, child);
+                cx.still = false;
+                if mixed && e.key_ref().is_none() {
+                    e = e.key(key_name(join(place, named.ok_or(unnamed))));
+                }
+                unnamed += usize::from(named.is_none());
+                hints.push(cx.hint.take());
+                e
+            })
             .collect();
+        if look.is_some() {
+            let slides =
+                |h: &Option<Hint>| matches!(h, Some(Hint::Entrance(look::Entrance::Slide(_))));
+            if hints.iter().any(slides) {
+                cx.window.pushed.insert(place);
+            }
+            let rows = hints.contains(&Some(Hint::Row));
+            let contained = still || matches!(hint, Some(Hint::Float { .. } | Hint::Row));
+            for (e, hint) in lowered.iter_mut().zip(hints) {
+                let child = std::mem::replace(e, el());
+                *e = match hint {
+                    Some(hint) => look::moving(child, hint),
+                    None if rows => look::row(child),
+                    None if pushed => look::pushed(child),
+                    None if contained => look::still(child),
+                    None => child,
+                };
+            }
+        }
+        cx.hint = hint;
         (cx.flex, cx.column) = outer_box;
         cx.text = outer_text;
 
         if scroll_view {
+            if look.is_some() {
+                e = e.mount_whole();
+            }
             e = match scrolls {
                 [true, true] => e.scroll_xy(),
                 [true, false] => e.scroll_x(),
@@ -1030,12 +1143,28 @@ impl Interactivity {
         }
         (cx.scope, cx.node) = (outer_scope, outer_node);
         if self.id.is_some() || self.focus.is_some() || scroll_view {
-            e = e.key(name);
+            e = e.key(name.clone());
         }
-        e = e.children(lowered);
+        if highlight.is_some() {
+            // It passes behind the other rows.
+            e = e.paint_order(-1);
+        }
+        e = e.children(highlight).children(lowered);
         match frame {
-            Some(frame) => frame.child(e),
             None => e,
+            // What moves is the box around, so that has to be told from its siblings too.
+            Some((around, None)) => {
+                let around = around.child(look::still(e));
+                if look.is_some() {
+                    around.key(format!("{name}-around"))
+                } else {
+                    around
+                }
+            }
+            Some((around, Some(lit))) => {
+                let inset = look.map_or(0.0, |l| l.page_inset);
+                around.pr(inset).pb(inset).pl(inset).child(lit.child(e))
+            }
         }
     }
 }
@@ -1603,7 +1732,7 @@ fn from_frame(image: &RenderImage) -> Option<Picture> {
     let size = image.size(0);
     let (w, h) = (size.width.0 as u32, size.height.0 as u32);
     let mut rgba = image.as_bytes(0)?.to_vec();
-    for pixel in rgba.chunks_exact_mut(4) {
+    for pixel in rgba.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(Picture {
@@ -1760,7 +1889,10 @@ impl OwnSurface {
         let (width, height) = (size.width.0 as u32, size.height.0 as u32);
         if crate::surfaces::adapter().is_none() {
             let mut rgba = bytes.to_vec();
-            rgba.chunks_exact_mut(4).for_each(|p| p.swap(0, 2));
+            rgba.as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .for_each(|p| p.swap(0, 2));
             self.plain
                 .get_or_insert_with(rune::Pixels::new)
                 .set(width, height, rgba);

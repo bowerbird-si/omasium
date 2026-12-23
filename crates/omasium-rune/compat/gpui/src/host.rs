@@ -519,6 +519,8 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
         .w_full()
         .h_full()
         .items_stretch()
+        // GPUI has no motion of its own; see [`crate::look`] for what does move.
+        .instant_changes()
         .child(cx.child(0, content).grow(1.0).min_w(0.0));
     if let Some(prompt) = cx.window.prompt.as_ref().map(|p| p.0.clone()) {
         let node = cx.push_node(Node::blocker());
@@ -543,6 +545,7 @@ fn draw(host: &Host, window: &mut Window, app: &mut App) -> El {
             el().anchored(anchor, rune::Side::Bottom, rune::Align::Center, 6.0)
                 .child(tooltip)
                 .key("tooltip")
+                .animated_changes()
                 .transition(rune::Transition::opacity()),
         );
     }
@@ -640,10 +643,14 @@ pub(crate) fn pointer(e: El, window: WindowId, node: usize) -> El {
                 return deliver(h, tx, node);
             }
             // The other buttons come here before a drag source inside gets to hear of them.
-            tx.element_at(drag.window[0], drag.window[1], move |h: &mut Host, over, tx| {
-                let inner = over.and_then(|p| p.data::<Draggable>().map(|d| d.0));
-                deliver(h, tx, inner.map_or(node, |inner| inner.max(node)));
-            });
+            tx.element_at(
+                drag.window[0],
+                drag.window[1],
+                move |h: &mut Host, over, tx| {
+                    let inner = over.and_then(|p| p.data::<Draggable>().map(|d| d.0));
+                    deliver(h, tx, inner.map_or(node, |inner| inner.max(node)));
+                },
+            );
             tx.live_only();
         })
 }

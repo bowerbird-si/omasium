@@ -237,7 +237,7 @@ impl ExternalSurfaceRegistry {
         anyhow::ensure!(width > 0 && height > 0 && tile > 0, "empty checkerboard");
         let [a, b] = [a, b].map(|[r, g, b, a]| [b, g, r, a].map(|v| (v * 255.0).round() as u8));
         let bgra: Arc<[u8]> = (0..height)
-            .flat_map(|y| (0..width).map(move |x| (x / tile + y / tile) % 2 == 0))
+            .flat_map(|y| (0..width).map(move |x| (x / tile + y / tile).is_multiple_of(2)))
             .flat_map(|even| if even { a } else { b })
             .collect();
         self.uploaded.fetch_add(bgra.len() as u64, Relaxed);

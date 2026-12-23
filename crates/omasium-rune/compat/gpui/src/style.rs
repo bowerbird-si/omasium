@@ -377,7 +377,7 @@ impl Default for TextStyle {
             font_size: px(16.0),
             font_weight: FontWeight::NORMAL,
             font_style: FontStyle::Normal,
-            line_height: relative(1.618_034),
+            line_height: relative(std::f32::consts::GOLDEN_RATIO),
             nowrap: false,
             truncate: false,
             line_clamp: None,
