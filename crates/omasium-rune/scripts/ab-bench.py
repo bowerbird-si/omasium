@@ -333,6 +333,8 @@ def main():
     parser.add_argument("--scroll-runs", type=int, default=2)
     parser.add_argument("--scale", type=float, default=2)
     parser.add_argument("--software", action="store_true", help="CPU-painted pages, the fallback path")
+    parser.add_argument("--no-power-saver", action="store_true",
+                        help="hide the system bus, as GPUI caps itself at 30 fps in power-saver mode")
     parser.add_argument("--shots")
     parser.add_argument("--only", choices=["startup", "scroll"])
     options = parser.parse_args()
@@ -340,6 +342,8 @@ def main():
     server, session = Server(), Session(options.scale)
     if options.software:
         session.env.update(OMASIUM_RENDER_MODE="software")
+    if options.no_power_saver:
+        session.env.update(DBUS_SYSTEM_BUS_ADDRESS="unix:path=/nonexistent")
     try:
         runs = {name: [] for name, _ in shells}
         for run in range(options.runs if options.only != "scroll" else 0):
