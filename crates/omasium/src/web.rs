@@ -2684,6 +2684,8 @@ impl Shell {
                 if self.pending_before_unload.is_some_and(|(v, _)| v == vid) {
                     self.pending_before_unload = None;
                 }
+                self.pending_permissions.retain(|p| p.view_id != vid);
+                self.pending_external_protocols.retain(|p| p.view_id != vid);
                 self.abort_passkey_for_view(vid, window, cx);
                 self.cdp_bridge.fail_view(vid.raw(), "view closed");
                 self.remove_reader_state_for_view(vid);
@@ -3556,6 +3558,24 @@ impl Shell {
                     .retain(|p| p.prompt_id != prompt_id);
                 self.pending_permissions.len() != before
             }
+            HelperExtensionEvent::ExternalProtocolRequested {
+                view_id,
+                origin,
+                scheme,
+                url,
+                user_gesture,
+            } => {
+                self.handle_external_protocol_requested(
+                    ViewId::new(view_id),
+                    origin,
+                    scheme,
+                    url,
+                    user_gesture,
+                    window,
+                    cx,
+                );
+                true
+            }
             HelperExtensionEvent::CdpResponse {
                 view_id,
                 request_id,
@@ -3604,6 +3624,8 @@ impl Shell {
                 if self.pending_before_unload.is_some_and(|(v, _)| v == vid) {
                     self.pending_before_unload = None;
                 }
+                self.pending_permissions.retain(|p| p.view_id != vid);
+                self.pending_external_protocols.retain(|p| p.view_id != vid);
                 let fx = self.controller.on_before_unload_cancelled(vid);
                 if !fx.is_empty() {
                     self.apply_engine_effects(fx, window, cx);
