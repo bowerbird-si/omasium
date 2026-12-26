@@ -1,5 +1,6 @@
 use std::{
     cell::{RefCell, RefMut},
+    collections::BTreeMap,
     hash::Hash,
     ops::Range,
     os::{
@@ -363,6 +364,7 @@ pub(crate) struct WaylandClientState {
     pub gpu_context: GpuContext,
     pub compositor_gpu: Option<CompositorGpuHint>,
     wl_seat: wl_seat::WlSeat, // TODO: Multi seat support
+    seat_tracker: PrimarySeatTracker,
     wl_pointer: Option<wl_pointer::WlPointer>,
     pinch_gesture: Option<zwp_pointer_gesture_pinch_v1::ZwpPointerGesturePinchV1>,
     hold_gesture: Option<zwp_pointer_gesture_hold_v1::ZwpPointerGestureHoldV1>,
@@ -941,6 +943,115 @@ fn wayland_socket_path(environment: &GraphicalEnvironment) -> anyhow::Result<Pat
     Ok(socket_path)
 }
 
+/// Tracks advertised `wl_seat` registry globals so multi-seat compositors
+/// (e.g. Hyprland with virtual automation seats such as `Cua-Agent`) keep the
+/// primary compositor seat (lowest global name) instead of overwriting pointer
+/// and clipboard bindings with a secondary seat.
+#[derive(Default, Debug, Clone, PartialEq, Eq)]
+struct PrimarySeatTracker {
+    active_global: Option<u32>,
+    available: BTreeMap<u32, u32>,
+}
+
+impl PrimarySeatTracker {
+    fn insert_initial(&mut self, name: u32, version: u32) -> anyhow::Result<()> {
+        let clamped = wl_seat_version(version)?;
+        self.available.insert(name, clamped);
+        Ok(())
+    }
+
+    fn select_initial(&mut self) -> Option<(u32, u32)> {
+        let (&name, &version) = self.available.iter().next()?;
+        self.active_global = Some(name);
+        Some((name, version))
+    }
+
+    fn register(&mut self, name: u32, version: u32) -> anyhow::Result<Option<(u32, u32)>> {
+        let clamped = wl_seat_version(version)?;
+        self.available.insert(name, clamped);
+        if self.active_global.is_none() {
+            return Ok(self.select_initial());
+        }
+        Ok(None)
+    }
+
+    /// Removes a `wl_seat` global. Returns `Some(replacement)` when the removed
+    /// global was the active seat (`None` if the removed global was not active).
+    fn remove(&mut self, name: u32) -> Option<Option<(u32, u32)>> {
+        self.available.remove(&name);
+        if self.active_global == Some(name) {
+            self.active_global = None;
+            return Some(self.select_initial());
+        }
+        None
+    }
+}
+
+impl WaylandClientState {
+    fn release_keyboard(&mut self) {
+        if let Some(keyboard) = self.wl_keyboard.take() {
+            keyboard.release();
+        }
+        self.keymap_state = None;
+        self.keyboard_mask = [0; 4];
+        self.compose_state = None;
+        self.repeat.current_id += 1;
+        self.repeat.current_keycode = None;
+        self.modifiers = Modifiers::default();
+        self.capslock = Default::default();
+        if let Some(input) = self.text_input.take() {
+            input.destroy();
+        }
+        self.ime_pre_edit = None;
+        self.composing = false;
+    }
+
+    fn release_pointer(&mut self) {
+        if let Some(pointer) = self.wl_pointer.take() {
+            pointer.release();
+        }
+        if let Some(cursor_shape_device) = self.cursor_shape_device.take() {
+            cursor_shape_device.destroy();
+        }
+        if let Some(pinch_gesture) = self.pinch_gesture.take() {
+            pinch_gesture.destroy();
+        }
+        if let Some(hold_gesture) = self.hold_gesture.take() {
+            hold_gesture.destroy();
+        }
+        self.mouse_focused_window = None;
+        self.mouse_location = None;
+        self.button_pressed = None;
+        self.cursor_hidden_window = None;
+        self.scroll_event_received = false;
+        self.axis_stop_received = false;
+        self.continuous_scroll_delta = None;
+        self.discrete_scroll_delta = None;
+    }
+
+    fn release_seat_selection_devices(&mut self) {
+        if let Some(data_device) = self.data_device.take() {
+            data_device.release();
+        }
+        if let Some(primary_selection) = self.primary_selection.take() {
+            primary_selection.destroy();
+        }
+    }
+
+    fn bind_seat_selection_devices(&mut self, qh: &QueueHandle<WaylandClientStatePtr>) {
+        self.data_device = self
+            .globals
+            .data_device_manager
+            .as_ref()
+            .map(|manager| manager.get_data_device(&self.wl_seat, qh, ()));
+        self.primary_selection = self
+            .globals
+            .primary_selection_manager
+            .as_ref()
+            .map(|manager| manager.get_device(&self.wl_seat, qh, ()));
+    }
+}
+
 fn wl_seat_version(version: u32) -> anyhow::Result<u32> {
     // We rely on the wl_pointer.frame event
     const WL_SEAT_MIN_VERSION: u32 = 5;
@@ -1003,7 +1114,8 @@ impl WaylandConnection {
             .context("failed to initialize Wayland registry")?;
         let qh = event_queue.handle();
 
-        let mut seat: Option<wl_seat::WlSeat> = None;
+        let mut seat_tracker = PrimarySeatTracker::default();
+        let mut seat_version_error: Option<anyhow::Error> = None;
         #[allow(clippy::mutable_key_type)]
         let mut in_progress_outputs = FxHashMap::default();
         #[allow(clippy::mutable_key_type)]
@@ -1013,12 +1125,9 @@ impl WaylandConnection {
             for global in list {
                 match &global.interface[..] {
                     "wl_seat" => {
-                        seat = Some(globals.registry().bind::<wl_seat::WlSeat, _, _>(
-                            global.name,
-                            wl_seat_version(global.version)?,
-                            &qh,
-                            (),
-                        ));
+                        if let Err(err) = seat_tracker.insert_initial(global.name, global.version) {
+                            seat_version_error = Some(err);
+                        }
                     }
                     "wl_output" => {
                         let output = globals.registry().bind::<wl_output::WlOutput, _, _>(
@@ -1037,12 +1146,25 @@ impl WaylandConnection {
             Ok(())
         })?;
 
+        let seat = match seat_tracker.select_initial() {
+            Some((name, version)) => {
+                globals
+                    .registry()
+                    .bind::<wl_seat::WlSeat, _, _>(name, version, &qh, ())
+            }
+            None => {
+                if let Some(err) = seat_version_error {
+                    return Err(err);
+                }
+                anyhow::bail!("Wayland compositor does not provide wl_seat");
+            }
+        };
+
         let compositor_gpu = detect_compositor_gpu();
         let gpu_context = Rc::new(RefCell::new(None));
 
         let (frame_ping, frame_ping_source) =
             calloop::ping::make_ping().context("failed to create Wayland frame ping")?;
-        let seat = seat.context("Wayland compositor does not provide wl_seat")?;
         let foreground_executor = common.borrow().foreground_executor.clone();
         let background_executor = common.borrow().background_executor.clone();
         let globals = Globals::new(
@@ -1072,6 +1194,7 @@ impl WaylandConnection {
             gpu_context,
             compositor_gpu,
             wl_seat: seat,
+            seat_tracker,
             wl_pointer: None,
             wl_keyboard: None,
             pinch_gesture: None,
@@ -1637,18 +1760,21 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 version,
             } => match &interface[..] {
                 "wl_seat" => {
-                    let Ok(version) = wl_seat_version(version) else {
-                        log::error!("ignoring wl_seat below the required version");
+                    let bind_seat = match state.seat_tracker.register(name, version) {
+                        Ok(seat) => seat,
+                        Err(_) => {
+                            log::error!("ignoring wl_seat below the required version");
+                            return;
+                        }
+                    };
+                    let Some((bind_name, bind_version)) = bind_seat else {
                         return;
                     };
-                    if let Some(wl_pointer) = state.wl_pointer.take() {
-                        wl_pointer.release();
-                    }
-                    if let Some(wl_keyboard) = state.wl_keyboard.take() {
-                        wl_keyboard.release();
-                    }
-                    state.wl_seat.release();
-                    state.wl_seat = registry.bind::<wl_seat::WlSeat, _, _>(name, version, qh, ());
+                    let new_seat =
+                        registry.bind::<wl_seat::WlSeat, _, _>(bind_name, bind_version, qh, ());
+                    state.wl_seat = new_seat.clone();
+                    state.globals.seat = new_seat;
+                    state.bind_seat_selection_devices(qh);
                 }
                 "wl_output" => {
                     let Ok(version) = wl_output_version(version) else {
@@ -1666,6 +1792,24 @@ impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for WaylandClientStat
                 _ => {}
             },
             wl_registry::Event::GlobalRemove { name } => {
+                if let Some(replacement) = state.seat_tracker.remove(name) {
+                    state.release_pointer();
+                    state.release_keyboard();
+                    state.release_seat_selection_devices();
+                    state.wl_seat.release();
+                    if let Some((next_name, next_version)) = replacement {
+                        let new_seat = registry.bind::<wl_seat::WlSeat, _, _>(
+                            next_name,
+                            next_version,
+                            qh,
+                            (),
+                        );
+                        state.wl_seat = new_seat.clone();
+                        state.globals.seat = new_seat;
+                        state.bind_seat_selection_devices(qh);
+                    }
+                    return;
+                }
                 let Some(id) = state.output_globals.remove(&name) else {
                     return;
                 };
@@ -1988,6 +2132,9 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
         {
             let client = state.get_client();
             let mut state = client.borrow_mut();
+            if state.seat_tracker.active_global.is_none() || seat != &state.wl_seat {
+                return;
+            }
             if capabilities.contains(wl_seat::Capability::Keyboard) && state.wl_keyboard.is_none() {
                 let keyboard = seat.get_keyboard(qh, ());
 
@@ -2005,23 +2152,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
 
                 state.wl_keyboard = Some(keyboard);
             } else if !capabilities.contains(wl_seat::Capability::Keyboard)
-                && let Some(keyboard) = state.wl_keyboard.take()
+                && state.wl_keyboard.is_some()
             {
-                keyboard.release();
-                state.keymap_state = None;
-                state.keyboard_mask = [0; 4];
-                state.compose_state = None;
-                state.repeat.current_id += 1;
-                state.repeat.current_keycode = None;
-                state.modifiers = Modifiers::default();
-                state.capslock = Default::default();
-                if let Some(input) = state.text_input.take() {
-                    input.destroy();
-                }
-                state.ime_pre_edit = None;
-                state.composing = false;
+                state.release_keyboard();
             }
-            if capabilities.contains(wl_seat::Capability::Pointer) {
+            if capabilities.contains(wl_seat::Capability::Pointer) && state.wl_pointer.is_none() {
                 let pointer = seat.get_pointer(qh, ());
 
                 if let Some(cursor_shape_device) = state.cursor_shape_device.take() {
@@ -2053,11 +2188,11 @@ impl Dispatch<wl_seat::WlSeat, ()> for WaylandClientStatePtr {
                     },
                 );
 
-                if let Some(wl_pointer) = &state.wl_pointer {
-                    wl_pointer.release();
-                }
-
                 state.wl_pointer = Some(pointer);
+            } else if !capabilities.contains(wl_seat::Capability::Pointer)
+                && state.wl_pointer.is_some()
+            {
+                state.release_pointer();
             }
         }
     }
@@ -2467,6 +2602,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
     ) {
         let client = this.get_client();
         let mut state = client.borrow_mut();
+        // Events for a pointer removed during seat reconfiguration can still be queued.
+        if state.wl_pointer.as_ref() != Some(wl_pointer) {
+            return;
+        }
 
         match event {
             wl_pointer::Event::Enter {
@@ -3406,6 +3545,37 @@ mod tests {
         assert!(wl_output_version(1).is_err());
         assert_eq!(wl_seat_version(5).expect("minimum seat version"), 5);
         assert_eq!(wl_output_version(2).expect("minimum output version"), 2);
+    }
+
+    #[test]
+    fn primary_seat_tracker_keeps_first_seat_across_virtual_seats_and_promotes_on_removal() {
+        let mut tracker = PrimarySeatTracker::default();
+        tracker.insert_initial(73, 9).unwrap();
+        tracker.insert_initial(1, 9).unwrap();
+        tracker.insert_initial(74, 9).unwrap();
+        assert!(tracker.insert_initial(99, 4).is_err());
+
+        // Always chooses the lowest global name (primary compositor seat).
+        assert_eq!(tracker.select_initial(), Some((1, 9)));
+
+        // Dynamically added secondary/virtual seats must not hijack the primary seat.
+        assert_eq!(tracker.register(75, 9).unwrap(), None);
+        assert_eq!(tracker.active_global, Some(1));
+
+        // Removing a secondary seat leaves the primary seat intact.
+        assert_eq!(tracker.remove(73), None);
+        assert_eq!(tracker.active_global, Some(1));
+
+        // Removing the primary seat promotes the next lowest available seat.
+        assert_eq!(tracker.remove(1), Some(Some((74, 9))));
+        assert_eq!(tracker.active_global, Some(74));
+
+        // Removing all remaining seats leaves no active seat until a new one appears.
+        assert_eq!(tracker.remove(75), None);
+        assert_eq!(tracker.remove(74), Some(None));
+        assert_eq!(tracker.active_global, None);
+        assert_eq!(tracker.register(80, 7).unwrap(), Some((80, 7)));
+        assert_eq!(tracker.active_global, Some(80));
     }
 
     #[derive(Clone)]
