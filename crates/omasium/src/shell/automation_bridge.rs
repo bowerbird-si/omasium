@@ -336,6 +336,10 @@ struct RawDomNode {
     #[serde(default)]
     ref_id: Option<String>,
     node_id: String,
+    #[serde(default)]
+    frame_id: Option<String>,
+    #[serde(default)]
+    frame_url: Option<String>,
     role: String,
     name: String,
     tag: String,
@@ -368,6 +372,31 @@ const fn default_true() -> bool {
     true
 }
 
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+struct InaccessibleFrameHint {
+    #[serde(default)]
+    #[allow(dead_code)]
+    tag: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    src: String,
+    #[serde(default)]
+    offset_x: f64,
+    #[serde(default)]
+    offset_y: f64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    width: f64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    height: f64,
+    #[serde(default)]
+    depth: usize,
+}
+
 #[derive(Clone, Debug, serde::Deserialize)]
 struct RawDomProbePayload {
     #[serde(default)]
@@ -380,6 +409,138 @@ struct RawDomProbePayload {
     title: String,
     #[serde(default)]
     nodes: Vec<RawDomNode>,
+    #[serde(default)]
+    inaccessible_frames: Vec<InaccessibleFrameHint>,
+}
+
+/// Discovered cross-origin child frame reachable via CDP isolated world or OOPIF session.
+#[derive(Clone, Debug)]
+struct ChildFrameContext {
+    frame_id: String,
+    ref_prefix: String,
+    url: String,
+    title_or_name: String,
+    session_id: Option<String>,
+    context_id: Option<i64>,
+    offset_x: f64,
+    offset_y: f64,
+    depth: usize,
+}
+
+const MAX_CROSS_ORIGIN_FRAMES: usize = 8;
+const FRAME_NODE_PREFIX: &str = "f:";
+const POINTER_MOVE_TIMEOUT: Duration = Duration::from_millis(1_200);
+const POINTER_PRESS_TIMEOUT: Duration = Duration::from_millis(1_500);
+const POINTER_RELEASE_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+fn qualify_frame_node_id(frame_id: &str, inner_id: &str) -> String {
+    format!("{FRAME_NODE_PREFIX}{frame_id}:{inner_id}")
+}
+
+fn split_frame_node_id(node_id: &str) -> Option<(&str, &str)> {
+    let rest = node_id.strip_prefix(FRAME_NODE_PREFIX)?;
+    rest.split_once(':')
+}
+
+fn parse_origin_host_path(url: &str) -> Option<(String, String, String)> {
+    let trimmed = url.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if host_port.starts_with('[') {
+        host_port
+            .split(']')
+            .next()
+            .unwrap_or(host_port)
+            .trim_start_matches('[')
+            .to_ascii_lowercase()
+    } else {
+        host_port
+            .split(':')
+            .next()
+            .unwrap_or(host_port)
+            .to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    let origin = format!("{scheme}://{}", host_port.to_ascii_lowercase());
+    let path = rest[authority_end..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    Some((origin, host, path))
+}
+
+fn origins_match(url_a: &str, url_b: &str) -> bool {
+    match (parse_origin_host_path(url_a), parse_origin_host_path(url_b)) {
+        (Some((orig_a, _, _)), Some((orig_b, _, _))) => orig_a == orig_b,
+        _ => false,
+    }
+}
+
+/// Strictly block third-party CAPTCHA, anti-bot challenge, and payment frames from
+/// cross-origin DOM probing or automation.
+fn is_blocked_third_party_frame_url(url: &str) -> bool {
+    let Some((_, host, path)) = parse_origin_host_path(url) else {
+        return true;
+    };
+    let host_matches = |domain: &str| host == domain || host.ends_with(&format!(".{domain}"));
+    host == "challenges.cloudflare.com"
+        || host == "turnstile.cloudflare.com"
+        || host_matches("hcaptcha.com")
+        || host_matches("recaptcha.net")
+        || (host_matches("google.com") && path.starts_with("/recaptcha"))
+        || (host_matches("gstatic.com") && path.starts_with("/recaptcha"))
+        || host == "js.stripe.com"
+        || host == "checkout.stripe.com"
+        || host == "hooks.stripe.com"
+        || host == "m.stripe.network"
+        || host_matches("paypal.com")
+        || host_matches("braintreegateway.com")
+        || host_matches("adyen.com")
+}
+
+fn collect_cdp_child_frames(
+    node: &Value,
+    is_root: bool,
+    depth: usize,
+    out: &mut Vec<(String, String, String, usize)>,
+) {
+    if !is_root
+        && let Some(frame) = node.get("frame")
+        && let Some(fid) = frame
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+    {
+        let url = frame
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        let name = frame
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        out.push((fid.to_owned(), url, name, depth));
+    }
+    if let Some(children) = node.get("childFrames").and_then(Value::as_array) {
+        for child in children {
+            collect_cdp_child_frames(child, false, (depth + 1).min(8), out);
+        }
+    }
+}
+
+fn is_cdp_timeout_error(err: &str) -> bool {
+    err.to_ascii_lowercase().contains("timed out")
 }
 
 /// JavaScript probe executed over internal CEF CDP `Runtime.evaluate` after
@@ -436,6 +597,10 @@ pub struct LiveCdpPageBackend<S: HostCommandSender = HostSender> {
     target: LiveTabTarget,
     subscriptions: std::collections::BTreeSet<u64>,
     last_snapshot: Option<AriaSnapshot>,
+    child_frames: Vec<ChildFrameContext>,
+    frames_discovered: bool,
+    attached_sessions: Vec<String>,
+    last_click_used_fallback: bool,
 }
 
 impl<S: HostCommandSender> Drop for LiveCdpPageBackend<S> {
@@ -444,6 +609,17 @@ impl<S: HostCommandSender> Drop for LiveCdpPageBackend<S> {
             for id in &self.subscriptions {
                 events.remove(id);
             }
+        }
+        // Detach any flattened OOPIF DevTools sessions without blocking teardown.
+        for sid in self.attached_sessions.drain(..) {
+            let request_id = self.bridge.next_request_id.fetch_add(1, Ordering::Relaxed);
+            self.sender.send_host_command(&HostCommand::ExecuteCdp {
+                view_id: self.target.view_id,
+                request_id,
+                method: "Target.detachFromTarget".to_owned(),
+                params: json!({ "sessionId": sid }),
+                session_id: None,
+            });
         }
     }
 }
@@ -462,6 +638,10 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             target,
             subscriptions: Default::default(),
             last_snapshot: None,
+            child_frames: Vec::new(),
+            frames_discovered: false,
+            attached_sessions: Vec::new(),
+            last_click_used_fallback: false,
         }
     }
 
@@ -479,19 +659,36 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
     }
 
     fn cdp_eval_value(&self, expression: &str) -> Result<Value, AutomationError> {
+        self.cdp_eval_in_frame(None, expression, false)
+    }
+
+    fn cdp_eval_in_frame(
+        &self,
+        frame: Option<&ChildFrameContext>,
+        expression: &str,
+        user_gesture: bool,
+    ) -> Result<Value, AutomationError> {
+        let mut params = json!({
+            "expression": expression,
+            "returnByValue": true,
+            "awaitPromise": false,
+            "silent": true,
+        });
+        if user_gesture {
+            params["userGesture"] = json!(true);
+        }
+        if let Some(ctx_id) = frame.and_then(|f| f.context_id) {
+            params["contextId"] = json!(ctx_id);
+        }
+        let session_id = frame.and_then(|f| f.session_id.as_deref());
         let reply = self
             .bridge
             .call(
                 &self.sender,
                 self.target.view_id,
                 "Runtime.evaluate",
-                json!({
-                    "expression": expression,
-                    "returnByValue": true,
-                    "awaitPromise": false,
-                    "silent": true,
-                }),
-                None,
+                params,
+                session_id,
                 Duration::from_secs(4),
             )
             .map_err(AutomationError::Io)?;
@@ -510,10 +707,216 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             .unwrap_or(Value::Null))
     }
 
-    fn probe_dom(&self, options: Value) -> Result<RawDomProbePayload, AutomationError> {
-        let val = self.cdp_eval_value(&format!(
-            "{LIVE_DOM_PROBE_JS}({options}, {CONTROL_STATE_JS})"
-        ))?;
+    fn resolve_frame_and_inner<'a>(
+        &'a self,
+        node_id: &'a str,
+    ) -> Result<(Option<&'a ChildFrameContext>, &'a str), AutomationError> {
+        if let Some((frame_id, inner_id)) = split_frame_node_id(node_id) {
+            let ctx = self
+                .child_frames
+                .iter()
+                .find(|f| f.frame_id == frame_id)
+                .ok_or_else(|| AutomationError::NotFound {
+                    locator: node_id.to_owned(),
+                })?;
+            Ok((Some(ctx), inner_id))
+        } else {
+            Ok((None, node_id))
+        }
+    }
+
+    fn ensure_cross_origin_frames(&mut self, main_url: &str, hints: &[InaccessibleFrameHint]) {
+        if self.frames_discovered {
+            return;
+        }
+        self.frames_discovered = true;
+
+        let Ok(ft_reply) = self.bridge.call(
+            &self.sender,
+            self.target.view_id,
+            "Page.getFrameTree",
+            json!({}),
+            None,
+            Duration::from_secs(2),
+        ) else {
+            return;
+        };
+
+        let mut raw_frames = Vec::new();
+        if let Some(root) = ft_reply.get("frameTree") {
+            collect_cdp_child_frames(root, true, 0, &mut raw_frames);
+        }
+
+        let effective_main = if main_url.is_empty() {
+            self.target.url.as_str()
+        } else {
+            main_url
+        };
+        let mut oopif_targets: Option<Vec<(String, String)>> = None;
+        let mut used_hints = vec![false; hints.len()];
+
+        for (frame_id, url, name, tree_depth) in raw_frames {
+            if self.child_frames.len() >= MAX_CROSS_ORIGIN_FRAMES {
+                break;
+            }
+            if url.is_empty()
+                || url.eq_ignore_ascii_case("about:blank")
+                || url.eq_ignore_ascii_case("about:srcdoc")
+                || origins_match(effective_main, &url)
+                || is_blocked_third_party_frame_url(&url)
+            {
+                continue;
+            }
+
+            // Match geometry hint from main-frame DOM probe (exact URL -> name -> origin -> positional).
+            let matched_hint_idx = hints
+                .iter()
+                .enumerate()
+                .find(|(idx, h)| !used_hints[*idx] && !h.src.is_empty() && h.src == url)
+                .or_else(|| {
+                    if name.is_empty() {
+                        None
+                    } else {
+                        hints.iter().enumerate().find(|(idx, h)| {
+                            !used_hints[*idx] && !h.name.is_empty() && h.name == name
+                        })
+                    }
+                })
+                .or_else(|| {
+                    hints.iter().enumerate().find(|(idx, h)| {
+                        !used_hints[*idx] && !h.src.is_empty() && origins_match(&h.src, &url)
+                    })
+                })
+                .or_else(|| hints.iter().enumerate().find(|(idx, _)| !used_hints[*idx]))
+                .map(|(idx, _)| idx);
+
+            let (offset_x, offset_y, depth, hint_title) = if let Some(idx) = matched_hint_idx {
+                used_hints[idx] = true;
+                let h = &hints[idx];
+                (
+                    h.offset_x,
+                    h.offset_y,
+                    h.depth.max(tree_depth).min(8),
+                    if !h.title.is_empty() {
+                        h.title.clone()
+                    } else {
+                        h.name.clone()
+                    },
+                )
+            } else {
+                (0.0, 0.0, tree_depth.min(8), String::new())
+            };
+
+            let title_or_name = if !hint_title.is_empty() {
+                hint_title
+            } else if !name.is_empty() {
+                name.clone()
+            } else {
+                redact_url_origin(&url)
+            };
+
+            // 1. Try creating an isolated world on the main DevTools target (fast path for in-process frames).
+            let mut context_id = None;
+            let mut session_id = None;
+            if let Ok(world_reply) = self.bridge.call(
+                &self.sender,
+                self.target.view_id,
+                "Page.createIsolatedWorld",
+                json!({
+                    "frameId": frame_id,
+                    "worldName": "omasium-automation",
+                    "grantUniveralAccess": false
+                }),
+                None,
+                Duration::from_millis(1_500),
+            ) && let Some(cid) = world_reply
+                .get("executionContextId")
+                .and_then(Value::as_i64)
+            {
+                context_id = Some(cid);
+            }
+
+            // 2. Fallback for Chromium OOPIFs: attach via flattened Target.attachToTarget.
+            if context_id.is_none() {
+                let targets = oopif_targets.get_or_insert_with(|| {
+                    self.bridge
+                        .call(
+                            &self.sender,
+                            self.target.view_id,
+                            "Target.getTargets",
+                            json!({}),
+                            None,
+                            Duration::from_millis(1_500),
+                        )
+                        .ok()
+                        .and_then(|v| v.get("targetInfos").and_then(Value::as_array).cloned())
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|info| {
+                            if info.get("type").and_then(Value::as_str) != Some("iframe") {
+                                return None;
+                            }
+                            let tid = info.get("targetId").and_then(Value::as_str)?.to_owned();
+                            let turl = info
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_owned();
+                            Some((tid, turl))
+                        })
+                        .collect()
+                });
+                let target_id = targets
+                    .iter()
+                    .find(|(tid, _)| tid == &frame_id)
+                    .or_else(|| targets.iter().find(|(_, turl)| turl == &url))
+                    .map(|(tid, _)| tid.clone());
+                if let Some(tid) = target_id
+                    && let Ok(attach_reply) = self.bridge.call(
+                        &self.sender,
+                        self.target.view_id,
+                        "Target.attachToTarget",
+                        json!({ "targetId": tid, "flatten": true }),
+                        None,
+                        Duration::from_millis(1_500),
+                    )
+                    && let Some(sid) = attach_reply
+                        .get("sessionId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                {
+                    self.attached_sessions.push(sid.to_owned());
+                    session_id = Some(sid.to_owned());
+                }
+            }
+
+            if context_id.is_some() || session_id.is_some() {
+                let ref_prefix = format!("f{}", self.child_frames.len() + 1);
+                self.child_frames.push(ChildFrameContext {
+                    frame_id,
+                    ref_prefix,
+                    url,
+                    title_or_name,
+                    session_id,
+                    context_id,
+                    offset_x,
+                    offset_y,
+                    depth,
+                });
+            }
+        }
+    }
+
+    fn probe_dom_in_frame(
+        &self,
+        frame: Option<&ChildFrameContext>,
+        options: &Value,
+    ) -> Result<RawDomProbePayload, AutomationError> {
+        let val = self.cdp_eval_in_frame(
+            frame,
+            &format!("{LIVE_DOM_PROBE_JS}({options}, {CONTROL_STATE_JS})"),
+            false,
+        )?;
         let raw = val
             .as_str()
             .ok_or_else(|| AutomationError::Io("DOM probe did not return JSON".into()))?;
@@ -525,13 +928,201 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
         Ok(payload)
     }
 
-    fn probe_css_selector(&self, selector: &str) -> Result<Vec<ElementProbe>, AutomationError> {
+    fn probe_dom(&mut self, options: Value) -> Result<RawDomProbePayload, AutomationError> {
+        let mut main_payload = self.probe_dom_in_frame(None, &options)?;
+        let ref_targets_child = options
+            .get("ref")
+            .and_then(Value::as_str)
+            .is_some_and(|r| r.starts_with("@f"));
+        if !main_payload.inaccessible_frames.is_empty() || ref_targets_child {
+            let main_url = main_payload.url.clone();
+            let hints = main_payload.inaccessible_frames.clone();
+            self.ensure_cross_origin_frames(&main_url, &hints);
+        }
+
+        if !self.child_frames.is_empty() {
+            let is_snapshot = options.get("mode").and_then(Value::as_str) == Some("snapshot");
+            let req_offset = options.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let req_limit = options.get("limit").and_then(Value::as_u64).unwrap_or(2048) as usize;
+            let mut running_total = main_payload.total;
+            let frames = self.child_frames.clone();
+
+            for cf in &frames {
+                if let Some(wanted_ref) = options.get("ref").and_then(Value::as_str) {
+                    let expected_prefix = format!("@{}e", cf.ref_prefix);
+                    if !wanted_ref.starts_with(&expected_prefix) {
+                        continue;
+                    }
+                }
+                let mut child_opts = options.clone();
+                if let Some(obj) = child_opts.as_object_mut() {
+                    obj.insert("refPrefix".to_owned(), json!(cf.ref_prefix));
+                    obj.insert("frameId".to_owned(), json!(cf.frame_id));
+                    if is_snapshot {
+                        let child_offset = req_offset.saturating_sub(running_total);
+                        let child_limit = req_limit.saturating_sub(main_payload.nodes.len());
+                        obj.insert("offset".to_owned(), json!(child_offset));
+                        obj.insert("limit".to_owned(), json!(child_limit));
+                    }
+                }
+                let Ok(child_payload) = self.probe_dom_in_frame(Some(cf), &child_opts) else {
+                    continue;
+                };
+                running_total = running_total.saturating_add(child_payload.total);
+                for mut node in child_payload.nodes {
+                    node.node_id = qualify_frame_node_id(&cf.frame_id, &node.node_id);
+                    node.frame_id = Some(cf.frame_id.clone());
+                    node.frame_url = Some(if child_payload.url.is_empty() {
+                        cf.url.clone()
+                    } else {
+                        child_payload.url.clone()
+                    });
+                    node.depth = node.depth.saturating_add(cf.depth).min(8);
+                    if let Some(bbox) = node.bbox.as_mut() {
+                        bbox.x += cf.offset_x;
+                        bbox.y += cf.offset_y;
+                    }
+                    main_payload.nodes.push(node);
+                }
+            }
+            main_payload.total = running_total;
+        }
+
+        Ok(main_payload)
+    }
+
+    fn probe_css_selector(&mut self, selector: &str) -> Result<Vec<ElementProbe>, AutomationError> {
         let data = self.probe_dom(json!({"mode":"css","selector":selector}))?;
         Ok(data
             .nodes
             .iter()
             .map(|n| raw_node_to_probe(n, &data.url, self.target.document_revision, None))
             .collect())
+    }
+
+    fn is_document_hidden(&self, frame: Option<&ChildFrameContext>) -> bool {
+        self.cdp_eval_in_frame(frame, "Boolean(document.hidden)", false)
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
+
+    /// Trusted DOM pointer + `el.click()` fallback executed with `Runtime.evaluate(userGesture: true)`
+    /// strictly AFTER `ActionabilityEngine` verifies the element is attached, visible, stable,
+    /// unobscured, and enabled. Prevents `Input.dispatchMouseEvent` compositor timeouts when
+    /// Omasium is on an inactive workspace/Space or automating a background tab.
+    fn dispatch_dom_activation_fallback(
+        &self,
+        frame: Option<&ChildFrameContext>,
+        inner_node_id: &str,
+        point: (f64, f64),
+    ) -> Result<(), AutomationError> {
+        let find = Self::find_element_script(inner_node_id);
+        let (local_x, local_y) = match frame {
+            Some(cf) => (point.0 - cf.offset_x, point.1 - cf.offset_y),
+            None => point,
+        };
+        let js = format!(
+            r#"(function(cx, cy) {{
+              {find}
+              if (!el || !el.isConnected) return JSON.stringify({{ ok: false, reason: 'Target element is detached' }});
+              if (el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]')) {{
+                return JSON.stringify({{ ok: false, reason: 'Target element is disabled' }});
+              }}
+              const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              const r = el.getBoundingClientRect();
+              const lx = r.width > 0 ? r.left + r.width / 2 : cx;
+              const ly = r.height > 0 ? r.top + r.height / 2 : cy;
+              try {{ win.focus && win.focus(); }} catch (_) {{}}
+              try {{ if (typeof el.focus === 'function') el.focus({{ preventScroll: true }}); }} catch (_) {{}}
+              const base = {{
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                view: win,
+                clientX: lx,
+                clientY: ly,
+                button: 0,
+                buttons: 1,
+                detail: 1
+              }};
+              try {{
+                if (typeof win.PointerEvent === 'function') {{
+                  el.dispatchEvent(new win.PointerEvent('pointerover', Object.assign({{}}, base, {{ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }})));
+                  el.dispatchEvent(new win.PointerEvent('pointerenter', Object.assign({{}}, base, {{ bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }})));
+                }}
+                el.dispatchEvent(new win.MouseEvent('mouseover', Object.assign({{}}, base, {{ buttons: 0 }})));
+                if (typeof win.PointerEvent === 'function') {{
+                  el.dispatchEvent(new win.PointerEvent('pointerdown', Object.assign({{}}, base, {{ pointerId: 1, pointerType: 'mouse', isPrimary: true }})));
+                }}
+                el.dispatchEvent(new win.MouseEvent('mousedown', base));
+                if (typeof win.PointerEvent === 'function') {{
+                  el.dispatchEvent(new win.PointerEvent('pointerup', Object.assign({{}}, base, {{ pointerId: 1, pointerType: 'mouse', isPrimary: true, buttons: 0 }})));
+                }}
+                el.dispatchEvent(new win.MouseEvent('mouseup', Object.assign({{}}, base, {{ buttons: 0 }})));
+              }} catch (_) {{}}
+              if (typeof el.click === 'function') {{
+                el.click();
+              }} else {{
+                el.dispatchEvent(new win.MouseEvent('click', Object.assign({{}}, base, {{ buttons: 0 }})));
+              }}
+              return JSON.stringify({{ ok: true }});
+            }})({local_x}, {local_y})"#
+        );
+        let val = self.cdp_eval_in_frame(frame, &js, true)?;
+        let raw = val.as_str().ok_or_else(|| {
+            AutomationError::Io("DOM activation fallback did not return JSON".into())
+        })?;
+        let parsed: Value = serde_json::from_str(raw).map_err(|e| {
+            AutomationError::Io(format!("DOM activation fallback JSON parse failed: {e}"))
+        })?;
+        if parsed.get("ok").and_then(Value::as_bool) != Some(true) {
+            let reason = parsed
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("DOM activation fallback failed");
+            return Err(AutomationError::Io(reason.to_owned()));
+        }
+        Ok(())
+    }
+
+    fn dispatch_dom_hover_fallback(
+        &self,
+        frame: Option<&ChildFrameContext>,
+        inner_node_id: &str,
+        point: (f64, f64),
+    ) -> Result<(), AutomationError> {
+        let find = Self::find_element_script(inner_node_id);
+        let (local_x, local_y) = match frame {
+            Some(cf) => (point.0 - cf.offset_x, point.1 - cf.offset_y),
+            None => point,
+        };
+        let js = format!(
+            r#"(function(cx, cy) {{
+              {find}
+              if (!el || !el.isConnected) return false;
+              const win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+              const r = el.getBoundingClientRect();
+              const lx = r.width > 0 ? r.left + r.width / 2 : cx;
+              const ly = r.height > 0 ? r.top + r.height / 2 : cy;
+              const base = {{ bubbles: true, cancelable: true, composed: true, view: win, clientX: lx, clientY: ly, buttons: 0 }};
+              try {{
+                if (typeof win.PointerEvent === 'function') {{
+                  el.dispatchEvent(new win.PointerEvent('pointerover', Object.assign({{}}, base, {{ pointerId: 1, pointerType: 'mouse', isPrimary: true }})));
+                  el.dispatchEvent(new win.PointerEvent('pointerenter', Object.assign({{}}, base, {{ bubbles: false, pointerId: 1, pointerType: 'mouse', isPrimary: true }})));
+                }}
+                el.dispatchEvent(new win.MouseEvent('mouseover', base));
+                el.dispatchEvent(new win.MouseEvent('mousemove', base));
+              }} catch (_) {{}}
+              return true;
+            }})({local_x}, {local_y})"#
+        );
+        if self.cdp_eval_in_frame(frame, &js, false)?.as_bool() != Some(true) {
+            return Err(AutomationError::NotFound {
+                locator: inner_node_id.to_owned(),
+            });
+        }
+        Ok(())
     }
 
     fn goto_with_deadline(
@@ -629,6 +1220,8 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
         self.target.title = probe.title;
         self.target.document_revision = self.target.document_revision.saturating_add(1);
         self.last_snapshot = None;
+        self.child_frames.clear();
+        self.frames_discovered = false;
         NavigationResult {
             tab_id: self.target.tab_id.clone(),
             url: self.target.url.clone(),
@@ -755,8 +1348,9 @@ impl<S: HostCommandSender> LiveCdpPageBackend<S> {
             if (editors.length > 1) return false;
             const field = editors[0] || el;
             if (field.matches(':disabled,[inert],[aria-disabled="true"]')) return false;
+            try {{ field.ownerDocument?.defaultView?.focus?.(); }} catch (_) {{}}
             if (field.getRootNode().activeElement !== field) field.focus({{preventScroll:true}});
-            if (!field.isConnected || field.getRootNode().activeElement !== field) return false;"#
+            if (!field.isConnected || (field.getRootNode().activeElement !== field && field.ownerDocument?.activeElement !== field)) return false;"#
         )
     }
 
@@ -797,8 +1391,8 @@ fn raw_node_to_probe(
 ) -> ElementProbe {
     ElementProbe {
         node_id: n.node_id.clone(),
-        frame_id: "main".to_owned(),
-        frame_url: Some(frame_url.to_owned()),
+        frame_id: n.frame_id.clone().unwrap_or_else(|| "main".to_owned()),
+        frame_url: Some(n.frame_url.as_deref().unwrap_or(frame_url).to_owned()),
         document_revision,
         ref_id,
         role: n.role.clone(),
@@ -1047,6 +1641,49 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         })?;
         let mut parsed: Value = serde_json::from_str(raw)
             .map_err(|e| AutomationError::Io(format!("live read_text JSON parse failed: {e}")))?;
+
+        // If `ref` targets a cross-origin child frame (e.g. `@f1e3`), route directly into that frame.
+        if let Some(wanted_ref) = args.get("ref").and_then(Value::as_str)
+            && wanted_ref.starts_with("@f")
+            && parsed
+                .get("error")
+                .and_then(Value::as_str)
+                .is_some_and(|e| !e.is_empty())
+        {
+            let main_url = parsed
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.target.url)
+                .to_owned();
+            let hints: Vec<InaccessibleFrameHint> = parsed
+                .get("inaccessible_frames")
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default();
+            self.ensure_cross_origin_frames(&main_url, &hints);
+            let frames = self.child_frames.clone();
+            if let Some(cf) = frames
+                .iter()
+                .find(|f| wanted_ref.starts_with(&format!("@{}e", f.ref_prefix)))
+            {
+                let child_val = self.cdp_eval_in_frame(Some(cf), &script, false)?;
+                if let Some(child_raw) = child_val.as_str()
+                    && let Ok(mut child_parsed) = serde_json::from_str::<Value>(child_raw)
+                {
+                    if let Some(controls) = child_parsed
+                        .get_mut("controls")
+                        .and_then(Value::as_array_mut)
+                    {
+                        for c in controls {
+                            if let Some(nid) = c.get("node_id").and_then(Value::as_str) {
+                                c["node_id"] = json!(qualify_frame_node_id(&cf.frame_id, nid));
+                            }
+                        }
+                    }
+                    parsed = child_parsed;
+                }
+            }
+        }
+
         if let Some(err) = parsed
             .get("error")
             .and_then(Value::as_str)
@@ -1054,6 +1691,111 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         {
             return Err(AutomationError::InvalidLocator(err.to_owned()));
         }
+
+        // Merge readable cross-origin child frames when present and no single ref was requested.
+        if args.get("ref").is_none()
+            && let Some(raw_inaccessible) = parsed
+                .get("inaccessible_frames")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty())
+                .cloned()
+        {
+            let hints: Vec<InaccessibleFrameHint> = raw_inaccessible
+                .into_iter()
+                .filter_map(|v| serde_json::from_value(v).ok())
+                .collect();
+            let main_url = parsed
+                .get("url")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.target.url)
+                .to_owned();
+            self.ensure_cross_origin_frames(&main_url, &hints);
+            let frames = self.child_frames.clone();
+            if !frames.is_empty() {
+                let child_args = json!({
+                    "scope": args.get("scope").cloned().unwrap_or_else(|| json!("document")),
+                    "selector": args.get("selector").cloned().unwrap_or(Value::Null),
+                    "ref": Value::Null,
+                });
+                let child_script =
+                    format!("({LIVE_READ_TEXT_JS})({child_args},{CONTROL_STATE_JS})");
+                let mut combined_text = parsed
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                for cf in &frames {
+                    let Ok(cval) = self.cdp_eval_in_frame(Some(cf), &child_script, false) else {
+                        continue;
+                    };
+                    let Some(craw) = cval.as_str() else {
+                        continue;
+                    };
+                    let Ok(mut cp) = serde_json::from_str::<Value>(craw) else {
+                        continue;
+                    };
+                    if cp
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .is_some_and(|e| !e.is_empty())
+                    {
+                        continue;
+                    }
+                    let ctext = cp.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    if !ctext.is_empty() {
+                        if !combined_text.is_empty() {
+                            combined_text.push('\n');
+                        }
+                        combined_text
+                            .push_str(&format!("[frame: {}]\n{ctext}\n[/frame]", cf.title_or_name));
+                    }
+                    for array_key in ["dialogs", "definition_lists", "tables"] {
+                        if let Some(src_arr) = cp.get(array_key).and_then(Value::as_array)
+                            && let Some(dst_arr) =
+                                parsed.get_mut(array_key).and_then(Value::as_array_mut)
+                        {
+                            dst_arr.extend(src_arr.iter().cloned());
+                        }
+                    }
+                    if let Some(src_controls) = cp.get_mut("controls").and_then(Value::as_array_mut)
+                        && let Some(dst_controls) =
+                            parsed.get_mut("controls").and_then(Value::as_array_mut)
+                    {
+                        for ctrl in src_controls.drain(..) {
+                            let mut ctrl = ctrl;
+                            if let Some(nid) = ctrl.get("node_id").and_then(Value::as_str) {
+                                ctrl["node_id"] = json!(qualify_frame_node_id(&cf.frame_id, nid));
+                            }
+                            dst_controls.push(ctrl);
+                        }
+                    }
+                    let child_redacted = cp
+                        .get("redacted_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    if child_redacted > 0 {
+                        let prev = parsed
+                            .get("redacted_count")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        parsed["redacted_count"] = json!(prev + child_redacted);
+                    }
+                    if let Some(src_cats) = cp.get("redacted_categories").and_then(Value::as_array)
+                        && let Some(dst_cats) = parsed
+                            .get_mut("redacted_categories")
+                            .and_then(Value::as_array_mut)
+                    {
+                        for cat in src_cats {
+                            if !dst_cats.contains(cat) {
+                                dst_cats.push(cat.clone());
+                            }
+                        }
+                    }
+                }
+                parsed["text"] = json!(combined_text);
+            }
+        }
+
         let mut extra_redacted = 0usize;
         redact_json_strings(&mut parsed, &mut extra_redacted);
         if extra_redacted > 0 {
@@ -1082,13 +1824,17 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         label: &str,
     ) -> Result<Value, AutomationError> {
         self.check_tab(tab_id)?;
+        let (frame_ctx, inner_node_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
         let run_once = |this: &Self| -> Result<Value, AutomationError> {
             let opts = json!({
-                "nodeId": target.node_id,
+                "nodeId": inner_node_id,
                 "label": label,
             });
             let script = format!("({LIVE_SELECT_OPTION_JS})({opts})");
-            let val = this.cdp_eval_value(&script)?;
+            let val = this.cdp_eval_in_frame(frame_ctx.as_ref(), &script, false)?;
             let raw = val.as_str().ok_or_else(|| {
                 AutomationError::Io("live select_option script did not return JSON".into())
             })?;
@@ -1108,19 +1854,28 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         if reply.get("ok").and_then(Value::as_bool) == Some(true)
             && reply.get("kind").and_then(Value::as_str) == Some("aria_listbox_click")
         {
-            let opt_id = reply
+            let raw_opt_id = reply
                 .get("option_node_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default()
                 .to_owned();
+            let opt_id = match &frame_ctx {
+                Some(cf) => qualify_frame_node_id(&cf.frame_id, &raw_opt_id),
+                None => raw_opt_id,
+            };
+            let (off_x, off_y) = frame_ctx
+                .as_ref()
+                .map_or((0.0, 0.0), |cf| (cf.offset_x, cf.offset_y));
             let px = reply
                 .pointer("/point/x")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + off_x;
             let py = reply
                 .pointer("/point/y")
                 .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+                .unwrap_or(0.0)
+                + off_y;
             let click_target = ActionTarget {
                 tab_id: target.tab_id.clone(),
                 frame_id: target.frame_id.clone(),
@@ -1131,7 +1886,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             };
             self.dispatch_click(&click_target)?;
             std::thread::sleep(Duration::from_millis(40));
-            let find = Self::find_element_script(&target.node_id);
+            let find = Self::find_element_script(&inner_node_id);
             let readback_js = format!(
                 r#"(function(cs) {{
                   {find}
@@ -1146,7 +1901,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
                 }})({CONTROL_STATE_JS})"#
             );
             let rb = self
-                .cdp_eval_value(&readback_js)
+                .cdp_eval_in_frame(frame_ctx.as_ref(), &readback_js, false)
                 .ok()
                 .and_then(|v| {
                     v.as_str()
@@ -1166,10 +1921,18 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         }
 
         if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+            let returned_id = reply
+                .get("node_id")
+                .and_then(Value::as_str)
+                .map(|raw_id| match &frame_ctx {
+                    Some(cf) => qualify_frame_node_id(&cf.frame_id, raw_id),
+                    None => raw_id.to_owned(),
+                })
+                .unwrap_or_else(|| target.node_id.clone());
             return Ok(json!({
                 "selected": true,
                 "kind": reply.get("kind").cloned().unwrap_or_else(|| json!("native_select")),
-                "node_id": reply.get("node_id").cloned().unwrap_or_else(|| json!(target.node_id)),
+                "node_id": returned_id,
                 "selected_label": reply.get("selected_label").cloned().unwrap_or(Value::Null),
                 "selected_value": reply.get("selected_value").cloned().unwrap_or(Value::Null),
                 "selected_index": reply.get("selected_index").cloned().unwrap_or(Value::Null),
@@ -1236,7 +1999,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             .map(|n| SnapshotNode {
                 ref_id: n.ref_id.unwrap_or_default(),
                 node_id: n.node_id,
-                frame_id: "main".to_owned(),
+                frame_id: n.frame_id.unwrap_or_else(|| "main".to_owned()),
                 role: n.role,
                 name: normalize_ws(&n.name),
                 value: n.value,
@@ -1287,54 +2050,118 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn reveal_for_input(&mut self, tab_id: &str, node_id: &str) -> Result<bool, AutomationError> {
         self.check_tab(tab_id)?;
-        let find = Self::find_element_script(node_id);
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+        let find = Self::find_element_script(&inner_id);
         let js = format!(
             r#"(() => {{
             {find}
             if (!el?.isConnected) return false;
+            let moved = false;
+            const win = el.ownerDocument?.defaultView || window;
             const r = el.getBoundingClientRect();
             const x = r.x + r.width / 2, y = r.y + r.height / 2;
-            let clipped = x < 0 || y < 0 || x >= innerWidth || y >= innerHeight;
+            let clipped = x < 0 || y < 0 || x >= win.innerWidth || y >= win.innerHeight;
             for (let p = el; !clipped && (p = p.parentElement || p.getRootNode()?.host);) {{
-                const style = getComputedStyle(p), rect = p.getBoundingClientRect();
+                const pWin = p.ownerDocument?.defaultView || win;
+                const style = pWin.getComputedStyle(p), rect = p.getBoundingClientRect();
                 clipped = (style.overflowY !== 'visible' && (y < rect.top || y >= rect.bottom))
                        || (style.overflowX !== 'visible' && (x < rect.left || x >= rect.right));
             }}
-            if (!clipped) return false;
-            el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
-            const after = el.getBoundingClientRect();
-            return Math.abs(r.x-after.x) > .01 || Math.abs(r.y-after.y) > .01;
+            if (clipped) {{
+                el.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
+                const after = el.getBoundingClientRect();
+                moved = Math.abs(r.x-after.x) > .01 || Math.abs(r.y-after.y) > .01;
+            }}
+            try {{
+                let curWin = win;
+                let guard = 0;
+                while (curWin && curWin !== window && curWin.frameElement && guard++ < 8) {{
+                    const fe = curWin.frameElement;
+                    const pWin = fe.ownerDocument?.defaultView || window;
+                    const fr = fe.getBoundingClientRect();
+                    if (fr.bottom <= 0 || fr.top >= pWin.innerHeight || fr.right <= 0 || fr.left >= pWin.innerWidth) {{
+                        fe.scrollIntoView({{block:'center', inline:'center', behavior:'instant'}});
+                        moved = true;
+                    }}
+                    curWin = pWin;
+                }}
+            }} catch (_) {{}}
+            return moved;
         }})()"#
         );
-        Ok(self.cdp_eval_value(&js)?.as_bool().unwrap_or(false))
+        Ok(self
+            .cdp_eval_in_frame(frame_ctx.as_ref(), &js, false)?
+            .as_bool()
+            .unwrap_or(false))
     }
 
     fn advance_frame(&mut self, _tab_id: &str) {
         std::thread::sleep(Duration::from_millis(16));
     }
 
-    fn hit_test(&self, tab_id: &str, _frame_id: &str, x: f64, y: f64) -> Option<String> {
+    fn hit_test(&self, tab_id: &str, frame_id: &str, x: f64, y: f64) -> Option<String> {
         self.check_tab(tab_id).ok()?;
+        let child_ctx = if frame_id != "main" {
+            self.child_frames.iter().find(|f| f.frame_id == frame_id)
+        } else {
+            None
+        };
+        let (hx, hy) = match child_ctx {
+            Some(cf) => (x - cf.offset_x, y - cf.offset_y),
+            None => (x, y),
+        };
         let js = format!(
             r#"(function(x, y) {{
-              let el = document.elementFromPoint(x, y);
-              while (el && el.shadowRoot) {{
-                const deeper = el.shadowRoot.elementFromPoint(x, y);
-                if (!deeper || deeper === el) break;
-                el = deeper;
+              let doc = document;
+              let cx = x, cy = y;
+              let el = doc.elementFromPoint(cx, cy);
+              let guard = 0;
+              while (el && guard++ < 16) {{
+                if (el.shadowRoot && typeof el.shadowRoot.elementFromPoint === 'function') {{
+                  const deeper = el.shadowRoot.elementFromPoint(cx, cy);
+                  if (deeper && deeper !== el) {{ el = deeper; continue; }}
+                }}
+                const tag = el.tagName ? el.tagName.toLowerCase() : '';
+                if (tag === 'iframe' || tag === 'frame') {{
+                  try {{
+                    const childDoc = el.contentDocument || (el.contentWindow && el.contentWindow.document) || null;
+                    if (childDoc && typeof childDoc.elementFromPoint === 'function') {{
+                      const pWin = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                      const fr = el.getBoundingClientRect();
+                      const cs = pWin.getComputedStyle(el);
+                      cx -= fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+                      cy -= fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+                      const inner = childDoc.elementFromPoint(cx, cy);
+                      if (inner) {{ doc = childDoc; el = inner; continue; }}
+                    }}
+                  }} catch (_) {{}}
+                }}
+                break;
               }}
               let cur = el;
-              while (cur) {{
+              let walkGuard = 0;
+              while (cur && walkGuard++ < 64) {{
                 const id = document[Symbol.for('omasium.liveDom.v1')]?.ids.get(cur);
                 if (id) return id;
-                cur = cur.parentElement || (cur.getRootNode && cur.getRootNode().host) || null;
+                cur = cur.parentElement
+                  || (cur.getRootNode && cur.getRootNode().host)
+                  || (cur.ownerDocument && cur.ownerDocument.defaultView && cur.ownerDocument.defaultView !== window && cur.ownerDocument.defaultView.frameElement)
+                  || null;
               }}
               return null;
-            }})({x}, {y})"#
+            }})({hx}, {hy})"#
         );
-        self.cdp_eval_value(&js)
+        let raw_id = self
+            .cdp_eval_in_frame(child_ctx, &js, false)
             .ok()
-            .and_then(|v| v.as_str().map(ToOwned::to_owned))
+            .and_then(|v| v.as_str().map(ToOwned::to_owned))?;
+        Some(match child_ctx {
+            Some(cf) => qualify_frame_node_id(&cf.frame_id, &raw_id),
+            None => raw_id,
+        })
     }
 
     fn is_descendant_or_self(
@@ -1350,24 +2177,37 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         if self.check_tab(tab_id).is_err() {
             return false;
         }
-        let a = serde_json::to_string(ancestor_id).unwrap_or_else(|_| "\"\"".into());
-        let c = serde_json::to_string(candidate_id).unwrap_or_else(|_| "\"\"".into());
+        let Ok((anc_frame, anc_inner)) = self.resolve_frame_and_inner(ancestor_id) else {
+            return false;
+        };
+        let Ok((cand_frame, cand_inner)) = self.resolve_frame_and_inner(candidate_id) else {
+            return false;
+        };
+        if anc_frame.map(|f| f.frame_id.as_str()) != cand_frame.map(|f| f.frame_id.as_str()) {
+            return false;
+        }
+        let a = serde_json::to_string(anc_inner).unwrap_or_else(|_| "\"\"".into());
+        let c = serde_json::to_string(cand_inner).unwrap_or_else(|_| "\"\"".into());
         let js = format!(
             r#"(function(a, c) {{
               const nodes = document[Symbol.for('omasium.liveDom.v1')]?.byId;
               const anc = nodes?.get(a)?.deref();
               const cand = nodes?.get(c)?.deref();
               if (!anc || !cand) return false;
-              if (anc === cand || anc.contains(cand)) return true;
+              if (anc === cand || (anc.ownerDocument === cand.ownerDocument && anc.contains(cand))) return true;
               let cur = cand;
-              while (cur) {{
+              let guard = 0;
+              while (cur && guard++ < 128) {{
                 if (cur === anc) return true;
-                cur = cur.parentNode || cur.host || null;
+                cur = cur.parentNode
+                  || cur.host
+                  || (cur.nodeType === 9 && cur.defaultView && cur.defaultView !== window && cur.defaultView.frameElement)
+                  || null;
               }}
               return false;
             }})({a}, {c})"#
         );
-        self.cdp_eval_value(&js)
+        self.cdp_eval_in_frame(anc_frame, &js, false)
             .ok()
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
@@ -1375,33 +2215,74 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn dispatch_click(&mut self, target: &ActionTarget) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
+        self.last_click_used_fallback = false;
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+
+        // Background tabs and windows parked on an inactive workspace/Space report
+        // `document.hidden === true` and stall Chromium Viz pointer ACKs. Go straight
+        // to the trusted `userGesture: true` DOM activation path (~5 ms, zero timeout).
+        if self.is_document_hidden(frame_ctx.as_ref()) {
+            self.dispatch_dom_activation_fallback(frame_ctx.as_ref(), &inner_id, target.point)?;
+            self.last_click_used_fallback = true;
+            return Ok(());
+        }
+
         let (cx, cy) = target.point;
-        for (ev_type, click_count) in [("mouseMoved", 0), ("mousePressed", 1), ("mouseReleased", 1)]
-        {
-            let _ = self
-                .bridge
-                .call(
-                    &self.sender,
-                    self.target.view_id,
-                    "Input.dispatchMouseEvent",
-                    json!({
-                        "type": ev_type,
-                        "x": cx,
-                        "y": cy,
-                        "button": "left",
-                        "clickCount": click_count,
-                    }),
-                    None,
-                    Duration::from_secs(3),
-                )
-                .map_err(AutomationError::Io)?;
+        for (ev_type, click_count, timeout, allow_fallback) in [
+            ("mouseMoved", 0, POINTER_MOVE_TIMEOUT, true),
+            ("mousePressed", 1, POINTER_PRESS_TIMEOUT, true),
+            ("mouseReleased", 1, POINTER_RELEASE_TIMEOUT, false),
+        ] {
+            let res = self.bridge.call(
+                &self.sender,
+                self.target.view_id,
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": ev_type,
+                    "x": cx,
+                    "y": cy,
+                    "button": "left",
+                    "clickCount": click_count,
+                }),
+                None,
+                timeout,
+            );
+            match res {
+                Ok(_) => {}
+                Err(err) if allow_fallback && is_cdp_timeout_error(&err) => {
+                    // Never invoke DOM click after `mousePressed` already succeeded (zero double-click).
+                    self.dispatch_dom_activation_fallback(
+                        frame_ctx.as_ref(),
+                        &inner_id,
+                        target.point,
+                    )?;
+                    self.last_click_used_fallback = true;
+                    return Ok(());
+                }
+                Err(err) => return Err(AutomationError::Io(err)),
+            }
         }
         Ok(())
     }
 
+    fn last_click_activation_mode(&self) -> &'static str {
+        if self.last_click_used_fallback {
+            "dom_fallback"
+        } else {
+            "pointer"
+        }
+    }
+
     fn dispatch_fill(&mut self, target: &ActionTarget, value: &str) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let editor = Self::editor_script(&target.node_id);
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+        let editor = Self::editor_script(&inner_id);
         // Select only the text inside the target. Global Ctrl+A, Backspace
         // or Escape can delete every chip from a multi-select.
         let js = format!(
@@ -1414,12 +2295,12 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
                 count:state.selected_count }};
             if (before.empty) return before;
             field.select();
-            if (!field.isConnected || field.getRootNode().activeElement !== field) return false;
+            if (!field.isConnected || (field.getRootNode().activeElement !== field && field.ownerDocument?.activeElement !== field)) return false;
             if (field.selectionStart !== null && (field.selectionStart !== 0 || field.selectionEnd !== field.value.length)) return false;
             return before;
         }})()"#
         );
-        let before = self.cdp_eval_value(&js)?;
+        let before = self.cdp_eval_in_frame(frame_ctx.as_ref(), &js, false)?;
         match before.get("empty").and_then(Value::as_bool) {
             Some(true) if value.is_empty() => return Ok(()),
             Some(_) => {}
@@ -1442,7 +2323,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         // A cancelled beforeinput also returns a successful CDP reply.
         // Confirm the result without retrying, re-focusing or returning
         // the contents of the field to the client.
-        let find = Self::find_element_script(&target.node_id);
+        let find = Self::find_element_script(&inner_id);
         let expected = json!(value);
         let verify = format!(
             r#"(() => {{
@@ -1455,7 +2336,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
             return {{ matches:field.value === {expected}, selected:state.selected_items, count:state.selected_count }};
         }})()"#
         );
-        let after = self.cdp_eval_value(&verify)?;
+        let after = self.cdp_eval_in_frame(frame_ctx.as_ref(), &verify, false)?;
         if after.is_object()
             && !before["selected"].is_null()
             && (before["selected"] != after["selected"] || before["count"] != after["count"])
@@ -1489,6 +2370,10 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn dispatch_press(&mut self, target: &ActionTarget, key: &str) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
         let key = match key {
             "Esc" => "Escape",
             "Space" => " ",
@@ -1496,7 +2381,7 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         };
         let (code, vk) = map_dom_key_to_cdp(key);
         if matches!(key, "Escape" | "Backspace" | "Delete") {
-            let editor = Self::editor_script(&target.node_id);
+            let editor = Self::editor_script(&inner_id);
             let escape = key == "Escape";
             let js = format!(
                 r#"(() => {{
@@ -1505,7 +2390,10 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
                 return state.multiselectable && ({escape} || !field.value) ? 'risk' : 'ready';
             }})()"#
             );
-            match self.cdp_eval_value(&js)?.as_str() {
+            match self
+                .cdp_eval_in_frame(frame_ctx.as_ref(), &js, false)?
+                .as_str()
+            {
                 Some("risk") => return Err(AutomationError::SelectionAtRisk(key.into())),
                 Some("ready") => {}
                 _ => {
@@ -1545,7 +2433,11 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
         checked: bool,
     ) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let find = Self::find_element_script(&target.node_id);
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+        let find = Self::find_element_script(&inner_id);
         let js = format!(
             r#"(function(desired) {{
               {find}
@@ -1554,7 +2446,10 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
               return true;
             }})({checked})"#
         );
-        let ok = self.cdp_eval_value(&js)?.as_bool().unwrap_or(false);
+        let ok = self
+            .cdp_eval_in_frame(frame_ctx.as_ref(), &js, true)?
+            .as_bool()
+            .unwrap_or(false);
         if !ok {
             return Err(AutomationError::NotFound {
                 locator: target.node_id.clone(),
@@ -1565,26 +2460,43 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn dispatch_hover(&mut self, target: &ActionTarget) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+        if self.is_document_hidden(frame_ctx.as_ref()) {
+            return self.dispatch_dom_hover_fallback(frame_ctx.as_ref(), &inner_id, target.point);
+        }
         let (cx, cy) = target.point;
-        let _ = self
-            .bridge
-            .call(
-                &self.sender,
-                self.target.view_id,
-                "Input.dispatchMouseEvent",
-                json!({ "type": "mouseMoved", "x": cx, "y": cy }),
-                None,
-                Duration::from_secs(3),
-            )
-            .map_err(AutomationError::Io)?;
-        Ok(())
+        match self.bridge.call(
+            &self.sender,
+            self.target.view_id,
+            "Input.dispatchMouseEvent",
+            json!({ "type": "mouseMoved", "x": cx, "y": cy }),
+            None,
+            POINTER_MOVE_TIMEOUT,
+        ) {
+            Ok(_) => Ok(()),
+            Err(err) if is_cdp_timeout_error(&err) => {
+                self.dispatch_dom_hover_fallback(frame_ctx.as_ref(), &inner_id, target.point)
+            }
+            Err(err) => Err(AutomationError::Io(err)),
+        }
     }
 
     fn dispatch_focus(&mut self, target: &ActionTarget) -> Result<(), AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let editor = Self::editor_script(&target.node_id);
+        let (frame_ctx, inner_id) = {
+            let (f, inner) = self.resolve_frame_and_inner(&target.node_id)?;
+            (f.cloned(), inner.to_owned())
+        };
+        let editor = Self::editor_script(&inner_id);
         let js = format!("(() => {{ {editor} return true; }})()");
-        if self.cdp_eval_value(&js)?.as_bool() != Some(true) {
+        if self
+            .cdp_eval_in_frame(frame_ctx.as_ref(), &js, false)?
+            .as_bool()
+            != Some(true)
+        {
             return Err(AutomationError::NotFound {
                 locator: target.node_id.clone(),
             });
@@ -1594,7 +2506,8 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
 
     fn read_text_content(&self, target: &ActionTarget) -> Result<Option<String>, AutomationError> {
         self.check_tab(&target.tab_id)?;
-        let find = Self::find_element_script(&target.node_id);
+        let (frame_ctx, inner_id) = self.resolve_frame_and_inner(&target.node_id)?;
+        let find = Self::find_element_script(inner_id);
         let js = format!(
             r#"(function() {{
               {find}
@@ -1602,7 +2515,10 @@ impl<S: HostCommandSender> PageBackend for LiveCdpPageBackend<S> {
               return (el.innerText || el.textContent || '').trim();
             }})()"#
         );
-        Ok(self.cdp_eval_value(&js)?.as_str().map(ToOwned::to_owned))
+        Ok(self
+            .cdp_eval_in_frame(frame_ctx, &js, false)?
+            .as_str()
+            .map(ToOwned::to_owned))
     }
 
     fn capture_screenshot(
@@ -2443,6 +3359,7 @@ pub fn is_live_automation_action(action: &str) -> bool {
 
 /// Execute a live CDP automation action on a background thread and send its [`ActionResponse`]
 /// to `reply_tx` without ever blocking GPUI's foreground render loop.
+#[allow(clippy::too_many_arguments)]
 pub fn spawn_live_automation_action(
     caller: CallerIdentity,
     req: ActionRequest,
@@ -2451,6 +3368,7 @@ pub fn spawn_live_automation_action(
     sender: HostSender,
     workflows_dir: Option<PathBuf>,
     reply_tx: mpsc::SyncSender<ActionResponse>,
+    on_complete: Option<Box<dyn FnOnce() + Send>>,
 ) {
     std::thread::Builder::new()
         .name("omasium-automation-worker".into())
@@ -2464,6 +3382,9 @@ pub fn spawn_live_automation_action(
                 workflows_dir.as_deref(),
             );
             let _ = reply_tx.send(resp);
+            if let Some(hook) = on_complete {
+                hook();
+            }
         })
         .expect("spawn automation worker thread");
 }
@@ -2782,9 +3703,11 @@ pub fn execute_automation_request<B: PageBackend + Send + 'static>(
                     json!({
                         "clicked": true,
                         "node_id": outcome.target.node_id,
+                        "frame_id": outcome.target.frame_id,
                         "locator": outcome.target.locator_summary,
                         "point": outcome.target.point,
                         "frames_observed": outcome.frames_observed,
+                        "activation_mode": backend.last_click_activation_mode(),
                     }),
                 ),
                 Err(err) => automation_err_response(req, err),
@@ -3697,6 +4620,8 @@ mod tests {
             RawDomNode {
                 ref_id: None,
                 node_id: "n1".into(),
+                frame_id: None,
+                frame_url: None,
                 role: "label".into(),
                 name: "Pilot Callsign".into(),
                 tag: "label".into(),
@@ -3716,6 +4641,8 @@ mod tests {
             RawDomNode {
                 ref_id: None,
                 node_id: "n2".into(),
+                frame_id: None,
+                frame_url: None,
                 role: "textbox".into(),
                 name: "Pilot Callsign".into(),
                 tag: "input".into(),
@@ -5014,5 +5941,653 @@ console.log('JS_MOCK_DOM_OK');
             String::from_utf8_lossy(&run.stderr)
         );
         assert!(String::from_utf8_lossy(&run.stdout).contains("JS_MOCK_DOM_OK"));
+    }
+
+    #[test]
+    fn hidden_document_click_uses_trusted_dom_fallback_immediately() {
+        let probe_nodes = json!({
+            "url": "https://console.example/servers",
+            "title": "Servers",
+            "total": 1,
+            "nodes": [{
+                "ref_id": "@e1",
+                "node_id": "n_btn",
+                "frame_id": "main",
+                "frame_url": "https://console.example/servers",
+                "role": "button",
+                "name": "Reboot",
+                "tag": "button",
+                "text": "Reboot",
+                "attached": true,
+                "disabled": false,
+                "bbox": { "x": 40.0, "y": 80.0, "width": 120.0, "height": 34.0 }
+            }]
+        });
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let saw_user_gesture = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw_mouse_event = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gesture_flag = Arc::clone(&saw_user_gesture);
+        let mouse_flag = Arc::clone(&saw_mouse_event);
+
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            if method == "Input.dispatchMouseEvent" {
+                mouse_flag.store(true, Ordering::SeqCst);
+                panic!("hidden document click must skip Input.dispatchMouseEvent");
+            }
+            assert_eq!(method, "Runtime.evaluate");
+            let expr = params["expression"].as_str().unwrap_or("");
+            let val = if expr.starts_with(LIVE_DOM_PROBE_JS) {
+                Value::String(probe_nodes.to_string())
+            } else if expr.contains("scrollIntoView") {
+                Value::Bool(false)
+            } else if expr.contains("elementFromPoint") {
+                Value::String("n_btn".into())
+            } else if expr == "Boolean(document.hidden)" {
+                Value::Bool(true)
+            } else if expr.contains("el.click()") {
+                if params.get("userGesture").and_then(Value::as_bool) == Some(true) {
+                    gesture_flag.store(true, Ordering::SeqCst);
+                }
+                Value::String(json!({ "ok": true }).to_string())
+            } else {
+                panic!("unexpected Runtime.evaluate expression: {expr}");
+            };
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": val } }),
+                error: None,
+            })
+        });
+
+        let backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-bg".into(),
+            client_id: "bg-agent".into(),
+        };
+        let mut req = ActionRequest::new("c_bg", ActionId::new("page.click"));
+        req.args = json!({ "ref": "@e1" });
+
+        let resp = execute_automation_request(&ext, &req, &sample_target(), backend, None);
+        assert_eq!(resp.status, ActionStatus::Ok, "{resp:?}");
+        let res = resp.result.as_ref().unwrap();
+        assert_eq!(res["clicked"], json!(true));
+        assert_eq!(res["activation_mode"], json!("dom_fallback"));
+        assert!(saw_user_gesture.load(Ordering::SeqCst));
+        assert!(!saw_mouse_event.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn pointer_timeout_falls_back_cleanly_but_never_double_clicks_after_mouse_pressed() {
+        let target = ActionTarget {
+            tab_id: "tab_1".into(),
+            frame_id: "main".into(),
+            node_id: "n_btn".into(),
+            locator_summary: "role=button[name=\"Save\"]".into(),
+            point: (100.0, 50.0),
+            document_revision: 1,
+        };
+
+        // 1. Timeout on `mouseMoved` (hidden Hyprland workspace / Space) triggers DOM fallback.
+        let bridge1 = Arc::new(LiveCdpBridge::new());
+        let fallback_calls1 = Arc::new(AtomicU64::new(0));
+        let fc1 = Arc::clone(&fallback_calls1);
+        let host1 = MockCdpHost::new(Arc::clone(&bridge1), move |view_id, _, method, params| {
+            if method == "Input.dispatchMouseEvent" {
+                return Some(CdpCallReply {
+                    view_id,
+                    ok: false,
+                    result: Value::Null,
+                    error: Some(
+                        "CDP method 'Input.dispatchMouseEvent' timed out after 1200 ms".into(),
+                    ),
+                });
+            }
+            let expr = params["expression"].as_str().unwrap_or("");
+            let val = if expr == "Boolean(document.hidden)" {
+                Value::Bool(false)
+            } else if expr.contains("el.click()") {
+                assert_eq!(params.get("userGesture"), Some(&json!(true)));
+                fc1.fetch_add(1, Ordering::SeqCst);
+                Value::String(json!({ "ok": true }).to_string())
+            } else {
+                panic!("unexpected eval: {expr}");
+            };
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": val } }),
+                error: None,
+            })
+        });
+        let mut backend1 = LiveCdpPageBackend::with_sender(bridge1, host1, sample_target());
+        backend1
+            .dispatch_click(&target)
+            .expect("fallback click succeeds");
+        assert_eq!(backend1.last_click_activation_mode(), "dom_fallback");
+        assert_eq!(fallback_calls1.load(Ordering::SeqCst), 1);
+
+        // 2. Timeout on `mouseReleased` AFTER `mousePressed` succeeded must NOT run DOM fallback.
+        let bridge2 = Arc::new(LiveCdpBridge::new());
+        let fallback_calls2 = Arc::new(AtomicU64::new(0));
+        let fc2 = Arc::clone(&fallback_calls2);
+        let host2 = MockCdpHost::new(Arc::clone(&bridge2), move |view_id, _, method, params| {
+            if method == "Input.dispatchMouseEvent" {
+                let kind = params["type"].as_str().unwrap_or("");
+                if kind == "mouseReleased" {
+                    return Some(CdpCallReply {
+                        view_id,
+                        ok: false,
+                        result: Value::Null,
+                        error: Some(
+                            "CDP method 'Input.dispatchMouseEvent' timed out after 2000 ms".into(),
+                        ),
+                    });
+                }
+                return Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({}),
+                    error: None,
+                });
+            }
+            let expr = params["expression"].as_str().unwrap_or("");
+            if expr == "Boolean(document.hidden)" {
+                return Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({ "result": { "value": false } }),
+                    error: None,
+                });
+            }
+            if expr.contains("el.click()") {
+                fc2.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(CdpCallReply {
+                view_id,
+                ok: true,
+                result: json!({ "result": { "value": json!({ "ok": true }).to_string() } }),
+                error: None,
+            })
+        });
+        let mut backend2 = LiveCdpPageBackend::with_sender(bridge2, host2, sample_target());
+        let err = backend2
+            .dispatch_click(&target)
+            .expect_err("mouseReleased timeout must fail without double-click");
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert_eq!(fallback_calls2.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cross_origin_oopif_discovery_merges_snapshot_read_text_and_blocks_captcha_payment_frames() {
+        assert!(is_blocked_third_party_frame_url(
+            "https://challenges.cloudflare.com/turnstile/v0/api"
+        ));
+        assert!(is_blocked_third_party_frame_url(
+            "https://js.stripe.com/v3/elements"
+        ));
+        assert!(is_blocked_third_party_frame_url(
+            "https://www.google.com/recaptcha/api2/anchor"
+        ));
+        assert!(is_blocked_third_party_frame_url(
+            "https://www.paypal.com/checkoutnow"
+        ));
+        assert!(!is_blocked_third_party_frame_url(
+            "https://classic.ovh.example/manager/dedicated/"
+        ));
+
+        let main_probe = json!({
+            "url": "https://www.ovh.example/manager/",
+            "title": "OVH Manager Shell",
+            "total": 1,
+            "nodes": [{
+                "ref_id": "@e1",
+                "node_id": "n_shell_iframe",
+                "frame_id": "main",
+                "frame_url": "https://www.ovh.example/manager/",
+                "role": "iframe",
+                "name": "Classic Dedicated Panel",
+                "tag": "iframe",
+                "text": "",
+                "attached": true,
+                "disabled": false,
+                "bbox": { "x": 200.0, "y": 60.0, "width": 900.0, "height": 700.0 }
+            }],
+            "inaccessible_frames": [
+                {
+                    "tag": "iframe",
+                    "name": "dedicated-frame",
+                    "title": "Classic Dedicated Panel",
+                    "src": "https://classic.ovh.example/manager/dedicated/",
+                    "offset_x": 200.0,
+                    "offset_y": 60.0,
+                    "width": 900.0,
+                    "height": 700.0,
+                    "depth": 1
+                },
+                {
+                    "tag": "iframe",
+                    "name": "cf-turnstile",
+                    "title": "Challenge",
+                    "src": "https://challenges.cloudflare.com/cdn-cgi/challenge",
+                    "offset_x": 10.0,
+                    "offset_y": 10.0,
+                    "width": 300.0,
+                    "height": 65.0,
+                    "depth": 1
+                }
+            ]
+        });
+
+        let child_probe = json!({
+            "url": "https://classic.ovh.example/manager/dedicated/",
+            "title": "Dedicated Server",
+            "total": 1,
+            "nodes": [{
+                "ref_id": "@f1e1",
+                "node_id": "n_child_btn",
+                "frame_id": "FRAME_OVH",
+                "frame_url": "https://classic.ovh.example/manager/dedicated/",
+                "role": "button",
+                "name": "Install OS",
+                "tag": "button",
+                "text": "Install OS",
+                "attached": true,
+                "disabled": false,
+                "bbox": { "x": 30.0, "y": 40.0, "width": 140.0, "height": 36.0 }
+            }],
+            "inaccessible_frames": []
+        });
+
+        let main_read_text = json!({
+            "url": "https://www.ovh.example/manager/",
+            "title": "OVH Manager Shell",
+            "scope": "document",
+            "root_count": 1,
+            "text": "# Manager Shell",
+            "dialogs": [],
+            "definition_lists": [],
+            "tables": [],
+            "controls": [],
+            "inaccessible_frames": [{
+                "tag": "iframe",
+                "name": "dedicated-frame",
+                "title": "Classic Dedicated Panel",
+                "src": "https://classic.ovh.example/manager/dedicated/"
+            }],
+            "redacted_count": 0,
+            "redacted_categories": [],
+            "truncated_by_nodes": false,
+            "error": null
+        });
+
+        let child_read_text = json!({
+            "url": "https://classic.ovh.example/manager/dedicated/",
+            "title": "Dedicated Server",
+            "scope": "document",
+            "root_count": 1,
+            "text": "Server: ns500.ovh.example\nAuthorization: Bearer FRAME_SECRET_TOKEN",
+            "dialogs": [],
+            "definition_lists": [],
+            "tables": [],
+            "controls": [{
+                "node_id": "n_child_btn",
+                "ref_id": "@f1e1",
+                "tag": "button",
+                "role": "button",
+                "name": "Install OS",
+                "value": null,
+                "sensitive": false,
+                "disabled": false
+            }],
+            "inaccessible_frames": [],
+            "redacted_count": 0,
+            "redacted_categories": [],
+            "truncated_by_nodes": false,
+            "error": null
+        });
+
+        let bridge = Arc::new(LiveCdpBridge::new());
+        let detached_sessions = Arc::new(Mutex::new(Vec::<String>::new()));
+        let attached_targets = Arc::new(Mutex::new(Vec::<String>::new()));
+        let detached_c = Arc::clone(&detached_sessions);
+        let attached_c = Arc::clone(&attached_targets);
+
+        let host = MockCdpHost::new(Arc::clone(&bridge), move |view_id, _, method, params| {
+            match method {
+                "Page.getFrameTree" => Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({
+                        "frameTree": {
+                            "frame": { "id": "MAIN", "url": "https://www.ovh.example/manager/" },
+                            "childFrames": [
+                                {
+                                    "frame": {
+                                        "id": "FRAME_OVH",
+                                        "url": "https://classic.ovh.example/manager/dedicated/",
+                                        "name": "dedicated-frame"
+                                    }
+                                },
+                                {
+                                    "frame": {
+                                        "id": "FRAME_CF",
+                                        "url": "https://challenges.cloudflare.com/cdn-cgi/challenge",
+                                        "name": "cf-turnstile"
+                                    }
+                                },
+                                {
+                                    "frame": {
+                                        "id": "FRAME_STRIPE",
+                                        "url": "https://js.stripe.com/v3/card",
+                                        "name": "stripe"
+                                    }
+                                }
+                            ]
+                        }
+                    }),
+                    error: None,
+                }),
+                "Page.createIsolatedWorld" => {
+                    // Simulate OOPIF where isolated world on main target fails -> triggers Target.attachToTarget.
+                    assert_eq!(params["frameId"], json!("FRAME_OVH"));
+                    Some(CdpCallReply {
+                        view_id,
+                        ok: false,
+                        result: Value::Null,
+                        error: Some("No frame for given id found".into()),
+                    })
+                }
+                "Target.getTargets" => Some(CdpCallReply {
+                    view_id,
+                    ok: true,
+                    result: json!({
+                        "targetInfos": [
+                            {
+                                "targetId": "FRAME_OVH",
+                                "type": "iframe",
+                                "url": "https://classic.ovh.example/manager/dedicated/"
+                            },
+                            {
+                                "targetId": "FRAME_CF",
+                                "type": "iframe",
+                                "url": "https://challenges.cloudflare.com/cdn-cgi/challenge"
+                            }
+                        ]
+                    }),
+                    error: None,
+                }),
+                "Target.attachToTarget" => {
+                    let tid = params["targetId"].as_str().unwrap_or("").to_owned();
+                    attached_c.lock().unwrap().push(tid.clone());
+                    assert_eq!(tid, "FRAME_OVH");
+                    assert_eq!(params["flatten"], json!(true));
+                    Some(CdpCallReply {
+                        view_id,
+                        ok: true,
+                        result: json!({ "sessionId": "oopif-sess-1" }),
+                        error: None,
+                    })
+                }
+                "Target.detachFromTarget" => {
+                    if let Some(sid) = params["sessionId"].as_str() {
+                        detached_c.lock().unwrap().push(sid.to_owned());
+                    }
+                    None
+                }
+                "Runtime.evaluate" => {
+                    let expr = params["expression"].as_str().unwrap_or("");
+                    let val = if expr.starts_with(LIVE_DOM_PROBE_JS) {
+                        if expr.contains("\"refPrefix\":\"f1\"") {
+                            Value::String(child_probe.to_string())
+                        } else {
+                            Value::String(main_probe.to_string())
+                        }
+                    } else if expr.contains("inaccessible_frames")
+                        && expr.contains("readComposedText")
+                    {
+                        if expr.contains("null")
+                            && attached_c.lock().unwrap().len() == 1
+                            && !expr.contains("scope\":\"main")
+                            && expr.contains("\"ref\":null")
+                        {
+                            // Distinguish child vs main by whether `attached_targets` was already populated.
+                            Value::String(child_read_text.to_string())
+                        } else {
+                            Value::String(main_read_text.to_string())
+                        }
+                    } else if expr.contains("scrollIntoView") {
+                        Value::Bool(false)
+                    } else if expr.contains("elementFromPoint") {
+                        // Translated viewport (200 + 30 + 70, 60 + 40 + 18) = (300, 118) -> frame-local (100, 58).
+                        assert!(
+                            expr.contains("(100, 58)"),
+                            "expected frame-local hit_test coords: {expr}"
+                        );
+                        Value::String("n_child_btn".into())
+                    } else if expr == "Boolean(document.hidden)" {
+                        Value::Bool(true)
+                    } else if expr.contains("el.click()") {
+                        assert!(expr.contains("n_child_btn"));
+                        Value::String(json!({ "ok": true }).to_string())
+                    } else {
+                        panic!("unexpected eval: {expr}");
+                    };
+                    Some(CdpCallReply {
+                        view_id,
+                        ok: true,
+                        result: json!({ "result": { "value": val } }),
+                        error: None,
+                    })
+                }
+                other => panic!("unexpected CDP method: {other}"),
+            }
+        });
+
+        let mut backend = LiveCdpPageBackend::with_sender(bridge, host, sample_target());
+        let (snap, total) = backend.snapshot_page("tab_1", 0, 50, None).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(snap.nodes.len(), 2);
+        let child_node = snap
+            .nodes
+            .iter()
+            .find(|n| n.ref_id == "@f1e1")
+            .expect("child ref");
+        assert_eq!(child_node.frame_id, "FRAME_OVH");
+        assert_eq!(child_node.node_id, "f:FRAME_OVH:n_child_btn");
+        assert_eq!(child_node.name, "Install OS");
+
+        // Only FRAME_OVH was ever attached; Cloudflare & Stripe frames were strictly blocked.
+        assert_eq!(
+            *attached_targets.lock().unwrap(),
+            vec!["FRAME_OVH".to_owned()]
+        );
+
+        // Clicking `@f1e1` resolves inside the OOPIF, translates hit_test coords, and clicks cleanly!
+        let locator = Locator::from_ref("@f1e1", None).unwrap();
+        let outcome = ActionabilityEngine::click(
+            &mut backend,
+            "tab_1",
+            &locator,
+            &ActionOptions::default(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+        assert_eq!(outcome.target.node_id, "f:FRAME_OVH:n_child_btn");
+        assert_eq!(outcome.target.point, (300.0, 118.0));
+        assert_eq!(backend.last_click_activation_mode(), "dom_fallback");
+
+        // `read_scoped_text` merges child frame text wrapped in `[frame: ...]` and redacts inline secrets.
+        let read = backend
+            .read_scoped_text("tab_1", &json!({ "scope": "document" }))
+            .unwrap();
+        let text = read["text"].as_str().unwrap_or("");
+        assert!(text.contains("[frame: Classic Dedicated Panel]"), "{text}");
+        assert!(text.contains("ns500.ovh.example"), "{text}");
+        assert!(
+            !text.contains("FRAME_SECRET_TOKEN"),
+            "secret leaked from child frame"
+        );
+
+        // Dropping backend detaches the flattened OOPIF session cleanly.
+        drop(backend);
+        assert_eq!(
+            *detached_sessions.lock().unwrap(),
+            vec!["oopif-sess-1".to_owned()]
+        );
+    }
+
+    #[test]
+    fn node_mock_dom_same_origin_iframe_traversal_for_probe_and_read_text() {
+        let probe_js = serde_json::to_string(LIVE_DOM_PROBE_JS).unwrap();
+        let read_js = serde_json::to_string(LIVE_READ_TEXT_JS).unwrap();
+        let ctrl_js = serde_json::to_string(CONTROL_STATE_JS).unwrap();
+
+        let harness = format!(
+            r#"
+const probeFn = eval('(' + {probe_js} + ')');
+const readFn = eval('(' + {read_js} + ')');
+const ctrlFn = eval('(' + {ctrl_js} + ')');
+
+globalThis.performance = {{ timeOrigin: 9999 }};
+globalThis.location = {{ href: 'https://console.example/shell' }};
+globalThis.CSS = {{ escape: s => String(s) }};
+globalThis.Node = {{ TEXT_NODE: 3, ELEMENT_NODE: 1 }};
+
+class TextNode {{
+  constructor(text) {{ this.nodeType = 3; this.textContent = text; }}
+}}
+class Elem {{
+  constructor(tag, attrs, kids, rect, ownerDoc) {{
+    this.nodeType = 1;
+    this.tagName = tag.toUpperCase();
+    this.localName = tag.toLowerCase();
+    this._attrs = Object.assign({{}}, attrs || {{}});
+    this.id = this._attrs.id || '';
+    this.value = this._attrs.value;
+    this.src = this._attrs.src || '';
+    this.type = this._attrs.type || '';
+    this.isConnected = true;
+    this.hidden = false;
+    this.childNodes = [];
+    this.children = [];
+    this.parentElement = null;
+    this._rect = rect || {{ x: 10, y: 10, left: 10, top: 10, width: 140, height: 32 }};
+    this.ownerDocument = ownerDoc;
+    for (const k of kids || []) {{
+      if (typeof k === 'string') this.childNodes.push(new TextNode(k));
+      else {{
+        k.parentElement = this;
+        this.childNodes.push(k);
+        this.children.push(k);
+      }}
+    }}
+  }}
+  getAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k) ? String(this._attrs[k]) : null; }}
+  hasAttribute(k) {{ return Object.prototype.hasOwnProperty.call(this._attrs, k); }}
+  get textContent() {{ return this.childNodes.map(c => c.textContent).join(' '); }}
+  get innerText() {{ return this.textContent; }}
+  getRootNode() {{ return this.ownerDocument; }}
+  closest() {{ return null; }}
+  checkVisibility() {{ return true; }}
+  getClientRects() {{ return [this._rect]; }}
+  getBoundingClientRect() {{ return this._rect; }}
+  matches(sel) {{
+    return sel.split(',').some(p => {{
+      p = p.trim();
+      if (p === ':disabled') return this.hasAttribute('disabled');
+      if (p === 'input[type="password"]') return this.localName === 'input' && this.type === 'password';
+      if (p === 'input[type="hidden"]') return this.localName === 'input' && this.type === 'hidden';
+      if (p === 'input[type="file"]') return this.localName === 'input' && this.type === 'file';
+      if (p === 'input[type="checkbox"]') return this.localName === 'input' && this.type === 'checkbox';
+      if (p === 'input[type="radio"]') return this.localName === 'input' && this.type === 'radio';
+      if (p.startsWith('[')) return false;
+      return this.localName === p;
+    }});
+  }}
+  querySelectorAll(sel) {{
+    const out = [];
+    const walk = n => {{
+      if (n.matches(sel)) out.push(n);
+      for (const c of n.children) walk(c);
+    }};
+    walk(this);
+    return out;
+  }}
+}}
+
+const mainWin = {{
+  getComputedStyle: el => ({{
+    display: 'block', visibility: 'visible', opacity: '1',
+    borderLeftWidth: el.localName === 'iframe' ? '2px' : '0px',
+    borderTopWidth: el.localName === 'iframe' ? '3px' : '0px',
+    paddingLeft: el.localName === 'iframe' ? '5px' : '0px',
+    paddingTop: el.localName === 'iframe' ? '4px' : '0px',
+  }})
+}};
+globalThis.window = mainWin;
+globalThis.getComputedStyle = mainWin.getComputedStyle;
+
+const childDoc = {{ URL: 'https://console.example/classic/panel', title: 'Classic Panel', defaultView: mainWin }};
+const childBtn = new Elem('button', {{}}, ['Reinstall Node'], {{ x: 15, y: 25, left: 15, top: 25, width: 120, height: 30 }}, childDoc);
+const childPw = new Elem('input', {{ type: 'password', name: 'root_password', value: 'CHILD_PW_SECRET' }}, [], {{ x: 15, y: 65, left: 15, top: 65, width: 160, height: 28 }}, childDoc);
+const childHeading = new Elem('h2', {{}}, ['Embedded Server Details'], {{ x: 15, y: 5, left: 15, top: 5, width: 200, height: 20 }}, childDoc);
+childDoc.body = new Elem('body', {{}}, [childHeading, childBtn, childPw], {{ x: 0, y: 0, left: 0, top: 0, width: 600, height: 400 }}, childDoc);
+childDoc.documentElement = childDoc.body;
+childDoc.children = [childDoc.body];
+childDoc.querySelectorAll = s => childDoc.body.querySelectorAll(s);
+
+const mainDoc = {{ URL: 'https://console.example/shell', title: 'Shell', defaultView: mainWin }};
+const sameFrame = new Elem('iframe', {{ name: 'classic', title: 'Classic Panel', src: 'https://console.example/classic/panel' }}, [], {{ x: 100, y: 50, left: 100, top: 50, width: 600, height: 400 }}, mainDoc);
+sameFrame.contentDocument = childDoc;
+
+const crossFrame = new Elem('iframe', {{ name: 'remote', title: 'Remote Panel', src: 'https://remote.example/embed' }}, [], {{ x: 100, y: 480, left: 100, top: 480, width: 500, height: 300 }}, mainDoc);
+Object.defineProperty(crossFrame, 'contentDocument', {{ get() {{ throw new Error('SecurityError'); }} }});
+
+mainDoc.body = new Elem('body', {{}}, [sameFrame, crossFrame], {{ x: 0, y: 0, left: 0, top: 0, width: 1000, height: 900 }}, mainDoc);
+mainDoc.documentElement = mainDoc.body;
+mainDoc.children = [mainDoc.body];
+mainDoc.querySelectorAll = s => mainDoc.body.querySelectorAll(s);
+globalThis.document = mainDoc;
+
+const probed = JSON.parse(probeFn({{ mode: 'snapshot', offset: 0, limit: 50 }}, ctrlFn));
+if (probed.error) throw new Error('probe error: ' + probed.error);
+const btnNode = probed.nodes.find(n => n.role === 'button' && n.name === 'Reinstall Node');
+if (!btnNode) throw new Error('same-origin iframe button missing: ' + JSON.stringify(probed.nodes));
+// Expected offset: iframe left(100) + borderLeft(2) + paddingLeft(5) + btn x(15) = 122
+// Expected offset: iframe top(50) + borderTop(3) + paddingTop(4) + btn y(25) = 82
+if (btnNode.bbox.x !== 122 || btnNode.bbox.y !== 82) {{
+  throw new Error('wrong iframe bbox translation: ' + JSON.stringify(btnNode.bbox));
+}}
+if (btnNode.in_shadow_dom !== false) throw new Error('same-origin iframe node wrongly marked in_shadow_dom');
+const pwNode = probed.nodes.find(n => n.tag === 'input');
+if (!pwNode || pwNode.value !== null) throw new Error('password inside iframe leaked value');
+if (probed.inaccessible_frames.length !== 1 || probed.inaccessible_frames[0].name !== 'remote') {{
+  throw new Error('missing inaccessible cross-origin frame hint: ' + JSON.stringify(probed.inaccessible_frames));
+}}
+
+const read = JSON.parse(readFn({{ scope: 'document' }}, ctrlFn));
+if (read.error) throw new Error('read error: ' + read.error);
+if (!read.text.includes('[frame: Classic Panel]') || !read.text.includes('Embedded Server Details')) {{
+  throw new Error('same-origin iframe text missing: ' + read.text);
+}}
+if (read.text.includes('CHILD_PW_SECRET')) throw new Error('password leaked in iframe readText');
+if (read.inaccessible_frames.length !== 1) throw new Error('readText missing inaccessible_frames');
+console.log('IFRAME_NODE_MOCK_OK');
+"#
+        );
+        let run = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("run node iframe contract test");
+        assert!(
+            run.status.success(),
+            "Node iframe mock DOM test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&run.stdout),
+            String::from_utf8_lossy(&run.stderr)
+        );
+        assert!(String::from_utf8_lossy(&run.stdout).contains("IFRAME_NODE_MOCK_OK"));
     }
 }

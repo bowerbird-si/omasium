@@ -442,6 +442,11 @@ pub trait PageBackend {
     /// Dispatch a single click to an already-verified [`ActionTarget`].
     fn dispatch_click(&mut self, target: &ActionTarget) -> Result<(), AutomationError>;
 
+    /// Activation path taken by the most recent [`PageBackend::dispatch_click`] (`"pointer"` or `"dom_fallback"`).
+    fn last_click_activation_mode(&self) -> &'static str {
+        "pointer"
+    }
+
     /// Dispatch a single value fill to an already-verified [`ActionTarget`].
     fn dispatch_fill(&mut self, target: &ActionTarget, value: &str) -> Result<(), AutomationError>;
 

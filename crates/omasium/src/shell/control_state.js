@@ -17,7 +17,7 @@
   if (el !== combo && el !== editor) return state;
   const attr = name => editor.getAttribute(name) || combo.getAttribute(name) || '';
   const root = combo.getRootNode();
-  const linked = ids => ids.trim().split(/\s+/).filter(Boolean).map(id => root.getElementById(id)).filter(Boolean);
+  const linked = ids => ids.trim().split(/\s+/).filter(Boolean).map(id => root && typeof root.getElementById === 'function' ? root.getElementById(id) : null).filter(Boolean);
   const controlled = attr('aria-controls') || attr('aria-owns') || attr('list');
   const lists = linked(controlled);
   if (controlled) state.controls = controlled.slice(0,256);

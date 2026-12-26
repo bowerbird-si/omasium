@@ -1323,39 +1323,35 @@ pub fn dispatch_broker_action_with_private_step(
             } else {
                 None
             };
-            // These controller methods act on the active tab. Never fall back
-            // to a different document when an explicit target cannot be reached.
+            // Operate directly on the target tab without stealing the owner's active tab focus.
             let tab = match resolve_target_tab_id(controller, req, true) {
                 Ok(tab) => tab,
                 Err(response) => return (*response, effects),
             };
-            if controller.active_tab_id() != Some(tab) {
-                match controller.activate_tab(tab) {
-                    Ok(fx) if controller.active_tab_id() == Some(tab) => {
-                        effects.engine_effects.extend(fx)
-                    }
-                    _ => {
-                        return (
-                            ActionResponse::err(
-                                req,
-                                ActionStatus::StaleTarget,
-                                "tab_unavailable",
-                                "Could not activate target tab",
-                            ),
-                            effects,
-                        );
-                    }
-                }
+            if controller.tab(tab).is_none() {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::StaleTarget,
+                        "tab_not_found",
+                        "Target tab is no longer available",
+                    ),
+                    effects,
+                );
             }
-            let mut result = json!({"tab_id":tab.to_string(), "ok":true});
+            let mut result = json!({
+                "tab_id": tab.to_string(),
+                "ok": true,
+                "background": controller.active_tab_id() != Some(tab),
+            });
             let (operation, error) = match page {
                 Some(page) => {
                     result["url"] = json!(page.address());
-                    (controller.navigate_active(page), "navigate_failed")
+                    (controller.navigate_tab(tab, page), "navigate_failed")
                 }
-                None if action == "tab.reload" => (controller.reload_active(), "reload_failed"),
-                None if action == "tab.back" => (controller.go_back_active(), "back_failed"),
-                None => (controller.go_forward_active(), "forward_failed"),
+                None if action == "tab.reload" => (controller.reload_tab(tab), "reload_failed"),
+                None if action == "tab.back" => (controller.go_back_tab(tab), "back_failed"),
+                None => (controller.go_forward_tab(tab), "forward_failed"),
             };
             match operation {
                 Ok(fx) => {
@@ -2720,5 +2716,78 @@ mod tests {
         assert!(timeout_msg.contains("https://auth.idp.example"));
         assert!(!timeout_msg.contains("SECRET_123"));
         assert!(!timeout_msg.contains("/oauth"));
+    }
+
+    #[test]
+    fn background_tab_navigation_and_history_never_steal_active_tab_focus() {
+        let store = Store::open_in_memory("bg-nav-no-focus-steal").unwrap();
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://owner.example/work".into())),
+            Some(store),
+        );
+        let owner_tab = ctrl.active_tab_id().unwrap();
+        let (agent_tab, _) = ctrl
+            .open_new_tab(
+                Page::Web(Route::Web("https://agent.example/step1".into())),
+                Some(owner_tab),
+                false,
+            )
+            .unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(owner_tab));
+
+        let mut panel = RightPanelState::default();
+        let cfg = OmasiumConfig::default();
+        let cfg_dir = std::path::PathBuf::from("/tmp");
+        let ext = CallerIdentity::ExternalClient {
+            session_id: "sess-bg".into(),
+            client_id: "bg-agent".into(),
+        };
+
+        let agent_vid = ctrl.tab(agent_tab).unwrap().view_id.expect("agent view");
+        let mut nav = req("n1", "tab.navigate");
+        nav.target.tab_id = Some(agent_tab.to_string());
+        nav.args = json!({ "url": "https://agent.example/step2" });
+        let (nav_resp, nav_fx) = dispatch_broker_action_with_private_step(
+            &ext, &nav, &mut ctrl, &mut panel, None, &cfg, &cfg_dir, false, true,
+        );
+        assert_eq!(nav_resp.status, ActionStatus::Ok, "{nav_resp:?}");
+        assert_eq!(nav_resp.result.as_ref().unwrap()["background"], json!(true));
+        assert_eq!(ctrl.active_tab_id(), Some(owner_tab));
+        assert!(
+            nav_fx.engine_effects.iter().any(|fx| matches!(
+                fx,
+                crate::shell::cef_engine::EngineEffect::NavigateCefView { view_id, route }
+                    if *view_id == agent_vid && route.url() == "https://agent.example/step2"
+            )),
+            "expected NavigateCefView for background tab: {:?}",
+            nav_fx.engine_effects
+        );
+        assert!(
+            !nav_fx.engine_effects.iter().any(|fx| matches!(
+                fx,
+                crate::shell::cef_engine::EngineEffect::SetFocus { view_id, focused: true }
+                    if *view_id == agent_vid
+            )),
+            "background navigate must never emit SetFocus(true) on background tab"
+        );
+
+        for (id, action) in [
+            ("n2", "tab.reload"),
+            ("n3", "tab.back"),
+            ("n4", "tab.forward"),
+        ] {
+            let mut op = req(id, action);
+            op.target.tab_id = Some(agent_tab.to_string());
+            let (resp, _) = dispatch_broker_action_with_private_step(
+                &ext, &op, &mut ctrl, &mut panel, None, &cfg, &cfg_dir, false, true,
+            );
+            assert_eq!(resp.status, ActionStatus::Ok, "{action}: {resp:?}");
+            assert_eq!(resp.result.as_ref().unwrap()["background"], json!(true));
+            assert_eq!(
+                ctrl.active_tab_id(),
+                Some(owner_tab),
+                "{action} must not steal owner's active tab focus"
+            );
+        }
     }
 }

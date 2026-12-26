@@ -299,6 +299,7 @@ pub(crate) struct Shell {
     pub(crate) vault_probe_inflight: bool,
     pub(crate) supervision: SupervisionManager,
     access: agent_access::Access,
+    pub(crate) agent_controlled_tabs: BTreeMap<TabId, AgentTabActivity>,
     pub(crate) extensions_manager: ExtensionsManager,
     pub(crate) cdp_bridge: Arc<LiveCdpBridge>,
     pub(crate) sync_manager: std::rc::Rc<std::cell::RefCell<LiveSyncManager>>,
@@ -462,6 +463,40 @@ struct ChromeFlagsCacheEntry {
     pin_id: Option<omasium_core::PinId>,
     has_note: bool,
     lowered_shield: bool,
+}
+
+/// How long an agent-controlled tab keeps its visual highlight & RAM-freeze guard after the
+/// last automation op completes so the owner can see at a glance which tab an agent is using.
+pub(crate) const AGENT_TAB_HOLD_TTL: Duration = Duration::from_secs(90);
+
+/// Per-tab live tracking of broker/agent automation activity.
+#[derive(Clone, Debug)]
+pub(crate) struct AgentTabActivity {
+    pub(crate) client_label: String,
+    pub(crate) caller_key: String,
+    pub(crate) in_flight: usize,
+    pub(crate) paused: bool,
+    pub(crate) last_active: Instant,
+}
+
+/// View-model snapshot rendered on left-rail tab/pin rows when an agent controls a tab.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AgentTabBadge {
+    pub(crate) client_label: String,
+    pub(crate) working: bool,
+    pub(crate) paused: bool,
+}
+
+fn caller_agent_identity(caller: &omasium_broker::CallerIdentity) -> (String, String) {
+    let summary = caller.summary();
+    let label = summary
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| "Agent".to_owned());
+    (label, summary.id)
 }
 
 impl Shell {
@@ -1407,6 +1442,7 @@ impl Shell {
             vault_probe_inflight: false,
             supervision: SupervisionManager::new(),
             access: Default::default(),
+            agent_controlled_tabs: BTreeMap::new(),
             extensions_manager,
             cdp_bridge,
             sync_manager,
@@ -1775,16 +1811,45 @@ impl Shell {
                     ));
                 return;
             };
-            let Some(view_id) = tab.view_id else {
-                let _ = envelope
-                    .reply_tx
-                    .send(omasium_protocol::ActionResponse::err(
-                        &envelope.request,
-                        omasium_protocol::ActionStatus::Unsupported,
-                        "tab_not_web_view",
-                        "target tab does not have a live CEF web view",
-                    ));
-                return;
+            let tab_id = tab.id;
+            let tab_is_private = tab.is_private;
+            let tab_url = tab.current_url.clone();
+            let tab_title = tab.title.clone();
+            let needs_bg_wake =
+                tab.view_id.is_none() || tab.tier() == omasium_core::TabLifecycleTier::T3Frozen;
+            let view_id = if needs_bg_wake {
+                match self.controller.wake_tab_in_background(tab_id) {
+                    Ok((woken_vid, effects)) => {
+                        self.apply_engine_effects(effects, window, cx);
+                        woken_vid
+                    }
+                    Err(_) => {
+                        let _ = envelope
+                            .reply_tx
+                            .send(omasium_protocol::ActionResponse::err(
+                                &envelope.request,
+                                omasium_protocol::ActionStatus::Unsupported,
+                                "tab_not_web_view",
+                                "target tab does not have a live CEF web view",
+                            ));
+                        return;
+                    }
+                }
+            } else {
+                match tab.view_id {
+                    Some(vid) => vid,
+                    None => {
+                        let _ = envelope
+                            .reply_tx
+                            .send(omasium_protocol::ActionResponse::err(
+                                &envelope.request,
+                                omasium_protocol::ActionStatus::Unsupported,
+                                "tab_not_web_view",
+                                "target tab does not have a live CEF web view",
+                            ));
+                        return;
+                    }
+                }
             };
             let Some(sender) = self.host.as_ref().map(LiveHost::sender) else {
                 let _ = envelope
@@ -1802,12 +1867,12 @@ impl Shell {
                 .get(&view_id)
                 .map_or(1, |v| v.document_id().max(1));
             let target = LiveTabTarget {
-                tab_id: tab.id.to_string(),
+                tab_id: tab_id.to_string(),
                 view_id: view_id.raw(),
-                url: tab.current_url.clone(),
-                title: tab.title.clone(),
+                url: tab_url,
+                title: tab_title,
                 document_revision: doc_rev,
-                is_private: tab.is_private,
+                is_private: tab_is_private,
                 profile_name: self.controller.active_profile_name(),
             };
             if matches!(
@@ -1822,6 +1887,15 @@ impl Shell {
             {
                 self.focus_broker_page(window, cx);
             }
+            self.mark_tab_agent_active(tab_id, &envelope.caller, true, window, cx);
+            let (done_tx, done_rx) = async_channel::bounded::<()>(1);
+            cx.spawn(async move |this, cx| {
+                let _ = done_rx.recv().await;
+                let _ = this.update(cx, |shell, cx| {
+                    shell.finish_tab_agent_op(tab_id, cx);
+                });
+            })
+            .detach();
             spawn_live_automation_action(
                 envelope.caller,
                 envelope.request,
@@ -1830,6 +1904,9 @@ impl Shell {
                 sender,
                 Some(cfg_dir.join("workflows")),
                 envelope.reply_tx,
+                Some(Box::new(move || {
+                    let _ = done_tx.try_send(());
+                })),
             );
             return;
         }
@@ -1986,15 +2063,69 @@ impl Shell {
             approved_browser_access,
         );
         self.apply_broker_ui_effects(ui_fx, window, cx);
-        // Act on the actual result. Background opens and failed navigation
-        // must leave an unrelated approval and the user's keyboard alone.
+        let is_background_op = resp
+            .result
+            .as_ref()
+            .and_then(|v| v.get("background"))
+            .and_then(|v| v.as_bool())
+            == Some(true)
+            || (action_name == "tab.open"
+                && resp
+                    .result
+                    .as_ref()
+                    .and_then(|v| v.get("activated"))
+                    .and_then(|v| v.as_bool())
+                    == Some(false));
         if resp.status == omasium_protocol::ActionStatus::Ok
+            && (matches!(
+                action_name.as_str(),
+                "tab.navigate"
+                    | "tab.reload"
+                    | "tab.back"
+                    | "tab.forward"
+                    | "page.origin"
+                    | "page.wait"
+            ) || (action_name == "tab.open"
+                && (is_background_op || !envelope.caller.is_owner())))
+        {
+            let target_tid = resp
+                .result
+                .as_ref()
+                .and_then(|v| v.get("tab_id"))
+                .and_then(|v| v.as_str())
+                .or(envelope.request.target.tab_id.as_deref())
+                .and_then(|raw| raw.parse::<TabId>().ok())
+                .or_else(|| self.controller.active_tab_id());
+            if let Some(tid) = target_tid {
+                self.mark_tab_agent_active(tid, &envelope.caller, false, window, cx);
+            }
+        }
+        // Act on the actual result. Background opens/navigations and failed navigation
+        // must leave an unrelated approval and the user's keyboard alone.
+        let mut resp = resp;
+        if resp.status == omasium_protocol::ActionStatus::Ok
+            && !is_background_op
             && (self.controller.active_tab_id() != previous_tab
                 || matches!(
                     action_name.as_str(),
                     "tab.activate" | "tab.focus" | "tab.navigate"
                 ))
         {
+            if matches!(action_name.as_str(), "tab.activate" | "tab.focus") {
+                let raise_window = envelope
+                    .request
+                    .args
+                    .get("raise_window")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                if raise_window {
+                    let title_hint = self.controller.active_tab().map(|t| t.title.clone());
+                    window_dispatch::raise_window_to_foreground(window, title_hint);
+                }
+                if let Some(obj) = resp.result.as_mut().and_then(|v| v.as_object_mut()) {
+                    obj.insert("window_raised".to_owned(), serde_json::json!(raise_window));
+                }
+            }
             if envelope.caller.is_owner()
                 && self.access.pending.is_some()
                 && self.chrome.overlay == Some(OverlayKind::TrustModal)
@@ -2004,6 +2135,137 @@ impl Shell {
             self.focus_broker_page(window, cx);
         }
         let _ = envelope.reply_tx.send(resp);
+        cx.notify();
+    }
+
+    pub(crate) fn agent_tab_badge(&self, tab_id: TabId) -> Option<AgentTabBadge> {
+        let act = self.agent_controlled_tabs.get(&tab_id)?;
+        if act.in_flight > 0 || act.last_active.elapsed() < AGENT_TAB_HOLD_TTL {
+            Some(AgentTabBadge {
+                client_label: act.client_label.clone(),
+                working: act.in_flight > 0,
+                paused: act.paused,
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mark_tab_agent_active(
+        &mut self,
+        tab_id: TabId,
+        caller: &omasium_broker::CallerIdentity,
+        async_in_flight: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (client_label, caller_key) = caller_agent_identity(caller);
+        let now = Instant::now();
+        let entry = self
+            .agent_controlled_tabs
+            .entry(tab_id)
+            .or_insert_with(|| AgentTabActivity {
+                client_label: client_label.clone(),
+                caller_key: caller_key.clone(),
+                in_flight: 0,
+                paused: false,
+                last_active: now,
+            });
+        entry.client_label = client_label;
+        entry.caller_key = caller_key;
+        entry.paused = false;
+        entry.last_active = now;
+        if async_in_flight {
+            entry.in_flight = entry.in_flight.saturating_add(1);
+        }
+        let effects = self
+            .controller
+            .set_tab_agent_protection(tab_id, "agent-control", true);
+        if !effects.is_empty() {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn finish_tab_agent_op(&mut self, tab_id: TabId, cx: &mut Context<Self>) {
+        if let Some(entry) = self.agent_controlled_tabs.get_mut(&tab_id) {
+            entry.in_flight = entry.in_flight.saturating_sub(1);
+            entry.last_active = Instant::now();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn prune_expired_agent_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let expired: Vec<TabId> = self
+            .agent_controlled_tabs
+            .iter()
+            .filter_map(|(&tid, act)| {
+                let missing = self.controller.tab(tid).is_none();
+                let timed_out =
+                    act.in_flight == 0 && act.last_active.elapsed() >= AGENT_TAB_HOLD_TTL;
+                (missing || timed_out).then_some(tid)
+            })
+            .collect();
+        if expired.is_empty() {
+            return;
+        }
+        for tid in expired {
+            self.agent_controlled_tabs.remove(&tid);
+            let effects = self
+                .controller
+                .set_tab_agent_protection(tid, "agent-control", false);
+            if !effects.is_empty() {
+                self.apply_engine_effects(effects, window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_agent_tabs_paused_for_session(
+        &mut self,
+        session_id: &str,
+        paused: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let mut changed = false;
+        for act in self.agent_controlled_tabs.values_mut() {
+            if act.caller_key == session_id {
+                act.paused = paused;
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn clear_agent_tabs_for_session(
+        &mut self,
+        session_id: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let to_remove: Vec<TabId> = self
+            .agent_controlled_tabs
+            .iter()
+            .filter_map(|(&tid, act)| match session_id {
+                Some(sid) if act.caller_key == sid => Some(tid),
+                None => Some(tid),
+                _ => None,
+            })
+            .collect();
+        if to_remove.is_empty() {
+            return;
+        }
+        for tid in to_remove {
+            self.agent_controlled_tabs.remove(&tid);
+            let effects = self
+                .controller
+                .set_tab_agent_protection(tid, "agent-control", false);
+            if !effects.is_empty() {
+                self.apply_engine_effects(effects, window, cx);
+            }
+        }
         cx.notify();
     }
 
@@ -4791,6 +5053,7 @@ impl Shell {
     ) {
         self.cancel_held_ctrl_hints(cx);
         self.cancel_mru_cycle();
+        self.agent_controlled_tabs.remove(&tab_id);
         self.reader_snapshots.cancel_reader_for_tab(tab_id);
         if let Some(removed) = self.reader_tabs.remove(&tab_id)
             && let Some(req_id) = removed.pending_request_id

@@ -186,13 +186,15 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
         : null;
 
     const toRemove = [];
-    const stack = [[liveRoot, cloneRoot, false]];
+    const visitedDocs = [doc];
+    const stack = [[liveRoot, cloneRoot, false, 0]];
 
     while (stack.length > 0) {
       const entry = stack.pop();
       const liveEl = entry[0];
       const cloneEl = entry[1];
       const inBody = entry[2];
+      const frameDepth = entry[3] || 0;
       const tag = liveEl.tagName ? String(liveEl.tagName).toLowerCase() : "";
 
       if (isRemovableCloneTag(cloneEl)) {
@@ -202,9 +204,17 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
 
       const nextInBody = inBody || tag === "body";
 
-      if (inBody && getCS && !isPreservedMathNode(liveEl)) {
+      if (inBody && !isPreservedMathNode(liveEl)) {
         try {
-          const cs = getCS(liveEl);
+          const liveWin =
+            (liveEl.ownerDocument && liveEl.ownerDocument.defaultView) ||
+            (typeof window !== "undefined" ? window : null);
+          const cs =
+            liveWin && typeof liveWin.getComputedStyle === "function"
+              ? liveWin.getComputedStyle(liveEl)
+              : getCS
+                ? getCS(liveEl)
+                : null;
           if (cs) {
             const disp = cs.display;
             const vis = cs.visibility;
@@ -243,6 +253,41 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
         }
       } catch (_) {}
 
+      if (
+        nextInBody &&
+        (tag === "iframe" || tag === "frame") &&
+        frameDepth < 4 &&
+        !(typeof cloneEl.hasAttribute === "function" && cloneEl.hasAttribute("data-omasium-hidden"))
+      ) {
+        try {
+          const fdoc =
+            liveEl.contentDocument ||
+            (liveEl.contentWindow && liveEl.contentWindow.document) ||
+            null;
+          if (fdoc && fdoc.body && visitedDocs.indexOf(fdoc) === -1 && cloneEl.parentNode) {
+            void fdoc.URL;
+            const fKids = fdoc.body.children;
+            if (fKids && fKids.length > 0) {
+              visitedDocs.push(fdoc);
+              const frameWrap = doc.createElement("section");
+              frameWrap.setAttribute("data-omasium-same-origin-frame", "1");
+              for (let i = 0; i < fKids.length; i++) {
+                const fLive = fKids[i];
+                const fClone =
+                  typeof doc.importNode === "function"
+                    ? doc.importNode(fLive, true)
+                    : fLive.cloneNode(true);
+                frameWrap.appendChild(fClone);
+                stack.push([fLive, fClone, true, frameDepth + 1]);
+              }
+              cloneEl.parentNode.insertBefore(frameWrap, cloneEl);
+              toRemove.push(cloneEl);
+              continue;
+            }
+          }
+        } catch (_) {}
+      }
+
       const liveKids = liveEl.children;
       const cloneKids = cloneEl.children;
       if (liveEl.shadowRoot && liveEl.shadowRoot.children && liveEl.shadowRoot.children.length > 0) {
@@ -254,7 +299,7 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
             const srLive = srKids[i];
             const srClone = srLive.cloneNode(true);
             shadowWrap.appendChild(srClone);
-            stack.push([srLive, srClone, nextInBody]);
+            stack.push([srLive, srClone, nextInBody, frameDepth]);
           }
           cloneEl.appendChild(shadowWrap);
         } catch (_) {}
@@ -262,7 +307,7 @@ const LIVE_DOM_SNAPSHOT_SCRIPT: &str = r#"(() => {
       if (liveKids && cloneKids) {
         const count = Math.min(liveKids.length, cloneKids.length);
         for (let i = count - 1; i >= 0; i--) {
-          stack.push([liveKids[i], cloneKids[i], nextInBody]);
+          stack.push([liveKids[i], cloneKids[i], nextInBody, frameDepth]);
         }
       }
     }

@@ -26,6 +26,9 @@
 
   const MAX_NODES = 2400;
   const MAX_OPTIONS = 64;
+  const MAX_FRAME_DEPTH = 6;
+  const visitedDocs = [document];
+  const inaccessibleFrames = [];
   const SENSITIVE_RE = /\b(pass(word|phrase)?|secret|token|api[_\-\s]?key|private[_\-\s]?key|totp|otp|one[_\-\s]?time|cvv|cvc|pin|ssn|credit[_\-\s]?card|card[_\-\s]?number)\b/i;
   const norm = s => (s || '').replace(/\s+/g, ' ').trim();
   const clip = (s, n) => norm(s).slice(0, n);
@@ -97,7 +100,9 @@
     if (el.hidden || el.getAttribute('aria-hidden') === 'true' || el.hasAttribute('inert')) return false;
     if (el.closest && el.closest('[aria-hidden="true"],[inert]')) return false;
     if (tag === 'slot') return true;
-    const cs = getComputedStyle(el);
+    const globalWin = typeof window !== 'undefined' ? window : globalThis;
+    const win = (el.ownerDocument && el.ownerDocument.defaultView) || globalWin;
+    const cs = win.getComputedStyle(el);
     if (!cs) return true;
     if (cs.display === 'none' || cs.visibility === 'hidden' || cs.visibility === 'collapse') return false;
     if (Number(cs.opacity) <= 0) return false;
@@ -173,7 +178,8 @@
     return parts.join(' ').replace(/\s+/g, ' ').trim().slice(0, limit);
   }
 
-  function queryDeepAll(root, selector, acc) {
+  function queryDeepAll(root, selector, acc, frameDepth) {
+    const fd = frameDepth || 0;
     try {
       for (const el of root.querySelectorAll(selector)) acc.push(el);
     } catch (e) {
@@ -182,7 +188,17 @@
     const stack = Array.from(root.children || []).reverse();
     while (stack.length) {
       const el = stack.pop();
-      if (el.shadowRoot) queryDeepAll(el.shadowRoot, selector, acc);
+      if (el.shadowRoot) queryDeepAll(el.shadowRoot, selector, acc, fd);
+      const tag = el.tagName ? el.tagName.toLowerCase() : '';
+      if ((tag === 'iframe' || tag === 'frame') && fd < MAX_FRAME_DEPTH) {
+        try {
+          const childDoc = el.contentDocument || (el.contentWindow && el.contentWindow.document) || null;
+          if (childDoc && childDoc.documentElement) {
+            void childDoc.URL;
+            queryDeepAll(childDoc, selector, acc, fd + 1);
+          }
+        } catch (_) {}
+      }
       for (let i = el.children.length - 1; i >= 0; i--) stack.push(el.children[i]);
     }
   }
@@ -268,7 +284,7 @@
       pressed,
       readonly,
       required,
-      in_shadow_dom: el.getRootNode() !== document
+      in_shadow_dom: Boolean(el.getRootNode() && el.getRootNode().nodeType === 11 && 'host' in el.getRootNode())
     };
     if (tag === 'select' && !sensitive) {
       const opts = readSelectOptions(el);
@@ -428,7 +444,8 @@
     return false;
   }
 
-  function walkNode(node, inDialog) {
+  function walkNode(node, inDialog, frameDepth) {
+    const fd = frameDepth || 0;
     if (nodeCount >= MAX_NODES) {
       truncatedByNodes = true;
       return;
@@ -446,16 +463,51 @@
     const tag = node.tagName.toLowerCase();
     const role = (node.getAttribute('role') || '').trim().toLowerCase();
 
+    if (tag === 'iframe' || tag === 'frame') {
+      if (fd >= MAX_FRAME_DEPTH) return;
+      let childDoc = null;
+      let accessDenied = false;
+      try {
+        childDoc = node.contentDocument || (node.contentWindow && node.contentWindow.document) || null;
+        if (childDoc) { void childDoc.URL; }
+      } catch (_) {
+        accessDenied = true;
+      }
+      if (childDoc && (childDoc.body || childDoc.documentElement) && visitedDocs.indexOf(childDoc) === -1) {
+        visitedDocs.push(childDoc);
+        const frameLabel = clip(
+          node.getAttribute('title') || node.getAttribute('aria-label') || childDoc.title || node.getAttribute('name') || '',
+          140
+        ) || 'Embedded Frame';
+        const markerIdx = lines.length;
+        lines.push(`[frame: ${frameLabel}]`);
+        walkNode(childDoc.body || childDoc.documentElement, inDialog, fd + 1);
+        if (lines.length > markerIdx + 1) {
+          lines.push('[/frame]');
+        } else {
+          lines.pop();
+        }
+      } else if (accessDenied || (!childDoc && (node.src || node.getAttribute('src')))) {
+        inaccessibleFrames.push({
+          tag,
+          name: clip(node.getAttribute('name') || node.id || '', 120),
+          title: clip(node.getAttribute('title') || node.getAttribute('aria-label') || '', 140),
+          src: String(node.src || node.getAttribute('src') || '').slice(0, 2048)
+        });
+      }
+      return;
+    }
+
     if (!inDialog && isDialogElement(node)) {
       const title = clip(labelForControl(node) || (() => {
         const h = [];
-        queryDeepAll(node, 'h1,h2,h3,h4,[role="heading"]', h);
+        queryDeepAll(node, 'h1,h2,h3,h4,[role="heading"]', h, fd);
         const first = h.find(isElementVisible);
         return first ? readComposedText(first, 140) : '';
       })(), 140) || 'Dialog';
       const startIdx = lines.length;
       lines.push(`[dialog: ${title}]`);
-      for (const ch of composedChildren(node)) walkNode(ch, true);
+      for (const ch of composedChildren(node)) walkNode(ch, true, fd);
       const dialogText = lines.slice(startIdx + 1).join('\n').trim();
       dialogs.push({ title, text: dialogText.slice(0, 4000) });
       lines.push('[/dialog]');
@@ -497,7 +549,7 @@
       // Still descend into non-native composite containers (e.g. shadow combobox hosting a <select> or options)
       if (!CONTROL_TAGS.has(tag)) {
         for (const ch of composedChildren(node)) {
-          if (ch.nodeType === 1) walkNode(ch, inDialog);
+          if (ch.nodeType === 1) walkNode(ch, inDialog, fd);
         }
       }
       return;
@@ -506,7 +558,7 @@
     if (tag === 'p' || tag === 'li' || tag === 'figcaption' || role === 'status' || role === 'alert') {
       const kids = composedChildren(node);
       const hasComplexChild = kids.some(k => k.nodeType === 1 && (
-        isControlEl(k) || isDialogElement(k) || ['dl', 'table', 'ul', 'ol'].includes(k.tagName.toLowerCase())
+        isControlEl(k) || isDialogElement(k) || ['dl', 'table', 'ul', 'ol', 'iframe', 'frame'].includes(k.tagName.toLowerCase())
       ));
       if (!hasComplexChild) {
         const txt = readComposedText(node, 1000);
@@ -527,16 +579,16 @@
     }
 
     if (hasDirectText(node)) {
-      for (const ch of children) walkNode(ch, inDialog);
+      for (const ch of children) walkNode(ch, inDialog, fd);
     } else {
       for (const ch of children) {
-        if (ch.nodeType === 1) walkNode(ch, inDialog);
+        if (ch.nodeType === 1) walkNode(ch, inDialog, fd);
       }
     }
   }
 
   if (!error) {
-    for (const r of roots) walkNode(r, false);
+    for (const r of roots) walkNode(r, false, 0);
   }
 
   const fullText = lines.filter(Boolean).join('\n');
@@ -550,6 +602,7 @@
     definition_lists: error ? [] : definitionLists,
     tables: error ? [] : tables,
     controls: error ? [] : controls,
+    inaccessible_frames: error ? [] : inaccessibleFrames,
     redacted_count: redactedCount,
     redacted_categories: Array.from(redactedCategories),
     truncated_by_nodes: truncatedByNodes,
