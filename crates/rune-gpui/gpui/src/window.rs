@@ -4,7 +4,7 @@
 //! reached; bubbling from there follows GPUI's rules, over a tree of nodes recorded while drawing.
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::marker::PhantomData;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -121,6 +121,13 @@ impl<V: 'static> WindowHandle<V> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct FocusId(u64);
+/// How long a field can take to get on screen.
+const FIELD_SHOWS: Duration = Duration::from_secs(2);
+/// Something typed before the field it is for was on screen.
+pub(crate) enum Early {
+    Key(rune::KeyEvent, KeyDownEvent),
+    Text(String),
+}
 #[derive(Clone, Debug)]
 pub struct FocusHandle {
     id: FocusId,
@@ -338,6 +345,11 @@ pub struct Window {
     /// The focus the listeners last heard of, and the one Rune last heard of.
     told_focus: Option<FocusHandle>,
     pub(crate) rune_focus: Option<FocusHandle>,
+    /// The text field Rune sends keys to, which lags behind `focus` until the field is on screen.
+    pub(crate) field_focus: Option<FocusHandle>,
+    focused_at: Option<Instant>,
+    /// What was typed for the focused field before it had `field_focus`.
+    pub(crate) early: VecDeque<Early>,
     pub(crate) keyboard_focus: bool,
     pub(crate) modifiers: Modifiers,
     pub(crate) pointer: Point<Pixels>,
@@ -409,6 +421,9 @@ impl Window {
             focus: None,
             told_focus: None,
             rune_focus: None,
+            field_focus: None,
+            focused_at: None,
+            early: VecDeque::new(),
             keyboard_focus: false,
             modifiers: Modifiers::default(),
             pointer: Point::default(),
@@ -663,9 +678,37 @@ impl Window {
     pub(crate) fn set_focus(&mut self, focus: Option<FocusHandle>) {
         if self.focus != focus {
             self.focus = focus;
+            self.focused_at = Some(Instant::now());
+            self.early.clear();
             self.keyboard_focus = false;
             self.dirty = true;
         }
+    }
+    /// Whether a text field was just focused and isn't on screen yet, so that Rune would lose what
+    /// is typed. One that never shows up mustn't keep the keyboard.
+    fn field_is_coming(&self) -> bool {
+        self.focus.as_ref().is_some_and(|f| f.text)
+            && self.field_focus != self.focus
+            && self.focused_at.is_some_and(|at| at.elapsed() < FIELD_SHOWS)
+    }
+    /// Keeps `typed` for the field that is coming, if there is one.
+    pub(crate) fn hold_early(&mut self, typed: Early) -> bool {
+        if !self.field_is_coming() {
+            self.early.clear();
+            return false;
+        }
+        if let Early::Key(_, KeyDownEvent { keystroke, .. }) = &typed {
+            let m = &keystroke.modifiers;
+            let shortcut = m.control || m.alt || m.platform;
+            if keystroke.key == "escape" || shortcut && self.early.is_empty() {
+                return false;
+            }
+        }
+        self.early.push_back(typed);
+        // Rune forgets that a field asked for the focus when a key is pressed.
+        self.rune_focus = None;
+        self.dirty = true;
+        true
     }
     fn path_of(&self, focus: FocusId) -> Vec<FocusId> {
         self.frame.find(focus).map_or_else(Vec::new, |node| {

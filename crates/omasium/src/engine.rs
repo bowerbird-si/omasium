@@ -211,6 +211,9 @@ pub fn run_frame_case(request: &FrameCaseRequest) -> io::Result<(CefObservation,
     Ok((observation, engine_banner))
 }
 
+/// How long a command may wait for a helper that doesn't read.
+const HELPER_STALL: Duration = Duration::from_secs(5);
+
 /// Cloneable sender to the single shared multi-tab `omasium-cef` helper process.
 #[derive(Clone)]
 pub struct HostSender(Arc<Mutex<UnixStream>>);
@@ -375,6 +378,9 @@ impl HostSession {
                 target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
             );
         let (socket, peer) = UnixStream::pair()?;
+        // A helper that stopped reading must not hold up the window, least of all while it closes.
+        // `HostSender` hangs up on it instead.
+        socket.set_write_timeout(Some(HELPER_STALL))?;
         let mut reader = BufReader::new(socket.try_clone()?);
 
         let (frame_channel, frame_rx, _child_frame_fd) = if mode == RenderMode::Accelerated {
@@ -543,6 +549,25 @@ impl Drop for HostSession {
 mod tests {
     use super::*;
     use omasium::ScaleMode;
+
+    #[test]
+    fn a_helper_that_stops_reading_is_hung_up_on() {
+        let (socket, _stalled) = UnixStream::pair().unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let sender = HostSender(Arc::new(Mutex::new(socket)));
+        let started = Instant::now();
+        for view_id in 0..50_000 {
+            sender.send(&HostCommand::SetHidden {
+                view_id,
+                hidden: true,
+            });
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let socket = sender.0.lock().unwrap();
+        assert!(send(&*socket, &HostCommand::Shutdown).is_err());
+    }
 
     #[test]
     fn truncated_host_frame_never_reaches_the_window() {

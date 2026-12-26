@@ -6,7 +6,7 @@
 //! for every frame anyway.
 use std::cell::RefCell;
 
-use rune::raw_window_handle::RawDisplayHandle;
+use rune::raw_window_handle::{HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use wayland_client::backend::Backend;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::{
@@ -14,7 +14,7 @@ use wayland_client::protocol::{
     wl_registry::{self, WlRegistry},
     wl_seat::{self, Capability, WlSeat},
 };
-use wayland_client::{Connection, Dispatch, EventQueue, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, WEnum, delegate_noop};
 use wayland_protocols::wp::pointer_gestures::zv1::client::{
     zwp_pointer_gesture_hold_v1::{Event, ZwpPointerGestureHoldV1},
     zwp_pointer_gestures_v1::ZwpPointerGesturesV1,
@@ -36,7 +36,8 @@ struct State {
     gestures: ZwpPointerGesturesV1,
     /// Every seat by its global name, as any of them may be the one with the touchpad.
     seats: Vec<Seat>,
-    began: bool,
+    /// The Wayland surfaces where fingers came to rest.
+    rested: Vec<usize>,
 }
 struct Seat {
     name: u32,
@@ -45,14 +46,40 @@ struct Seat {
     /// one that doesn't.
     hold: Option<(WlPointer, ZwpPointerGestureHoldV1)>,
 }
+/// The version that can release a seat. Pointers can be from version 3.
+const RELEASES: u32 = 5;
+
+impl Seat {
+    fn drop_hold(&mut self) {
+        if let Some((pointer, hold)) = self.hold.take() {
+            hold.destroy();
+            if pointer.version() >= 3 {
+                pointer.release();
+            }
+        }
+    }
+}
 impl State {
-    fn add_seat(&mut self, registry: &WlRegistry, name: u32, handle: &QueueHandle<Self>) {
+    fn add_seat(
+        &mut self,
+        registry: &WlRegistry,
+        (name, version): (u32, u32),
+        handle: &QueueHandle<Self>,
+    ) {
         self.seats.push(Seat {
             name,
-            // The first version has no way to release it, nor events that nothing here reads.
-            seat: registry.bind(name, 1, handle, ()),
+            seat: registry.bind(name, version.min(RELEASES), handle, ()),
             hold: None,
         });
+    }
+    fn remove_seat(&mut self, name: u32) {
+        if let Some(at) = self.seats.iter().position(|s| s.name == name) {
+            let mut gone = self.seats.swap_remove(at);
+            gone.drop_hold();
+            if gone.seat.version() >= RELEASES {
+                gone.seat.release();
+            }
+        }
     }
 }
 
@@ -82,36 +109,45 @@ fn ask(display: Backend) -> Option<(Connection, EventQueue<State>, State)> {
     let mut state = State {
         gestures: globals.bind(&handle, HOLDS..=HOLDS, ()).ok()?,
         seats: Vec::new(),
-        began: false,
+        rested: Vec::new(),
     };
     for global in globals.contents().clone_list() {
         if global.interface == "wl_seat" {
-            state.add_seat(globals.registry(), global.name, &handle);
+            state.add_seat(globals.registry(), (global.name, global.version), &handle);
         }
     }
     connection.flush().ok()?;
     Some((connection, queue, state))
 }
 
-/// Whether fingers came to rest since the last call.
-pub(crate) fn began() -> bool {
+/// Where fingers came to rest since the last call, as [`surface`] has it.
+pub(crate) fn rested() -> Vec<usize> {
     HOLD.with_borrow_mut(|hold| {
         let Asked::Yes(connection, queue, state) = hold else {
-            return false;
+            return Vec::new();
         };
         match queue.dispatch_pending(state) {
             Ok(0) => {}
-            // A seat may just have got its pointer.
+            // A seat may just have got its pointer, or gone.
             Ok(_) => {
                 let _ = connection.flush();
             }
             Err(_) => {
                 *hold = Asked::Never;
-                return false;
+                return Vec::new();
             }
         }
-        std::mem::take(&mut state.began)
+        std::mem::take(&mut state.rested)
     })
+}
+
+/// The Wayland surface of `window`, for telling it from others.
+pub(crate) fn surface(window: &rune::WindowHandle) -> Option<usize> {
+    let native = window.native_window()?;
+    match native.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Wayland(w) => Some(w.surface.as_ptr() as usize),
+        _ => None,
+    }
 }
 
 /// Goes before Rune closes the display.
@@ -128,7 +164,9 @@ impl Dispatch<ZwpPointerGestureHoldV1, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        state.began |= matches!(event, Event::Begin { .. });
+        if let Event::Begin { surface, .. } = event {
+            state.rested.push(surface.id().as_ptr() as usize);
+        }
     }
 }
 impl Dispatch<WlSeat, ()> for State {
@@ -150,9 +188,7 @@ impl Dispatch<WlSeat, ()> for State {
             return;
         };
         if !can.contains(Capability::Pointer) {
-            if let Some((_, hold)) = known.hold.take() {
-                hold.destroy();
-            }
+            known.drop_hold();
         } else if known.hold.is_none() {
             let pointer = seat.get_pointer(handle, ());
             let hold = state.gestures.get_hold_gesture(&pointer, handle, ());
@@ -171,9 +207,11 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
     ) {
         match event {
             wl_registry::Event::Global {
-                name, interface, ..
-            } if interface == "wl_seat" => state.add_seat(registry, name, handle),
-            wl_registry::Event::GlobalRemove { name } => state.seats.retain(|s| s.name != name),
+                name,
+                interface,
+                version,
+            } if interface == "wl_seat" => state.add_seat(registry, (name, version), handle),
+            wl_registry::Event::GlobalRemove { name } => state.remove_seat(name),
             _ => {}
         }
     }

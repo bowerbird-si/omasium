@@ -111,7 +111,7 @@ type ReleaseCallback = Box<dyn FnOnce(SurfaceReleaseReason) + Send>;
 pub type LostListener = Arc<OnLost>;
 type OnLost = dyn Fn(u64) + Send + Sync;
 
-/// How long pages stay in software after Rune first failed to draw a buffer. It may have been a
+/// How long new pages start in software after Rune first failed to draw a buffer. It may have been a
 /// GPU out of memory, or one that will never do, so each time it happens again is four times as
 /// long.
 const RETRY: Duration = Duration::from_secs(30);
@@ -167,6 +167,10 @@ impl ExternalSurfaceRegistry {
         lost.retain(|other| other.strong_count() > 0);
         lost.push(Arc::downgrade(&listener));
         listener
+    }
+    /// Whether Rune ever failed to draw a buffer it had accepted.
+    pub fn has_failed(&self) -> bool {
+        lock(&self.failures).count > 0
     }
     fn broken(&self) -> Option<String> {
         lock(&self.failures).reason(Instant::now())

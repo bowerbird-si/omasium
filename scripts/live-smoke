@@ -269,6 +269,12 @@ def exercise(index, out, env):
                 expect("document 5 · committed omasium://journal/")
                 title("Following the Scheldt")
                 shot("back")
+                for _ in range(3):
+                    # Typing starts before the address field is on screen, and none of it is lost.
+                    keys("-M", "ctrl", "-k", "t", "-m", "ctrl", "-d", "5", "omasium://draft/", "-k", "Return")
+                    title("Write a note")
+                    keys(*chord("ctrl", "w"))
+                    title("Following the Scheldt")
             elif index == 2:
                 # The one loaded tab has a larger working set than Chromium's
                 # spare renderer. Use a pidfd and recheck ownership before exit.
@@ -742,18 +748,14 @@ def approval(out, env):
         str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
     )
     app = None
+    # Keep a keyboard on the seat when one-shot wtype processes exit. Keys sent before the shell has
+    # picked up a new one are lost, which takes longer than wtype waits on a busy machine.
+    keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "90000"], env=env)
     with (out / "approval.log").open("wb") as stream:
         try:
             app = launch(stream)
             if "--automation" in os.sys.argv:
-                # Keep the Wayland seat active when one-shot wtype processes exit.
-                keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "90000"], env=env)
-                try:
-                    time.sleep(0.25)
-                    checks = automation_checks()
-                finally:
-                    keyboard.terminate()
-                    keyboard.wait(timeout=4)
+                checks = automation_checks()
                 close(app)
                 return checks
             if "--inspect" in os.sys.argv:
@@ -882,6 +884,8 @@ def approval(out, env):
             sp.run(["grim", str(out / "approval.png")], check=False, timeout=5, env=env)
             raise
         finally:
+            keyboard.terminate()
+            keyboard.wait(timeout=4)
             pointer.close()
             server.shutdown()
             server.server_close()

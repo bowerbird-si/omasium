@@ -86,6 +86,26 @@ impl Startup {
 pub(crate) struct Session(Rc<Owner>);
 impl gpui::Global for Session {}
 
+/// Counts a window that closes before its view is built as restored. Until every window is, nothing
+/// new is saved.
+pub(crate) struct RestoreGuard(Option<Session>);
+impl RestoreGuard {
+    pub fn new(restoring: bool, cx: &gpui::App) -> Self {
+        Self(cx.try_global::<Session>().filter(|_| restoring).cloned())
+    }
+    /// From here on the view itself says when it is restored.
+    pub fn built(mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for RestoreGuard {
+    fn drop(&mut self) {
+        if let Some(session) = self.0.take() {
+            session.restored();
+        }
+    }
+}
+
 struct Owner {
     windows: RefCell<BTreeMap<u64, Arc<BrowserState>>>,
     restoring: Cell<usize>,
@@ -372,6 +392,31 @@ mod tests {
     use super::*;
     use crate::shell::cef_engine::{Page, ShellController};
     use omasium::Route;
+
+    #[test]
+    fn a_restored_window_closed_before_its_view_does_not_stop_saving() {
+        let home = tempfile::tempdir().unwrap();
+        let db = home.path().join("restore.sqlite");
+        let mut store = Store::open(&db, "test").unwrap();
+        let mut kept = ShellController::new_with_initial_page(Page::About, None).0;
+        let closed = ShellController::new_with_initial_page(Page::About, None).0;
+        store
+            .save_session_groups(&[kept.state(), closed.state()])
+            .unwrap();
+        let (owner, groups) = Session::open(&db, true, 0, Startup::Normal).unwrap();
+        assert_eq!(groups.len(), 2);
+        RestoreGuard(Some(owner.clone())).built();
+        kept.open_new_tab(Page::Start, None, true).unwrap();
+        owner.publish(1, kept.state());
+        owner.restored();
+        owner.flush();
+        assert_eq!(store.load_session_groups().unwrap().len(), 2);
+        drop(RestoreGuard(Some(owner.clone())));
+        owner.flush();
+        let saved = store.load_session_groups().unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].tabs.len(), kept.state().tabs().len());
+    }
 
     #[test]
     fn recovery_survives_invalid_latest_manifest() {

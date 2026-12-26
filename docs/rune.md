@@ -102,7 +102,7 @@ vary about as much as in GPUI (1,200 to 1,760 px in 19 of 20 swipes, one of 749)
 
 On 2026-12-26, with the merged source on ARM64 in private Sway sessions:
 
-- 580 unit and integration tests, the ones that drive Chromium included.
+- 583 unit and integration tests, the ones that drive Chromium included.
 - Every live suite CI runs, in software mode: pages, popups, passkeys, moves between windows, approvals, automation, inspection,
   recovery, start-up, presentation, reliability, keyboard, screen reader tree, media and desktop integration.
 - On the GPU: pages, popups, moves between windows, recovery, start-up, presentation and keyboard. These suites compare what the compositor
@@ -111,6 +111,14 @@ On 2026-12-26, with the merged source on ARM64 in private Sway sessions:
 - An audit of the whole change by a second reviewer. It found that windows closed by the compositor kept their page's GPU memory, that a
   window closed at once could stop the shell, and nine smaller things. All were fixed. Closing six windows with pages in them
   now leaves as many DMA-BUFs open as before.
+- A second pass over those fixes. It found that retrying the GPU could reload pages in open windows, that closing a restored window
+  before it was drawn stopped the session from being saved, and that a stalled Chromium process could hold up quitting. Those are fixed too.
+- Typing right after Ctrl+T, Ctrl+L or Ctrl+K. Under load, 17 of 72 addresses lost their first letters, because the field wasn't on screen
+  yet (draft 16). None did after the fix.
+
+The GPU suites ran before the second pass. During a later run of the unit tests this laptop's GPU driver hung, in the test that copies 1000 DMA-BUF
+frames (`gpu_ownership`, which uses neither Rune nor the shell), and the desktop froze. Everything was repeated after the second pass, but with
+the GPU hidden.
 
 Not checked: a hand on a real touchpad (gestures were simulated), a real input method, moving a window between real displays, Orca, Intel, AMD
 and NVIDIA GPUs, and a day of use. On x86_64 only CI has run it, without a GPU.
@@ -165,7 +173,7 @@ Each draft says how it was checked: **traced** (seen in a run), **read** (from R
 - **Why it matters:** Wayland sends no momentum (`WheelEvent::momentum` is macOS only), so a canvas or web
   view must coast by itself. People expect a touch to stop it.
 - **Workaround:** `WindowHandle::with_raw_display_handle` gives the display, so an app can bind the gesture itself with its own event
-  queue and drop it in `on_display_close`. It works (`crates/rune-gpui/gpui/src/hold.rs`), but every app would need these 180 lines.
+  queue and drop it in `on_display_close`. It works (`crates/rune-gpui/gpui/src/hold.rs`), but every app would need these 220 lines.
 - **Suggestion:** bind the hold gesture where the compositor has version 3, and deliver it as a `WheelEvent`
   with zero deltas and `phase: Began`, or as its own event. Rune's own scroll views could use it too.
 
@@ -307,6 +315,15 @@ Each draft says how it was checked: **traced** (seen in a run), **read** (from R
 - **What happens:** the surface fails with "Vulkan out of memory". After three losses in 5 minutes Rune looks for a software GPU adapter, finds none ("fallback
   request returned IntegratedGpu"), and stops drawing. The app runs on behind a window that no longer changes, also once memory is free again.
 - **Suggestion:** go back to the CPU painter that draws the first frames, and try the GPU again now and then.
+
+### 16. Keys pressed between asking for a text field's focus and its first frame are lost
+
+*Traced.*
+
+- **What happens:** a shortcut opens a panel with a text field and calls `focus_when_shown`. Until the field is drawn, what the user types goes
+  nowhere, and the first key press also drops the request (`el/tx/focus.rs:87`). A fast typist loses a letter or two, more when frames are slow.
+- **Workaround:** the app holds the keys back, asks again before each frame, and types them once the field reports the focus.
+- **Suggestion:** keep key presses that insert text while such a request waits, and give them to the field.
 
 ### Notes too small for an issue
 

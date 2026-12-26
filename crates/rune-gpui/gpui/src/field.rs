@@ -6,13 +6,16 @@ use rune::{El, TextEdit, Tx, text_input};
 use crate::color::rune_color;
 use crate::elements::{Element, font};
 use crate::host::Host;
-use crate::window::{Listeners, Node};
+use crate::window::{Early, Listeners, Node};
 use crate::*;
 
 /// The text as Rune edits it, and which of the app's own changes it has.
 pub(crate) struct Field {
     edit: TextEdit,
     revision: u64,
+    multiline: bool,
+    on_text: OnText,
+    on_enter: OnEnter,
 }
 
 type OnText = Rc<dyn Fn(String, &mut Window, &mut App)>;
@@ -62,7 +65,12 @@ impl Element for TextField {
         let field = fields.entry(id).or_insert_with(|| Field {
             edit: TextEdit::new(String::new()),
             revision: u64::MAX,
+            multiline: self.multiline,
+            on_text: self.on_text.clone(),
+            on_enter: self.on_enter.clone(),
         });
+        field.on_text = self.on_text.clone();
+        field.on_enter = self.on_enter.clone();
         if field.revision != self.revision {
             field.revision = self.revision;
             if field.edit.text != self.text {
@@ -97,13 +105,22 @@ impl Element for TextField {
             .on_focus_change(move |h: &mut Host, focused, tx| {
                 h.event(window, tx, |window, cx| {
                     if focused {
+                        window.field_focus = Some(seen.clone());
                         // A click or Rune's own Tab got here first.
                         window.rune_focus = Some(seen.clone());
                         seen.focus(window, cx);
-                    } else if window.rune_focus.as_ref() == Some(&seen) {
-                        window.rune_focus = None;
+                    } else {
+                        if window.rune_focus.as_ref() == Some(&seen) {
+                            window.rune_focus = None;
+                        }
+                        if window.field_focus.as_ref() == Some(&seen) {
+                            window.field_focus = None;
+                        }
                     }
                 });
+                if focused {
+                    h.type_early(window, id, &seen, tx);
+                }
             });
         if self.multiline {
             e = e.h_full().return_inserts_newline(true);
@@ -116,5 +133,53 @@ impl Element for TextField {
             e = e.label(String::from(label));
         }
         e
+    }
+}
+
+impl Host {
+    /// Types what was pressed before the field `id` was on screen, now that it has the focus.
+    fn type_early(&mut self, window: WindowId, id: EntityId, focus: &FocusHandle, tx: &mut Tx) {
+        let mut early = self
+            .event(window, tx, |window, _| std::mem::take(&mut window.early))
+            .unwrap_or_default();
+        while let Some(typed) = early.pop_front() {
+            // An earlier key may have moved on: the rest is for whatever has the focus now.
+            let here = self.event(window, tx, |window, cx| {
+                if window.focus.as_ref().is_some_and(|f| f.text && f != focus) {
+                    return None;
+                }
+                let taken = matches!(&typed, Early::Key(_, event) if window.key_down(event, cx));
+                Some(!taken && window.focus.as_ref() == Some(focus))
+            });
+            match here.flatten() {
+                Some(true) => {}
+                Some(false) => continue,
+                None => {
+                    early.push_front(typed);
+                    self.event(window, tx, |window, _| window.early = early);
+                    return;
+                }
+            }
+            let Some(field) = self.fields.get_mut().get_mut(&id) else {
+                return;
+            };
+            let before = field.edit.text.to_string();
+            match &typed {
+                Early::Key(_, event) if event.keystroke.key == "enter" && !field.multiline => {
+                    let on_enter = field.on_enter.clone();
+                    self.event(window, tx, |window, cx| on_enter(window, cx));
+                    continue;
+                }
+                Early::Key(event, _) => {
+                    field.edit.key(event, None);
+                }
+                Early::Text(text) => field.edit.insert(text),
+            }
+            let text = field.edit.text.to_string();
+            if text != before {
+                let on_text = field.on_text.clone();
+                self.event(window, tx, |window, cx| on_text(text, window, cx));
+            }
+        }
     }
 }

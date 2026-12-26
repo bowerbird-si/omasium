@@ -15,7 +15,7 @@ use rune::{AppHandle, Cx, Drag, El, Ime, KeyEvent, Phase, PointerButton, Tx, el}
 use crate::app::Op;
 use crate::elements::{self, DragSource, Lower, ScrollHandle, key_name};
 use crate::field::Field;
-use crate::window::{Frame, Node, WindowSignal};
+use crate::window::{Early, Frame, Node, WindowSignal};
 use crate::*;
 
 /// How long the first window waits to hear which GPU draws it.
@@ -114,9 +114,9 @@ impl Host {
 
     /// Runs tasks that are ready and what they asked for. Whether a window has to draw.
     fn pump(&mut self, tx: &mut Tx) -> bool {
-        if crate::hold::began() {
-            let gliding = self.app.borrow().scrolled;
-            if let Some(id) = gliding {
+        for surface in crate::hold::rested() {
+            let resting = self.app.borrow().window_on(surface);
+            if let Some(id) = resting {
                 let _ = self.app.borrow_mut().with_window(id, Window::rest);
             }
         }
@@ -383,6 +383,7 @@ impl Host {
             return false;
         };
         let is_held = tx.key_repeat();
+        let rune_event = event;
         self.event(id, tx, |window, cx| {
             if down {
                 let event = KeyDownEvent {
@@ -390,7 +391,8 @@ impl Host {
                     is_held,
                     prefer_character_input: false,
                 };
-                window.key_down(&event, cx)
+                window.hold_early(Early::Key(rune_event.clone(), event.clone()))
+                    || window.key_down(&event, cx)
             } else {
                 window.key_up(&KeyUpEvent { keystroke }, cx);
                 false
@@ -405,6 +407,11 @@ impl Host {
             return false;
         };
         self.event(id, tx, |window, cx| {
+            if let Ime::Commit(text) = ime
+                && window.hold_early(Early::Text(text.to_string()))
+            {
+                return true;
+            }
             if window.text_field() {
                 return false;
             }
@@ -839,7 +846,6 @@ pub(crate) fn wheel(e: El, window: WindowId, node: usize) -> El {
                 None => (window.frame.clone(), node),
             };
             if wheel.precise {
-                cx.scrolled = Some(window.id());
                 window.scrolling = Some((frame.clone(), node));
                 if let Some(native) = &window.native {
                     crate::hold::listen(native);

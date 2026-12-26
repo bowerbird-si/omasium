@@ -322,8 +322,6 @@ pub struct App {
     pub(crate) windows: BTreeMap<WindowId, Option<Box<Window>>>,
     /// The window each view was last drawn in.
     pub(crate) drawn_in: HashMap<EntityId, WindowId>,
-    /// The window fingers last scrolled in.
-    pub(crate) scrolled: Option<WindowId>,
     effects: VecDeque<Effect>,
     updates: usize,
     flushing: bool,
@@ -362,7 +360,6 @@ impl App {
                 globals: HashMap::new(),
                 windows: BTreeMap::new(),
                 drawn_in: HashMap::new(),
-                scrolled: None,
                 effects: VecDeque::new(),
                 updates: 0,
                 flushing: false,
@@ -713,6 +710,14 @@ impl App {
                 .map_err(|_| anyhow!("window closed before it opened"))?;
             Ok(handle)
         })
+    }
+    /// The window on this Wayland surface.
+    pub(crate) fn window_on(&self, surface: usize) -> Option<WindowId> {
+        let on = |w: &Window| w.native.as_ref().and_then(crate::hold::surface) == Some(surface);
+        self.windows
+            .iter()
+            .find(|(_, w)| w.as_ref().is_some_and(|w| on(w)))
+            .map(|(id, _)| *id)
     }
     /// The windows where movement of the fingers is still being played back.
     pub(crate) fn playing(&self) -> Vec<WindowId> {
@@ -1400,6 +1405,44 @@ mod tests {
         assert!(!app.borrow().is_opening() && !app.borrow().is_unbuilt(second));
         assert!(AnyWindowHandle::new(second).downcast::<View>().is_none());
         assert!(AnyWindowHandle::new(first).downcast::<View>().is_some());
+    }
+
+    #[test]
+    fn keys_wait_for_a_field_that_is_not_on_screen_yet() {
+        let app = App::new_cell(Rc::new(Nothing));
+        let id = open(&app);
+        app.borrow_mut().build(id);
+        let press = |key: rune::Key, mods: rune::Mods| {
+            let event = KeyDownEvent {
+                keystroke: Keystroke::from_rune(&key, mods, None).unwrap(),
+                is_held: false,
+                prefer_character_input: false,
+            };
+            crate::window::Early::Key(rune::KeyEvent { key, mods }, event)
+        };
+        let letter = || press(rune::Key::Text("a".into()), rune::Mods::default());
+        let escape = || press(rune::Key::Escape, rune::Mods::default());
+        let ctrl = rune::Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        let field = FocusHandle::new().for_text();
+        app.borrow_mut()
+            .with_window(id, |window, _| {
+                window.set_focus(Some(FocusHandle::new()));
+                assert!(!window.hold_early(letter()), "a page isn't a field");
+                window.set_focus(Some(field.clone()));
+                assert!(!window.hold_early(press(rune::Key::Command('l'), ctrl)));
+                assert!(window.hold_early(letter()));
+                assert!(window.hold_early(press(rune::Key::Enter, rune::Mods::default())));
+                assert!(!window.hold_early(escape()));
+                assert_eq!(window.early.len(), 2);
+                window.field_focus = Some(field);
+                assert!(!window.hold_early(letter()), "Rune has the field");
+                window.set_focus(None);
+                assert!(window.early.is_empty());
+            })
+            .unwrap();
     }
 
     #[test]

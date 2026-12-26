@@ -475,7 +475,15 @@ impl Shell {
                 let supports_dmabuf = self.surface_registry.as_ref().is_some_and(|registry| {
                     to_consumer_capabilities(&registry.capabilities()).supports_dmabuf_import()
                 });
-                if has_wayland && supports_dmabuf {
+                // Changing over loads every page again, so a window whose pages fell back to
+                // software keeps them there. The next window tries the GPU.
+                let fell_back = self.host.as_ref().is_some_and(|host| {
+                    host.mode == RenderMode::Software && !host.shared.is_closed()
+                }) && self
+                    .surface_registry
+                    .as_ref()
+                    .is_some_and(|registry| registry.has_failed());
+                if has_wayland && supports_dmabuf && !fell_back {
                     RenderMode::Accelerated
                 } else {
                     RenderMode::Software
@@ -8482,7 +8490,9 @@ fn open_omasium_window(
     };
     let title = window_mode.window_title();
     let rollback = detached_transfer.clone();
+    let restore = session::RestoreGuard::new(snapshot.is_some(), cx);
     let opening = cx.open_window(options, move |window, cx| {
+        restore.built();
         window.set_window_title(title);
         let shell = cx.new(|cx| {
             Shell::new(

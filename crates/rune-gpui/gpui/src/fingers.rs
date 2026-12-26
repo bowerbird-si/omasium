@@ -77,7 +77,6 @@ impl Window {
         }
         if idle {
             let id = self.id();
-            cx.scrolled = Some(id);
             // Only to wake the app: `play_fingers` runs ahead of every task.
             cx.spawn(async move |cx| {
                 let playing = |cx: &mut App| {

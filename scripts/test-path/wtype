@@ -4,7 +4,7 @@
 The keymap wtype sends declares Alt and Super without mapping them, and Rune then never reports
 either (see docs/rune.md). Text this keymap can't type goes to the real wtype.
 """
-import itertools, os, socket, struct, subprocess, sys, time
+import ctypes, itertools, os, socket, struct, sys, time
 
 MODS = {"shift": 1, "ctrl": 4, "alt": 8, "logo": 64, "win": 64}
 KEYS = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "space": 57, "Home": 102, "Up": 103,
@@ -43,6 +43,19 @@ def plan(args):
                     return None
                 steps += [("-k", CHARS[char]), ("-s", delay)]
     return steps
+
+
+def us_keymap():
+    """The US keymap as text, from the xkbcommon library, which every Wayland app needs anyway."""
+    xkb = ctypes.CDLL("libxkbcommon.so.0")
+    for name in ("xkb_context_new", "xkb_keymap_new_from_names", "xkb_keymap_get_as_string"):
+        getattr(xkb, name).restype = ctypes.c_void_p
+    context = ctypes.c_void_p(xkb.xkb_context_new(0))
+    names = (ctypes.c_char_p * 5)(None, None, b"us", None, None)  # rules, model, layout, variant, options
+    keymap = context and ctypes.c_void_p(xkb.xkb_keymap_new_from_names(context, names, 0))
+    if not keymap:
+        sys.exit("xkbcommon has no US keymap")
+    return ctypes.string_at(xkb.xkb_keymap_get_as_string(keymap, 1))
 
 
 def main():
@@ -95,7 +108,7 @@ def main():
     seat, manager = (bound[interface] for interface in wanted)
     keyboard = new_id()
     send(manager, 0, struct.pack("=II", seat, keyboard))
-    keymap = subprocess.check_output(["xkbcli", "compile-keymap", "--layout", "us"]) + b"\0"
+    keymap = us_keymap() + b"\0"
     file = os.memfd_create("keymap")
     os.write(file, keymap)
     send(keyboard, 0, struct.pack("=II", 1, len(keymap)), [file])
