@@ -234,6 +234,10 @@ jobs:
         run: |
           # rust-cache can restore the build script's fingerprint without the
           # runtime files it copied to target/debug. Keep the cached download.
+          # It can also restore part of the Chromium download, which the build script would trust.
+          for cef in target/cef/*/cef_linux_*/; do
+            [ -s "$cef/archive.json" ] || rm -rf -- "$cef"
+          done
           cargo clean --locked --profile dev --package cef-dll-sys
           cargo test --locked --workspace --features cef --no-run
           test -s target/debug/libcef.so
