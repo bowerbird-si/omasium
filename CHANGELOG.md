@@ -1,12 +1,15 @@
 # Omasium changelog
 
-## Unreleased
+## v0.5.0 (2026-12-26)
 
 - Draw the window and controls with [Rune](docs/rune.md) instead of GPUI. Pages sit on rounded cards in one quiet surface, the highlight behind the chosen tab, search result or setting slides to the next one, and settings have real switches. Tabs, shortcuts, commands and profiles work as before.
 - `omasium --check-surface` now reports the GPU found and no longer draws a test pattern. Open `omasium://surface-test` to see one.
 - Stop reporting "Restored your windows after an interrupted session" after a normal exit.
 - Remove the engine's temporary folder in `/tmp` on exit. Each run used to leave about 2 MB there.
 - Tell screen readers whether switches and check boxes are on.
+- Ask before a link opens another app, such as a mail or chat program.
+- Ship the licences of the built-in Inter and IBM Plex Mono fonts.
+- Known limits: the first start after an update takes longer than before, the shell binary is about 20 MB larger, and scrolling in power-saver mode uses more CPU because it is no longer held at 30 frames per second.
 
 ## v0.4.4 (2026-12-23)
 
