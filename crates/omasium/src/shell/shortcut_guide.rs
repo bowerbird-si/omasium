@@ -350,6 +350,7 @@ pub fn render_shortcut_guide_modal(
                     div()
                         .id("shortcut-guide-pass-ctrl-k")
                         .role(Role::CheckBox)
+                        .aria_toggled(passthrough_ctrl_k && has_web_host)
                         .aria_label(pass_label.clone())
                         .flex()
                         .items_center()

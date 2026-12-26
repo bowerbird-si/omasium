@@ -65,6 +65,7 @@ inside chown 65534:65534 /opt/tests/target
 for script in live-smoke startup-smoke upgrade-smoke; do
   podman cp "scripts/$script" "$container:/opt/tests/scripts/"
 done
+podman cp scripts/test-path "$container:/opt/tests/scripts/"
 if [[ $format == deb ]]; then
   install_packages python3 sway grim wtype fonts-dejavu-core mesa-vulkan-drivers libegl1 libgl1-mesa-dri
 else

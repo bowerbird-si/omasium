@@ -1,7 +1,7 @@
 //! End-to-end Phase 2.4 integration tests wiring the real `omasium-cef --live`
 //! accelerated Vulkan producer (`GpuFrameProducer` + `OnAcceleratedPaint`) over
-//! the private `SOCK_SEQPACKET` + `SCM_RIGHTS` `FrameChannel` into GPUI's real
-//! `OwnedFrameConsumer` and `OffscreenSurfaceRenderer`.
+//! the private `SOCK_SEQPACKET` + `SCM_RIGHTS` `FrameChannel` into the shell's real
+//! `OwnedFrameConsumer`. `live-smoke` compares the pixels, in a real window.
 //!
 //! Uses only local `omasium://` documents (`journal.html`, `draft.html`) and an
 //! isolated private headless Sway compositor when exercising hardware DMA-BUF
@@ -25,17 +25,14 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpui::{
-    AtlasKey, Background, Bounds, ContentMask, Corners, Hsla, PlatformAtlas, PolychromeSprite,
-    Quad, RenderImageParams, ScaledPixels, Scene, point, size,
-};
-use gpui_renderer_wgpu::OffscreenSurfaceRenderer;
+use gpui_renderer_wgpu::ExternalSurfaceRegistry;
 use omasium::frame_channel::FrameChannel;
 use omasium::frame_protocol::{
     ConsumerCapabilities, ConsumerMessage, DeviceIdentity, DocumentId, GeometryRevision,
     ModifierCapability, PoolRebuildReason, ProducerMessage, SessionId, SurfaceKind,
 };
-use omasium::gpu_surface::{GpuFrameConsumer, OwnedFrameConsumer, to_consumer_capabilities};
+use omasium::gpu::vulkan::VulkanContext;
+use omasium::gpu_surface::{GpuFrameConsumer, OwnedFrameConsumer};
 use omasium::{
     Control, Event, FRAME_SESSION_ID_ENV, FRAME_SOCKET_FD_ENV, PageLayout, Route, Update,
     pixel_bytes, receive, send,
@@ -374,6 +371,44 @@ fn software_caps() -> ConsumerCapabilities {
     }
 }
 
+/// What a window on this machine's GPU would offer, or `None` without one that imports DMA-BUFs.
+fn hardware_caps() -> Option<ConsumerCapabilities> {
+    let gpu = VulkanContext::new_hardware(None).ok()?;
+    let identity = gpu.identity();
+    let caps = ConsumerCapabilities {
+        device_name: identity.device_name.clone(),
+        driver_name: identity.driver_name.clone(),
+        driver_info: identity.driver_info.clone(),
+        is_software_emulated: false,
+        max_texture_dimension_2d: 16_384,
+        device_identity: Some(DeviceIdentity {
+            vendor_id: identity.vendor_id,
+            device_id: identity.device_id,
+            device_uuid: identity.device_uuid,
+            driver_uuid: identity.driver_uuid,
+        }),
+        has_external_memory_fd: true,
+        has_external_memory_dma_buf: true,
+        has_drm_format_modifier: true,
+        has_external_semaphore_fd: true,
+        has_queue_family_foreign: identity.has_queue_family_foreign,
+        supported_bgra8_modifiers: gpu
+            .query_single_plane_modifiers()
+            .iter()
+            .map(|m| ModifierCapability {
+                modifier: m.modifier,
+                plane_count: m.plane_count,
+                sampled_importable: true,
+                max_width: m.max_width,
+                max_height: m.max_height,
+            })
+            .collect(),
+        missing_guarantees: Vec::new(),
+        ..software_caps()
+    };
+    caps.supports_dmabuf_import().then_some(caps)
+}
+
 #[test]
 fn accelerated_live_fails_closed_on_software_capabilities_without_cpu_fallback() {
     let session = SessionId(101);
@@ -464,11 +499,9 @@ fn accelerated_live_fails_closed_on_device_uuid_mismatch_without_cpu_fallback() 
 
 #[test]
 fn accelerated_live_fails_closed_on_incompatible_modifiers_without_cpu_fallback() {
-    let renderer = OffscreenSurfaceRenderer::new().expect("offscreen renderer");
-    let mut caps = to_consumer_capabilities(&renderer.capabilities());
-    if !caps.supports_dmabuf_import() {
+    let Some(mut caps) = hardware_caps() else {
         return;
-    }
+    };
     // Replace supported modifiers with an impossible vendor modifier.
     caps.supported_bgra8_modifiers = vec![ModifierCapability {
         modifier: 0x00fe_0000_0000_0001,
@@ -506,11 +539,9 @@ fn accelerated_live_fails_closed_on_incompatible_modifiers_without_cpu_fallback(
 
 #[test]
 fn accelerated_live_fails_closed_when_helper_runs_headless_without_gpu() {
-    let renderer = OffscreenSurfaceRenderer::new().expect("offscreen renderer");
-    let caps = to_consumer_capabilities(&renderer.capabilities());
-    if !caps.supports_dmabuf_import() {
+    let Some(caps) = hardware_caps() else {
         return;
-    }
+    };
 
     // Valid hardware consumer capabilities, but helper runs with
     // `--ozone-platform=headless --disable-gpu`.
@@ -546,90 +577,12 @@ fn accelerated_live_fails_closed_when_helper_runs_headless_without_gpu() {
     harness.shutdown_and_assert_clean();
 }
 
-fn build_overlay_scene(
-    renderer: &OffscreenSurfaceRenderer,
-    image_id: gpui::ImageId,
-    width: u32,
-    height: u32,
-) -> Scene {
-    let key = AtlasKey::Image(RenderImageParams {
-        image_id,
-        frame_index: 0,
-    });
-    let tile = renderer
-        .atlas()
-        .get_or_insert_with(key, &mut || {
-            panic!("CPU RenderImage builder must never run for GPU surface")
-        })
-        .unwrap()
-        .unwrap();
-    let full = Bounds {
-        origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
-        size: size(ScaledPixels(width as f32), ScaledPixels(height as f32)),
-    };
-    let overlay = Bounds {
-        origin: point(ScaledPixels(16.0), ScaledPixels(16.0)),
-        size: size(ScaledPixels(40.0), ScaledPixels(40.0)),
-    };
-    let mut scene = Scene::default();
-    scene.insert_primitive(PolychromeSprite {
-        order: 0,
-        pad: 0,
-        tile,
-        grayscale: false.into(),
-        opacity: 1.0,
-        bounds: full,
-        content_mask: ContentMask { bounds: full },
-        corner_radii: Corners::default(),
-    });
-    scene.insert_primitive(Quad {
-        order: 0,
-        border_style: gpui::BorderStyle::Solid,
-        bounds: overlay,
-        content_mask: ContentMask { bounds: full },
-        background: Background::from(Hsla {
-            h: 0.0,
-            s: 0.0,
-            l: 1.0,
-            a: 1.0,
-        }),
-        border_color: Hsla::default(),
-        corner_radii: Corners::default(),
-        border_widths: Default::default(),
-    });
-    scene.finish();
-    scene
-}
-
-fn count_approx_rgba(rgba: &[u8], expected: [u8; 4], tol: u8) -> usize {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .filter(|px| {
-            px[0].abs_diff(expected[0]) <= tol
-                && px[1].abs_diff(expected[1]) <= tol
-                && px[2].abs_diff(expected[2]) <= tol
-                && px[3].abs_diff(expected[3]) <= tol
-        })
-        .count()
-}
-
-fn pixel_at(rgba: &[u8], width: u32, x: u32, y: u32) -> [u8; 4] {
-    let i = ((y * width + x) * 4) as usize;
-    [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
-}
-
 #[test]
 fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recovery() {
-    let mut renderer = OffscreenSurfaceRenderer::new().expect("offscreen renderer");
-    let caps = to_consumer_capabilities(&renderer.capabilities());
-    if !caps.supports_dmabuf_import() {
-        eprintln!(
-            "skipping hardware accelerated live test: {}",
-            caps.unavailable_reason().unwrap_or_default()
-        );
+    let Some(caps) = hardware_caps() else {
+        eprintln!("skipping hardware accelerated live test: no GPU that imports DMA-BUFs");
         return;
-    }
+    };
 
     let Some(sway) = PrivateSway::try_start() else {
         eprintln!("skipping hardware accelerated live test: private headless sway unavailable");
@@ -638,8 +591,7 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
 
     let session = SessionId(201);
     let initial_layout = PageLayout::from_view(1, 800, 600, 1.0);
-    let registry = renderer.external_surfaces().clone();
-    let atlas = renderer.atlas().clone();
+    let registry = Arc::new(ExternalSurfaceRegistry::default());
     let mut consumer = OwnedFrameConsumer::new(
         registry.clone(),
         session,
@@ -664,7 +616,7 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
                     ..
                 }
             ) {
-                harness.send_frame_control(&ConsumerMessage::Capabilities(consumer.capabilities()));
+                harness.send_frame_control(&ConsumerMessage::Capabilities(caps.clone()));
             }
             harness.send_frame_control(&msg);
         }
@@ -688,11 +640,7 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
             flush_outgoing(consumer, harness);
             if is_expected_pool && let Some((token, prev)) = consumer.acquire_next_token() {
                 if let Some(old) = prev {
-                    atlas.remove(&AtlasKey::Image(RenderImageParams {
-                        image_id: old.image_id(),
-                        frame_index: 0,
-                    }));
-                    registry.poll_device(true);
+                    consumer.release_token_direct(&old);
                     flush_outgoing(consumer, harness);
                 }
                 if token.width() == expected_w && token.height() == expected_h {
@@ -708,24 +656,8 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
     // 1. Document 1: real `omasium://journal/` through CEF OnAcceleratedPaint -> GPUI wgpu!
     harness.recv_committed(1, Route::Journal, Duration::from_secs(10));
     consumer.set_document(DocumentId(1));
-    let token_doc1 = wait_for_presented(&mut consumer, &harness, 800, 600, 1);
+    wait_for_presented(&mut consumer, &harness, 800, 600, 1);
 
-    let scene1 = build_overlay_scene(&renderer, token_doc1.image_id(), 800, 600);
-    let rgba1 = renderer.render_scene_rgba(&scene1, 800, 600).unwrap();
-    // `#f6f3eb` warm paper background of fixtures/journal.html (RGBA [246, 243, 235, 255]).
-    let paper1 = count_approx_rgba(&rgba1, [246, 243, 235, 255], 4);
-    assert!(
-        paper1 > 100_000,
-        "expected journal.html paper background (#f6f3eb), found only {paper1} pixels"
-    );
-    // `#db643e` red sun or `#efd5a2` sky in journal.html SVG illustration.
-    let sky1 = count_approx_rgba(&rgba1, [239, 213, 162, 255], 6);
-    assert!(
-        sky1 > 5_000,
-        "expected journal.html SVG sky (#efd5a2), found only {sky1} pixels"
-    );
-    // GPUI white overlay composited ON TOP at (32, 32).
-    assert_eq!(pixel_at(&rgba1, 800, 32, 32), [255, 255, 255, 255]);
     assert_eq!(consumer.gpu_counters().cpu_upload_bytes, 0);
     assert_eq!(harness.software_paint_count(), 0);
 
@@ -733,73 +665,30 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
     harness.send_control(&Control::Navigate(Route::Draft));
     harness.recv_committed(2, Route::Draft, Duration::from_secs(10));
     if let Some(old) = consumer.set_document(DocumentId(2)) {
-        renderer.atlas().remove(&AtlasKey::Image(RenderImageParams {
-            image_id: old.image_id(),
-            frame_index: 0,
-        }));
-        registry.poll_device(true);
+        consumer.release_token_direct(&old);
     }
     flush_outgoing(&mut consumer, &harness);
 
-    let token_doc2 = wait_for_presented(&mut consumer, &harness, 800, 600, 1);
-    let scene2 = build_overlay_scene(&renderer, token_doc2.image_id(), 800, 600);
-    let rgba2 = renderer.render_scene_rgba(&scene2, 800, 600).unwrap();
-    // `draft.html` has `#f6f3eb` paper and NO `#efd5a2` SVG sky, plus `#21594c` green submit button!
-    let paper2 = count_approx_rgba(&rgba2, [246, 243, 235, 255], 4);
-    let sky2 = count_approx_rgba(&rgba2, [239, 213, 162, 255], 6);
-    let btn2 = count_approx_rgba(&rgba2, [33, 89, 76, 255], 6);
-    assert!(
-        paper2 > 100_000,
-        "draft.html paper pixels too low: {paper2}"
-    );
-    assert_eq!(
-        sky2, 0,
-        "stale journal.html SVG sky leaked into draft.html (found {sky2} pixels)!"
-    );
-    assert!(
-        btn2 > 1_000,
-        "expected draft.html #21594c submit button pixels, found {btn2}"
-    );
+    wait_for_presented(&mut consumer, &harness, 800, 600, 1);
     assert_eq!(consumer.gpu_counters().cpu_upload_bytes, 0);
 
     // 3. Navigation B -> A: `omasium://journal/` (document 3)
     harness.send_control(&Control::Navigate(Route::Journal));
     harness.recv_committed(3, Route::Journal, Duration::from_secs(10));
     if let Some(old) = consumer.set_document(DocumentId(3)) {
-        renderer.atlas().remove(&AtlasKey::Image(RenderImageParams {
-            image_id: old.image_id(),
-            frame_index: 0,
-        }));
-        registry.poll_device(true);
+        consumer.release_token_direct(&old);
     }
     flush_outgoing(&mut consumer, &harness);
 
-    let token_doc3 = wait_for_presented(&mut consumer, &harness, 800, 600, 1);
-    let scene3 = build_overlay_scene(&renderer, token_doc3.image_id(), 800, 600);
-    let rgba3 = renderer.render_scene_rgba(&scene3, 800, 600).unwrap();
-    let sky3 = count_approx_rgba(&rgba3, [239, 213, 162, 255], 6);
-    assert!(
-        sky3 > 5_000,
-        "expected journal.html SVG sky on doc 3 after A->B->A, found {sky3}"
-    );
-
+    wait_for_presented(&mut consumer, &harness, 800, 600, 1);
     // 4. Resize (GeometryRevision 1 -> 2, 800x600 -> 900x550 -> fresh PoolAllocate)
     if let Some(old) = consumer.set_geometry(GeometryRevision(2)) {
-        renderer.atlas().remove(&AtlasKey::Image(RenderImageParams {
-            image_id: old.image_id(),
-            frame_index: 0,
-        }));
-        registry.poll_device(true);
+        consumer.release_token_direct(&old);
     }
     flush_outgoing(&mut consumer, &harness);
     harness.send_control(&Control::Resize(PageLayout::from_view(2, 900, 550, 1.0)));
 
-    let token_resized = wait_for_presented(&mut consumer, &harness, 900, 550, 2);
-    let scene_resized = build_overlay_scene(&renderer, token_resized.image_id(), 900, 550);
-    let rgba_resized = renderer
-        .render_scene_rgba(&scene_resized, 900, 550)
-        .unwrap();
-    assert!(count_approx_rgba(&rgba_resized, [246, 243, 235, 255], 4) > 100_000);
+    wait_for_presented(&mut consumer, &harness, 900, 550, 2);
     assert_eq!(consumer.gpu_counters().cpu_upload_bytes, 0);
 
     // 5. Throttle hidden -> reveal requests fresh frame
@@ -808,19 +697,12 @@ fn accelerated_live_local_pages_end_to_end_navigation_resize_throttle_and_recove
     thread::sleep(Duration::from_millis(80));
     consumer.set_visible(true);
     flush_outgoing(&mut consumer, &harness);
-    let token_revealed = wait_for_presented(&mut consumer, &harness, 900, 550, 2);
-    let scene_rev = build_overlay_scene(&renderer, token_revealed.image_id(), 900, 550);
-    let _ = renderer.render_scene_rgba(&scene_rev, 900, 550).unwrap();
-
+    wait_for_presented(&mut consumer, &harness, 900, 550, 2);
     // 6. Simulated device loss -> rebuilds pool generation and presents fresh frame!
     let _ = registry.simulate_device_lost_for_test();
     let _ = consumer.sync_device_generation();
     flush_outgoing(&mut consumer, &harness);
-    let token_recovered = wait_for_presented(&mut consumer, &harness, 900, 550, 3);
-    let scene_rec = build_overlay_scene(&renderer, token_recovered.image_id(), 900, 550);
-    let rgba_rec = renderer.render_scene_rgba(&scene_rec, 900, 550).unwrap();
-    assert!(count_approx_rgba(&rgba_rec, [246, 243, 235, 255], 4) > 100_000);
-
+    wait_for_presented(&mut consumer, &harness, 900, 550, 3);
     assert_eq!(consumer.gpu_counters().cpu_upload_bytes, 0);
     assert_eq!(harness.software_paint_count(), 0);
     assert!(

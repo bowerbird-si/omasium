@@ -21,12 +21,11 @@ updates:
         patterns:
           - "cef"
           - "cef-*"
-      # Keep the GPUI rendering stack grouped together so version pins move atomically.
-      gpui-stack:
+      # Rune is pinned to a commit in two places that have to move together.
+      rune:
         patterns:
-          - "gpui"
-          - "gpui-*"
-          - "gpui_*"
+          - "rune"
+          - "rune-*"
       # Group routine minor/patch updates to keep PR noise low.
       rust-minor-and-patch:
         dependency-type: "production"
@@ -36,9 +35,8 @@ updates:
         exclude-patterns:
           - "cef"
           - "cef-*"
-          - "gpui"
-          - "gpui-*"
-          - "gpui_*"
+          - "rune"
+          - "rune-*"
       rust-dev-dependencies:
         dependency-type: "development"
         update-types:

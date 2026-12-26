@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise the GPUI window in a private, headless Wayland session on Linux."""
+"""Exercise the shell in a private, headless Wayland session on Linux."""
 
 import json
 import os
@@ -7,12 +7,15 @@ import platform
 import re
 import resource
 import signal
+import sqlite3
 import subprocess as sp
 import tempfile
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# This wtype comes with a whole keymap; with the usual one Rune hears no Alt or Super.
+os.environ["PATH"] = f"{ROOT / 'scripts/test-path'}:{os.environ['PATH']}"
 APP = Path(os.environ.get("OMASIUM_TEST_BIN_DIR", ROOT / "target/debug")) / "omasium"
 
 
@@ -88,6 +91,29 @@ def measure(pid):
     time.sleep(1)
     cpu = (ticks() - before) / os.sysconf("SC_CLK_TCK") / (time.monotonic() - start)
     return {"tree_pss_kib": pss, "processes": len(tree), "idle_cpu_percent": round(100 * cpu, 1)}
+
+
+def helper_profiles(pid):
+    """The temporary homes of the helpers under `pid`, which go when they do."""
+    homes = set()
+    for child in descendants(pid):
+        try:
+            for entry in Path(f"/proc/{child}/environ").read_bytes().split(b"\0"):
+                if entry.startswith(b"HOME=/tmp/omasium-") and b"/omasium-wl." not in entry:
+                    homes.add(Path(os.fsdecode(entry[5:])))
+        except OSError:
+            continue
+    return homes
+
+
+def ended_well(database):
+    """Whether the next start will take the last one for a crash."""
+    db = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
+    try:
+        rows = db.execute("SELECT value FROM app_preferences WHERE key = 'session.clean_exit'")
+        return rows.fetchall() == [("1",)]
+    finally:
+        db.close()
 
 
 def session_exists(leader):
@@ -216,20 +242,20 @@ def exercise(index, out, env):
                     run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 2)[1] == b"780 520",
                     "resize did not reach compositor",
                 )
-                # CEF receives the content area after the docked rail and top bar.
-                width, height = (780 - 232), (520 - 30)
+                # CEF receives what the rail, the top bar and the frame around the page leave.
+                width, height = (780 - 232 - 6 - 6), (520 - 32 - 6)
                 until(
                     lambda: any(
                         f"document 2 · first frame {width * s}×{height * s}"
                         in log.read_text()[before_resize:]
                         for s in (1, 2)
                     ),
-                    "resized content frame did not reach GPUI",
+                    "resized content frame did not reach the shell",
                 )
                 before_fractional = len(log.read_text())
                 run("swaymsg", "output HEADLESS-1 mode 1440x960 scale 1.5")
                 until(
-                    lambda: "document 2 · first frame 1092×915" in log.read_text()[before_fractional:],
+                    lambda: "document 2 · first frame 1074×903" in log.read_text()[before_fractional:],
                     "missing fractional-scale content frame",
                 )
                 shot("fractional")
@@ -243,6 +269,12 @@ def exercise(index, out, env):
                 expect("document 5 · committed omasium://journal/")
                 title("Following the Scheldt")
                 shot("back")
+                for _ in range(3):
+                    # Typing starts before the address field is on screen, and none of it is lost.
+                    keys("-M", "ctrl", "-k", "t", "-m", "ctrl", "-d", "5", "omasium://draft/", "-k", "Return")
+                    title("Write a note")
+                    keys(*chord("ctrl", "w"))
+                    title("Following the Scheldt")
             elif index == 2:
                 # The one loaded tab has a larger working set than Chromium's
                 # spare renderer. Use a pidfd and recheck ownership before exit.
@@ -261,6 +293,8 @@ def exercise(index, out, env):
                 shot("reloaded")
                 require(page_pixels().count(bytes.fromhex("f6f3eb")) > 50000, "missing article after reload")
             seen.update(descendants(app.pid))
+            homes = helper_profiles(app.pid)
+            require(homes and all(home.is_dir() for home in homes), "no temporary helper profile")
             if index == 3:
                 # Request another load and close in the same keyboard sequence.
                 keys("-M", "ctrl", "-k", "r", "-k", "w", "-m", "ctrl")
@@ -276,6 +310,9 @@ def exercise(index, out, env):
                 not re.search(rb'"app_id"\s*:\s*"omasium"', run("swaymsg", "-r", "-t", "get_tree")),
                 "window survived close",
             )
+            require(not any(home.exists() for home in homes), "temporary helper profile left behind")
+            database = Path(env["XDG_DATA_HOME"], "omasium", "omasium.sqlite")
+            require(ended_well(database), "a normal exit was noted as a crash")
             check_gpu_frames(env, log)
             return result
         finally:
@@ -711,18 +748,14 @@ def approval(out, env):
         str(Path(env["XDG_RUNTIME_DIR"]) / env["WAYLAND_DISPLAY"])
     )
     app = None
+    # Keep a keyboard on the seat when one-shot wtype processes exit. Keys sent before the shell has
+    # picked up a new one are lost, which takes longer than wtype waits on a busy machine.
+    keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "90000"], env=env)
     with (out / "approval.log").open("wb") as stream:
         try:
             app = launch(stream)
             if "--automation" in os.sys.argv:
-                # Keep the Wayland seat active when one-shot wtype processes exit.
-                keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "90000"], env=env)
-                try:
-                    time.sleep(0.25)
-                    checks = automation_checks()
-                finally:
-                    keyboard.terminate()
-                    keyboard.wait(timeout=4)
+                checks = automation_checks()
                 close(app)
                 return checks
             if "--inspect" in os.sys.argv:
@@ -851,6 +884,8 @@ def approval(out, env):
             sp.run(["grim", str(out / "approval.png")], check=False, timeout=5, env=env)
             raise
         finally:
+            keyboard.terminate()
+            keyboard.wait(timeout=4)
             pointer.close()
             server.shutdown()
             server.server_close()
@@ -1557,7 +1592,6 @@ printf '%s' "$item"
 
 def recovery(out, env):
     """Use the packaged shell's real keyboard and persistence paths."""
-    import sqlite3
 
     env = dict(env, XDG_DATA_HOME=env["XDG_DATA_HOME"] + "-restore")
     db = Path(env["XDG_DATA_HOME"]) / "omasium/omasium.sqlite"

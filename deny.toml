@@ -40,6 +40,8 @@ allow = [
     "NCSA",
     "CDLA-Permissive-2.0",
 ]
+# Inter and IBM Plex Mono, built into the shell. Packages carry packaging/licenses with them.
+exceptions = [{ allow = ["OFL-1.1"], crate = "rune-text-fonts" }]
 
 # Workspace crates carry `license = "MIT"` and `publish = false`.
 [licenses.private]
@@ -58,4 +60,5 @@ skip = []
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Rune has no releases yet; crates/rune-gpui pins a commit.
+allow-git = ["https://github.com/anomalyco/rune"]

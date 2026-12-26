@@ -211,6 +211,9 @@ pub fn run_frame_case(request: &FrameCaseRequest) -> io::Result<(CefObservation,
     Ok((observation, engine_banner))
 }
 
+/// How long a command may wait for a helper that doesn't read.
+const HELPER_STALL: Duration = Duration::from_secs(5);
+
 /// Cloneable sender to the single shared multi-tab `omasium-cef` helper process.
 #[derive(Clone)]
 pub struct HostSender(Arc<Mutex<UnixStream>>);
@@ -225,6 +228,33 @@ impl HostSender {
 
     pub fn send_view(&self, view_id: u64, control: Control) {
         self.send(&HostCommand::ViewControl { view_id, control });
+    }
+}
+
+/// The threads that see closed helpers off and then remove their temporary profiles.
+static REAPERS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Chromium's own processes may outlive the helper for a moment and still write here, which makes
+/// removing it fail halfway.
+fn remove_profile(profile: tempfile::TempDir) {
+    let path = profile.keep();
+    for _ in 0..40 {
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => return,
+        }
+    }
+    eprintln!("omasium: could not remove {}", path.display());
+}
+
+/// Waits, up to a few seconds, until every closed helper is gone. Goes last in `main`: a process
+/// that ends first leaves its helper's files behind.
+pub fn finish() {
+    let reapers = std::mem::take(&mut *REAPERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for reaper in reapers {
+        let _ = reaper.join();
     }
 }
 
@@ -348,6 +378,9 @@ impl HostSession {
                 target_fps.clamp(1, MAX_FRAME_RATE).to_string(),
             );
         let (socket, peer) = UnixStream::pair()?;
+        // A helper that stopped reading must not hold up the window, least of all while it closes.
+        // `HostSender` hangs up on it instead.
+        socket.set_write_timeout(Some(HELPER_STALL))?;
         let mut reader = BufReader::new(socket.try_clone()?);
 
         let (frame_channel, frame_rx, _child_frame_fd) = if mode == RenderMode::Accelerated {
@@ -481,8 +514,8 @@ impl Drop for HostSession {
         };
         let profile = self._profile.take();
         // Reap the CEF helper asynchronously so switching render modes or closing a window
-        // never blocks GPUI's UI thread for up to 4 seconds while Chromium flushes/exits.
-        let _ = thread::Builder::new()
+        // never blocks the UI thread for up to 4 seconds while Chromium flushes/exits.
+        let reaper = thread::Builder::new()
             .name("omasium-cef-reaper".into())
             .spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -500,8 +533,15 @@ impl Drop for HostSession {
                         }
                     }
                 }
-                drop(profile);
+                if let Some(profile) = profile {
+                    remove_profile(profile);
+                }
             });
+        if let Ok(reaper) = reaper {
+            let mut reapers = REAPERS.lock().unwrap_or_else(|e| e.into_inner());
+            reapers.retain(|earlier| !earlier.is_finished());
+            reapers.push(reaper);
+        }
     }
 }
 
@@ -509,6 +549,25 @@ impl Drop for HostSession {
 mod tests {
     use super::*;
     use omasium::ScaleMode;
+
+    #[test]
+    fn a_helper_that_stops_reading_is_hung_up_on() {
+        let (socket, _stalled) = UnixStream::pair().unwrap();
+        socket
+            .set_write_timeout(Some(Duration::from_millis(20)))
+            .unwrap();
+        let sender = HostSender(Arc::new(Mutex::new(socket)));
+        let started = Instant::now();
+        for view_id in 0..50_000 {
+            sender.send(&HostCommand::SetHidden {
+                view_id,
+                hidden: true,
+            });
+        }
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let socket = sender.0.lock().unwrap();
+        assert!(send(&*socket, &HostCommand::Shutdown).is_err());
+    }
 
     #[test]
     fn truncated_host_frame_never_reaches_the_window() {

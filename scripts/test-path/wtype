@@ -1,0 +1,148 @@
+#!/usr/bin/env python3
+"""`wtype` with a complete US keymap, for the smoke tests: put this directory first in PATH.
+
+The keymap wtype sends declares Alt and Super without mapping them, and Rune then never reports
+either (see docs/rune.md). Text this keymap can't type goes to the real wtype.
+"""
+import ctypes, itertools, os, socket, struct, sys, time
+
+MODS = {"shift": 1, "ctrl": 4, "alt": 8, "logo": 64, "win": 64}
+KEYS = {"Escape": 1, "BackSpace": 14, "Tab": 15, "Return": 28, "space": 57, "Home": 102, "Up": 103,
+        "Page_Up": 104, "Prior": 104, "Left": 105, "Right": 106, "End": 107, "Down": 108,
+        "Page_Down": 109, "Next": 109, "Insert": 110, "Delete": 111, "Menu": 127, "F11": 87, "F12": 88}
+KEYS |= {f"F{n}": 58 + n for n in range(1, 11)}
+NAMES = {"minus": "-", "equal": "=", "plus": "+", "comma": ",", "period": ".", "slash": "/", "backslash": "\\",
+         "bracketleft": "[", "bracketright": "]", "semicolon": ";", "apostrophe": "'", "grave": "`",
+         "question": "?", "greater": ">", "less": "<", "bar": "|", "underscore": "_"}
+CHARS = {" ": (57, 0), "\n": (28, 0), "\t": (15, 0)}
+for start, plain, shifted in [(2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+                              (30, "asdfghjkl;'`", 'ASDFGHJKL:"~'), (43, "\\zxcvbnm,./", "|ZXCVBNM<>?")]:
+    for i, (a, b) in enumerate(zip(plain, shifted)):
+        CHARS[a], CHARS[b] = (start + i, 0), (start + i, 1)
+
+
+def plan(args):
+    """What to do, or None if the real wtype has to."""
+    steps, delay, args = [], 0, iter(args)
+    for arg in args:
+        if arg in ("-M", "-m"):
+            steps.append((arg, MODS[next(args)]))
+        elif arg == "-s":
+            steps.append((arg, int(next(args)) / 1000))
+        elif arg == "-d":
+            delay = int(next(args)) / 1000
+        elif arg in ("-k", "-P", "-p"):
+            name = next(args)
+            key = (KEYS[name], 0) if name in KEYS else CHARS.get(NAMES.get(name, name))
+            if key is None:
+                return None
+            steps.append((arg, key))
+        else:
+            for char in next(args) if arg == "--" else arg:
+                if char not in CHARS:
+                    return None
+                steps += [("-k", CHARS[char]), ("-s", delay)]
+    return steps
+
+
+def us_keymap():
+    """The US keymap as text, from the xkbcommon library, which every Wayland app needs anyway."""
+    xkb = ctypes.CDLL("libxkbcommon.so.0")
+    for name in ("xkb_context_new", "xkb_keymap_new_from_names", "xkb_keymap_get_as_string"):
+        getattr(xkb, name).restype = ctypes.c_void_p
+    context = ctypes.c_void_p(xkb.xkb_context_new(0))
+    names = (ctypes.c_char_p * 5)(None, None, b"us", None, None)  # rules, model, layout, variant, options
+    keymap = context and ctypes.c_void_p(xkb.xkb_keymap_new_from_names(context, names, 0))
+    if not keymap:
+        sys.exit("xkbcommon has no US keymap")
+    return ctypes.string_at(xkb.xkb_keymap_get_as_string(keymap, 1))
+
+
+def main():
+    steps = plan(sys.argv[1:])
+    if steps is None:
+        os.execv("/usr/bin/wtype", ["wtype", *sys.argv[1:]])
+    path = os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"])
+    wire = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    wire.connect(path)
+
+    def send(target, opcode, body=b"", fds=()):
+        data = struct.pack("=II", target, (8 + len(body)) << 16 | opcode) + body
+        ancillary = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("i" * len(fds), *fds))]
+        wire.sendmsg([data], ancillary if fds else [])
+
+    def events():
+        """Everything up to the answer to a sync."""
+        done = new_id()
+        send(1, 0, struct.pack("=I", done))
+        buffer = b""
+        while True:
+            buffer += wire.recv(65536)
+            while len(buffer) >= 8:
+                source, head = struct.unpack("=II", buffer[:8])
+                if len(buffer) < head >> 16:
+                    break
+                body, buffer = buffer[8 : head >> 16], buffer[head >> 16 :]
+                if source == 1 and head & 0xFFFF == 0:
+                    sys.exit(f"wayland error {body!r}")
+                if source == done:
+                    return
+                yield source, head & 0xFFFF, body
+
+    # The server wants ids in order, without gaps.
+    new_id = itertools.count(2).__next__
+    registry = new_id()
+    send(1, 1, struct.pack("=I", registry))  # wl_display.get_registry
+    wanted, bound = ("wl_seat", "zwp_virtual_keyboard_manager_v1"), {}
+    for source, _, body in events():
+        if source != registry:
+            continue
+        name, size = struct.unpack("=II", body[:8])
+        interface = body[8 : 8 + size - 1].decode()
+        if interface in wanted and interface not in bound:
+            padded = body[4 : 8 + (size + 3 & ~3)]
+            bound[interface] = new_id()
+            send(registry, 0, struct.pack("=I", name) + padded + struct.pack("=II", 1, bound[interface]))
+    if len(bound) < 2:
+        sys.exit("the compositor has no virtual keyboard")
+    seat, manager = (bound[interface] for interface in wanted)
+    keyboard = new_id()
+    send(manager, 0, struct.pack("=II", seat, keyboard))
+    keymap = us_keymap() + b"\0"
+    file = os.memfd_create("keymap")
+    os.write(file, keymap)
+    send(keyboard, 0, struct.pack("=II", 1, len(keymap)), [file])
+
+    held, start = 0, time.monotonic()
+
+    def key(code, down):
+        send(keyboard, 1, struct.pack("=III", int((time.monotonic() - start) * 1000), code, down))
+
+    def modifiers(mask):
+        send(keyboard, 2, struct.pack("=IIII", mask, 0, 0, 0))
+
+    for what, value in steps:
+        if what == "-M":
+            modifiers(held := held | value)
+        elif what == "-m":
+            modifiers(held := held & ~value)
+        elif what == "-s":
+            for _ in events():
+                pass
+            time.sleep(value)
+        else:
+            code, shift = value
+            if shift and what != "-p":
+                modifiers(held | 1)
+            if what != "-p":
+                key(code, 1)
+            if what != "-P":
+                key(code, 0)
+            if shift and what != "-P":
+                modifiers(held)
+            time.sleep(0.002)
+    for _ in events():
+        pass
+
+
+main()

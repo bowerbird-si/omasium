@@ -153,6 +153,8 @@ if [[ ! -f LICENSE ]]; then
   exit 1
 fi
 install -m644 LICENSE "${BUNDLE}/share/licenses/omasium/LICENSE"
+# The fonts Rune builds into the shell.
+install -m644 packaging/licenses/{Inter,IBMPlexMono}-OFL.txt "${BUNDLE}/share/licenses/omasium/"
 
 # Test exactly the stripped bytes that will be shipped. A stock build may
 # advertise only its measured capabilities. A codec-enabled build must pass.
@@ -179,7 +181,7 @@ lock = tomllib.loads(lock_bytes.decode("utf-8"))
 deps = {
     p["name"]: p["version"]
     for p in lock.get("package", [])
-    if p.get("name") in ("gpui", "gpui_renderer_wgpu", "cef", "cef-dll-sys", "adblock", "mlua", "ring")
+    if p.get("name") in ("rune", "cef", "cef-dll-sys", "adblock", "mlua", "ring")
 }
 git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 rustc = subprocess.check_output(["rustc", "-V"], text=True).strip()
@@ -229,6 +231,8 @@ for flavor in zst gz; do
     "${BUNDLE_NAME}/lib/omasium/locales/en-US.pak" \
     "${BUNDLE_NAME}/share/metainfo/org.omasium.Browser.metainfo.xml" \
     "${BUNDLE_NAME}/share/licenses/omasium/LICENSE" \
+    "${BUNDLE_NAME}/share/licenses/omasium/Inter-OFL.txt" \
+    "${BUNDLE_NAME}/share/licenses/omasium/IBMPlexMono-OFL.txt" \
     "${BUNDLE_NAME}/BUILD_MANIFEST.json"; do
     if [[ ! -e "${VERIFY_ROOT}/${flavor}/${req}" ]]; then
       echo "Archive verification (${flavor}) missing expected entry: ${req}" >&2

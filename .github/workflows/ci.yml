@@ -184,7 +184,7 @@ jobs:
           CEF_PIN="$(python3 -c 'import tomllib, pathlib; d = tomllib.loads(pathlib.Path("crates/omasium/Cargo.toml").read_text())["dependencies"]["cef"]; print((d["version"] if isinstance(d, dict) else d).lstrip("=^~"))')"
           echo "cef_pin=${CEF_PIN}" >> "$GITHUB_OUTPUT"
 
-      - name: Install Linux native GPUI & CEF build dependencies
+      - name: Install Linux native shell & CEF build dependencies
         run: |
           scripts/ci-apt update
           scripts/ci-apt install -y --no-install-recommends \

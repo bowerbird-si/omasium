@@ -1,0 +1,60 @@
+[package]
+name = "gpui"
+# The version Omasium pins, so its manifest lines resolve here.
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+# Omasium asks GPUI for these; Rune always has Wayland and embeds its own fonts.
+wayland = []
+x11 = []
+font-kit = []
+
+[dependencies]
+# Rune's defaults without its developer tools, spelling, media players, PDF and what other systems
+# need.
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = [
+    "accessibility",
+    "animated",
+    "app-drag",
+    "autohint",
+    "cpu-boot",
+    "css-grid",
+    "dbus",
+    "desktop-shell",
+    "embedded-fonts",
+    "full-runtime",
+    "icons",
+    "layer-effects",
+    "native-surface",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "svg-raster",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "uber-shaders",
+    "virtual-list",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "wgsl-compiler",
+    "x11",
+] }
+gpui-macros = { path = "../gpui-macros" }
+accesskit = "0.24"
+anyhow = "1"
+async-task = "4.7"
+futures = "0.3"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "webp"] }
+# The same libwayland-client Rune opens, for what Rune doesn't ask the compositor. See src/hold.rs
+# and src/class.rs.
+rune-window = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+serde = { version = "1", features = ["derive"] }

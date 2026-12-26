@@ -534,12 +534,10 @@ impl TabSurface {
                 gpu_consumer = Some(consumer);
                 popup_gpu_consumer = Some(popup_consumer);
             } else if accelerated_unavailable.is_none() {
-                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
+                let reason = "the shell's GPU surface registry is not initialized".to_string();
                 eprintln!("omasium: accelerated surface unavailable · {reason}");
-                accelerated_unavailable = Some((
-                    reason,
-                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
-                ));
+                accelerated_unavailable =
+                    Some((reason, vec!["No active ExternalSurfaceRegistry".into()]));
             }
         }
 
@@ -874,7 +872,7 @@ impl Shell {
                 },
                 self.host.as_ref().map_or(60, |h| h.target_fps)
             ),
-            None => "Native GPUI".into(),
+            None => "Native".into(),
         };
         let active_surface = self.right_panel.active_surface;
         let is_about = active_surface
@@ -1294,12 +1292,10 @@ impl Shell {
                 release_wake_tx = Some(tx);
                 release_wake_rx = Some(rx);
             } else {
-                let reason = "GPUI wgpu renderer registry is not initialized".to_string();
+                let reason = "the shell's GPU surface registry is not initialized".to_string();
                 eprintln!("omasium: accelerated surface unavailable · {reason}");
-                accelerated_unavailable = Some((
-                    reason,
-                    vec!["No active gpui_renderer_wgpu ExternalSurfaceRegistry".into()],
-                ));
+                accelerated_unavailable =
+                    Some((reason, vec!["No active ExternalSurfaceRegistry".into()]));
             }
         }
 

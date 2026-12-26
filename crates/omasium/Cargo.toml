@@ -19,10 +19,11 @@ required-features = ["cef"]
 sha2 = "0.11"
 url = "2"
 ash = "0.38"
-gpui = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
-gpui-base = "=1.0.0"
-gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland", "font-kit"] }
-gpui_renderer_wgpu = { version = "=0.3.0", default-features = false, features = ["font-kit"] }
+# GPUI's interface, drawn by Rune. See crates/rune-gpui.
+gpui = { path = "../rune-gpui/gpui" }
+gpui-base = { path = "../rune-gpui/gpui-base" }
+gpui_platform = { path = "../rune-gpui/gpui_platform" }
+gpui_renderer_wgpu = { path = "../rune-gpui/gpui_renderer_wgpu" }
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
 async-channel = "2"

@@ -21,6 +21,11 @@ members = [
     "crates/omasium-sync",
     "crates/omasium-mcp",
     "crates/omasium-automation",
+    "crates/rune-gpui/gpui",
+    "crates/rune-gpui/gpui-macros",
+    "crates/rune-gpui/gpui-base",
+    "crates/rune-gpui/gpui_platform",
+    "crates/rune-gpui/gpui_renderer_wgpu",
 ]
 resolver = "3"
 
@@ -31,7 +36,7 @@ rust-version = "1.100"
 license = "MIT"
 
 [profile.dev]
-# Keep local GPUI builds small on the 16 GiB Asahi development machine.
+# Keep local builds small on the 16 GiB Asahi development machine.
 debug = 0
 
 # The CEF build script decompresses several GiB on a cold build.
@@ -42,11 +47,7 @@ opt-level = 3
 [profile.dev.package.adblock]
 opt-level = 3
 
-# Small isolated patches to pinned GPUI 0.3.0 crates:
-# - gpui_renderer_wgpu: external GPU surface registration, multi-plane (1..=4) DMA-BUF import & sync_file fences
-# - gpui_platform_linux: Wayland pointer hold gesture (zwp_pointer_gesture_hold_v1),
-#   wl_pointer::AxisStop forwarding for instant two-finger kinetic scroll braking,
-#   and primary wl_seat selection on multi-seat Wayland compositors
-[patch.crates-io]
-gpui_renderer_wgpu = { path = "patches/gpui_renderer_wgpu" }
-gpui_platform_linux = { path = "patches/gpui_platform_linux" }
+# Without a GPU, as in CI, Rune paints on the CPU. Unoptimized, opening the
+# palette blocks the window for about half a second.
+[profile.dev.package.rune-cpu-boot]
+opt-level = 3

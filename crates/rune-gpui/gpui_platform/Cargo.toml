@@ -1,0 +1,15 @@
+[package]
+name = "gpui_platform"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+wayland = []
+x11 = []
+font-kit = []
+
+[dependencies]
+gpui = { path = "../gpui" }

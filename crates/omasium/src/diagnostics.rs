@@ -635,7 +635,7 @@ pub fn skipped_case(request: FrameCaseRequest, reason: impl Into<String>) -> Fra
         import: AssertionResult::new(AssertionStatus::Untested, reason.clone()),
         presentation: AssertionResult::new(
             AssertionStatus::Untested,
-            "offscreen diagnostic does not present in GPUI",
+            "offscreen diagnostic does not present in a window",
         ),
     };
     FrameCaseReport {
@@ -659,7 +659,7 @@ pub fn evaluate_case(
     let import = evaluate_import(&request, &cef, callback.status, adapter);
     let presentation = AssertionResult::new(
         AssertionStatus::Untested,
-        "offscreen diagnostic does not present in GPUI",
+        "offscreen diagnostic does not present in a window",
     );
 
     let assertions = CaseAssertions {

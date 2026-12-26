@@ -32,6 +32,8 @@ import tempfile
 import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+# This wtype comes with a whole keymap; with the usual one Rune hears no Alt or Super.
+os.environ["PATH"] = f"{REPO_ROOT / 'scripts/test-path'}:{os.environ['PATH']}"
 DEFAULT_WIKI_URL = "https://en.wikipedia.org/wiki/Rust_(programming_language)"
 SECONDARY_WIKI_URL = "en.wikipedia.org/wiki/Wayland_(protocol)"
 

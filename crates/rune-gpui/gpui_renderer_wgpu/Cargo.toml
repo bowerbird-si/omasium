@@ -1,0 +1,14 @@
+[package]
+name = "gpui_renderer_wgpu"
+version = "0.3.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[features]
+default = []
+font-kit = []
+
+[dependencies]
+gpui = { path = "../gpui" }
+anyhow = "1"

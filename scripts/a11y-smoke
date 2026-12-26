@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise live GPUI + AccessKit + AT-SPI + CEF accessibility and recovery
+"""Exercise the live shell + AccessKit + AT-SPI + CEF accessibility and recovery
 inside a private headless Wayland compositor and private D-Bus / AT-SPI bus.
 
 No user compositor, desktop D-Bus session, Orca instance, or network is touched.
@@ -18,6 +18,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# This wtype comes with a whole keymap; with the usual one Rune hears no Alt or Super.
+os.environ["PATH"] = f"{ROOT / 'scripts/test-path'}:{os.environ['PATH']}"
 
 
 def require(condition, reason):
@@ -413,7 +415,7 @@ def run_atspi_checks(app_bin, out, env):
             try:
                 heading, back_link, heading_field, submit_btn, details_btn = until(
                     initial_nodes_ready,
-                    "live CEF accessibility nodes did not appear in GPUI AT-SPI tree",
+                    "live CEF accessibility nodes did not appear in the shell's AT-SPI tree",
                     timeout=12,
                 )
             except Exception:

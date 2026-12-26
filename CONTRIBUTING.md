@@ -58,7 +58,7 @@ Keep engine-specific CEF code confined to `crates/omasium/src/bin/omasium-cef/` 
 ## Pull Request Expectations
 
 1. Keep PRs focused and well-scoped.
-2. **Visual changes require live Wayland screenshots:** Any PR touching GPUI shell chrome, overlays, panels, Reader Mode, or theming must attach real Wayland screenshots — and a side-by-side **Before | After** table whenever changing existing UI.
+2. **Visual changes require live Wayland screenshots:** Any PR touching shell chrome, overlays, panels, Reader Mode, or theming must attach real Wayland screenshots — and a side-by-side **Before | After** table whenever changing existing UI.
 3. Never weaken security boundaries (Private isolation, `SO_PEERCRED`, CRX3 verification, Lua sandbox, WebAuthn `rpId` checks).
 4. Add unit or integration tests for new behavior and bug fixes.
 

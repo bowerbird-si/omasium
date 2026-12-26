@@ -1,5 +1,13 @@
 # Omasium changelog
 
+## Unreleased
+
+- Draw the window and controls with [Rune](docs/rune.md) instead of GPUI. Pages sit on rounded cards in one quiet surface, the highlight behind the chosen tab, search result or setting slides to the next one, and settings have real switches. Tabs, shortcuts, commands and profiles work as before.
+- `omasium --check-surface` now reports the GPU found and no longer draws a test pattern. Open `omasium://surface-test` to see one.
+- Stop reporting "Restored your windows after an interrupted session" after a normal exit.
+- Remove the engine's temporary folder in `/tmp` on exit. Each run used to leave about 2 MB there.
+- Tell screen readers whether switches and check boxes are on.
+
 ## v0.4.4 (2026-12-23)
 
 - Add **Open link in background tab** as the second option in the link context menu so you can queue links without leaving the current page.

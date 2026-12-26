@@ -47,7 +47,7 @@ def run(work, dest, revision, clean):
         "desktop": env.get("XDG_CURRENT_DESKTOP"),
         "rustc": subprocess.check_output(["rustc", "-V"], cwd=work, text=True).strip(),
         "dependencies": {p["name"]: p["version"] for p in lock["package"]
-                         if p["name"] in ("gpui", "cef", "cef-dll-sys")},
+                         if p["name"] in ("rune", "cef", "cef-dll-sys")},
         "lock_sha256": sha256(work / "Cargo.lock"),
         "fixture_sha256": sha256(work / "fixtures/review.html"),
         "checks": steps,
