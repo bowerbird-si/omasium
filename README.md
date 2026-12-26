@@ -473,7 +473,7 @@ Questions, help and ideas: join the Bowerbird community on [Discord](https://bow
 
 ## License
 
-Omasium is open-source software licensed under the [MIT License](LICENSE). Third-party Chromium/CEF notices ship alongside release bundles in `CHROMIUM_CREDITS.html`.
+Omasium is open-source software licensed under the [MIT License](LICENSE). Third-party Chromium/CEF notices ship alongside release bundles in `CHROMIUM_CREDITS.html`. The shell's built-in fonts, Inter and IBM Plex Mono, are under the [SIL Open Font License](packaging/licenses).
 
 <br />
 

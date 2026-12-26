@@ -40,6 +40,8 @@ allow = [
     "NCSA",
     "CDLA-Permissive-2.0",
 ]
+# Inter and IBM Plex Mono, built into the shell. Packages carry packaging/licenses with them.
+exceptions = [{ allow = ["OFL-1.1"], crate = "rune-text-fonts" }]
 
 # Workspace crates carry `license = "MIT"` and `publish = false`.
 [licenses.private]
