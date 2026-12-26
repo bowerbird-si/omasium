@@ -111,6 +111,12 @@ impl AutomationCdpRuntime {
             },
         );
 
+        if method == "Input.dispatchMouseEvent" {
+            // Nudge OSR compositor without stealing OS window focus so pointer
+            // events can ACK promptly when the view is mapped.
+            host.invalidate(PaintElementType::VIEW);
+        }
+
         let sent = host.send_dev_tools_message(Some(&bytes));
         if sent == 0 {
             self.pending.lock().unwrap().remove(&cdp_id);
@@ -202,6 +208,58 @@ impl AutomationCdpRuntime {
                     });
                 }
             }
+        }
+    }
+
+    fn handle_raw_session_message(&self, view_id: u64, bytes: &[u8]) {
+        // Flattened OOPIF session replies (`sessionId` + `id`) can bypass CEF's
+        // `on_dev_tools_method_result` callback, so inspect raw messages when they
+        // carry a `sessionId` and resolve any matching pending automation request.
+        if !bytes.windows(9).any(|w| w == b"sessionId") {
+            return;
+        }
+        let Ok(val) = serde_json::from_slice::<Value>(bytes) else {
+            return;
+        };
+        if val.get("sessionId").and_then(Value::as_str).is_none() {
+            return;
+        }
+        let Some(message_id) = val
+            .get("id")
+            .and_then(Value::as_i64)
+            .and_then(|v| i32::try_from(v).ok())
+        else {
+            return;
+        };
+        let pending = {
+            let mut guard = self.pending.lock().unwrap();
+            match guard.get(&message_id) {
+                Some(entry) if entry.view_id == view_id => guard.remove(&message_id),
+                _ => None,
+            }
+        };
+        let Some(req) = pending else {
+            return;
+        };
+        let PendingCdpKind::Automation { request_id } = req.kind else {
+            return;
+        };
+        if let Some(err) = val.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("CDP method '{}' failed", req.method));
+            self.emit_error(req.view_id, request_id, &msg);
+        } else {
+            let result = val.get("result").cloned().unwrap_or_else(|| json!({}));
+            (self.emit)(HelperExtensionEvent::CdpResponse {
+                view_id: req.view_id,
+                request_id,
+                ok: true,
+                result,
+                error: None,
+            });
         }
     }
 
@@ -301,6 +359,18 @@ wrap_dev_tools_message_observer! {
     }
 
     impl DevToolsMessageObserver {
+        fn on_dev_tools_message(
+            &self,
+            _browser: Option<&mut Browser>,
+            message: Option<&[u8]>,
+        ) -> i32 {
+            if let Some(bytes) = message {
+                self.runtime.handle_raw_session_message(self.view_id, bytes);
+            }
+            // Return 0 so CEF continues dispatching to other observers.
+            0
+        }
+
         fn on_dev_tools_method_result(
             &self,
             _browser: Option<&mut Browser>,

@@ -3174,12 +3174,50 @@ impl ShellController {
         !self.is_private_workspace_active() && !self.closed_tabs.is_empty()
     }
 
-    /// Navigate a specific tab to `page`.
+    /// Wake a cold, hibernated, or frozen tab into a live hidden background view
+    /// without changing the window's active tab or stealing focus.
+    pub fn wake_tab_in_background(
+        &mut self,
+        tab_id: TabId,
+    ) -> Result<(ViewId, Vec<EngineEffect>), CoreError> {
+        let view_id = self.state.wake_tab(tab_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok((view_id, self.engine.drain_effects()))
+    }
+
+    /// Protect (or unprotect) a tab from automatic RAM freezing and hibernation
+    /// while an agent is actively controlling it in the background.
+    pub fn set_tab_agent_protection(
+        &mut self,
+        tab_id: TabId,
+        grant_key: &str,
+        active: bool,
+    ) -> Vec<EngineEffect> {
+        if active {
+            let _ = self
+                .state
+                .add_tab_grant(tab_id, grant_key, Some(&mut self.engine));
+        } else {
+            let _ = self.state.remove_tab_grant(tab_id, grant_key);
+        }
+        let _ = self.state.process_engine_events(&mut self.engine);
+        self.engine.drain_effects()
+    }
+
+    /// Navigate a specific tab to `page` without stealing active tab focus.
     pub fn navigate_tab(
         &mut self,
         tab_id: TabId,
         page: Page,
     ) -> Result<Vec<EngineEffect>, CoreError> {
+        // Thaw frozen background views silently before navigating so load starts immediately.
+        if self
+            .state
+            .tab(tab_id)
+            .is_some_and(|t| t.tier() == TabLifecycleTier::T3Frozen)
+        {
+            let _ = self.state.wake_tab(tab_id, &mut self.engine);
+        }
         self.state
             .navigate_tab(tab_id, page.address(), &mut self.engine)?;
         let _ = self.state.process_engine_events(&mut self.engine);
@@ -3193,6 +3231,26 @@ impl ShellController {
             return Ok(effects);
         };
         self.navigate_tab(tab_id, page)
+    }
+
+    /// Reload a specific tab without stealing active tab focus (waking a cold/frozen
+    /// tab silently in the background if needed).
+    pub fn reload_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        let has_live_unfrozen = self
+            .state
+            .tab(tab_id)
+            .is_some_and(|t| t.view_id.is_some() && t.tier() != TabLifecycleTier::T3Frozen);
+        if has_live_unfrozen {
+            self.state.reload_tab(tab_id, &mut self.engine)?;
+        } else {
+            let had_view = self.state.tab(tab_id).and_then(|t| t.view_id).is_some();
+            let _ = self.state.wake_tab(tab_id, &mut self.engine)?;
+            if had_view {
+                self.state.reload_tab(tab_id, &mut self.engine)?;
+            }
+        }
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
     }
 
     /// Reload the active tab (waking/recreating its view if the CEF host crashed).
@@ -3211,11 +3269,39 @@ impl ShellController {
         Ok(self.engine.drain_effects())
     }
 
+    /// Navigate backward in a specific tab's history without stealing active tab focus.
+    pub fn go_back_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        if self
+            .state
+            .tab(tab_id)
+            .is_some_and(|t| t.tier() == TabLifecycleTier::T3Frozen)
+        {
+            let _ = self.state.wake_tab(tab_id, &mut self.engine);
+        }
+        self.state.go_back(tab_id, &mut self.engine)?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
     pub fn go_back_active(&mut self) -> Result<Vec<EngineEffect>, CoreError> {
         let Some(tab_id) = self.active_tab_id() else {
             return Ok(Vec::new());
         };
         let _ = self.state.go_back(tab_id, &mut self.engine);
+        let _ = self.state.process_engine_events(&mut self.engine);
+        Ok(self.engine.drain_effects())
+    }
+
+    /// Navigate forward in a specific tab's history without stealing active tab focus.
+    pub fn go_forward_tab(&mut self, tab_id: TabId) -> Result<Vec<EngineEffect>, CoreError> {
+        if self
+            .state
+            .tab(tab_id)
+            .is_some_and(|t| t.tier() == TabLifecycleTier::T3Frozen)
+        {
+            let _ = self.state.wake_tab(tab_id, &mut self.engine);
+        }
+        self.state.go_forward(tab_id, &mut self.engine)?;
         let _ = self.state.process_engine_events(&mut self.engine);
         Ok(self.engine.drain_effects())
     }
@@ -6315,6 +6401,63 @@ mod tests {
             !priv_attach_fx
                 .iter()
                 .any(|fx| matches!(fx, EngineEffect::CreateCefView { .. }))
+        );
+    }
+
+    #[test]
+    fn background_agent_tab_resists_freezing_and_wakes_silently_without_focus_steal() {
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://owner.example/docs".into())),
+            None,
+        );
+        let owner_tab = ctrl.active_tab_id().unwrap();
+        let (agent_tab, _) = ctrl
+            .open_new_tab(
+                Page::Web(Route::Web("https://agent.example/dashboard".into())),
+                Some(owner_tab),
+                false,
+            )
+            .unwrap();
+        assert_eq!(ctrl.active_tab_id(), Some(owner_tab));
+
+        // While protected by an active agent-control grant, background freezing skips `agent_tab`.
+        let _ = ctrl.set_tab_agent_protection(agent_tab, "agent-control", true);
+        let (protected_frozen, protected_fx) = ctrl.freeze_idle_tabs_now();
+        assert_eq!(
+            protected_frozen, 0,
+            "active agent-controlled background tab must not be frozen"
+        );
+        assert!(protected_fx.is_empty());
+
+        // Once the grant is cleared, freezing can proceed normally.
+        let _ = ctrl.set_tab_agent_protection(agent_tab, "agent-control", false);
+        let (frozen_count, freeze_fx) = ctrl.freeze_idle_tabs_now();
+        assert_eq!(frozen_count, 1);
+        let agent_vid = ctrl.tab(agent_tab).unwrap().view_id.unwrap();
+        assert!(freeze_fx.iter().any(|fx| matches!(
+            fx,
+            EngineEffect::SetWebLifecycleState { view_id, frozen: true } if *view_id == agent_vid
+        )));
+        ctrl.on_web_lifecycle_state_applied(agent_vid, true, true);
+        assert_eq!(
+            ctrl.tab(agent_tab).unwrap().tier(),
+            TabLifecycleTier::T3Frozen
+        );
+
+        // Waking the frozen background tab for automation thaws it silently without activating it.
+        let (woken_vid, wake_fx) = ctrl.wake_tab_in_background(agent_tab).unwrap();
+        assert_eq!(woken_vid, agent_vid);
+        assert_eq!(
+            ctrl.active_tab_id(),
+            Some(owner_tab),
+            "wake_tab_in_background must never steal active tab focus"
+        );
+        assert!(
+            wake_fx.iter().any(|fx| matches!(
+                fx,
+                EngineEffect::SetWebLifecycleState { view_id, frozen: false } if *view_id == agent_vid
+            )),
+            "expected thaw effect for frozen background tab: {wake_fx:?}"
         );
     }
 }

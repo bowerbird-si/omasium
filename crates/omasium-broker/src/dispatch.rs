@@ -1678,6 +1678,8 @@ impl<E: Engine> BrokerHost<E> {
                         "muted": false,
                         "audible": tab.lifecycle.audible,
                         "split_pane": Value::Null,
+                        "agent_controlled": false,
+                        "agent_label": Value::Null,
                     }));
                 }
                 rail_tab_nodes.push(json!({

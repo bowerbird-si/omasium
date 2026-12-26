@@ -135,6 +135,38 @@ impl Theme {
         Self::mix_rgb(self.background, self.selection, 0.45)
     }
 
+    /// Distinct theme-harmonized accent color for agent-controlled tabs (uses palette magenta
+    /// `ansi[5]`, falling back to cyan `ansi[6]` if `ansi[5]` matches the primary `accent`).
+    #[must_use]
+    pub fn agent_accent(&self) -> u32 {
+        let candidate = self.ansi[5];
+        if candidate != self.accent {
+            candidate
+        } else {
+            self.ansi[6]
+        }
+    }
+
+    /// Subtle background tint for tabs currently driven by an automation agent.
+    #[must_use]
+    pub fn agent_wash(&self) -> u32 {
+        Self::mix_rgb(
+            self.background,
+            self.agent_accent(),
+            if self.is_light() { 0.14 } else { 0.16 },
+        )
+    }
+
+    /// Crisp border color for agent-controlled tab rows and badges.
+    #[must_use]
+    pub fn agent_border(&self) -> u32 {
+        Self::mix_rgb(
+            self.background,
+            self.agent_accent(),
+            if self.is_light() { 0.42 } else { 0.48 },
+        )
+    }
+
     /// Quiet floating elevation shadow matching `0 22px 65px` (~40% black dark / warm light).
     #[must_use]
     pub fn card_shadow(&self) -> Vec<BoxShadow> {
@@ -564,5 +596,18 @@ mod tests {
         assert!(is_theme_file(Path::new(
             "/tmp/omarchy/current/theme/light.mode"
         )));
+    }
+
+    #[test]
+    fn agent_tab_palette_stays_distinct_from_primary_accent() {
+        let dark = Theme::default();
+        assert_ne!(dark.agent_accent(), dark.accent);
+        assert_ne!(dark.agent_wash(), dark.background);
+        assert_ne!(dark.agent_border(), dark.background);
+
+        let mut magenta_accent = Theme::default();
+        magenta_accent.accent = magenta_accent.ansi[5];
+        assert_eq!(magenta_accent.agent_accent(), magenta_accent.ansi[6]);
+        assert_ne!(magenta_accent.agent_accent(), magenta_accent.accent);
     }
 }

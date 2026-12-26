@@ -3,6 +3,37 @@ use super::*;
 use omasium_protocol::{ActionResponse, ActionStatus};
 use serde_json::json;
 
+/// Raise an Omasium window to the desktop foreground via GPUI activation plus
+/// non-blocking Hyprland IPC `focuswindow` fallback so explicit handoffs
+/// (`tab.activate`, `tab.focus`, `window.focus`) surface across workspaces.
+pub(crate) fn raise_window_to_foreground(window: &mut Window, title_hint: Option<String>) {
+    window.activate_window();
+    let pid = i64::from(std::process::id());
+    let _ = std::thread::Builder::new()
+        .name("omasium-window-raise".into())
+        .spawn(move || {
+            let hypr = omasium_omarchy::HyprlandClient::discover();
+            if !hypr.is_available() {
+                return;
+            }
+            if let Some(hint) = title_hint.as_deref().filter(|s| !s.is_empty())
+                && matches!(
+                    hypr.focus_omasium_window(&omasium_omarchy::WindowFocusTarget::PidAndTitle {
+                        pid,
+                        title_contains: Some(hint.to_owned()),
+                    }),
+                    Ok(omasium_omarchy::FocusOutcome::Focused { .. })
+                )
+            {
+                return;
+            }
+            let _ = hypr.focus_omasium_window(&omasium_omarchy::WindowFocusTarget::PidAndTitle {
+                pid,
+                title_contains: None,
+            });
+        });
+}
+
 // A GPUI browser window owns one core window per visited workspace. Only
 // owner discovery and explicit activation may cross that workspace boundary.
 fn discoverable(shell: &Shell, id: omasium_core::WindowId) -> bool {
@@ -161,7 +192,14 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                 .is_some_and(|app| app.id == launch.id)
         }) {
             let id = entity.read(cx).controller.window_id().to_string();
-            let response = match handle.update(cx, |_, w, _| w.activate_window()) {
+            let title_hint = entity
+                .read(cx)
+                .controller
+                .active_tab()
+                .map(|t| t.title.clone());
+            let response = match handle.update(cx, |_, w, _| {
+                raise_window_to_foreground(w, title_hint);
+            }) {
                 Ok(()) => ActionResponse::ok(
                     request,
                     json!({"window_id":id,"focused":true,"app_id":launch.id}),
@@ -353,8 +391,18 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
     }
     if owner && action == "window.focus" {
         let id = entity.read(cx).controller.window_id().to_string();
-        let response = match handle.update(cx, |_, window, _| window.activate_window()) {
-            Ok(()) => ActionResponse::ok(request, json!({"window_id":id,"focused":true})),
+        let title_hint = entity
+            .read(cx)
+            .controller
+            .active_tab()
+            .map(|t| t.title.clone());
+        let response = match handle.update(cx, |_, window, _| {
+            raise_window_to_foreground(window, title_hint);
+        }) {
+            Ok(()) => ActionResponse::ok(
+                request,
+                json!({"window_id":id,"focused":true,"window_raised":true}),
+            ),
             Err(_) => ActionResponse::err(
                 request,
                 ActionStatus::StaleTarget,

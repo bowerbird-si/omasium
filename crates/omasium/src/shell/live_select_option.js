@@ -67,7 +67,27 @@
     return out;
   }
 
+  function viewportOffsetFor(node) {
+    let x = 0, y = 0;
+    try {
+      const globalWin = typeof window !== 'undefined' ? window : globalThis;
+      let win = node && node.ownerDocument && node.ownerDocument.defaultView;
+      let guard = 0;
+      while (win && win !== globalWin && win.frameElement && guard++ < 8) {
+        const fe = win.frameElement;
+        const pWin = (fe.ownerDocument && fe.ownerDocument.defaultView) || globalWin;
+        const fr = fe.getBoundingClientRect();
+        const cs = pWin.getComputedStyle(fe);
+        x += fr.left + (parseFloat(cs.borderLeftWidth) || 0) + (parseFloat(cs.paddingLeft) || 0);
+        y += fr.top + (parseFloat(cs.borderTopWidth) || 0) + (parseFloat(cs.paddingTop) || 0);
+        win = pWin;
+      }
+    } catch (_) {}
+    return { x, y };
+  }
+
   function queryVisibleAriaOptions(el) {
+    const elDoc = el.ownerDocument || document;
     const root = el.getRootNode();
     const candidates = new Set();
     const addFrom = container => {
@@ -77,7 +97,8 @@
     const controlled = (el.getAttribute('aria-controls') || el.getAttribute('aria-owns') || '').trim();
     if (controlled) {
       for (const id of controlled.split(/\s+/).filter(Boolean)) {
-        const list = root.getElementById ? root.getElementById(id) : document.getElementById(id);
+        const list = (root && typeof root.getElementById === 'function' ? root.getElementById(id) : null)
+          || (typeof elDoc.getElementById === 'function' ? elDoc.getElementById(id) : null);
         addFrom(list);
       }
     }
@@ -90,11 +111,13 @@
           if (child.shadowRoot) walk(child.shadowRoot);
         }
       };
-      walk(document);
+      walk(elDoc);
     }
     return Array.from(candidates).filter(opt => {
       if (!opt.isConnected || opt.hidden || opt.closest('[aria-hidden="true"],[inert]')) return false;
-      const cs = getComputedStyle(opt);
+      const globalWin = typeof window !== 'undefined' ? window : globalThis;
+      const optWin = (opt.ownerDocument && opt.ownerDocument.defaultView) || globalWin;
+      const cs = optWin.getComputedStyle(opt);
       if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) <= 0) return false;
       const r = opt.getBoundingClientRect();
       return r.width > 0 && r.height > 0;
@@ -143,6 +166,7 @@
         available_options: opts.slice(0, 64).map(({ label, selected, disabled }) => ({ label, selected, disabled }))
       });
     }
+    try { nativeSelect.ownerDocument?.defaultView?.focus?.(); } catch (_) {}
     nativeSelect.focus();
     nativeSelect.selectedIndex = chosen.index;
     nativeSelect.options[chosen.index].selected = true;
@@ -181,7 +205,8 @@
     const disabled = Boolean(opt.matches(':disabled') || opt.getAttribute('aria-disabled') === 'true' || opt.closest('[inert],[aria-disabled="true"]'));
     const selected = opt.getAttribute('aria-selected') === 'true' || opt.getAttribute('aria-checked') === 'true';
     const r = opt.getBoundingClientRect();
-    return { opt, label, disabled, selected, point: { x: r.x + r.width / 2, y: r.y + r.height / 2 } };
+    const off = viewportOffsetFor(opt);
+    return { opt, label, disabled, selected, point: { x: off.x + r.x + r.width / 2, y: off.y + r.y + r.height / 2 } };
   });
   const matches = described.filter(o => o.label === wanted);
   if (!matches.length) {

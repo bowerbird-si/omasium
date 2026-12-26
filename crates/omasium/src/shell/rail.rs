@@ -25,7 +25,7 @@ use gpui_base::input::{Input as RailInput, InputState};
 use omasium_core::{FolderId, FolderKind, PinId, RailEntry, TabId, TabLifecycleTier};
 use omasium_engine::ViewId;
 
-use crate::{Shell, Theme};
+use crate::{AgentTabBadge, Shell, Theme};
 
 use super::cef_engine::{RailDropTarget, ShellController};
 use super::icons::{Icon, icon_svg, keybind_tooltip, render_site_favicon, workspace_icon};
@@ -139,6 +139,7 @@ struct PinRow {
     is_cold: bool,
     audible: bool,
     muted: bool,
+    agent_control: Option<AgentTabBadge>,
 }
 
 struct FolderBlock {
@@ -172,6 +173,7 @@ struct TabRow {
     is_hibernated: bool,
     audible: bool,
     muted: bool,
+    agent_control: Option<AgentTabBadge>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -330,6 +332,7 @@ pub fn render_left_rail(
             is_hibernated: tier == TabLifecycleTier::T4Hibernated,
             audible: audio.audible,
             muted: audio.muted,
+            agent_control: shell.agent_tab_badge(tab_id),
         })
     };
 
@@ -357,6 +360,7 @@ pub fn render_left_rail(
             is_cold,
             audible: audio.audible,
             muted: audio.muted,
+            agent_control: pin.tab_id.and_then(|tid| shell.agent_tab_badge(tid)),
         })
     };
 
@@ -540,14 +544,90 @@ pub fn render_left_rail(
             })
     };
 
-    let active_pill = move |is_active: bool| {
-        div()
-            .flex_none()
-            .w(px(2.))
-            .h(px(14.))
-            .rounded(px(1.))
-            .when(is_active, |el| el.bg(rgb(theme_accent)))
+    let agent_accent_color = theme.agent_accent();
+    let agent_wash_color = theme.agent_wash();
+    let agent_border_color = theme.agent_border();
+    let theme_warning = theme.warning;
+
+    let active_pill = move |is_active: bool, agent_control: Option<&AgentTabBadge>| {
+        if let Some(badge) = agent_control {
+            let pill_color = if badge.paused {
+                theme_warning
+            } else {
+                agent_accent_color
+            };
+            div()
+                .flex_none()
+                .w(px(3.))
+                .h(px(16.))
+                .rounded(px(1.5))
+                .bg(rgb(pill_color))
+        } else {
+            div()
+                .flex_none()
+                .w(px(2.))
+                .h(px(14.))
+                .rounded(px(1.))
+                .when(is_active, |el| el.bg(rgb(theme_accent)))
+        }
     };
+
+    let render_agent_badge =
+        |id_prefix: &'static str, slot: usize, badge: &AgentTabBadge, is_active: bool| {
+            let accent = if badge.paused {
+                theme_warning
+            } else {
+                agent_accent_color
+            };
+            let bg = Theme::mix_rgb(
+                theme.background,
+                accent,
+                if theme.is_light() { 0.18 } else { 0.24 },
+            );
+            let status_desc = if badge.paused {
+                format!("Agent paused ({}) · You have control", badge.client_label)
+            } else if badge.working && !is_active {
+                format!(
+                    "Agent working in background ({}) · Click to inspect",
+                    badge.client_label
+                )
+            } else if badge.working {
+                format!("Agent working on this tab ({})", badge.client_label)
+            } else if !is_active {
+                format!("Agent-controlled background tab ({})", badge.client_label)
+            } else {
+                format!("Agent-controlled tab ({})", badge.client_label)
+            };
+            let short_label = if badge.paused {
+                "PAUSED"
+            } else if badge.working {
+                "AI·"
+            } else {
+                "AI"
+            };
+            div()
+                .id((id_prefix, slot))
+                .flex_none()
+                .h(px(17.))
+                .px(px(4.5))
+                .rounded(px(999.))
+                .bg(rgb(bg))
+                .border_1()
+                .border_color(rgb(accent))
+                .flex()
+                .items_center()
+                .gap(px(2.5))
+                .tooltip(keybind_tooltip(status_desc, None, theme))
+                .child(icon_svg(Icon::Spark, 10., accent))
+                .child(
+                    div()
+                        .font_family(theme.font_mono.clone())
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(accent))
+                        .child(short_label),
+                )
+        };
 
     let render_pin_row = |row: PinRow| -> AnyElement {
         let PinRow {
@@ -561,7 +641,10 @@ pub fn render_left_rail(
             is_cold,
             audible,
             muted,
+            agent_control,
         } = row;
+        let has_agent = agent_control.is_some();
+        let agent_paused = agent_control.as_ref().is_some_and(|b| b.paused);
         let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
         let drag_pin = RailDragItem::Pin {
             pin_id,
@@ -576,7 +659,11 @@ pub fn render_left_rail(
         div()
             .id(("rail-pin", slot))
             .role(Role::Button)
-            .aria_label(format!("Pinned: {label}"))
+            .aria_label(if let Some(ref b) = agent_control {
+                format!("Pinned: {label} (Agent controlled by {})", b.client_label)
+            } else {
+                format!("Pinned: {label}")
+            })
             .h(px(30.))
             .px(px(5.))
             .rounded(px(5.))
@@ -585,7 +672,17 @@ pub fn render_left_rail(
             .gap(px(6.))
             .cursor_pointer()
             .when(is_active, |r| r.bg(rgb(theme.selection)))
-            .text_color(rgb(if is_active {
+            .when(!is_active && has_agent, |r| r.bg(rgb(agent_wash_color)))
+            .when(has_agent, |r| {
+                r.border_1().border_color(rgb(if agent_paused {
+                    theme_warning
+                } else if is_active {
+                    agent_accent_color
+                } else {
+                    agent_border_color
+                }))
+            })
+            .text_color(rgb(if is_active || has_agent {
                 theme.foreground
             } else if is_cold {
                 theme.muted
@@ -619,7 +716,7 @@ pub fn render_left_rail(
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_pin(pin_id, window, cx);
             }))
-            .child(active_pill(is_active))
+            .child(active_pill(is_active, agent_control.as_ref()))
             .child(lead_slot(
                 slot,
                 favicon.as_ref(),
@@ -636,9 +733,14 @@ pub fn render_left_rail(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
+                    .when(is_active || has_agent, |t| {
+                        t.font_weight(FontWeight::MEDIUM)
+                    })
                     .child(label),
             )
+            .when_some(agent_control.as_ref(), |row, badge| {
+                row.child(render_agent_badge("rail-pin-agent", slot, badge, is_active))
+            })
             .when_some(
                 (audible || muted).then_some(view_id).flatten(),
                 |row, vid| {
@@ -697,7 +799,10 @@ pub fn render_left_rail(
             is_hibernated,
             audible,
             muted,
+            agent_control,
         } = row;
+        let has_agent = agent_control.is_some();
+        let agent_paused = agent_control.as_ref().is_some_and(|b| b.paused);
         let row_group: SharedString = format!("rail-tab-row-{slot}").into();
         let close_group = row_group.clone();
         let mute_tip = if muted { "Unmute tab" } else { "Mute tab" };
@@ -717,7 +822,11 @@ pub fn render_left_rail(
             .id(("rail-tab", slot))
             .group(row_group)
             .role(Role::Button)
-            .aria_label(label.clone())
+            .aria_label(if let Some(ref b) = agent_control {
+                format!("{label} (Agent controlled by {})", b.client_label)
+            } else {
+                label.clone()
+            })
             .h(px(30.))
             .px(px(5.))
             .rounded(px(5.))
@@ -726,7 +835,17 @@ pub fn render_left_rail(
             .gap(px(6.))
             .cursor_pointer()
             .when(is_active, |r| r.bg(rgb(theme.selection)))
-            .text_color(rgb(if is_active {
+            .when(!is_active && has_agent, |r| r.bg(rgb(agent_wash_color)))
+            .when(has_agent, |r| {
+                r.border_1().border_color(rgb(if agent_paused {
+                    theme_warning
+                } else if is_active {
+                    agent_accent_color
+                } else {
+                    agent_border_color
+                }))
+            })
+            .text_color(rgb(if is_active || has_agent {
                 theme.foreground
             } else if is_cold || is_frozen || is_hibernated {
                 theme.muted
@@ -767,7 +886,7 @@ pub fn render_left_rail(
             .on_click(cx.listener(move |this, _, window, cx| {
                 this.activate_tab_by_id(tab_id, window, cx);
             }))
-            .child(active_pill(is_active))
+            .child(active_pill(is_active, agent_control.as_ref()))
             .child(lead_slot(
                 slot,
                 favicon.as_ref(),
@@ -784,23 +903,31 @@ pub fn render_left_rail(
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(is_active, |t| t.font_weight(FontWeight::MEDIUM))
+                    .when(is_active || has_agent, |t| {
+                        t.font_weight(FontWeight::MEDIUM)
+                    })
                     .child(label),
             )
-            .when(!is_active && (is_frozen || is_hibernated), |row| {
-                let tip = if is_frozen {
-                    "Frozen to save RAM · click to wake instantly"
-                } else {
-                    "Hibernated to save RAM · click to restore"
-                };
-                row.child(
-                    div()
-                        .id(("rail-tab-snoozed", slot))
-                        .flex_none()
-                        .tooltip(keybind_tooltip(tip, None, theme))
-                        .child(icon_svg(Icon::Moon, 11., theme.muted)),
-                )
+            .when_some(agent_control.as_ref(), |row, badge| {
+                row.child(render_agent_badge("rail-tab-agent", slot, badge, is_active))
             })
+            .when(
+                !is_active && !has_agent && (is_frozen || is_hibernated),
+                |row| {
+                    let tip = if is_frozen {
+                        "Frozen to save RAM · click to wake instantly"
+                    } else {
+                        "Hibernated to save RAM · click to restore"
+                    };
+                    row.child(
+                        div()
+                            .id(("rail-tab-snoozed", slot))
+                            .flex_none()
+                            .tooltip(keybind_tooltip(tip, None, theme))
+                            .child(icon_svg(Icon::Moon, 11., theme.muted)),
+                    )
+                },
+            )
             .when(is_split_member, |row| {
                 row.child(
                     div()

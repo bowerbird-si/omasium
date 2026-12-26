@@ -366,6 +366,7 @@ impl Shell {
     ) {
         self.pause_access(&session_id, true, cx);
         self.supervision.take_over_session(&session_id);
+        self.set_agent_tabs_paused_for_session(&session_id, true, cx);
         if self.chrome.overlay == Some(OverlayKind::TrustModal)
             && self.supervision.active_modal.is_none()
         {
@@ -385,6 +386,7 @@ impl Shell {
     ) {
         self.pause_access(&session_id, false, cx);
         self.supervision.hand_back_session(&session_id);
+        self.set_agent_tabs_paused_for_session(&session_id, false, cx);
         self.sync_broker_private_step();
         self.show_toast("Handed control back to connected agent", window, cx);
         cx.notify();
@@ -400,6 +402,7 @@ impl Shell {
             return;
         }
         self.supervision.disconnect_session(&session_id);
+        self.clear_agent_tabs_for_session(Some(&session_id), window, cx);
         if self.chrome.overlay == Some(OverlayKind::TrustModal)
             && self.supervision.active_modal.is_none()
         {
@@ -420,6 +423,7 @@ impl Shell {
             return;
         }
         self.supervision.disconnect_all();
+        self.clear_agent_tabs_for_session(None, window, cx);
         if self.chrome.overlay == Some(OverlayKind::TrustModal) {
             self.close_trust_overlay(window, cx);
             self.focus_page(window, cx);
@@ -1282,6 +1286,7 @@ impl Shell {
     }
 
     pub(crate) fn tick_ram_engine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prune_expired_agent_tabs(window, cx);
         let (effects, report) = self.controller.tick_ram_engine();
         if !effects.is_empty() {
             self.apply_engine_effects(effects, window, cx);

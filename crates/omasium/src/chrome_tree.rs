@@ -112,6 +112,8 @@ pub struct ChromeTabSummary {
     pub muted: bool,
     pub audible: bool,
     pub split_pane: Option<String>,
+    pub agent_controlled: bool,
+    pub agent_label: Option<String>,
 }
 
 /// Hierarchical accessibility-inspired chrome node.
@@ -323,6 +325,7 @@ pub(crate) fn capture_chrome_tree(
             }
         });
         if include_tabs {
+            let agent_badge = shell.agent_tab_badge(tid);
             tab_summaries.push(ChromeTabSummary {
                 tab_id: tid.to_string(),
                 title: tab.title.clone(),
@@ -338,6 +341,8 @@ pub(crate) fn capture_chrome_tree(
                     .is_some_and(|vid| shell.controller.view_audio_state(vid).muted),
                 audible: tab.lifecycle.audible,
                 split_pane,
+                agent_controlled: agent_badge.is_some(),
+                agent_label: agent_badge.map(|b| b.client_label),
             });
         }
         rail_tab_nodes.push(
@@ -660,6 +665,8 @@ mod tests {
                 muted: false,
                 audible: false,
                 split_pane: None,
+                agent_controlled: false,
+                agent_label: None,
             }],
             root,
         };
