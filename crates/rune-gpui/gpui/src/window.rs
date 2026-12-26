@@ -58,6 +58,10 @@ impl AnyWindowHandle {
 thread_local! {
     static ROOT_TYPES: RefCell<HashMap<WindowId, TypeId>> = RefCell::default();
 }
+/// Window `id` has closed.
+pub(crate) fn forget(id: WindowId) {
+    ROOT_TYPES.with_borrow_mut(|roots| roots.remove(&id));
+}
 
 pub struct WindowHandle<V>(AnyWindowHandle, PhantomData<fn(V) -> V>);
 impl<V> Clone for WindowHandle<V> {

@@ -28,9 +28,9 @@
   <a href="https://bowerbird.si/community">Community</a>
 </p>
 
-<img src="https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/01-main-shell.png" width="100%" alt="Omasium main shell on Wayland: collapsible tab rail with the workspace switcher on the left, centered address pill, page content rendered by Chromium" />
+<img src="docs/images/rune-shell.png" width="100%" alt="Two Omasium windows on Wayland: a page with the tab rail on the left and the About panel on the right, and two pages side by side in a split" />
 
-<sub>The main shell, captured live on Wayland (Asahi ARM64, Omarchy theme). The page is Chromium. Taken before the shell moved to Rune; <a href="docs/rune.md">how it looks now</a>.</sub>
+<sub>The shell, captured live on Wayland (Asahi ARM64, Omarchy theme). The pages are Chromium.</sub>
 
 </div>
 
@@ -112,11 +112,11 @@ The shell exposes a local broker socket (`0600`, `SO_PEERCRED` same-UID check) c
 </tr>
 </table>
 
-`omasium-vault` deserves its own line: Omasium stores zero passwords. Press `Ctrl+Shift+\` to open the native GPUI Vault picker backed by 1Password, Bitwarden, KeePassXC, or `pass` with strict browser-process origin matching, or run `omasium-ctl setup vault` for read-only diagnostics.
+`omasium-vault` deserves its own line: Omasium stores zero passwords. Press `Ctrl+Shift+\` to open the native Vault picker backed by 1Password, Bitwarden, KeePassXC, or `pass` with strict browser-process origin matching, or run `omasium-ctl setup vault` for read-only diagnostics.
 
 ## Screenshots
 
-All captures are real Wayland sessions at 1440×900, not mockups.
+All captures are real Wayland sessions at 1440×900, not mockups. They were taken before the shell moved to [Rune](docs/rune.md), so its look differs a little.
 
 | Command palette · `Ctrl+K` / `Ctrl+T` | Reader mode · `Ctrl+Alt+R` |
 | :---: | :---: |

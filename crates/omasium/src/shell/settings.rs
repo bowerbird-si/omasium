@@ -307,6 +307,8 @@ pub fn render_settings_page(
                         .border_color(rgb(theme.hairline))
                         .child(
                             div()
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(3.))
@@ -327,6 +329,7 @@ pub fn render_settings_page(
                         .child(
                             div()
                                 .id("settings-close-btn")
+                                .flex_shrink_0()
                                 .role(Role::Button)
                                 .cursor_pointer()
                                 .h(px(28.))
@@ -1284,6 +1287,7 @@ fn toggle_pill(
     div()
         .id(id)
         .role(Role::Switch)
+        .aria_toggled(active)
         .cursor_pointer()
         .h(px(26.))
         .px(px(10.))

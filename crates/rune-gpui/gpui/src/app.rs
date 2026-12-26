@@ -260,7 +260,16 @@ impl<K: Ord + Clone + 'static, F: 'static> Subscribers<K, F> {
         }
     }
     pub fn remove(&self, key: &K) {
-        self.0.borrow_mut().remove(key);
+        let removed = self.0.borrow_mut().remove(key);
+        drop(removed); // What its callbacks held may come back here.
+    }
+    pub fn remove_where(&self, mut unwanted: impl FnMut(&K) -> bool) {
+        let removed: Vec<_> = self
+            .0
+            .borrow_mut()
+            .extract_if(.., |key, _| unwanted(key))
+            .collect();
+        drop(removed);
     }
 }
 
@@ -452,6 +461,7 @@ impl App {
         };
         self.drawn_in.remove(&id);
         self.observers.remove(&id);
+        self.listeners.remove_where(|(emitter, _)| *emitter == id);
         let release = self.release.clone();
         release.call(&id, |f| f(&mut *entity, self));
         release.remove(&id);
@@ -466,11 +476,15 @@ impl App {
             .collect();
         for id in removed {
             let window = self.windows.remove(&id).flatten();
+            // One that closed before it had a view. `is_opening` would wait for it forever.
+            let build = self.unbuilt.remove(&id);
+            crate::window::forget(id);
+            crate::a11y::forget(id);
             if let Some(handle) = window.as_ref().and_then(|w| w.native.clone()) {
                 handle.close();
             }
             self.update(|cx| {
-                drop(window);
+                drop((window, build));
                 let closed = cx.closed.clone();
                 closed.call(&(), |f| {
                     f(cx, id);
@@ -699,6 +713,14 @@ impl App {
                 .map_err(|_| anyhow!("window closed before it opened"))?;
             Ok(handle)
         })
+    }
+    /// The windows where movement of the fingers is still being played back.
+    pub(crate) fn playing(&self) -> Vec<WindowId> {
+        self.windows
+            .iter()
+            .filter(|(_, w)| w.as_ref().is_some_and(|w| w.fingers.is_some()))
+            .map(|(id, _)| *id)
+            .collect()
     }
     /// Whether there are windows, and none of them has a view yet.
     pub(crate) fn is_opening(&self) -> bool {
@@ -1327,4 +1349,69 @@ fn icons_take_one_color() {
     let svg = r##"<svg fill="none" stroke="#000" stroke-width="2"><path fill="red"/></svg>"##;
     let want = r##"<svg fill="none" stroke="currentColor" stroke-width="2"><path fill="currentColor"/></svg>"##;
     assert_eq!(one_color(svg), want);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    use crate::{IntoElement, div};
+
+    struct Nothing;
+    impl AssetSource for Nothing {
+        fn load(&self, _: &str) -> Result<Option<Cow<'static, [u8]>>> {
+            Ok(None)
+        }
+        fn list(&self, _: &str) -> Result<Vec<SharedString>> {
+            Ok(Vec::new())
+        }
+    }
+    struct View;
+    impl Render for View {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+        }
+    }
+    impl EventEmitter<u8> for View {}
+    fn open(app: &Rc<RefCell<App>>) -> WindowId {
+        let mut app = app.borrow_mut();
+        let before: Vec<_> = app.windows.keys().copied().collect();
+        app.open_window(WindowOptions::default(), |_, cx| cx.new(|_| View))
+            .detach();
+        let id = app.windows.keys().find(|id| !before.contains(id));
+        *id.expect("a window")
+    }
+
+    #[test]
+    fn a_window_closed_before_it_has_a_view_holds_nothing_up() {
+        let app = App::new_cell(Rc::new(Nothing));
+        let first = open(&app);
+        assert!(app.borrow().is_opening());
+        app.borrow_mut().build(first);
+        assert!(!app.borrow().is_opening());
+        let second = open(&app);
+        let close = |id| {
+            let mut app = app.borrow_mut();
+            app.with_window(id, |window, _| window.remove_window())
+                .unwrap();
+        };
+        close(second);
+        assert!(!app.borrow().is_opening() && !app.borrow().is_unbuilt(second));
+        assert!(AnyWindowHandle::new(second).downcast::<View>().is_none());
+        assert!(AnyWindowHandle::new(first).downcast::<View>().is_some());
+    }
+
+    #[test]
+    fn listeners_go_with_the_entity_they_listen_to() {
+        let app = App::new_cell(Rc::new(Nothing));
+        let mut cx = app.borrow_mut();
+        let (loud, other) = (cx.new(|_| View), cx.new(|_| View));
+        for view in [&loud, &other] {
+            cx.subscribe(view, |_, _: &u8, _| {}).detach();
+        }
+        assert_eq!(cx.listeners.0.borrow().len(), 2);
+        cx.update(|_| drop(loud));
+        assert_eq!(cx.listeners.0.borrow().len(), 1);
+    }
 }

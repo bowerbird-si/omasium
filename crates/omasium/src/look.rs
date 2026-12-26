@@ -385,7 +385,7 @@ fn named(part: &mut Part, name: &str, theme: &Theme, c: &Colors) {
 fn switch(part: &mut Part, c: &Colors) {
     const SIZE: (f32, f32) = (36.0, 21.0);
     const KNOB: f32 = 15.0;
-    let on = part.style.bg.is_some_and(|b| b.color() == c.selection);
+    let on = part.toggled == Some(true);
     part.label
         .get_or_insert(if on { "On" } else { "Off" }.into());
     let s = &mut *part.style;

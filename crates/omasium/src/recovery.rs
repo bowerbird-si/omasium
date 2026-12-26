@@ -138,6 +138,7 @@ impl Render for Picker {
                 div()
                     .id(("window", i))
                     .role(Role::CheckBox)
+                    .aria_toggled(selected)
                     .aria_label(label.clone())
                     .cursor_pointer()
                     .px(px(14.))

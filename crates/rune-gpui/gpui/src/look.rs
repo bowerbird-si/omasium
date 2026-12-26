@@ -30,6 +30,8 @@ pub enum Entrance {
 pub struct Part<'a> {
     pub id: Option<&'a ElementId>,
     pub role: Option<Role>,
+    /// Whether it is on, for a switch or a box to tick.
+    pub toggled: Option<bool>,
     pub label: &'a mut Option<SharedString>,
     pub style: &'a mut StyleRefinement,
     pub hover: Option<&'a mut StyleRefinement>,

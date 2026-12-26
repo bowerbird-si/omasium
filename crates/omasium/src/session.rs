@@ -347,13 +347,23 @@ impl Session {
             let _ = rx.recv();
         }
     }
+    /// Saves what is left and notes that the session ended well, or the next start would take it for
+    /// a crash. Goes last: nothing is saved after this.
+    pub fn end(&self) {
+        self.0.end();
+    }
+}
+impl Owner {
+    fn end(&self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = self.tx.send(Wake::Stop);
+            let _ = worker.join();
+        }
+    }
 }
 impl Drop for Owner {
     fn drop(&mut self) {
-        let _ = self.tx.send(Wake::Stop);
-        if let Some(worker) = self.worker.get_mut().take() {
-            let _ = worker.join();
-        }
+        self.end();
     }
 }
 

@@ -52,7 +52,7 @@ static PICTURES: LazyLock<Mutex<HashMap<ImageId, Picture>>> = LazyLock::new(Mute
 static ADAPTER: Mutex<Option<GpuSpecs>> = Mutex::new(None);
 
 /// Draws `source` wherever image `id` is painted. `released` runs after [`unregister`] and the
-/// last read of the GPU; `failed` when it can't import the buffer.
+/// last read of the GPU, and dropping the [`crate::RenderImage`] unregisters it too; `failed` when it can't import the buffer.
 pub fn register(id: ImageId, source: Source, released: Option<OnReleased>, failed: OnFailed) {
     let lease = Arc::new(Lease(Mutex::new(released)));
     let old = lock(&PICTURES).insert(
@@ -68,6 +68,9 @@ pub fn register(id: ImageId, source: Source, released: Option<OnReleased>, faile
 pub fn unregister(id: ImageId) -> bool {
     let old = lock(&PICTURES).remove(&id);
     old.is_some()
+}
+pub fn is_registered(id: ImageId) -> bool {
+    lock(&PICTURES).contains_key(&id)
 }
 pub fn count() -> usize {
     lock(&PICTURES).len()

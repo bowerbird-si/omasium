@@ -258,6 +258,7 @@ impl Element for AnyView {
                     let mut part = look::Part {
                         id: None,
                         role: None,
+                        toggled: None,
                         label: &mut None,
                         style: &mut style,
                         hover: None,
@@ -362,6 +363,7 @@ pub struct Interactivity {
     scroll: Option<ScrollHandle>,
     role: Option<accesskit::Role>,
     label: Option<SharedString>,
+    toggled: Option<bool>,
     subtree: Option<Subtree>,
     a11y_click: Option<A11yListener>,
 }
@@ -538,6 +540,11 @@ pub trait InteractiveElement: Sized {
     }
     fn aria_label(mut self, label: impl Into<SharedString>) -> Self {
         self.interactivity().label = Some(label.into());
+        self
+    }
+    /// Whether a switch is on or a box ticked.
+    fn aria_toggled(mut self, on: bool) -> Self {
+        self.interactivity().toggled = Some(on);
         self
     }
     /// What a screen reader's press does. Rune offers elements no other action.
@@ -870,6 +877,7 @@ impl Interactivity {
             let mut part = look::Part {
                 id: self.id.as_ref(),
                 role: self.role,
+                toggled: self.toggled,
                 label: &mut self.label,
                 style: &mut style,
                 hover: self.hover.as_deref_mut(),
@@ -1074,6 +1082,9 @@ impl Interactivity {
         }
 
         e = crate::a11y::describe(e, self.role, self.label.as_ref(), !on.click.is_empty());
+        if let Some(on) = self.toggled {
+            e = e.checked(on);
+        }
         if cx.window.a11y {
             let listener = self.a11y_click.take();
             let mut actions = Vec::new();
@@ -1446,7 +1457,7 @@ fn text_el(content: SharedString, spans: Vec<Span>, cx: &Lower) -> El {
     } else if style.nowrap {
         e = e.nowrap();
     } else {
-        e = e.wrap();
+        e = e.wrap_anywhere();
     }
     if cx.flex {
         // GPUI measures a line at its full width before anything shrinks it.

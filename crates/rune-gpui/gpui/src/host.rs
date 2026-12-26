@@ -52,7 +52,14 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
         started: Instant::now(),
     });
     *handle.borrow_mut() = Some(app.handle());
+    // Rune would keep compiled shaders in `~/.cache/rune`; GPU drivers have a cache of their own.
+    rune::set_pipeline_cache(false);
+    // Rune would end the process here and now. What the app holds has work left to do when it is
+    // dropped, such as noting that the session ended well.
+    rune::orderly_exit();
     app.windowless()
+        // Rune has flags for development, and these are the browser's.
+        .args([])
         .on_clipboard_change(read_clipboard)
         .on_display_close(crate::hold::forget)
         .run();
@@ -115,8 +122,8 @@ impl Host {
         }
         // Until its first window has a view, the app would find it has none.
         if !self.app.borrow().is_opening() {
-            let scrolled = self.app.borrow().scrolled;
-            if let Some(id) = scrolled {
+            let playing = self.app.borrow().playing();
+            for id in playing {
                 let _ = self.app.borrow_mut().with_window(id, Window::play_fingers);
             }
             let foreground = self.app.borrow().foreground().clone();

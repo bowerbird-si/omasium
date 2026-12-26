@@ -231,6 +231,21 @@ impl HostSender {
 /// The threads that see closed helpers off and then remove their temporary profiles.
 static REAPERS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
 
+/// Chromium's own processes may outlive the helper for a moment and still write here, which makes
+/// removing it fail halfway.
+fn remove_profile(profile: tempfile::TempDir) {
+    let path = profile.keep();
+    for _ in 0..40 {
+        match std::fs::remove_dir_all(&path) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            _ => return,
+        }
+    }
+    eprintln!("omasium: could not remove {}", path.display());
+}
+
 /// Waits, up to a few seconds, until every closed helper is gone. Goes last in `main`: a process
 /// that ends first leaves its helper's files behind.
 pub fn finish() {
@@ -512,7 +527,9 @@ impl Drop for HostSession {
                         }
                     }
                 }
-                drop(profile);
+                if let Some(profile) = profile {
+                    remove_profile(profile);
+                }
             });
         if let Ok(reaper) = reaper {
             let mut reapers = REAPERS.lock().unwrap_or_else(|e| e.into_inner());

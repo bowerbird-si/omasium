@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compare the GPUI and Rune shells in a private 120 Hz Sway session.
+"""Compare builds of the shell in a private 120 Hz Sway session.
 
 Both shells get the same helper, page, theme, window size and injected input, in a throwaway home
 and D-Bus session. Nothing touches the desktop session or its profiles.
@@ -214,7 +214,7 @@ class Session:
 def launch(session, name, binary, args, run, url, trace):
     env = dict(session.env)
     data = f"{session.home}/data-{name}-{run}"
-    env.update(XDG_DATA_HOME=data, OMASIUM_RUNE_DIRS="1")
+    env.update(XDG_DATA_HOME=data)
     if trace:
         env["WAYLAND_DEBUG"] = "client"
     log = f"{data}.log"

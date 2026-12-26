@@ -56,6 +56,9 @@ pub struct Keystroke {
     pub key: String,
     /// The text the key types, if any.
     pub key_char: Option<String>,
+    /// Shift was held for a symbol, which `modifiers` leave out: `>` says so by itself.
+    #[doc(hidden)]
+    pub shifted: bool,
 }
 impl Keystroke {
     /// Parses `ctrl-shift-t`; the key itself may be `-`.
@@ -84,6 +87,7 @@ impl Keystroke {
     pub(crate) fn from_rune(key: &rune::Key, mods: rune::Mods, base: Option<char>) -> Option<Self> {
         use rune::Key as K;
         let mut modifiers = Modifiers::from_rune(mods);
+        let shifted = modifiers.shift;
         let named = |name: &str| Some((name.to_owned(), None::<String>));
         let (key, key_char) = match key {
             K::Text(t) if t == " " => ("space".into(), Some(" ".into())),
@@ -127,6 +131,7 @@ impl Keystroke {
             _ => return None,
         };
         Some(Self {
+            shifted: shifted && !modifiers.shift,
             modifiers,
             key,
             key_char: key_char
@@ -135,9 +140,10 @@ impl Keystroke {
     }
 
     pub(crate) fn matches(&self, binding: &Self) -> bool {
-        // A symbol says by itself whether shift was held, however the binding spells it.
+        // The binding of a shifted symbol may name shift or leave it out.
         let symbol = !binding.key.contains(char::is_alphanumeric);
-        let shift = symbol || self.modifiers.shift == binding.modifiers.shift;
+        let shift = self.modifiers.shift == binding.modifiers.shift
+            || symbol && (self.shifted || self.modifiers.shift);
         let same = Modifiers {
             shift: binding.modifiers.shift,
             ..self.modifiers
@@ -486,5 +492,30 @@ mod tests {
         assert_eq!(Keystroke::parse("ctrl--").unwrap().key, "-");
         assert_eq!(Keystroke::parse("copy").unwrap().key, "copy");
         assert!(Keystroke::parse("ctrl-").is_err());
+    }
+
+    #[test]
+    fn a_symbol_answers_to_shift_only_when_it_was_held() {
+        let typed = |symbol, shift| {
+            let mods = Mods {
+                ctrl: true,
+                cmd: true,
+                shift,
+                ..Mods::default()
+            };
+            Keystroke::from_rune(&Key::Command(symbol), mods, None).unwrap()
+        };
+        let hits =
+            |typed: Keystroke, binding: &str| typed.matches(&Keystroke::parse(binding).unwrap());
+        for (plain, shifted) in [('.', '>'), ('\\', '|'), ('/', '?')] {
+            // A page's own shortcut.
+            assert!(!hits(typed(plain, false), &format!("ctrl-shift-{plain}")));
+            assert!(hits(typed(shifted, true), &format!("ctrl-shift-{shifted}")));
+            assert!(hits(typed(shifted, true), &format!("ctrl-{shifted}")));
+        }
+        // On a layout where the dot itself takes shift.
+        assert!(hits(typed('.', true), "ctrl-shift-."));
+        assert!(hits(typed('=', false), "ctrl-="));
+        assert!(!hits(typed('T', false), "ctrl-shift-t") && hits(typed('T', true), "ctrl-shift-t"));
     }
 }

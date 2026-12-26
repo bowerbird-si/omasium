@@ -865,6 +865,7 @@ mod tests {
                                             modifiers: Modifiers::default(),
                                             key: "a".into(),
                                             key_char: Some("a".into()),
+                                            ..Default::default()
                                         },
                                         is_held: false,
                                         prefer_character_input: false,
@@ -878,6 +879,7 @@ mod tests {
                                             modifiers: Modifiers::control(),
                                             key: "space".into(),
                                             key_char: Some(" ".into()),
+                                            ..Default::default()
                                         },
                                         is_held: false,
                                         prefer_character_input: false,

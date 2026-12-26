@@ -8219,6 +8219,17 @@ fn main() {
             })
             .detach();
 
+            cx.on_app_quit(|cx| {
+                let session = cx.try_global::<Session>().cloned();
+                // Every window has flushed its last state by the time this is polled.
+                async move {
+                    if let Some(session) = session {
+                        session.end();
+                    }
+                }
+            })
+            .detach();
+
             if picker {
                 recovery::show(render_preference, cx);
                 return;

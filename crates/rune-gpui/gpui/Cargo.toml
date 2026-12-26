@@ -14,7 +14,38 @@ x11 = []
 font-kit = []
 
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+# Rune's defaults without its developer tools, spelling, media players, PDF and what other systems
+# need.
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = [
+    "accessibility",
+    "animated",
+    "app-drag",
+    "autohint",
+    "cpu-boot",
+    "css-grid",
+    "dbus",
+    "desktop-shell",
+    "embedded-fonts",
+    "full-runtime",
+    "icons",
+    "layer-effects",
+    "native-surface",
+    "partial-damage",
+    "png",
+    "retained-paint",
+    "svg",
+    "svg-raster",
+    "text-edit",
+    "text-full",
+    "text-selection",
+    "tt-hinting",
+    "uber-shaders",
+    "virtual-list",
+    "wayland-csd-frame",
+    "wayland-csd-title",
+    "wgsl-compiler",
+    "x11",
+] }
 gpui-macros = { path = "../gpui-macros" }
 accesskit = "0.24"
 anyhow = "1"

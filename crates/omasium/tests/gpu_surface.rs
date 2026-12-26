@@ -149,6 +149,22 @@ fn frames_sent_over_scm_rights_give_each_slot_back_once_and_only_when_unused() {
 }
 
 #[test]
+fn a_window_that_just_closes_gives_its_frame_back() {
+    let mut consumer = consumer();
+    let slots = (0..3).map(|i| slot(i, memory_file(BYTES))).collect();
+    consumer.accept_pool(pool(1, slots)).unwrap();
+    consumer.publish_frame(frame(1, 0, 1));
+    let (token, _) = consumer.acquire_next_token().expect("frame 1");
+    let drawn = token.image();
+    let id = token.image_id();
+    // The view goes, and with it the token. What the window drew last is the last to hold it.
+    drop((token, consumer));
+    assert!(gpui::surfaces::is_registered(id));
+    drop(drawn);
+    assert!(!gpui::surfaces::is_registered(id));
+}
+
+#[test]
 fn compressed_pictures_in_two_planes_are_taken_and_short_buffers_refused() {
     let with_extra = |bytes| {
         let mut slot = slot(0, memory_file(BYTES));
@@ -265,7 +281,7 @@ fn invalid_modifier_wrong_session_and_device_loss_are_rejected_honestly() {
     // Simulated device loss triggers pool rebuild request.
     let notified = Arc::new(Mutex::new(Vec::new()));
     let n2 = Arc::clone(&notified);
-    registry.on_device_lost(move |gen_id| n2.lock().unwrap().push(gen_id));
+    let _listener = registry.on_device_lost(move |gen_id| n2.lock().unwrap().push(gen_id));
     let next_gen = registry.simulate_device_lost_for_test();
     assert_eq!(*notified.lock().unwrap(), vec![next_gen]);
     let _ = consumer.sync_device_generation();

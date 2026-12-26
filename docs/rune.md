@@ -98,14 +98,24 @@ vary about as much as in GPUI (1,200 to 1,760 px in 19 of 20 swipes, one of 749)
 - **Text:** equally sharp in both at 2× and 1.5×, for controls and page alike.
 - **Theme:** a changed Omarchy theme shows up at once, dark to light included.
 
-### Testing without a screen
+## What was checked
 
-This is Rune's clearest advantage for a new app. `--scene NAME --snap out.png` gives a pixel-exact picture in about 0.7 s in a debug
-build, and `--tree` gives the layout and roles as JSON. The full shell doesn't use it: it needs a browser engine beside it, so it is tested in a
-private Sway like the GPUI build. Release builds need the `rune/tooling` feature. Without it, `--snap` is ignored
-and a normal window opens.
+On 2026-12-26, with the merged source on ARM64 in private Sway sessions:
 
-@@CHECKS@@
+- 580 unit and integration tests, the ones that drive Chromium included.
+- Every live suite CI runs, in software mode: pages, popups, passkeys, moves between windows, approvals, automation, inspection,
+  recovery, start-up, presentation, reliability, keyboard, screen reader tree, media and desktop integration.
+- On the GPU: pages, popups, moves between windows, recovery, start-up, presentation and keyboard. These suites compare what the compositor
+  shows and fail when a page falls back to software.
+- An update in place from the installed 0.4.3, with its tabs, bookmarks and a backup, and a restart.
+- An audit of the whole change by a second reviewer. It found that windows closed by the compositor kept their page's GPU memory, that a
+  window closed at once could stop the shell, and nine smaller things. All were fixed. Closing six windows with pages in them
+  now leaves as many DMA-BUFs open as before.
+
+Not checked: a hand on a real touchpad (gestures were simulated), a real input method, moving a window between real displays, Orca, Intel, AMD
+and NVIDIA GPUs, and a day of use. On x86_64 only CI has run it, without a GPU.
+
+With less than about 1.5 GB of memory free on this laptop, the GPU can run out before the first window opens (draft 15).
 
 ## Comparing builds
 
@@ -118,19 +128,24 @@ focus. An early run without one made GPUI look five times slower than it is.
 
 ## Found in Omasium along the way
 
-Nothing outside the new crate was changed for these.
+Fixed with the switch:
 
-1. **Every exit leaves about 2 MB in `/tmp`.** The installed 0.4.3 left its `/tmp/omasium-XXXXXX` folder behind in 4 of 4
-   exits. The thread that removes it (`engine.rs:486`) is detached, and the process ends first.
-2. **Ctrl+Shift+Backslash didn't open the vault in the GPUI build.** Seen with injected keys only; not tried on a real keyboard.
-3. **A resize during startup can be lost in software mode.** If the page area changes while Chromium is still creating
+- **Every exit left about 2 MB in `/tmp`.** The process ended before the thread that removes the engine's temporary folder.
+- **Every normal exit was noted as a crash**, so the next start said it had restored an interrupted session.
+- **The DevTools heading ran under its Close button** in a narrow panel.
+- **Settings cut off "Done (Esc)"** in a narrow window.
+- **Switches and check boxes didn't tell screen readers whether they are on.**
+
+Still open:
+
+1. **A resize during startup can be lost in software mode.** If the page area changes while Chromium is still creating
    the browser, the page can stay at the old size, or blank, until something else repaints it. Seen in 1 of 8 starts of the first prototype.
-4. **Middle-clicking a link opens it in the same tab.** The helper has no `OnOpenURLFromTab` handler.
-5. **The DevTools heading runs under its Close button** in a narrow panel.
-6. **A page that sets no background is black text on dark grey.** Chromium shows white there.
-7. **Finger scrolling may be slower than in Chromium.** GPUI multiplies touchpad movement by 3. Rune uses 12 and its
-   source says Chromium does too; I did not check Chromium itself. The Rune shell matches GPUI's feel.
-8. **In a narrow window the address field covers the forward and reload buttons.** The Rune shell's look mostly avoids it.
+2. **A page that sets no background is black text on dark grey** in a dark theme. Chromium shows white there.
+3. **Middle-clicking a link opens it in the same tab.** The helper's `on_open_urlfrom_tab` only looks at links to other apps.
+4. **Browser shortcuts don't work while the Agent panel has the focus**, not even Ctrl+Q, and not even when there is no agent to type to.
+5. **The shortcut guide is taller than a small window**, which cuts off its first and last rows.
+6. **Finger scrolling may be slower than in Chromium.** GPUI multiplies touchpad movement by 3. Rune uses 12 and its
+   source says Chromium does too; I did not check Chromium itself. The shell keeps GPUI's feel.
 
 ## Upstream issue drafts for `anomalyco/rune`
 
@@ -150,7 +165,7 @@ Each draft says how it was checked: **traced** (seen in a run), **read** (from R
 - **Why it matters:** Wayland sends no momentum (`WheelEvent::momentum` is macOS only), so a canvas or web
   view must coast by itself. People expect a touch to stop it.
 - **Workaround:** `WindowHandle::with_raw_display_handle` gives the display, so an app can bind the gesture itself with its own event
-  queue and drop it in `on_display_close`. It works (`crates/rune-gpui/gpui/src/hold.rs`), but every app would need these 110 lines.
+  queue and drop it in `on_display_close`. It works (`crates/rune-gpui/gpui/src/hold.rs`), but every app would need these 180 lines.
 - **Suggestion:** bind the hold gesture where the compositor has version 3, and deliver it as a `WheelEvent`
   with zero deltas and `phase: Began`, or as its own event. Rune's own scroll views could use it too.
 
@@ -255,7 +270,7 @@ Each draft says how it was checked: **traced** (seen in a run), **read** (from R
 
 - **What happens:** `rune-window` finds Alt and Super by probing the virtual modifiers (`unix/xkb/state.rs:52`). If a keymap declares `Alt` without mapping
   it to a real modifier, the mask is empty and Alt shortcuts don't fire, although the compositor sends `Mod1`.
-- **Effect:** automated tests and on-screen keyboards that make small keymaps can't press Alt shortcuts. `scripts/path/wtype` works
+- **Effect:** automated tests and on-screen keyboards that make small keymaps can't press Alt shortcuts. `scripts/test-path/wtype` works
   around it here with a full keymap.
 - **Suggestion:** use `Mod1` and `Mod4` when the probe finds no bits, not only when the modifier isn't declared.
 

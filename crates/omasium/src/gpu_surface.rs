@@ -11,7 +11,8 @@ use std::time::Duration;
 use gpui::RenderImage;
 use gpui_renderer_wgpu::{
     DmabufImport, DmabufPlaneImport, ExternalSurfaceCounters, ExternalSurfaceRegistry,
-    GpuSurfaceCapabilities, ImportedGpuTexture, SurfaceImportError, SurfaceReleaseReason,
+    GpuSurfaceCapabilities, ImportedGpuTexture, LostListener, SurfaceImportError,
+    SurfaceReleaseReason,
 };
 
 use crate::frame_channel::{SyncWaitError, wait_sync_file};
@@ -208,6 +209,7 @@ pub struct OwnedFrameConsumer {
     imported_slots: Vec<Option<Arc<ImportedGpuTexture>>>,
     completed_releases: Arc<Mutex<Vec<CompletedRelease>>>,
     release_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    device_lost: Option<LostListener>,
     active_token: Option<(PresentedFrame, GpuSurfaceToken)>,
     unavailable_override: Option<(String, Vec<String>)>,
 }
@@ -227,6 +229,7 @@ impl OwnedFrameConsumer {
             imported_slots: Vec::new(),
             completed_releases: Arc::new(Mutex::new(Vec::new())),
             release_waker: None,
+            device_lost: None,
             active_token: None,
             unavailable_override: None,
         }
@@ -237,7 +240,7 @@ impl OwnedFrameConsumer {
     /// `RequestPoolRebuild` back to the producer without polling.
     pub fn set_release_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
         let device_waker = Arc::clone(&waker);
-        self.registry.on_device_lost(move |_| device_waker());
+        self.device_lost = Some(self.registry.on_device_lost(move |_| device_waker()));
         self.release_waker = Some(waker);
     }
 

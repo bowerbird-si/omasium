@@ -1,7 +1,8 @@
 //! Omasium's external GPU surfaces, imported and drawn by Rune.
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use gpui::rune::native_surface::linux::{
@@ -106,7 +107,33 @@ pub struct ExternalSurfaceCounters {
 }
 
 type ReleaseCallback = Box<dyn FnOnce(SurfaceReleaseReason) + Send>;
-type LostListener = Arc<dyn Fn(u64) + Send + Sync>;
+/// Hears of a lost device for as long as someone holds it.
+pub type LostListener = Arc<OnLost>;
+type OnLost = dyn Fn(u64) + Send + Sync;
+
+/// How long pages stay in software after Rune first failed to draw a buffer. It may have been a
+/// GPU out of memory, or one that will never do, so each time it happens again is four times as
+/// long.
+const RETRY: Duration = Duration::from_secs(30);
+
+/// Why Rune couldn't draw a buffer it had accepted. It imports only when it first draws one.
+#[derive(Default)]
+struct Failures {
+    count: u32,
+    last: Option<(Instant, String)>,
+}
+impl Failures {
+    fn add(&mut self, now: Instant, reason: String) {
+        self.count += 1;
+        self.last = Some((now, reason));
+    }
+    /// What keeps buffers from being drawn at `now`, if anything.
+    fn reason(&self, now: Instant) -> Option<String> {
+        let (at, reason) = self.last.as_ref()?;
+        let wait = RETRY.saturating_mul(4u32.saturating_pow(self.count - 1));
+        (now.saturating_duration_since(*at) < wait).then(|| reason.clone())
+    }
+}
 
 /// One for the process: Rune draws every window on the same device.
 #[derive(Default)]
@@ -116,9 +143,8 @@ pub struct ExternalSurfaceRegistry {
     uploaded: AtomicU64,
     submitted: AtomicU64,
     completed: Arc<AtomicU64>,
-    /// Why Rune couldn't draw a buffer it had accepted. It imports only when it first draws one.
-    broken: Mutex<Option<String>>,
-    lost: Mutex<Vec<LostListener>>,
+    failures: Mutex<Failures>,
+    lost: Mutex<Vec<Weak<OnLost>>>,
 }
 static REGISTRY: LazyLock<Arc<ExternalSurfaceRegistry>> = LazyLock::new(Arc::default);
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,8 +159,17 @@ impl ExternalSurfaceRegistry {
     pub fn device_generation(&self) -> u64 {
         self.generation.load(Relaxed)
     }
-    pub fn on_device_lost(&self, listener: impl Fn(u64) + Send + Sync + 'static) {
-        lock(&self.lost).push(Arc::new(listener));
+    /// Calls `listener` when the device is lost, until the result is dropped.
+    #[must_use]
+    pub fn on_device_lost(&self, listener: impl Fn(u64) + Send + Sync + 'static) -> LostListener {
+        let listener: LostListener = Arc::new(listener);
+        let mut lost = lock(&self.lost);
+        lost.retain(|other| other.strong_count() > 0);
+        lost.push(Arc::downgrade(&listener));
+        listener
+    }
+    fn broken(&self) -> Option<String> {
+        lock(&self.failures).reason(Instant::now())
     }
     pub fn counters(&self) -> ExternalSurfaceCounters {
         ExternalSurfaceCounters {
@@ -168,7 +203,7 @@ impl ExternalSurfaceRegistry {
         if !importable {
             missing_guarantees.push("Rune's GPU imports no BGRA8 DMA-BUF".to_owned());
         }
-        let broken = lock(&self.broken).clone();
+        let broken = self.broken();
         let works = broken.is_none();
         missing_guarantees.extend(broken);
         GpuSurfaceCapabilities {
@@ -197,7 +232,7 @@ impl ExternalSurfaceRegistry {
         &self,
         import: DmabufImport,
     ) -> Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
-        if let Some(reason) = lock(&self.broken).clone() {
+        if let Some(reason) = self.broken() {
             return Err(SurfaceImportError::VulkanImportFailed(reason));
         }
         // Rune has no device until its first window.
@@ -292,9 +327,9 @@ impl ExternalSurfaceRegistry {
     /// which makes the shell fall back to software.
     fn fail(&self, generation: u64, reason: String) {
         // Several frames of one pool can fail; the first one speaks for all.
-        if self.device_generation() == generation && lock(&self.broken).is_none() {
+        if self.device_generation() == generation && self.broken().is_none() {
             eprintln!("omasium: Rune couldn't import a page frame: {reason}");
-            *lock(&self.broken) = Some(reason);
+            lock(&self.failures).add(Instant::now(), reason);
             self.lose(generation);
         }
     }
@@ -312,9 +347,52 @@ impl ExternalSurfaceRegistry {
         {
             return;
         }
-        let listeners = lock(&self.lost).clone();
+        let listeners: Vec<_> = lock(&self.lost).iter().filter_map(Weak::upgrade).collect();
         for listener in listeners {
             listener(generation + 1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_import_is_tried_again_after_ever_longer() {
+        let (mut failures, start) = (Failures::default(), Instant::now());
+        let broken =
+            |f: &Failures, seconds| f.reason(start + Duration::from_secs(seconds)).is_some();
+        assert!(!broken(&failures, 0));
+        failures.add(start, "out of memory".into());
+        assert!(broken(&failures, 29) && !broken(&failures, 30));
+        failures.add(start, "out of memory".into());
+        assert!(broken(&failures, 119) && !broken(&failures, 120));
+        for _ in 0..40 {
+            failures.add(start, "out of memory".into());
+        }
+        assert!(broken(&failures, 86_400 * 365));
+    }
+
+    #[test]
+    fn a_dropped_listener_leaves_nothing_behind() {
+        let registry = ExternalSurfaceRegistry::default();
+        let heard = Arc::new(AtomicU64::new(0));
+        for _ in 0..100 {
+            let heard = heard.clone();
+            drop(registry.on_device_lost(move |_| {
+                heard.fetch_add(1, Relaxed);
+            }));
+        }
+        let kept = {
+            let heard = heard.clone();
+            registry.on_device_lost(move |generation| {
+                heard.fetch_add(generation, Relaxed);
+            })
+        };
+        assert_eq!(lock(&registry.lost).len(), 1);
+        registry.simulate_device_lost_for_test();
+        assert_eq!(heard.load(Relaxed), 1);
+        drop(kept);
     }
 }

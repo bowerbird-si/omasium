@@ -235,6 +235,12 @@ impl RenderImage {
         self.frames.len()
     }
 }
+/// A window that closes drops its images without a word, and what they stood for goes with them.
+impl Drop for RenderImage {
+    fn drop(&mut self) {
+        crate::surfaces::unregister(self.id);
+    }
+}
 impl PartialEq for RenderImage {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
