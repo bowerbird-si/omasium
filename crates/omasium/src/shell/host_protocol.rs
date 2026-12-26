@@ -642,6 +642,15 @@ pub enum HelperExtensionEvent {
         view_id: u64,
         target: String,
     },
+    /// Emitted when a web page requests navigation to a non-HTTP external
+    /// protocol URI (e.g. `claude://`, `vscode://`, `slack://`, `mailto:`).
+    ExternalProtocolRequested {
+        view_id: u64,
+        origin: String,
+        scheme: String,
+        url: String,
+        user_gesture: bool,
+    },
 }
 
 impl HelperPacket {
@@ -681,7 +690,8 @@ impl HelperPacket {
                 | HelperExtensionEvent::CdpResponse { view_id, .. }
                 | HelperExtensionEvent::WebLifecycleStateApplied { view_id, .. }
                 | HelperExtensionEvent::BeforeUnloadRequested { view_id, .. }
-                | HelperExtensionEvent::BeforeUnloadCancelled { view_id } => *view_id,
+                | HelperExtensionEvent::BeforeUnloadCancelled { view_id }
+                | HelperExtensionEvent::ExternalProtocolRequested { view_id, .. } => *view_id,
                 HelperExtensionEvent::BrowserChildCreated { opener_view_id, .. } => *opener_view_id,
                 HelperExtensionEvent::ContextMenuRequested(req) => req.view_id,
                 HelperExtensionEvent::DevToolsStateChanged { target_view_id, .. } => {
@@ -1083,6 +1093,18 @@ mod tests {
         )
         .unwrap();
 
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ExternalProtocolRequested {
+                view_id: 9,
+                origin: "https://claude.ai".into(),
+                scheme: "claude".into(),
+                url: "claude://claude.ai/login/callback?code=abc".into(),
+                user_gesture: true,
+            },
+        )
+        .unwrap();
+
         let mut slice = buf.as_slice();
         assert!(matches!(
             receive::<HelperPacket>(&mut slice).unwrap(),
@@ -1146,6 +1168,20 @@ mod tests {
                     && req.selection_text.as_deref() == Some("selected text")
                     && req.is_editable
                     && req.is_image
+        ));
+        let ext_proto = receive::<HelperPacket>(&mut slice).unwrap();
+        assert_eq!(ext_proto.route_view_id(), 9);
+        assert!(matches!(
+            ext_proto,
+            HelperPacket::Extended(HelperExtensionEvent::ExternalProtocolRequested {
+                view_id: 9,
+                ref origin,
+                ref scheme,
+                ref url,
+                user_gesture: true,
+            }) if origin == "https://claude.ai"
+                && scheme == "claude"
+                && url == "claude://claude.ai/login/callback?code=abc"
         ));
     }
 
@@ -1225,6 +1261,18 @@ mod tests {
         for cmd in &cmds {
             send(&mut buf, cmd).unwrap();
         }
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ExternalProtocolRequested {
+                view_id: 9,
+                origin: "https://claude.ai".into(),
+                scheme: "claude".into(),
+                url: "claude://claude.ai/login/callback?code=abc".into(),
+                user_gesture: true,
+            },
+        )
+        .unwrap();
+
         let mut slice = buf.as_slice();
         for _ in &cmds {
             let _: HostCommand = receive(&mut slice).unwrap();
@@ -1275,6 +1323,18 @@ mod tests {
                 width: 640,
                 height: 360,
                 error: None,
+            },
+        )
+        .unwrap();
+
+        send(
+            &mut buf,
+            &HelperExtensionEvent::ExternalProtocolRequested {
+                view_id: 9,
+                origin: "https://claude.ai".into(),
+                scheme: "claude".into(),
+                url: "claude://claude.ai/login/callback?code=abc".into(),
+                user_gesture: true,
             },
         )
         .unwrap();

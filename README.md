@@ -43,11 +43,13 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 ## Features
 
+**New in v0.4.4** · Multi-plane DMA-BUF & zero-link Vulkan GPU probing · Full 2D VT/Kitty Agent terminal (`Ctrl+Alt+A`) · Headless Chrome inspection (`shell.ui_tree`, `--dump-chrome-tree`) · Open link in background tab & VRT NWS live theming
+
 **New in v0.4.3** · [Sign in with a popup](docs/implementation-status.md#sign-in-popups)
 
 **New in v0.4.2** · [Keep windows and restore profiles](docs/implementation-status.md#updates-and-profile-rollback) · [Tab icons, drag and undo, site data](docs/implementation-status.md#tab-icons-moves-and-site-data) · [Recover after a crash](docs/implementation-status.md#recover-windows)
 
-See the [v0.4.3 implementation status](docs/implementation-status.md) for what has been tested since v0.3.0 and what still needs work.
+See the [v0.4.4 implementation status](docs/implementation-status.md) for what has been tested since v0.3.0 and what still needs work.
 
 <table>
 <tr>
@@ -257,7 +259,7 @@ Choose one installation method for daily use. Installing a portable copy alongsi
 Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
 
 ```sh
-gh release download v0.4.3 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
+gh release download v0.4.4 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
   grep '  PKGBUILD$' SHA256SUMS.txt | sha256sum -c - &&
   makepkg -si
@@ -269,20 +271,20 @@ Once published, install from the AUR with `yay -S omasium-bin`.
 
 ### Debian, Ubuntu and Fedora
 
-Choose the v0.4.3 package for your distribution.
+Choose the v0.4.4 package for your distribution.
 
 ```sh
 # Debian / Ubuntu
-file="omasium-0.4.3-linux-$(uname -m).deb"
-gh release download v0.4.3 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.4.4-linux-$(uname -m).deb"
+gh release download v0.4.4 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo apt install "./$file"
 ```
 
 ```sh
 # Fedora / Nobara
-file="omasium-0.4.3-linux-$(uname -m).rpm"
-gh release download v0.4.3 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.4.4-linux-$(uname -m).rpm"
+gh release download v0.4.4 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo dnf install "./$file"
 ```
@@ -302,7 +304,7 @@ nix run github:bowerbird-si/omasium
 Use GitHub CLI and GNU tar with zstd support. Verify the checksum list and the matching archive before extracting.
 
 ```sh
-version=0.4.3
+version=0.4.4
 bundle="omasium-$version-linux-$(uname -m)"
 gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p SHA256SUMS.txt &&
   gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&

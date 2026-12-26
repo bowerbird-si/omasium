@@ -1370,6 +1370,7 @@ impl<E: Engine> BrokerHost<E> {
             "window.focus" => self.exec_window_focus(req),
             "window.close" => self.exec_window_close(req),
             "rail.toggle" => self.exec_rail_toggle(req),
+            "shell.ui_tree" => self.exec_shell_ui_tree(req),
 
             // --- Tabs ---
             "tab.open" => self.exec_tab_open(caller, req),
@@ -1613,6 +1614,219 @@ impl<E: Engine> BrokerHost<E> {
             payload.clone(),
         );
         ActionResponse::ok(req, payload).with_events(vec![evt])
+    }
+
+    fn exec_shell_ui_tree(&mut self, req: &ActionRequest) -> ActionResponse {
+        let win_id = match resolve_window_id(&self.state, req, true) {
+            Ok(id) => id,
+            Err(resp) => return *resp,
+        };
+        let Some(window) = self.state.window(win_id) else {
+            return ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "unknown_window",
+                format!("window {win_id} does not exist"),
+            );
+        };
+        let include_tabs = req
+            .args
+            .get("include_tabs")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let workspace_name = window
+            .workspace_id
+            .and_then(|ws_id| self.state.workspace(ws_id))
+            .map(|ws| ws.name.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        let workspace_id_str = window
+            .workspace_id
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        let is_private_ws = window.is_private();
+        let rail_open = !window.rail_folded;
+        let rail_width = if rail_open { 232.0 } else { 0.0 };
+        let win_w = 1160.0_f64;
+        let win_h = 720.0_f64;
+        let top_h = 30.0_f64;
+        let tab_ids = window.tabs.clone();
+        let active_tab_id = window.focused_tab();
+        let split_active = matches!(window.slot, Some(omasium_core::ContentSlot::Split { .. }));
+
+        let mut tab_rows = Vec::new();
+        let mut rail_tab_nodes = Vec::new();
+        for tid in &tab_ids {
+            if let Some(tab) = self.state.tab(*tid) {
+                let is_active = Some(*tid) == active_tab_id;
+                let origin = tab
+                    .current_url
+                    .split('/')
+                    .take(3)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if include_tabs {
+                    tab_rows.push(json!({
+                        "tab_id": tid.to_string(),
+                        "title": tab.title,
+                        "url": tab.current_url,
+                        "origin": origin,
+                        "active": is_active,
+                        "pinned": tab.pin_id.is_some(),
+                        "loading": false,
+                        "reader_mode": false,
+                        "is_private": tab.is_private,
+                        "muted": false,
+                        "audible": tab.lifecycle.audible,
+                        "split_pane": Value::Null,
+                    }));
+                }
+                rail_tab_nodes.push(json!({
+                    "id": format!("rail-tab-{tid}"),
+                    "role": "tab",
+                    "label": tab.title,
+                    "bounds": Value::Null,
+                    "focused": false,
+                    "selected": is_active,
+                    "checked": Value::Null,
+                    "expanded": Value::Null,
+                    "disabled": false,
+                    "value": tab.current_url,
+                    "children": [],
+                }));
+            }
+        }
+
+        let mut root_children = vec![json!({
+            "id": "topbar",
+            "role": "toolbar",
+            "label": "Top Chrome Bar",
+            "bounds": { "x": 0.0, "y": 0.0, "width": win_w, "height": top_h },
+            "focused": false,
+            "selected": false,
+            "checked": Value::Null,
+            "expanded": Value::Null,
+            "disabled": false,
+            "value": Value::Null,
+            "children": [
+                {
+                    "id": "topbar-rail-toggle",
+                    "role": "button",
+                    "label": "Toggle Left Rail",
+                    "bounds": { "x": 6.0, "y": 4.0, "width": 24.0, "height": 22.0 },
+                    "focused": false,
+                    "selected": rail_open,
+                    "checked": rail_open,
+                    "expanded": rail_open,
+                    "disabled": false,
+                    "value": Value::Null,
+                    "children": []
+                },
+                {
+                    "id": "topbar-address",
+                    "role": "textbox",
+                    "label": "Address Bar",
+                    "bounds": Value::Null,
+                    "focused": false,
+                    "selected": false,
+                    "checked": Value::Null,
+                    "expanded": Value::Null,
+                    "disabled": false,
+                    "value": active_tab_id
+                        .and_then(|id| self.state.tab(id))
+                        .map(|t| t.current_url.clone()),
+                    "children": []
+                }
+            ]
+        })];
+        if rail_open {
+            root_children.push(json!({
+                "id": "left-rail",
+                "role": "navigation",
+                "label": format!("Workspace · {workspace_name}"),
+                "bounds": { "x": 0.0, "y": top_h, "width": rail_width, "height": win_h - top_h },
+                "focused": false,
+                "selected": false,
+                "checked": Value::Null,
+                "expanded": true,
+                "disabled": false,
+                "value": workspace_name,
+                "children": rail_tab_nodes,
+            }));
+        }
+        root_children.push(json!({
+            "id": "page-viewport",
+            "role": "region",
+            "label": "Page Viewport",
+            "bounds": { "x": rail_width, "y": top_h, "width": win_w - rail_width, "height": win_h - top_h },
+            "focused": true,
+            "selected": false,
+            "checked": Value::Null,
+            "expanded": Value::Null,
+            "disabled": false,
+            "value": active_tab_id.map(|id| id.to_string()),
+            "children": [],
+        }));
+
+        let payload = json!({
+            "schema_version": 1,
+            "source": "broker_state",
+            "window": {
+                "window_id": win_id.to_string(),
+                "window_mode": "browser",
+                "app_id": "omasium",
+                "workspace_id": workspace_id_str,
+                "workspace_name": workspace_name,
+                "is_private_workspace": is_private_ws,
+                "width": win_w,
+                "height": win_h,
+                "scale_factor": 1.0,
+                "focus_region": "page",
+                "active_tab_id": active_tab_id.map(|id| id.to_string()),
+                "tab_count": tab_ids.len(),
+                "split_active": split_active,
+            },
+            "layout": {
+                "top_bar": { "x": 0.0, "y": 0.0, "width": win_w, "height": top_h },
+                "left_rail": if rail_open {
+                    json!({ "x": 0.0, "y": top_h, "width": rail_width, "height": win_h - top_h })
+                } else {
+                    Value::Null
+                },
+                "left_rail_presentation": if rail_open { "docked" } else { "closed" },
+                "page_bounds": { "x": rail_width, "y": top_h, "width": win_w - rail_width, "height": win_h - top_h },
+                "right_panel": Value::Null,
+                "right_panel_presentation": "closed",
+                "right_panel_tab": Value::Null,
+                "ultra_narrow": false,
+            },
+            "overlays": {
+                "active_overlay": Value::Null,
+                "find_bar_open": false,
+                "devtools_open": false,
+                "passkey_modal": false,
+                "vault_picker": false,
+                "permission_prompts": 0,
+                "before_unload_prompt": false,
+                "private_step_active": self.global_private_step,
+                "context_menu_open": false,
+                "toast": Value::Null,
+            },
+            "tabs": tab_rows,
+            "root": {
+                "id": "window-root",
+                "role": "window",
+                "label": format!("Omasium · {workspace_name}"),
+                "bounds": { "x": 0.0, "y": 0.0, "width": win_w, "height": win_h },
+                "focused": true,
+                "selected": false,
+                "checked": Value::Null,
+                "expanded": Value::Null,
+                "disabled": false,
+                "value": Value::Null,
+                "children": root_children,
+            }
+        });
+        ActionResponse::ok(req, payload)
     }
 
     fn exec_tab_open(&mut self, caller: &CallerIdentity, req: &ActionRequest) -> ActionResponse {

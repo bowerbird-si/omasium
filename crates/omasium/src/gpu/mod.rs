@@ -36,6 +36,10 @@ pub use vulkan::{
 /// Upper bound on single-frame edge length (16K pixels).
 pub const MAX_FRAME_DIM: u32 = 16_384;
 
+/// Maximum DRM DMA-BUF memory planes supported for borrowed source surfaces
+/// (Intel CCS, AMD DCC, and multi-plane tiled modifiers).
+pub const MAX_DMABUF_PLANES: usize = 4;
+
 /// Supported pixel formats for Phase 2.3/2.4 single-plane GPU frames.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PixelFormat {
@@ -90,20 +94,50 @@ pub struct BorrowedDmaBufFrame {
     pub modifier: u64,
     pub plane_count: i32,
     pub plane: BorrowedDmaBufPlane,
+    /// Optional auxiliary memory planes (`1..=3`) for multi-plane DRM modifiers
+    /// such as Intel CCS or AMD DCC.
+    pub extra_planes: [Option<BorrowedDmaBufPlane>; 3],
 }
 
-/// Validated single-plane source layout (pure metadata; no raw fd stored).
+impl BorrowedDmaBufFrame {
+    /// Returns the active planes (`1..=plane_count`) as a slice-like `Vec`, or
+    /// `None` if `plane_count` is out of range or any required extra plane is missing.
+    pub fn planes(&self) -> Option<Vec<BorrowedDmaBufPlane>> {
+        if self.plane_count < 1 || self.plane_count > MAX_DMABUF_PLANES as i32 {
+            return None;
+        }
+        let count = self.plane_count as usize;
+        let mut out = Vec::with_capacity(count);
+        out.push(self.plane);
+        for i in 1..count {
+            out.push(self.extra_planes[i - 1]?);
+        }
+        Some(out)
+    }
+}
+
+/// Validated metadata for an auxiliary DMA-BUF plane (planes `1..=3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidatedExtraPlane {
+    pub offset: u64,
+    pub stride: u32,
+    pub reported_size: u64,
+}
+
+/// Validated single- or multi-plane source layout (pure metadata; no raw fd stored).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ValidatedSourceLayout {
     pub format: PixelFormat,
     pub coded_width: u32,
     pub coded_height: u32,
     pub visible_rect: CropRect,
     pub modifier: u64,
+    pub plane_count: u32,
     pub offset: u64,
     pub stride: u32,
     pub reported_size: u64,
     pub min_plane_bytes: u64,
+    pub extra_planes: Vec<ValidatedExtraPlane>,
 }
 
 /// Exact single-plane layout of an Omasium-owned exportable GPU image.
@@ -275,15 +309,46 @@ impl fmt::Display for GpuError {
 
 impl std::error::Error for GpuError {}
 
-/// Validate a borrowed single-plane DMA-BUF descriptor strictly and fail closed
-/// on any unknown, missing, or out-of-bounds field.
+/// Validate a borrowed single- or multi-plane (`1..=4`) DMA-BUF descriptor
+/// strictly and fail closed on any unknown, missing, or out-of-bounds field.
 pub fn validate_borrowed_layout(
     frame: &BorrowedDmaBufFrame,
 ) -> Result<ValidatedSourceLayout, GpuError> {
-    if frame.plane_count != 1 {
+    if frame.plane_count < 1 || frame.plane_count > MAX_DMABUF_PLANES as i32 {
         return Err(GpuError::UnsupportedPlaneCount {
             expected: 1,
             actual: frame.plane_count,
+        });
+    }
+    let plane_count = frame.plane_count as usize;
+    let mut validated_extras = Vec::with_capacity(plane_count.saturating_sub(1));
+    for idx in 1..plane_count {
+        let Some(extra) = frame.extra_planes[idx - 1] else {
+            // Report the contiguous number of supplied planes as `expected` so
+            // missing auxiliary planes fail closed cleanly.
+            return Err(GpuError::UnsupportedPlaneCount {
+                expected: idx as u32,
+                actual: frame.plane_count,
+            });
+        };
+        if extra.fd < 0 {
+            return Err(GpuError::InvalidLayout(format!(
+                "plane {idx} fd is invalid ({})",
+                extra.fd
+            )));
+        }
+        if extra.stride == 0 {
+            return Err(GpuError::InvalidLayout(format!(
+                "plane {idx} stride must be non-zero"
+            )));
+        }
+        extra.offset.checked_add(extra.size).ok_or_else(|| {
+            GpuError::InvalidLayout(format!("plane {idx} offset + size overflow"))
+        })?;
+        validated_extras.push(ValidatedExtraPlane {
+            offset: extra.offset,
+            stride: extra.stride,
+            reported_size: extra.size,
         });
     }
     if frame.modifier == DRM_FORMAT_MOD_INVALID {
@@ -362,9 +427,11 @@ pub fn validate_borrowed_layout(
         coded_height: frame.coded_height,
         visible_rect: vis,
         modifier: frame.modifier,
+        plane_count: frame.plane_count as u32,
         offset: frame.plane.offset,
         stride: frame.plane.stride,
         reported_size: frame.plane.size,
         min_plane_bytes,
+        extra_planes: validated_extras,
     })
 }

@@ -29,6 +29,10 @@ pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 /// Linear DRM format modifier (`DRM_FORMAT_MOD_LINEAR`).
 pub const DRM_FORMAT_MOD_LINEAR: u64 = 0;
 
+/// Maximum number of DRM DMA-BUF memory planes supported per surface (Intel CCS,
+/// AMD DCC, and multi-plane tiled modifiers).
+pub const MAX_DMABUF_PLANES: usize = 4;
+
 /// Returns true if `id` refers to an external GPU surface rather than a packed
 /// CPU atlas texture.
 #[inline]
@@ -102,30 +106,56 @@ pub struct GpuSurfaceCapabilities {
     pub has_external_memory_dma_buf: bool,
     pub has_drm_format_modifier: bool,
     pub has_external_semaphore_fd: bool,
+    pub has_queue_family_foreign: bool,
     pub supported_bgra8_modifiers: Vec<DrmModifierCapability>,
     pub missing_guarantees: Vec<String>,
 }
 
 impl GpuSurfaceCapabilities {
-    /// Returns true if single-plane BGRA8888 DMA-BUF import is supported on a
-    /// non-software GPU device.
+    /// Returns true if single- or multi-plane (`1..=4`) BGRA8888 DMA-BUF import
+    /// is supported on a non-software GPU device.
     pub fn supports_dmabuf_import(&self) -> bool {
         !self.is_software_emulated
             && self.has_external_memory_fd
             && self.has_external_memory_dma_buf
             && self.has_drm_format_modifier
-            && self
-                .supported_bgra8_modifiers
-                .iter()
-                .any(|m| m.plane_count == 1 && m.sampled_importable)
+            && self.supported_bgra8_modifiers.iter().any(|m| {
+                (1..=MAX_DMABUF_PLANES as u32).contains(&m.plane_count) && m.sampled_importable
+            })
     }
 
     pub fn supports_modifier(&self, modifier: u64) -> Option<DrmModifierCapability> {
-        self.supported_bgra8_modifiers
-            .iter()
-            .copied()
-            .find(|m| m.modifier == modifier && m.plane_count == 1 && m.sampled_importable)
+        self.supported_bgra8_modifiers.iter().copied().find(|m| {
+            m.modifier == modifier
+                && (1..=MAX_DMABUF_PLANES as u32).contains(&m.plane_count)
+                && m.sampled_importable
+        })
     }
+}
+
+/// One memory plane of a multi-plane BGRA8888 DMA-BUF import.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct DmabufPlaneImport {
+    pub fd: OwnedFd,
+    pub stride: u64,
+    pub offset: u64,
+    pub size_bytes: u64,
+}
+
+/// Descriptor for importing a single- or multi-plane (`1..=4`) BGRA8888 DMA-BUF
+/// (including Intel CCS / AMD DCC auxiliary planes) onto GPUI's Vulkan device,
+/// with an optional Linux `sync_file` acquire fence.
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct MultiPlaneDmabufImport {
+    pub planes: Vec<DmabufPlaneImport>,
+    pub width: u32,
+    pub height: u32,
+    pub drm_modifier: u64,
+    pub layout: ExternalImageLayout,
+    pub expected_device_uuid: Option<[u8; 16]>,
+    pub acquire_fence: Option<OwnedFd>,
 }
 
 /// Descriptor for importing one Omasium-owned single-plane BGRA8888 DMA-BUF
@@ -162,6 +192,11 @@ pub enum SurfaceImportError {
         max_dimension: u32,
     },
     InvalidPlaneLayout(String),
+    UnsupportedPlaneCount {
+        expected: u32,
+        actual: usize,
+    },
+    AcquireFenceFailed(String),
     VulkanImportFailed(String),
 }
 
@@ -196,6 +231,13 @@ impl std::fmt::Display for SurfaceImportError {
                 "invalid surface dimensions {width}x{height} (max {max_dimension})"
             ),
             Self::InvalidPlaneLayout(msg) => write!(f, "invalid plane layout: {msg}"),
+            Self::UnsupportedPlaneCount { expected, actual } => write!(
+                f,
+                "DRM modifier expects {expected} plane(s), received {actual}"
+            ),
+            Self::AcquireFenceFailed(msg) => {
+                write!(f, "sync_file acquire fence wait failed: {msg}")
+            }
             Self::VulkanImportFailed(msg) => write!(f, "Vulkan DMA-BUF import failed: {msg}"),
         }
     }
@@ -500,6 +542,30 @@ impl ExternalSurfaceRegistry {
         &self,
         import: SinglePlaneDmabufImport,
     ) -> std::result::Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
+        self.import_multi_plane_dmabuf(MultiPlaneDmabufImport {
+            planes: vec![DmabufPlaneImport {
+                fd: import.fd,
+                stride: import.stride,
+                offset: import.offset,
+                size_bytes: import.size_bytes,
+            }],
+            width: import.width,
+            height: import.height,
+            drm_modifier: import.drm_modifier,
+            layout: import.layout,
+            expected_device_uuid: import.expected_device_uuid,
+            acquire_fence: None,
+        })
+    }
+
+    /// Imports an Omasium-owned single- or multi-plane (`1..=4`) BGRA8888 DMA-BUF
+    /// (including Intel CCS / AMD DCC auxiliary planes) onto GPUI's existing
+    /// Vulkan/wgpu device. Always closes every fd on validation or import failure.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub fn import_multi_plane_dmabuf(
+        &self,
+        import: MultiPlaneDmabufImport,
+    ) -> std::result::Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
         let (adapter, device, device_generation) = {
             let state = self.state.lock();
             (
@@ -508,7 +574,7 @@ impl ExternalSurfaceRegistry {
                 state.device_generation,
             )
         };
-        import_dmabuf_on_device(adapter.as_ref(), &device, device_generation, import)
+        import_multi_plane_dmabuf_on_device(adapter.as_ref(), &device, device_generation, import)
     }
 
     /// Binds an opaque `ImageId` token (allocated by a 1x1 `RenderImage`) to an
@@ -820,7 +886,7 @@ impl FrameExternalGuard {
             .entries
             .iter()
             .map(|(_, t)| t.as_ref())
-            .filter(|t| t.external_layout == Some(ExternalImageLayout::General))
+            .filter(|t| t.external_layout.is_some())
             .collect();
         if external.is_empty() {
             return None;
@@ -1019,6 +1085,20 @@ fn encode_vulkan_barrier_buffer(
     unsafe {
         let hal_device = device.as_hal::<wgpu::hal::api::Vulkan>()?;
         let raw_device = hal_device.raw_device();
+        let queue_family = hal_device.queue_family_index();
+        let external_queue_family = if hal_device
+            .enabled_device_extensions()
+            .contains(&ash::ext::queue_family_foreign::NAME)
+        {
+            vk::QUEUE_FAMILY_FOREIGN_EXT
+        } else {
+            vk::QUEUE_FAMILY_EXTERNAL
+        };
+        let (src_qf, dst_qf) = if acquire {
+            (external_queue_family, queue_family)
+        } else {
+            (queue_family, external_queue_family)
+        };
         let mut barriers = Vec::with_capacity(textures.len());
         for tex in textures {
             let Some(hal_tex) = tex.texture.as_hal::<wgpu::hal::api::Vulkan>() else {
@@ -1044,6 +1124,12 @@ fn encode_vulkan_barrier_buffer(
                     vk::AccessFlags::SHADER_READ,
                     vk::AccessFlags::empty(),
                 ),
+                (false, Some(ExternalImageLayout::ShaderReadOnlyOptimal)) => (
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+                    vk::AccessFlags::SHADER_READ,
+                    vk::AccessFlags::empty(),
+                ),
                 _ => continue,
             };
             barriers.push(
@@ -1052,8 +1138,8 @@ fn encode_vulkan_barrier_buffer(
                     .dst_access_mask(dst_access)
                     .old_layout(old_layout)
                     .new_layout(new_layout)
-                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .src_queue_family_index(src_qf)
+                    .dst_queue_family_index(dst_qf)
                     .image(hal_tex.raw_handle())
                     .subresource_range(vk::ImageSubresourceRange {
                         aspect_mask: vk::ImageAspectFlags::COLOR,
@@ -1147,6 +1233,7 @@ fn query_capabilities(
         has_external_memory_dma_buf: false,
         has_drm_format_modifier: false,
         has_external_semaphore_fd: false,
+        has_queue_family_foreign: false,
         supported_bgra8_modifiers: Vec::new(),
         missing_guarantees: Vec::new(),
     };
@@ -1175,6 +1262,7 @@ fn query_capabilities(
         caps.has_external_memory_dma_buf = enabled.contains(&ext::external_memory_dma_buf::NAME);
         caps.has_drm_format_modifier = enabled.contains(&ext::image_drm_format_modifier::NAME);
         caps.has_external_semaphore_fd = enabled.contains(&khr::external_semaphore_fd::NAME);
+        caps.has_queue_family_foreign = enabled.contains(&ext::queue_family_foreign::NAME);
 
         if !caps.has_external_memory_fd {
             caps.missing_guarantees
@@ -1228,7 +1316,8 @@ fn query_capabilities(
                     &mut fmt_props,
                 );
                 for prop in mods {
-                    if prop.drm_format_modifier_plane_count != 1 {
+                    if !(1..=MAX_DMABUF_PLANES as u32).contains(&prop.drm_format_modifier_plane_count)
+                    {
                         continue;
                     }
                     if !prop
@@ -1299,18 +1388,97 @@ fn query_capabilities(
         has_external_memory_dma_buf: false,
         has_drm_format_modifier: false,
         has_external_semaphore_fd: false,
+        has_queue_family_foreign: false,
         supported_bgra8_modifiers: Vec::new(),
         missing_guarantees: vec!["DMA-BUF external surfaces are Linux-only".into()],
     }
 }
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
-fn import_dmabuf_on_device(
+fn wait_acquire_sync_file(fd: OwnedFd, timeout_ms: i32) -> std::result::Result<(), SurfaceImportError> {
+    use std::os::fd::AsRawFd;
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms.max(0) as u64);
+    loop {
+        let remaining = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(i32::MAX as u128) as i32;
+        let mut pfd = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let rc = unsafe { libc::poll(&mut pfd, 1, remaining) };
+        if rc > 0 {
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
+                return Err(SurfaceImportError::AcquireFenceFailed(format!(
+                    "poll returned revents {:#x}",
+                    pfd.revents
+                )));
+            }
+            return Ok(());
+        }
+        if rc == 0 {
+            return Err(SurfaceImportError::AcquireFenceFailed(format!(
+                "timed out after {timeout_ms} ms"
+            )));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(SurfaceImportError::AcquireFenceFailed(err.to_string()));
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn planes_share_backing_inode(planes: &[DmabufPlaneImport]) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let Some(first) = planes.first() else {
+        return false;
+    };
+    let stat_key = |fd: i32| -> Option<(u64, u64)> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } == 0 {
+            #[allow(clippy::unnecessary_cast)]
+            return Some((st.st_dev as u64, st.st_ino as u64));
+        }
+        None
+    };
+    let Some(base) = stat_key(first.fd.as_raw_fd()) else {
+        return false;
+    };
+    planes
+        .iter()
+        .skip(1)
+        .all(|p| stat_key(p.fd.as_raw_fd()) == Some(base))
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn find_vk_memory_type(
+    mem_props: &ash::vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+) -> Option<u32> {
+    (0..mem_props.memory_type_count).find(|&i| (type_bits & (1u32 << i)) != 0)
+}
+
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+fn import_multi_plane_dmabuf_on_device(
     adapter: Option<&wgpu::Adapter>,
     device: &wgpu::Device,
     device_generation: u64,
-    import: SinglePlaneDmabufImport,
+    mut import: MultiPlaneDmabufImport,
 ) -> std::result::Result<Arc<ImportedGpuTexture>, SurfaceImportError> {
+    use ash::{khr, vk};
+    use std::os::fd::{AsRawFd, IntoRawFd};
+
+    if let Some(fence_fd) = import.acquire_fence.take() {
+        wait_acquire_sync_file(fence_fd, 250)?;
+    }
+
     let caps = query_capabilities(adapter, device);
     if caps.is_software_emulated {
         return Err(SurfaceImportError::SoftwareAdapterUnsupported(
@@ -1348,6 +1516,15 @@ fn import_dmabuf_on_device(
     let Some(mod_cap) = caps.supports_modifier(import.drm_modifier) else {
         return Err(SurfaceImportError::UnsupportedModifier(import.drm_modifier));
     };
+    if import.planes.is_empty()
+        || import.planes.len() > MAX_DMABUF_PLANES
+        || import.planes.len() != mod_cap.plane_count as usize
+    {
+        return Err(SurfaceImportError::UnsupportedPlaneCount {
+            expected: mod_cap.plane_count,
+            actual: import.planes.len(),
+        });
+    }
     let max_dim = caps
         .max_texture_dimension_2d
         .min(mod_cap.max_width)
@@ -1360,22 +1537,38 @@ fn import_dmabuf_on_device(
         });
     }
     let min_row_bytes = u64::from(import.width) * 4;
-    if import.stride == 0 || (import.drm_modifier == DRM_FORMAT_MOD_LINEAR && import.stride < min_row_bytes) {
+    let p0 = &import.planes[0];
+    if p0.stride == 0
+        || (import.drm_modifier == DRM_FORMAT_MOD_LINEAR && p0.stride < min_row_bytes)
+    {
         return Err(SurfaceImportError::InvalidPlaneLayout(format!(
-            "stride {} smaller than minimum row bytes {}",
-            import.stride, min_row_bytes
+            "plane 0 stride {} smaller than minimum row bytes {}",
+            p0.stride, min_row_bytes
         )));
     }
-    let required_bytes = import
+    let required_p0 = p0
         .stride
         .checked_mul(u64::from(import.height))
-        .and_then(|bytes| bytes.checked_add(import.offset))
-        .ok_or_else(|| SurfaceImportError::InvalidPlaneLayout("plane byte range overflow".into()))?;
-    if import.size_bytes > 0 && import.size_bytes < required_bytes {
+        .and_then(|bytes| bytes.checked_add(p0.offset))
+        .ok_or_else(|| SurfaceImportError::InvalidPlaneLayout("plane 0 byte range overflow".into()))?;
+    if p0.size_bytes > 0 && p0.size_bytes < required_p0 {
         return Err(SurfaceImportError::InvalidPlaneLayout(format!(
-            "reported size {} < required {} (offset {} + stride {} * height {})",
-            import.size_bytes, required_bytes, import.offset, import.stride, import.height
+            "plane 0 reported size {} < required {} (offset {} + stride {} * height {})",
+            p0.size_bytes, required_p0, p0.offset, p0.stride, import.height
         )));
+    }
+    for (idx, plane) in import.planes.iter().enumerate().skip(1) {
+        if plane.stride == 0 {
+            return Err(SurfaceImportError::InvalidPlaneLayout(format!(
+                "aux plane {idx} has zero stride"
+            )));
+        }
+        if plane.size_bytes > 0 && plane.offset >= plane.size_bytes {
+            return Err(SurfaceImportError::InvalidPlaneLayout(format!(
+                "aux plane {idx} offset {} >= size {}",
+                plane.offset, plane.size_bytes
+            )));
+        }
     }
 
     let extent = wgpu::Extent3d {
@@ -1407,27 +1600,259 @@ fn import_dmabuf_on_device(
         texture_binding_view_dimension: None,
     };
 
-    // SAFETY:
-    // - Extensions, physical device identity, DRM format modifier, single-plane
-    //   SAMPLED + IMPORTABLE support, and plane bounds were validated above.
-    // - `texture_from_dmabuf_fd` takes ownership of `import.fd` on success and
-    //   closes it on failure.
-    // - `create_texture_from_hal` marks `cleared = true` and `initial_state =
-    //   TextureUses::RESOURCE` so wgpu never clears or discards imported pixels;
-    //   `record_vulkan_barriers` transitions/invalidates around each pass.
+    // Fast path for single-plane DMA-BUFs (e.g. Apple M-series twiddled, Intel Y/Tile4, linear).
+    if import.planes.len() == 1 {
+        let p0 = import.planes.pop().unwrap();
+        let texture = unsafe {
+            let hal_device = device
+                .as_hal::<wgpu::hal::api::Vulkan>()
+                .ok_or_else(|| SurfaceImportError::NonVulkanBackend(caps.backend.clone()))?;
+            let hal_texture = hal_device
+                .texture_from_dmabuf_fd(
+                    p0.fd,
+                    &hal_desc,
+                    import.drm_modifier,
+                    p0.stride,
+                    p0.offset,
+                )
+                .map_err(|err| SurfaceImportError::VulkanImportFailed(err.to_string()))?;
+            device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
+                hal_texture,
+                &wgpu_desc,
+                wgpu::TextureUses::RESOURCE,
+                true,
+            )
+        };
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        return Ok(Arc::new(ImportedGpuTexture {
+            texture,
+            view,
+            width: import.width,
+            height: import.height,
+            device_generation,
+            external_layout: Some(import.layout),
+        }));
+    }
+
+    // Multi-plane (`2..=4`) explicit DRM format modifier Vulkan import (Intel CCS, AMD DCC).
+    const PLANE_ASPECTS: [vk::ImageAspectFlags; MAX_DMABUF_PLANES] = [
+        vk::ImageAspectFlags::MEMORY_PLANE_0_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_1_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_2_EXT,
+        vk::ImageAspectFlags::MEMORY_PLANE_3_EXT,
+    ];
+    let same_backing = planes_share_backing_inode(&import.planes);
+    let disjoint = !same_backing;
+    let plane_layouts: Vec<vk::SubresourceLayout> = import
+        .planes
+        .iter()
+        .map(|p| vk::SubresourceLayout {
+            offset: p.offset,
+            row_pitch: p.stride,
+            size: 0,
+            array_pitch: 0,
+            depth_pitch: 0,
+        })
+        .collect();
+
     let texture = unsafe {
         let hal_device = device
             .as_hal::<wgpu::hal::api::Vulkan>()
             .ok_or_else(|| SurfaceImportError::NonVulkanBackend(caps.backend.clone()))?;
-        let hal_texture = hal_device
-            .texture_from_dmabuf_fd(
-                import.fd,
-                &hal_desc,
-                import.drm_modifier,
-                import.stride,
-                import.offset,
+        let raw_instance = hal_device.shared_instance().raw_instance();
+        let raw_device = hal_device.raw_device();
+        let phys = hal_device.raw_physical_device();
+        let mem_props = raw_instance.get_physical_device_memory_properties(phys);
+        let ext_mem_fd = khr::external_memory_fd::Device::new(raw_instance, raw_device);
+
+        let mut ext_image_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut mod_explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(import.drm_modifier)
+            .plane_layouts(&plane_layouts);
+        let mut image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::B8G8R8A8_UNORM)
+            .extent(vk::Extent3D {
+                width: import.width,
+                height: import.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::SAMPLED)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_image_info)
+            .push_next(&mut mod_explicit);
+        if disjoint {
+            image_info = image_info.flags(vk::ImageCreateFlags::DISJOINT);
+        }
+
+        let vk_image = raw_device
+            .create_image(&image_info, None)
+            .map_err(|e| SurfaceImportError::VulkanImportFailed(format!("vkCreateImage: {e:?}")))?;
+
+        let mut memories: Vec<vk::DeviceMemory> = Vec::with_capacity(if disjoint {
+            import.planes.len()
+        } else {
+            1
+        });
+
+        let bind_result: std::result::Result<(), SurfaceImportError> = if !disjoint {
+            let mem_reqs = raw_device.get_image_memory_requirements(vk_image);
+            let plane0 = import.planes.remove(0);
+            // Remaining planes share the same backing inode; drop their duplicate fds cleanly.
+            drop(import.planes);
+
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            ext_mem_fd
+                .get_memory_fd_properties(
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                    plane0.fd.as_raw_fd(),
+                    &mut fd_props,
+                )
+                .map_err(|e| {
+                    SurfaceImportError::VulkanImportFailed(format!(
+                        "vkGetMemoryFdPropertiesKHR: {e:?}"
+                    ))
+                })?;
+            let mem_type = find_vk_memory_type(
+                &mem_props,
+                mem_reqs.memory_type_bits & fd_props.memory_type_bits,
             )
-            .map_err(|err| SurfaceImportError::VulkanImportFailed(err.to_string()))?;
+            .ok_or_else(|| {
+                SurfaceImportError::VulkanImportFailed(
+                    "no compatible Vulkan memory type for shared multi-plane DMA-BUF".into(),
+                )
+            })?;
+            let raw_fd = plane0.fd.into_raw_fd();
+            let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(raw_fd);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(vk_image);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_reqs.size)
+                .memory_type_index(mem_type)
+                .push_next(&mut import_mem)
+                .push_next(&mut dedicated);
+            let mem = match raw_device.allocate_memory(&alloc_info, None) {
+                Ok(m) => m,
+                Err(e) => {
+                    libc::close(raw_fd);
+                    return Err({
+                        raw_device.destroy_image(vk_image, None);
+                        SurfaceImportError::VulkanImportFailed(format!(
+                            "vkAllocateMemory(shared multi-plane): {e:?}"
+                        ))
+                    });
+                }
+            };
+            memories.push(mem);
+            raw_device.bind_image_memory(vk_image, mem, 0).map_err(|e| {
+                SurfaceImportError::VulkanImportFailed(format!("vkBindImageMemory: {e:?}"))
+            })
+        } else {
+            let mut plane_infos = Vec::with_capacity(import.planes.len());
+            for (idx, plane) in import.planes.into_iter().enumerate() {
+                let mut plane_req_info =
+                    vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(PLANE_ASPECTS[idx]);
+                let req_info = vk::ImageMemoryRequirementsInfo2::default()
+                    .image(vk_image)
+                    .push_next(&mut plane_req_info);
+                let mut mem_reqs2 = vk::MemoryRequirements2::default();
+                raw_device.get_image_memory_requirements2(&req_info, &mut mem_reqs2);
+                let mem_reqs = mem_reqs2.memory_requirements;
+
+                let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+                if let Err(e) = ext_mem_fd.get_memory_fd_properties(
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                    plane.fd.as_raw_fd(),
+                    &mut fd_props,
+                ) {
+                    for m in memories {
+                        raw_device.free_memory(m, None);
+                    }
+                    raw_device.destroy_image(vk_image, None);
+                    return Err(SurfaceImportError::VulkanImportFailed(format!(
+                        "vkGetMemoryFdPropertiesKHR(plane {idx}): {e:?}"
+                    )));
+                }
+                let Some(mem_type) = find_vk_memory_type(
+                    &mem_props,
+                    mem_reqs.memory_type_bits & fd_props.memory_type_bits,
+                ) else {
+                    for m in memories {
+                        raw_device.free_memory(m, None);
+                    }
+                    raw_device.destroy_image(vk_image, None);
+                    return Err(SurfaceImportError::VulkanImportFailed(format!(
+                        "no compatible Vulkan memory type for disjoint plane {idx}"
+                    )));
+                };
+                let raw_fd = plane.fd.into_raw_fd();
+                let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
+                    .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                    .fd(raw_fd);
+                let alloc_info = vk::MemoryAllocateInfo::default()
+                    .allocation_size(mem_reqs.size)
+                    .memory_type_index(mem_type)
+                    .push_next(&mut import_mem);
+                let mem = match raw_device.allocate_memory(&alloc_info, None) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        libc::close(raw_fd);
+                        for m in memories {
+                            raw_device.free_memory(m, None);
+                        }
+                        raw_device.destroy_image(vk_image, None);
+                        return Err(SurfaceImportError::VulkanImportFailed(format!(
+                            "vkAllocateMemory(plane {idx}): {e:?}"
+                        )));
+                    }
+                };
+                memories.push(mem);
+                plane_infos.push(vk::BindImagePlaneMemoryInfo::default().plane_aspect(PLANE_ASPECTS[idx]));
+            }
+            let bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = memories
+                .iter()
+                .zip(plane_infos.iter_mut())
+                .map(|(&mem, plane_info)| {
+                    vk::BindImageMemoryInfo::default()
+                        .image(vk_image)
+                        .memory(mem)
+                        .memory_offset(0)
+                        .push_next(plane_info)
+                })
+                .collect();
+            raw_device.bind_image_memory2(&bind_infos).map_err(|e| {
+                SurfaceImportError::VulkanImportFailed(format!("vkBindImageMemory2: {e:?}"))
+            })
+        };
+
+        if let Err(err) = bind_result {
+            for mem in memories {
+                raw_device.free_memory(mem, None);
+            }
+            raw_device.destroy_image(vk_image, None);
+            return Err(err);
+        }
+
+        let drop_device = raw_device.clone();
+        let drop_cb: wgpu::hal::DropCallback = Box::new(move || {
+            drop_device.destroy_image(vk_image, None);
+            for mem in memories {
+                drop_device.free_memory(mem, None);
+            }
+        });
+        let hal_texture = hal_device.texture_from_raw(
+            vk_image,
+            &hal_desc,
+            Some(drop_cb),
+            wgpu::hal::vulkan::TextureMemory::External,
+        );
         device.create_texture_from_hal::<wgpu::hal::api::Vulkan>(
             hal_texture,
             &wgpu_desc,

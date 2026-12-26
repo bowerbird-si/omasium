@@ -13,16 +13,18 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::frame_protocol::{
-    ConsumerMessage, DeviceIdentity, DocumentId, FramePublication, FrameSequence, GeometryRevision,
-    MAX_SLOT_COUNT, PoolAllocation, PoolGeneration, ProducerMessage, ProducerSync, SessionId,
-    SinglePlaneLayout, SlotAllocationDescriptor, SlotIndex, SurfaceKind,
+    ConsumerMessage, DeviceIdentity, DocumentId, ExtraPlaneFd, ExtraPlaneLayout, FramePublication,
+    FrameSequence, GeometryRevision, MAX_DMABUF_PLANES, MAX_SLOT_COUNT, PoolAllocation,
+    PoolGeneration, ProducerMessage, ProducerSync, SessionId, SinglePlaneLayout,
+    SlotAllocationDescriptor, SlotIndex, SurfaceKind,
 };
 
 /// Upper bound on JSON frame header payload bytes per packet.
 pub const MAX_FRAME_MSG_BYTES: usize = 16 * 1024;
 
-/// Upper bound on file descriptors per `SCM_RIGHTS` control message.
-pub const MAX_FRAME_FDS: usize = MAX_SLOT_COUNT + 2;
+/// Upper bound on file descriptors per `SCM_RIGHTS` control message (up to
+/// `MAX_DMABUF_PLANES` per slot for Intel CCS / AMD DCC multi-plane modifiers).
+pub const MAX_FRAME_FDS: usize = MAX_SLOT_COUNT * MAX_DMABUF_PLANES + 2;
 
 /// Separate private socket for GPU frame pool allocation, frame publication,
 /// and GPU-completion slot release messages.
@@ -35,6 +37,8 @@ pub struct FrameChannel {
 struct SlotAllocationWire {
     slot: SlotIndex,
     plane: SinglePlaneLayout,
+    #[serde(default)]
+    extra_planes: Vec<ExtraPlaneLayout>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -255,10 +259,23 @@ impl FrameChannel {
                 }
                 let mut slots = Vec::with_capacity(alloc.slots.len());
                 for slot in &alloc.slots {
+                    let plane_count = 1 + slot.extra_planes.len();
+                    if plane_count > MAX_DMABUF_PLANES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("slot plane count {plane_count} exceeds {MAX_DMABUF_PLANES}"),
+                        ));
+                    }
                     fds.push(slot.fd.as_raw_fd());
+                    let mut extra_layouts = Vec::with_capacity(slot.extra_planes.len());
+                    for extra in &slot.extra_planes {
+                        fds.push(extra.fd.as_raw_fd());
+                        extra_layouts.push(extra.layout);
+                    }
                     slots.push(SlotAllocationWire {
                         slot: slot.slot,
                         plane: slot.plane,
+                        extra_planes: extra_layouts,
                     });
                 }
                 ProducerWireMessage::PoolAllocate {
@@ -346,23 +363,45 @@ impl FrameChannel {
                         format!("invalid slot count {}", slots.len()),
                     ));
                 }
-                if fds.len() != slots.len() {
+                let mut expected_fds = 0usize;
+                for wire in &slots {
+                    let planes = 1 + wire.extra_planes.len();
+                    if planes > MAX_DMABUF_PLANES {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid slot plane count {planes} (max {MAX_DMABUF_PLANES})"),
+                        ));
+                    }
+                    expected_fds += planes;
+                }
+                if fds.len() != expected_fds {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         format!(
-                            "pool allocate expected {} fds, got {}",
-                            slots.len(),
+                            "pool allocate expected {expected_fds} fds, got {}",
                             fds.len()
                         ),
                     ));
                 }
+                let mut fd_iter = fds.into_iter();
                 let slots = slots
                     .into_iter()
-                    .zip(fds)
-                    .map(|(wire, fd)| SlotAllocationDescriptor {
-                        slot: wire.slot,
-                        plane: wire.plane,
-                        fd,
+                    .map(|wire| {
+                        let fd = fd_iter.next().expect("validated fd count");
+                        let extra_planes = wire
+                            .extra_planes
+                            .into_iter()
+                            .map(|layout| ExtraPlaneFd {
+                                layout,
+                                fd: fd_iter.next().expect("validated extra plane fd count"),
+                            })
+                            .collect();
+                        SlotAllocationDescriptor {
+                            slot: wire.slot,
+                            plane: wire.plane,
+                            fd,
+                            extra_planes,
+                        }
                     })
                     .collect();
                 Ok(ProducerMessage::PoolAllocate(PoolAllocation {
@@ -682,16 +721,19 @@ mod tests {
                         slot: SlotIndex(0),
                         plane,
                         fd: r0,
+                        extra_planes: Vec::new(),
                     },
                     SlotAllocationDescriptor {
                         slot: SlotIndex(1),
                         plane,
                         fd: r1,
+                        extra_planes: Vec::new(),
                     },
                     SlotAllocationDescriptor {
                         slot: SlotIndex(2),
                         plane,
                         fd: r2,
+                        extra_planes: Vec::new(),
                     },
                 ],
             }))
@@ -814,5 +856,78 @@ mod tests {
             consumer.recv_producer().unwrap_err().kind(),
             io::ErrorKind::InvalidData
         );
+    }
+
+    #[test]
+    fn scm_rights_multi_plane_pool_allocate_roundtrip() {
+        let (producer, consumer) = FrameChannel::pair().unwrap();
+        let (p0_a, _w0_a) = test_pipe_fd(b"p0-a");
+        let (p1_a, _w1_a) = test_pipe_fd(b"p1-a");
+        let (p0_b, _w0_b) = test_pipe_fd(b"p0-b");
+        let (p1_b, _w1_b) = test_pipe_fd(b"p1-b");
+
+        let plane = SinglePlaneLayout {
+            width: 800,
+            height: 600,
+            format: PixelFormat::Bgra8Unorm,
+            drm_modifier: 0x0100_0000_0000_0004,
+            stride: 3200,
+            offset: 0,
+            size_bytes: 1_920_000,
+            layout: ImageLayoutContract::General,
+        };
+        let ccs = ExtraPlaneLayout {
+            stride: 128,
+            offset: 1_921_024,
+            size_bytes: 8192,
+        };
+
+        producer
+            .send_producer(ProducerMessage::PoolAllocate(PoolAllocation {
+                session: SessionId(9),
+                geometry: GeometryRevision(3),
+                surface: SurfaceKind::MainPage,
+                pool: PoolGeneration(4),
+                device: None,
+                slots: vec![
+                    SlotAllocationDescriptor {
+                        slot: SlotIndex(0),
+                        plane,
+                        fd: p0_a,
+                        extra_planes: vec![ExtraPlaneFd {
+                            layout: ccs,
+                            fd: p1_a,
+                        }],
+                    },
+                    SlotAllocationDescriptor {
+                        slot: SlotIndex(1),
+                        plane,
+                        fd: p0_b,
+                        extra_planes: vec![ExtraPlaneFd {
+                            layout: ccs,
+                            fd: p1_b,
+                        }],
+                    },
+                ],
+            }))
+            .unwrap();
+
+        let ProducerMessage::PoolAllocate(alloc) = consumer.recv_producer().unwrap() else {
+            panic!("expected PoolAllocate");
+        };
+        assert_eq!(alloc.slots.len(), 2);
+        let expected_tags = [(&b"p0-a"[..], &b"p1-a"[..]), (&b"p0-b"[..], &b"p1-b"[..])];
+        for (slot, (tag0, tag1)) in alloc.slots.into_iter().zip(expected_tags) {
+            assert_eq!(slot.extra_planes.len(), 1);
+            assert_eq!(slot.extra_planes[0].layout, ccs);
+            let mut f0 = std::fs::File::from(slot.fd);
+            let mut b0 = [0u8; 4];
+            f0.read_exact(&mut b0).unwrap();
+            assert_eq!(&b0, tag0);
+            let mut f1 = std::fs::File::from(slot.extra_planes.into_iter().next().unwrap().fd);
+            let mut b1 = [0u8; 4];
+            f1.read_exact(&mut b1).unwrap();
+            assert_eq!(&b1, tag1);
+        }
     }
 }

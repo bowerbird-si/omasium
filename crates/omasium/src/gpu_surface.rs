@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use gpui::RenderImage;
 use gpui_renderer_wgpu::{
-    ExternalImageLayout, ExternalSurfaceCounters, ExternalSurfaceRegistry, GpuSurfaceCapabilities,
-    ImportedGpuTexture, SinglePlaneDmabufImport, SurfaceImportError, SurfaceReleaseReason,
+    DmabufPlaneImport, ExternalImageLayout, ExternalSurfaceCounters, ExternalSurfaceRegistry,
+    GpuSurfaceCapabilities, ImportedGpuTexture, MultiPlaneDmabufImport, SinglePlaneDmabufImport,
+    SurfaceImportError, SurfaceReleaseReason,
 };
 
 use crate::frame_channel::{SyncWaitError, wait_sync_file};
@@ -143,6 +144,7 @@ pub fn to_consumer_capabilities(caps: &GpuSurfaceCapabilities) -> ConsumerCapabi
         has_external_memory_dma_buf: caps.has_external_memory_dma_buf,
         has_drm_format_modifier: caps.has_drm_format_modifier,
         has_external_semaphore_fd: caps.has_external_semaphore_fd,
+        has_queue_family_foreign: caps.has_queue_family_foreign,
         supported_bgra8_modifiers: caps
             .supported_bgra8_modifiers
             .iter()
@@ -497,8 +499,7 @@ impl GpuFrameConsumer for OwnedFrameConsumer {
                 return Err(PoolAcceptError::Rejected(RejectReason::DuplicateSlotIndex));
             }
             seen[idx] = true;
-            desc.plane
-                .validate(max_dim)
+            desc.validate(max_dim)
                 .map_err(|err| PoolAcceptError::Layout(err.to_string()))?;
         }
 
@@ -527,24 +528,51 @@ impl GpuFrameConsumer for OwnedFrameConsumer {
                     ExternalImageLayout::ShaderReadOnlyOptimal
                 }
             };
-            let tex = self
-                .registry
-                .import_single_plane_dmabuf(SinglePlaneDmabufImport {
+            let tex = if desc.extra_planes.is_empty() {
+                self.registry
+                    .import_single_plane_dmabuf(SinglePlaneDmabufImport {
+                        fd: desc.fd,
+                        width: desc.plane.width,
+                        height: desc.plane.height,
+                        drm_modifier: desc.plane.drm_modifier,
+                        stride: desc.plane.stride,
+                        offset: desc.plane.offset,
+                        size_bytes: desc.plane.size_bytes,
+                        layout,
+                        expected_device_uuid: expected_uuid,
+                    })
+            } else {
+                let mut planes = Vec::with_capacity(1 + desc.extra_planes.len());
+                planes.push(DmabufPlaneImport {
                     fd: desc.fd,
-                    width: desc.plane.width,
-                    height: desc.plane.height,
-                    drm_modifier: desc.plane.drm_modifier,
                     stride: desc.plane.stride,
                     offset: desc.plane.offset,
                     size_bytes: desc.plane.size_bytes,
-                    layout,
-                    expected_device_uuid: expected_uuid,
-                })
-                .map_err(|err| {
-                    // Tear down the half-installed pool and request rebuild.
-                    self.pool.destroy_pool(allocation.session, allocation.pool);
-                    PoolAcceptError::Import(err)
-                })?;
+                });
+                for extra in desc.extra_planes {
+                    planes.push(DmabufPlaneImport {
+                        fd: extra.fd,
+                        stride: extra.layout.stride,
+                        offset: extra.layout.offset,
+                        size_bytes: extra.layout.size_bytes,
+                    });
+                }
+                self.registry
+                    .import_multi_plane_dmabuf(MultiPlaneDmabufImport {
+                        planes,
+                        width: desc.plane.width,
+                        height: desc.plane.height,
+                        drm_modifier: desc.plane.drm_modifier,
+                        layout,
+                        expected_device_uuid: expected_uuid,
+                        acquire_fence: None,
+                    })
+            }
+            .map_err(|err| {
+                // Tear down the half-installed pool and request rebuild.
+                self.pool.destroy_pool(allocation.session, allocation.pool);
+                PoolAcceptError::Import(err)
+            })?;
             imported[desc.slot.0 as usize] = Some(tex);
         }
 

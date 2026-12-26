@@ -27,8 +27,8 @@ use super::dmabuf::{
 use super::pool::SlotPool;
 use super::{
     BorrowedDmaBufFrame, BorrowedDmaBufPlane, CropRect, FrameLayout, GpuDeviceIdentity, GpuError,
-    OwnedFrameExport, OwnedSlotDescriptor, PixelFormat, ProducerResourceStats, PublishedFrame,
-    validate_borrowed_layout,
+    MAX_DMABUF_PLANES, OwnedFrameExport, OwnedSlotDescriptor, PixelFormat, ProducerResourceStats,
+    PublishedFrame, validate_borrowed_layout,
 };
 
 const FENCE_TIMEOUT_NS: u64 = 5_000_000_000; // 5 seconds
@@ -84,6 +84,34 @@ fn hardware_device_priority(ty: vk::PhysicalDeviceType) -> u8 {
         vk::PhysicalDeviceType::OTHER => 3,
         _ => 4,
     }
+}
+
+fn memory_plane_aspect(index: usize) -> Option<vk::ImageAspectFlags> {
+    match index {
+        0 => Some(vk::ImageAspectFlags::MEMORY_PLANE_0_EXT),
+        1 => Some(vk::ImageAspectFlags::MEMORY_PLANE_1_EXT),
+        2 => Some(vk::ImageAspectFlags::MEMORY_PLANE_2_EXT),
+        3 => Some(vk::ImageAspectFlags::MEMORY_PLANE_3_EXT),
+        _ => None,
+    }
+}
+
+fn dmabuf_fd_inode(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::zeroed();
+    // SAFETY: `fd` is a valid open descriptor and `stat` is a writable `libc::stat`.
+    if unsafe { libc::fstat(fd, stat.as_mut_ptr()) } == 0 {
+        // SAFETY: `fstat` returned 0, so `stat` is initialized.
+        let st = unsafe { stat.assume_init() };
+        #[allow(clippy::unnecessary_cast)]
+        return Some((st.st_dev as u64, st.st_ino as u64));
+    }
+    None
+}
+
+struct ImportPlaneInput {
+    fd: OwnedFd,
+    offset: u64,
+    stride: u64,
 }
 
 fn owned_modifier_candidates(preferred: u64) -> [u64; 7] {
@@ -380,12 +408,13 @@ impl VulkanContext {
         })
     }
 
-    /// Query every single-plane DRM format modifier reported by this GPU for
-    /// `VK_FORMAT_B8G8R8A8_UNORM`, including external DMA-BUF import/export support.
+    /// Query every single- or multi-plane (`1..=4`) DRM format modifier
+    /// reported by this GPU for `VK_FORMAT_B8G8R8A8_UNORM`, including external
+    /// DMA-BUF import/export support.
     ///
     /// Cached per `VulkanContext` because physical-device format properties are
     /// immutable, avoiding repeated Vulkan driver queries on every 120 Hz frame.
-    pub fn query_single_plane_modifiers(&self) -> Vec<ModifierSupport> {
+    pub fn query_bgra8_modifiers(&self) -> Vec<ModifierSupport> {
         if let Some(cached) = self.cached_modifiers.lock().unwrap().as_ref() {
             return cached.clone();
         }
@@ -417,7 +446,9 @@ impl VulkanContext {
 
         let mut out = Vec::new();
         for m in mods {
-            if m.drm_format_modifier_plane_count != 1 {
+            if m.drm_format_modifier_plane_count == 0
+                || m.drm_format_modifier_plane_count > MAX_DMABUF_PLANES as u32
+            {
                 continue;
             }
             let src_caps = self.query_dmabuf_image_format_props(
@@ -456,6 +487,15 @@ impl VulkanContext {
         }
         *self.cached_modifiers.lock().unwrap() = Some(out.clone());
         out
+    }
+
+    /// Query every single-plane DRM format modifier reported by this GPU for
+    /// `VK_FORMAT_B8G8R8A8_UNORM`, including external DMA-BUF import/export support.
+    pub fn query_single_plane_modifiers(&self) -> Vec<ModifierSupport> {
+        self.query_bgra8_modifiers()
+            .into_iter()
+            .filter(|m| m.plane_count == 1)
+            .collect()
     }
 
     fn query_dmabuf_image_format_props(
@@ -504,28 +544,34 @@ impl VulkanContext {
         value
     }
 
-    /// Verify exact single-plane modifier compatibility for a specific usage
-    /// and extent. Fails closed if unsupported.
-    pub fn verify_single_plane_modifier(
+    /// Verify exact single- or multi-plane (`1..=4`) modifier compatibility for
+    /// a specific usage and extent. Fails closed if unsupported.
+    pub fn verify_modifier_planes(
         &self,
         modifier: u64,
+        expected_planes: u32,
         usage: vk::ImageUsageFlags,
         required_ext_features: vk::ExternalMemoryFeatureFlags,
         width: u32,
         height: u32,
     ) -> Result<(), GpuError> {
-        let supported = self.query_single_plane_modifiers();
+        if expected_planes == 0 || expected_planes > MAX_DMABUF_PLANES as u32 {
+            return Err(GpuError::UnsupportedPlaneCount {
+                expected: 1,
+                actual: expected_planes as i32,
+            });
+        }
+        let supported = self.query_bgra8_modifiers();
         let Some(entry) = supported.iter().find(|m| m.modifier == modifier) else {
             return Err(GpuError::UnsupportedModifier {
                 modifier,
-                reason: "modifier not reported as a single-plane BGRA8888 modifier on this GPU"
-                    .into(),
+                reason: "modifier not reported as a BGRA8888 modifier on this GPU".into(),
             });
         };
-        if entry.plane_count != 1 {
+        if entry.plane_count != expected_planes {
             return Err(GpuError::UnsupportedPlaneCount {
-                expected: 1,
-                actual: entry.plane_count as i32,
+                expected: entry.plane_count,
+                actual: expected_planes as i32,
             });
         }
         let Some((max_extent, ext_features)) =
@@ -553,6 +599,19 @@ impl VulkanContext {
             )));
         }
         Ok(())
+    }
+
+    /// Verify exact single-plane modifier compatibility for a specific usage
+    /// and extent. Fails closed if unsupported.
+    pub fn verify_single_plane_modifier(
+        &self,
+        modifier: u64,
+        usage: vk::ImageUsageFlags,
+        required_ext_features: vk::ExternalMemoryFeatureFlags,
+        width: u32,
+        height: u32,
+    ) -> Result<(), GpuError> {
+        self.verify_modifier_planes(modifier, 1, usage, required_ext_features, width, height)
     }
 
     fn choose_owned_modifier(
@@ -599,6 +658,257 @@ impl VulkanContext {
                 "no exportable+importable single-plane BGRA8888 modifier available".into()
             },
         })
+    }
+
+    fn import_dmabuf_image_planes(
+        &self,
+        planes: Vec<ImportPlaneInput>,
+        (width, height): (u32, u32),
+        modifier: u64,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<(vk::Image, Vec<vk::DeviceMemory>), GpuError> {
+        let plane_count = planes.len();
+        if plane_count == 0 || plane_count > MAX_DMABUF_PLANES {
+            return Err(GpuError::UnsupportedPlaneCount {
+                expected: 1,
+                actual: plane_count as i32,
+            });
+        }
+        if plane_count == 1 {
+            let p = planes.into_iter().next().expect("1 plane");
+            let (image, memory) = self.import_dmabuf_image(
+                p.fd,
+                (width, height),
+                modifier,
+                p.offset,
+                p.stride,
+                usage,
+            )?;
+            return Ok((image, vec![memory]));
+        }
+
+        let mut fd_sizes = Vec::with_capacity(plane_count);
+        for p in &planes {
+            fd_sizes.push(dmabuf::dmabuf_byte_size(p.fd.as_fd())?);
+        }
+
+        let first_inode = dmabuf_fd_inode(planes[0].fd.as_raw_fd());
+        let shared_memory = first_inode.is_some()
+            && planes
+                .iter()
+                .skip(1)
+                .all(|p| dmabuf_fd_inode(p.fd.as_raw_fd()) == first_inode);
+
+        let plane_layouts: Vec<vk::SubresourceLayout> = planes
+            .iter()
+            .map(|p| vk::SubresourceLayout {
+                offset: p.offset,
+                size: 0,
+                row_pitch: p.stride,
+                array_pitch: 0,
+                depth_pitch: 0,
+            })
+            .collect();
+
+        let create_flags = if shared_memory {
+            vk::ImageCreateFlags::empty()
+        } else {
+            vk::ImageCreateFlags::DISJOINT
+        };
+        let mut ext_image_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut mod_explicit = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .plane_layouts(&plane_layouts);
+
+        let image_info = vk::ImageCreateInfo::default()
+            .flags(create_flags)
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(vk::Format::B8G8R8A8_UNORM)
+            .extent(vk::Extent3D {
+                width,
+                height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(usage)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut ext_image_info)
+            .push_next(&mut mod_explicit);
+
+        let image = unsafe { self.device.create_image(&image_info, None) }
+            .map_err(|e| vk_err("vkCreateImage(import_multi_plane)", e))?;
+
+        if shared_memory {
+            let mem_reqs = unsafe { self.device.get_image_memory_requirements(image) };
+            if fd_sizes[0] < mem_reqs.size {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(GpuError::InvalidLayout(format!(
+                    "shared multi-plane DMA-BUF allocation size {} is smaller than Vulkan image requirement {}",
+                    fd_sizes[0], mem_reqs.size
+                )));
+            }
+            let mut planes_iter = planes.into_iter();
+            let plane0 = planes_iter.next().expect("plane 0");
+            // Drop remaining dup'd plane fds pointing to the same underlying DMA-BUF.
+            drop(planes_iter);
+
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            if let Err(e) = unsafe {
+                self.external_memory_fd.get_memory_fd_properties(
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                    plane0.fd.as_raw_fd(),
+                    &mut fd_props,
+                )
+            } {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(vk_err("vkGetMemoryFdPropertiesKHR(multi_plane)", e));
+            }
+            let Some(memory_type_index) = self.find_memory_type(
+                mem_reqs.memory_type_bits & fd_props.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+            ) else {
+                unsafe { self.device.destroy_image(image, None) };
+                return Err(GpuError::InvalidLayout(
+                    "no compatible Vulkan memory type for shared multi-plane DMA-BUF".into(),
+                ));
+            };
+
+            let raw_fd = plane0.fd.into_raw_fd();
+            let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(raw_fd);
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_reqs.size)
+                .memory_type_index(memory_type_index)
+                .push_next(&mut import_mem)
+                .push_next(&mut dedicated);
+
+            let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+                Ok(mem) => mem,
+                Err(e) => {
+                    unsafe {
+                        libc::close(raw_fd);
+                        self.device.destroy_image(image, None);
+                    }
+                    return Err(vk_err("vkAllocateMemory(import_multi_plane)", e));
+                }
+            };
+            if let Err(e) = unsafe { self.device.bind_image_memory(image, memory, 0) } {
+                unsafe {
+                    self.device.free_memory(memory, None);
+                    self.device.destroy_image(image, None);
+                }
+                return Err(vk_err("vkBindImageMemory(import_multi_plane)", e));
+            }
+            return Ok((image, vec![memory]));
+        }
+
+        // Disjoint multi-plane import: allocate and bind one VkDeviceMemory per plane.
+        let mut memories: Vec<vk::DeviceMemory> = Vec::with_capacity(plane_count);
+        let cleanup_disjoint = |device: &ash::Device, mems: &[vk::DeviceMemory], img: vk::Image| unsafe {
+            for &m in mems {
+                device.free_memory(m, None);
+            }
+            device.destroy_image(img, None);
+        };
+
+        for (idx, plane) in planes.into_iter().enumerate() {
+            let Some(aspect) = memory_plane_aspect(idx) else {
+                cleanup_disjoint(&self.device, &memories, image);
+                return Err(GpuError::UnsupportedPlaneCount {
+                    expected: MAX_DMABUF_PLANES as u32,
+                    actual: (idx + 1) as i32,
+                });
+            };
+            let mut plane_req_info =
+                vk::ImagePlaneMemoryRequirementsInfo::default().plane_aspect(aspect);
+            let req_info = vk::ImageMemoryRequirementsInfo2::default()
+                .image(image)
+                .push_next(&mut plane_req_info);
+            let mut req_out = vk::MemoryRequirements2::default();
+            unsafe {
+                self.device
+                    .get_image_memory_requirements2(&req_info, &mut req_out);
+            }
+            let mem_reqs = req_out.memory_requirements;
+            if fd_sizes[idx] < mem_reqs.size {
+                cleanup_disjoint(&self.device, &memories, image);
+                return Err(GpuError::InvalidLayout(format!(
+                    "disjoint DMA-BUF plane {idx} size {} is smaller than Vulkan requirement {}",
+                    fd_sizes[idx], mem_reqs.size
+                )));
+            }
+
+            let mut fd_props = vk::MemoryFdPropertiesKHR::default();
+            if let Err(e) = unsafe {
+                self.external_memory_fd.get_memory_fd_properties(
+                    vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                    plane.fd.as_raw_fd(),
+                    &mut fd_props,
+                )
+            } {
+                cleanup_disjoint(&self.device, &memories, image);
+                return Err(vk_err("vkGetMemoryFdPropertiesKHR(disjoint)", e));
+            }
+            let Some(memory_type_index) = self.find_memory_type(
+                mem_reqs.memory_type_bits & fd_props.memory_type_bits,
+                vk::MemoryPropertyFlags::empty(),
+            ) else {
+                cleanup_disjoint(&self.device, &memories, image);
+                return Err(GpuError::InvalidLayout(format!(
+                    "no compatible Vulkan memory type for disjoint DMA-BUF plane {idx}"
+                )));
+            };
+
+            let raw_fd = plane.fd.into_raw_fd();
+            let mut import_mem = vk::ImportMemoryFdInfoKHR::default()
+                .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+                .fd(raw_fd);
+            let alloc_info = vk::MemoryAllocateInfo::default()
+                .allocation_size(mem_reqs.size)
+                .memory_type_index(memory_type_index)
+                .push_next(&mut import_mem);
+
+            let memory = match unsafe { self.device.allocate_memory(&alloc_info, None) } {
+                Ok(mem) => mem,
+                Err(e) => {
+                    unsafe { libc::close(raw_fd) };
+                    cleanup_disjoint(&self.device, &memories, image);
+                    return Err(vk_err("vkAllocateMemory(disjoint)", e));
+                }
+            };
+            memories.push(memory);
+        }
+
+        let mut plane_bind_infos: Vec<vk::BindImagePlaneMemoryInfo<'_>> = (0..plane_count)
+            .map(|idx| {
+                vk::BindImagePlaneMemoryInfo::default()
+                    .plane_aspect(memory_plane_aspect(idx).expect("validated plane index"))
+            })
+            .collect();
+        let bind_infos: Vec<vk::BindImageMemoryInfo<'_>> = memories
+            .iter()
+            .zip(plane_bind_infos.iter_mut())
+            .map(|(&memory, plane_info)| {
+                vk::BindImageMemoryInfo::default()
+                    .image(image)
+                    .memory(memory)
+                    .memory_offset(0)
+                    .push_next(plane_info)
+            })
+            .collect();
+        if let Err(e) = unsafe { self.device.bind_image_memory2(&bind_infos) } {
+            cleanup_disjoint(&self.device, &memories, image);
+            return Err(vk_err("vkBindImageMemory2(disjoint)", e));
+        }
+
+        Ok((image, memories))
     }
 
     fn import_dmabuf_image(
@@ -1262,24 +1572,28 @@ impl GpuFrameProducer {
     }
 
     /// Borrow CEF's DMA-BUF strictly inside `OnAcceleratedPaint`:
-    /// 1. Validate exact single-plane layout, modifier, crop, and bounds.
+    /// 1. Validate exact single- or multi-plane (`1..=4`) layout, modifier, crop, and bounds.
     /// 2. Export source readiness `sync_file` via `DMA_BUF_IOCTL_EXPORT_SYNC_FILE`.
-    /// 3. Temporarily import a duplicated source fd onto the GPU.
+    /// 3. Temporarily import duplicated source plane fds onto the GPU.
     /// 4. GPU-copy `visible_rect` into a free Omasium-owned exportable slot,
     ///    waiting on the source `sync_file` semaphore.
     /// 5. Wait for GPU copy completion (`vkWaitForFences`) BEFORE returning.
-    /// 6. Destroy the temporary source `VkImage` and `VkDeviceMemory` BEFORE returning.
+    /// 6. Destroy the temporary source `VkImage` and all `VkDeviceMemory` BEFORE returning.
     pub fn copy_from_borrowed(
         &mut self,
         source: &BorrowedDmaBufFrame,
     ) -> Result<PublishedFrame, GpuError> {
         let validated = validate_borrowed_layout(source)?;
+        let source_planes = source.planes().ok_or(GpuError::UnsupportedPlaneCount {
+            expected: 1,
+            actual: source.plane_count,
+        })?;
 
         // SAFETY: `source.plane.fd` is validated non-negative and borrowed for
         // the duration of this call.
         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(source.plane.fd) };
 
-        // Check actual kernel DMA-BUF byte size against declared layout.
+        // Check actual kernel DMA-BUF byte size against declared layout on every plane.
         let fd_size = dmabuf::dmabuf_byte_size(borrowed_fd)?;
         let required_end = validated
             .offset
@@ -1290,6 +1604,19 @@ impl GpuFrameProducer {
                 "DMA-BUF size {fd_size} is smaller than required offset+plane span {required_end}"
             )));
         }
+        for (idx, extra) in source_planes.iter().enumerate().skip(1) {
+            // SAFETY: extra plane fd was validated non-negative by `validate_borrowed_layout`.
+            let extra_borrowed = unsafe { BorrowedFd::borrow_raw(extra.fd) };
+            let extra_fd_size = dmabuf::dmabuf_byte_size(extra_borrowed)?;
+            let extra_end = extra.offset.checked_add(extra.size).ok_or_else(|| {
+                GpuError::InvalidLayout(format!("plane {idx} byte range overflow"))
+            })?;
+            if extra_fd_size < extra_end {
+                return Err(GpuError::InvalidLayout(format!(
+                    "DMA-BUF plane {idx} size {extra_fd_size} is smaller than offset+size {extra_end}"
+                )));
+            }
+        }
 
         // Establish producer readiness via Linux DMA-BUF sync_file contract.
         // Fails closed if the descriptor is not a DMA-BUF or sync export fails.
@@ -1297,9 +1624,10 @@ impl GpuFrameProducer {
         let source_sync_was_pending = !dmabuf::sync_file_is_signaled(source_sync_fd.as_fd())
             .map_err(|e| GpuError::UnsupportedSync(format!("sync_file poll failed: {e}")))?;
 
-        // Verify exact source modifier + single-plane + TRANSFER_SRC + IMPORTABLE.
-        self.ctx.verify_single_plane_modifier(
+        // Verify exact source modifier + plane count + TRANSFER_SRC + IMPORTABLE.
+        self.ctx.verify_modifier_planes(
             validated.modifier,
+            validated.plane_count,
             vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ExternalMemoryFeatureFlags::IMPORTABLE,
             validated.coded_width,
@@ -1313,21 +1641,26 @@ impl GpuFrameProducer {
         // Select a free (or superseded unacquired ready) slot. Never touches InUse.
         let (generation, slot_index, sequence) = self.pool.begin_copy()?;
 
-        // Duplicate source fd strictly for temporary Vulkan import inside this call.
-        let dup_fd = match dmabuf::dup_fd_cloexec(source.plane.fd) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.pool.abort_copy(slot_index);
-                return Err(e);
+        // Duplicate source plane fds strictly for temporary Vulkan import inside this call.
+        let mut import_planes = Vec::with_capacity(source_planes.len());
+        for p in &source_planes {
+            match dmabuf::dup_fd_cloexec(p.fd) {
+                Ok(fd) => import_planes.push(ImportPlaneInput {
+                    fd,
+                    offset: p.offset,
+                    stride: u64::from(p.stride),
+                }),
+                Err(e) => {
+                    self.pool.abort_copy(slot_index);
+                    return Err(e);
+                }
             }
-        };
+        }
 
-        let (src_image, src_memory) = match self.ctx.import_dmabuf_image(
-            dup_fd,
+        let (src_image, src_memories) = match self.ctx.import_dmabuf_image_planes(
+            import_planes,
             (validated.coded_width, validated.coded_height),
             validated.modifier,
-            validated.offset,
-            u64::from(validated.stride),
             vk::ImageUsageFlags::TRANSFER_SRC,
         ) {
             Ok(pair) => {
@@ -1347,7 +1680,9 @@ impl GpuFrameProducer {
         // Destroy temporary source import BEFORE returning from callback!
         unsafe {
             self.ctx.device.destroy_image(src_image, None);
-            self.ctx.device.free_memory(src_memory, None);
+            for mem in src_memories {
+                self.ctx.device.free_memory(mem, None);
+            }
         }
         self.live_temp_source_imports = self.live_temp_source_imports.saturating_sub(1);
 
@@ -1466,6 +1801,10 @@ impl GpuFrameProducer {
         source: &BorrowedDmaBufFrame,
     ) -> Result<PublishedFrame, GpuError> {
         let validated = validate_borrowed_layout(source)?;
+        let source_planes = source.planes().ok_or(GpuError::UnsupportedPlaneCount {
+            expected: 1,
+            actual: source.plane_count,
+        })?;
         // SAFETY: `source.plane.fd` is validated non-negative and borrowed for
         // the duration of this call.
         let borrowed_fd = unsafe { BorrowedFd::borrow_raw(source.plane.fd) };
@@ -1479,13 +1818,26 @@ impl GpuFrameProducer {
                 "DMA-BUF size {fd_size} is smaller than required offset+plane span {required_end}"
             )));
         }
+        for (idx, extra) in source_planes.iter().enumerate().skip(1) {
+            let extra_borrowed = unsafe { BorrowedFd::borrow_raw(extra.fd) };
+            let extra_fd_size = dmabuf::dmabuf_byte_size(extra_borrowed)?;
+            let extra_end = extra.offset.checked_add(extra.size).ok_or_else(|| {
+                GpuError::InvalidLayout(format!("plane {idx} byte range overflow"))
+            })?;
+            if extra_fd_size < extra_end {
+                return Err(GpuError::InvalidLayout(format!(
+                    "DMA-BUF plane {idx} size {extra_fd_size} is smaller than offset+size {extra_end}"
+                )));
+            }
+        }
 
         let source_sync_fd = dmabuf::export_sync_file(borrowed_fd, DMA_BUF_SYNC_READ)?;
         let source_sync_was_pending = !dmabuf::sync_file_is_signaled(source_sync_fd.as_fd())
             .map_err(|e| GpuError::UnsupportedSync(format!("sync_file poll failed: {e}")))?;
 
-        self.ctx.verify_single_plane_modifier(
+        self.ctx.verify_modifier_planes(
             validated.modifier,
+            validated.plane_count,
             vk::ImageUsageFlags::TRANSFER_SRC,
             vk::ExternalMemoryFeatureFlags::IMPORTABLE,
             validated.coded_width,
@@ -1496,20 +1848,25 @@ impl GpuFrameProducer {
         self.ensure_popup_pool_for(vis.width, vis.height, validated.modifier)?;
         let (generation, slot_index, sequence) = self.popup_pool.begin_copy()?;
 
-        let dup_fd = match dmabuf::dup_fd_cloexec(source.plane.fd) {
-            Ok(fd) => fd,
-            Err(e) => {
-                self.popup_pool.abort_copy(slot_index);
-                return Err(e);
+        let mut import_planes = Vec::with_capacity(source_planes.len());
+        for p in &source_planes {
+            match dmabuf::dup_fd_cloexec(p.fd) {
+                Ok(fd) => import_planes.push(ImportPlaneInput {
+                    fd,
+                    offset: p.offset,
+                    stride: u64::from(p.stride),
+                }),
+                Err(e) => {
+                    self.popup_pool.abort_copy(slot_index);
+                    return Err(e);
+                }
             }
-        };
+        }
 
-        let (src_image, src_memory) = match self.ctx.import_dmabuf_image(
-            dup_fd,
+        let (src_image, src_memories) = match self.ctx.import_dmabuf_image_planes(
+            import_planes,
             (validated.coded_width, validated.coded_height),
             validated.modifier,
-            validated.offset,
-            u64::from(validated.stride),
             vk::ImageUsageFlags::TRANSFER_SRC,
         ) {
             Ok(pair) => {
@@ -1526,7 +1883,9 @@ impl GpuFrameProducer {
 
         unsafe {
             self.ctx.device.destroy_image(src_image, None);
-            self.ctx.device.free_memory(src_memory, None);
+            for mem in src_memories {
+                self.ctx.device.free_memory(mem, None);
+            }
         }
         self.live_temp_source_imports = self.live_temp_source_imports.saturating_sub(1);
 
@@ -2643,6 +3002,7 @@ impl SyntheticSourceGenerator {
                 stride: self.layout.stride as u32,
                 size: self.layout.allocation_size,
             },
+            extra_planes: [None; 3],
         })
     }
 }

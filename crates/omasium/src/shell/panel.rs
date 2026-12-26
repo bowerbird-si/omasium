@@ -52,7 +52,7 @@ use super::origin::{
     OriginSecurity, canonical_url, classify_origin, host_from_url, tab_display_label,
 };
 use super::panel_kit as kit;
-use super::permissions::{permission_display_label, permission_icon};
+use super::permissions::{permission_display_text, permission_icon};
 use super::reader_view::{parse_markdown_to_extract_result, render_document_ast_blocks};
 use super::shortcuts::catalog_action_summary;
 use super::sync_bridge::LiveSyncSnapshot;
@@ -1897,7 +1897,7 @@ fn render_about_tab(
                                                     div()
                                                         .text_size(px(theme.text_meta()))
                                                         .text_color(rgb(theme.foreground))
-                                                        .child(permission_display_label(&perm)),
+                                                        .child(permission_display_text(&perm)),
                                                 ),
                                         )
                                         .child(

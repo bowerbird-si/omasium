@@ -15,6 +15,10 @@ pub const DEFAULT_SLOT_COUNT: usize = 3;
 /// Hard upper bound on slots in one pool to cap GPU memory and fd usage.
 pub const MAX_SLOT_COUNT: usize = 4;
 
+/// Maximum number of DRM DMA-BUF memory planes per slot (Intel CCS, AMD DCC,
+/// and multi-plane tiled modifiers).
+pub const MAX_DMABUF_PLANES: usize = 4;
+
 /// Distinct pool generation namespace for accelerated popup surfaces so
 /// `PoolDestroy` and `SlotReleased` never collide with main-page generations.
 pub const POPUP_POOL_GEN_OFFSET: u64 = 1 << 48;
@@ -122,6 +126,8 @@ pub struct ConsumerCapabilities {
     pub has_external_memory_dma_buf: bool,
     pub has_drm_format_modifier: bool,
     pub has_external_semaphore_fd: bool,
+    #[serde(default)]
+    pub has_queue_family_foreign: bool,
     pub supported_bgra8_modifiers: Vec<ModifierCapability>,
     pub missing_guarantees: Vec<String>,
 }
@@ -132,17 +138,17 @@ impl ConsumerCapabilities {
             && self.has_external_memory_fd
             && self.has_external_memory_dma_buf
             && self.has_drm_format_modifier
-            && self
-                .supported_bgra8_modifiers
-                .iter()
-                .any(|m| m.plane_count == 1 && m.sampled_importable)
+            && self.supported_bgra8_modifiers.iter().any(|m| {
+                (1..=MAX_DMABUF_PLANES as u32).contains(&m.plane_count) && m.sampled_importable
+            })
     }
 
     pub fn supports_modifier(&self, modifier: u64) -> Option<ModifierCapability> {
-        self.supported_bgra8_modifiers
-            .iter()
-            .copied()
-            .find(|m| m.modifier == modifier && m.plane_count == 1 && m.sampled_importable)
+        self.supported_bgra8_modifiers.iter().copied().find(|m| {
+            m.modifier == modifier
+                && (1..=MAX_DMABUF_PLANES as u32).contains(&m.plane_count)
+                && m.sampled_importable
+        })
     }
 
     /// Returns a concise human-readable reason why safe DMA-BUF presentation
@@ -211,6 +217,7 @@ pub enum LayoutValidationError {
     InvalidStride { stride: u64, min_row_bytes: u64 },
     ByteRangeOverflow,
     BufferTooSmall { reported: u64, required: u64 },
+    UnsupportedPlaneCount { count: usize, max: usize },
 }
 
 impl std::fmt::Display for LayoutValidationError {
@@ -230,6 +237,9 @@ impl std::fmt::Display for LayoutValidationError {
             Self::ByteRangeOverflow => write!(f, "plane offset + stride * height overflows u64"),
             Self::BufferTooSmall { reported, required } => {
                 write!(f, "reported plane size {reported} < required {required}")
+            }
+            Self::UnsupportedPlaneCount { count, max } => {
+                write!(f, "unsupported plane count {count} (must be 1..={max})")
             }
         }
     }
@@ -276,12 +286,66 @@ impl SinglePlaneLayout {
     }
 }
 
+/// Layout metadata for an auxiliary DMA-BUF memory plane (planes `1..=3` for
+/// Intel CCS, AMD DCC, and other multi-plane DRM modifiers).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtraPlaneLayout {
+    pub stride: u64,
+    pub offset: u64,
+    pub size_bytes: u64,
+}
+
+impl ExtraPlaneLayout {
+    pub fn validate(&self) -> Result<(), LayoutValidationError> {
+        if self.stride == 0 {
+            return Err(LayoutValidationError::InvalidStride {
+                stride: 0,
+                min_row_bytes: 1,
+            });
+        }
+        if self.offset.checked_add(self.size_bytes).is_none() {
+            return Err(LayoutValidationError::ByteRangeOverflow);
+        }
+        Ok(())
+    }
+}
+
+/// Auxiliary DMA-BUF memory plane paired with its transferred file descriptor.
+#[derive(Debug)]
+pub struct ExtraPlaneFd {
+    pub layout: ExtraPlaneLayout,
+    pub fd: OwnedFd,
+}
+
 /// One Omasium-owned DMA-BUF slot transferred once at pool allocation time.
 #[derive(Debug)]
 pub struct SlotAllocationDescriptor {
     pub slot: SlotIndex,
     pub plane: SinglePlaneLayout,
     pub fd: OwnedFd,
+    /// Optional auxiliary planes (`1..=3`) for multi-plane DRM modifiers.
+    pub extra_planes: Vec<ExtraPlaneFd>,
+}
+
+impl SlotAllocationDescriptor {
+    pub fn plane_count(&self) -> usize {
+        1 + self.extra_planes.len()
+    }
+
+    pub fn validate(&self, max_dimension: u32) -> Result<(), LayoutValidationError> {
+        let total = self.plane_count();
+        if total > MAX_DMABUF_PLANES {
+            return Err(LayoutValidationError::UnsupportedPlaneCount {
+                count: total,
+                max: MAX_DMABUF_PLANES,
+            });
+        }
+        self.plane.validate(max_dimension)?;
+        for extra in &self.extra_planes {
+            extra.layout.validate()?;
+        }
+        Ok(())
+    }
 }
 
 /// Allocates a bounded pool of Omasium-owned GPU images for one view geometry.
@@ -465,6 +529,7 @@ mod tests {
             has_external_memory_dma_buf: false,
             has_drm_format_modifier: false,
             has_external_semaphore_fd: false,
+            has_queue_family_foreign: false,
             supported_bgra8_modifiers: Vec::new(),
             missing_guarantees: Vec::new(),
         };
@@ -475,7 +540,7 @@ mod tests {
         let vk_missing = ConsumerCapabilities {
             backend: "Vulkan".into(),
             has_external_memory_fd: true,
-            ..base
+            ..base.clone()
         };
         let vk_reason = vk_missing
             .unavailable_reason()
@@ -483,5 +548,54 @@ mod tests {
         assert!(vk_reason.contains("VK_EXT_external_memory_dma_buf"));
         assert!(vk_reason.contains("VK_EXT_image_drm_format_modifier"));
         assert!(!vk_reason.contains("VK_KHR_external_memory_fd"));
+
+        let multi_plane = ConsumerCapabilities {
+            backend: "Vulkan".into(),
+            has_external_memory_fd: true,
+            has_external_memory_dma_buf: true,
+            has_drm_format_modifier: true,
+            has_queue_family_foreign: true,
+            supported_bgra8_modifiers: vec![ModifierCapability {
+                modifier: 0x0100_0000_0000_0004,
+                plane_count: 2,
+                sampled_importable: true,
+                max_width: 16384,
+                max_height: 16384,
+            }],
+            ..base
+        };
+        assert!(multi_plane.supports_dmabuf_import());
+        assert!(
+            multi_plane
+                .supports_modifier(0x0100_0000_0000_0004)
+                .is_some()
+        );
+        assert!(multi_plane.unavailable_reason().is_none());
+    }
+
+    #[test]
+    fn extra_plane_layout_rejects_zero_stride_and_overflow() {
+        let ok = ExtraPlaneLayout {
+            stride: 256,
+            offset: 4096,
+            size_bytes: 8192,
+        };
+        assert!(ok.validate().is_ok());
+
+        let zero_stride = ExtraPlaneLayout { stride: 0, ..ok };
+        assert!(matches!(
+            zero_stride.validate(),
+            Err(LayoutValidationError::InvalidStride { .. })
+        ));
+
+        let overflow = ExtraPlaneLayout {
+            offset: u64::MAX,
+            size_bytes: 1,
+            ..ok
+        };
+        assert_eq!(
+            overflow.validate(),
+            Err(LayoutValidationError::ByteRangeOverflow)
+        );
     }
 }

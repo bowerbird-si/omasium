@@ -92,7 +92,11 @@ use shell::panel::{
 };
 use shell::passkey_modal::{PasskeyModalSession, PasskeyPreviewStage};
 use shell::peek_pip::{WindowMode, render_peek_bar, render_pip_bar};
-use shell::permissions::{PendingPermissionPrompt, render_permission_prompt_card};
+use shell::permissions::{
+    PendingExternalProtocolPrompt, PendingPermissionPrompt, external_protocol_permission_key,
+    launch_external_protocol_url, render_external_protocol_prompt_card,
+    render_permission_prompt_card, resolve_external_protocol_handler,
+};
 use shell::rail::{RailDragItem, render_left_rail};
 use shell::reader_view::{
     ReaderImageCache, ReaderSnapshotManager, ReaderTabState, render_reader_viewport,
@@ -270,6 +274,8 @@ pub(crate) struct Shell {
     pub(crate) devtools_resize_drag: Option<(f32, f32, DevToolsDock)>,
     pub(crate) find_bar: FindBarState,
     pub(crate) pending_permissions: Vec<PendingPermissionPrompt>,
+    pub(crate) pending_external_protocols: Vec<PendingExternalProtocolPrompt>,
+    pub(crate) next_external_protocol_prompt_id: u64,
     pub(crate) pending_before_unload: Option<(ViewId, bool)>,
     pub(crate) next_pdf_request_id: u64,
     pub(crate) held_ctrl: HeldCtrlHints,
@@ -1368,6 +1374,8 @@ impl Shell {
             devtools_resize_drag: None,
             find_bar: FindBarState::default(),
             pending_permissions: Vec::new(),
+            pending_external_protocols: Vec::new(),
+            next_external_protocol_prompt_id: 1,
             pending_before_unload: None,
             next_pdf_request_id: 1,
             held_ctrl: HeldCtrlHints::new(),
@@ -1675,6 +1683,37 @@ impl Shell {
         }
         if action_name == "page.choose_file" {
             self.handle_choose_file_broker_request(envelope, window, cx);
+            return;
+        }
+        if action_name == "shell.ui_tree" {
+            if !envelope.caller.is_owner() {
+                let _ = envelope
+                    .reply_tx
+                    .send(omasium_protocol::ActionResponse::err(
+                        &envelope.request,
+                        omasium_protocol::ActionStatus::Denied,
+                        "owner_authority_required",
+                        "shell.ui_tree is strictly owner-only",
+                    ));
+                return;
+            }
+            let include_tabs = envelope
+                .request
+                .args
+                .get("include_tabs")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let snapshot = chrome_tree::capture_chrome_tree(self, window, cx, include_tabs);
+            let resp = match serde_json::to_value(&snapshot) {
+                Ok(val) => omasium_protocol::ActionResponse::ok(&envelope.request, val),
+                Err(err) => omasium_protocol::ActionResponse::err(
+                    &envelope.request,
+                    omasium_protocol::ActionStatus::Unsupported,
+                    "serialization_failed",
+                    err.to_string(),
+                ),
+            };
+            let _ = envelope.reply_tx.send(resp);
             return;
         }
 
@@ -3327,8 +3366,11 @@ impl Shell {
         self.agent_tab.write_bytes(bytes);
     }
 
-    pub(crate) fn poll_agent_status(&mut self) {
+    pub(crate) fn poll_agent_status(&mut self, cx: &mut Context<Self>) {
         self.agent_tab.poll_exit();
+        if let Some(clip) = self.agent_tab.take_pending_clipboard() {
+            cx.write_to_clipboard(ClipboardItem::new_string(clip));
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -3460,6 +3502,24 @@ impl Shell {
         self.sync_note_editor_for_active_tab(window, cx);
         self.controller.save_session_snapshot();
         self.restore_address(window, cx);
+        self.focus_page(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn open_page_in_background_tab(
+        &mut self,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_held_ctrl_hints(cx);
+        self.chrome.overlay = None;
+        self.address_editing = false;
+        let opener = self.controller.active_tab_id();
+        if let Ok((_, effects)) = self.controller.open_new_tab(page, opener, false) {
+            self.apply_engine_effects(effects, window, cx);
+        }
+        self.controller.save_session_snapshot();
         self.focus_page(window, cx);
         cx.notify();
     }
@@ -5858,6 +5918,134 @@ impl Shell {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_external_protocol_requested(
+        &mut self,
+        view_id: ViewId,
+        origin: String,
+        scheme: String,
+        url: String,
+        user_gesture: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(validated_scheme) = omasium::extract_external_protocol_scheme(&url) else {
+            return;
+        };
+        if !validated_scheme.eq_ignore_ascii_case(&scheme) {
+            return;
+        }
+        let (profile_id, profile_name, is_private) = self.controller.profile_info_for_view(view_id);
+        let perm_key = external_protocol_permission_key(&validated_scheme);
+        let saved = if is_private {
+            None
+        } else {
+            self.controller
+                .site_permission_for_view(view_id, &origin, &perm_key)
+        };
+        if matches!(saved, Some(omasium_store::SitePermissionDecision::Deny)) {
+            return;
+        }
+        let auto_allow = matches!(saved, Some(omasium_store::SitePermissionDecision::Allow));
+        let scheme_lookup = validated_scheme.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let handler = cx
+                .background_executor()
+                .spawn(async move { resolve_external_protocol_handler(&scheme_lookup) })
+                .await;
+            let Some(handler) = handler else {
+                if user_gesture {
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.show_toast(
+                            format!("No application registered for {validated_scheme}:// links"),
+                            window,
+                            cx,
+                        );
+                    });
+                }
+                return;
+            };
+            if auto_allow {
+                let launch_url = url.clone();
+                let launch_res = cx
+                    .background_executor()
+                    .spawn(async move { launch_external_protocol_url(&launch_url) })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| match launch_res {
+                    Ok(()) => this.show_toast(format!("Opened {}", handler.app_name), window, cx),
+                    Err(err) => this.show_toast(err, window, cx),
+                });
+                return;
+            }
+            let _ = this.update_in(cx, |this, _window, cx| {
+                let prompt_id = this.next_external_protocol_prompt_id;
+                this.next_external_protocol_prompt_id =
+                    this.next_external_protocol_prompt_id.wrapping_add(1).max(1);
+                this.pending_external_protocols
+                    .retain(|p| !(p.view_id == view_id && p.scheme == validated_scheme));
+                this.pending_external_protocols
+                    .push(PendingExternalProtocolPrompt {
+                        prompt_id,
+                        view_id,
+                        profile_id,
+                        profile_name,
+                        origin,
+                        scheme: validated_scheme,
+                        url,
+                        app_name: handler.app_name,
+                        desktop_id: handler.desktop_id,
+                        is_private,
+                    });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn resolve_external_protocol_prompt(
+        &mut self,
+        prompt_id: u64,
+        allow: bool,
+        persist: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pos) = self
+            .pending_external_protocols
+            .iter()
+            .position(|p| p.prompt_id == prompt_id)
+        else {
+            return;
+        };
+        let prompt = self.pending_external_protocols.remove(pos);
+        if allow {
+            if persist && !prompt.is_private {
+                let perm_key = external_protocol_permission_key(&prompt.scheme);
+                self.controller.record_site_permission(
+                    &prompt.profile_id,
+                    &prompt.origin,
+                    &perm_key,
+                    omasium_store::SitePermissionDecision::Allow,
+                    prompt.is_private,
+                );
+            }
+            let launch_url = prompt.url;
+            let app_name = prompt.app_name;
+            cx.spawn_in(window, async move |this, cx| {
+                let launch_res = cx
+                    .background_executor()
+                    .spawn(async move { launch_external_protocol_url(&launch_url) })
+                    .await;
+                let _ = this.update_in(cx, |this, window, cx| match launch_res {
+                    Ok(()) => this.show_toast(format!("Opened {app_name}"), window, cx),
+                    Err(err) => this.show_toast(err, window, cx),
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
     pub(crate) fn update_saved_site_permission(
         &mut self,
         profile_id: &str,
@@ -6679,6 +6867,32 @@ impl Render for Shell {
             );
         }
 
+        if let Some(dump_req) = cx.try_global::<DumpChromeTreeRequest>().cloned() {
+            cx.remove_global::<DumpChromeTreeRequest>();
+            let out_path = dump_req.0;
+            let weak_shell = cx.entity().downgrade();
+            window.on_next_frame(move |window, cx| {
+                if let Some(entity) = weak_shell.upgrade() {
+                    let snapshot = entity.update(cx, |shell, cx| {
+                        chrome_tree::capture_chrome_tree(shell, window, cx, true)
+                    });
+                    if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+                        if let Some(path) = out_path {
+                            if let Err(err) = std::fs::write(&path, format!("{json}\n")) {
+                                eprintln!(
+                                    "omasium: failed writing chrome tree to {}: {err}",
+                                    path.display()
+                                );
+                            }
+                        } else {
+                            println!("{json}");
+                        }
+                    }
+                }
+                cx.quit();
+            });
+        }
+
         let active_page = self.controller.active_page();
         let rail_open = !self.controller.rail_folded();
         let viewport_size = window.viewport_size();
@@ -6770,6 +6984,17 @@ impl Render for Shell {
                 .find(|p| p.view_id == vid)
                 .cloned()
         });
+        let active_external_protocol_prompt = self.controller.active_view_id().and_then(|vid| {
+            self.pending_external_protocols
+                .iter()
+                .find(|p| p.view_id == vid)
+                .cloned()
+        });
+        let ext_proto_top_offset = if active_permission_prompt.is_some() {
+            132.
+        } else {
+            12.
+        };
         let active_connected_session = self
             .controller
             .active_tab_id()
@@ -6867,6 +7092,14 @@ impl Render for Shell {
             })
             .when_some(active_permission_prompt, |wrap, prompt| {
                 wrap.child(render_permission_prompt_card(&prompt, &theme, cx))
+            })
+            .when_some(active_external_protocol_prompt, |wrap, prompt| {
+                wrap.child(render_external_protocol_prompt_card(
+                    &prompt,
+                    ext_proto_top_offset,
+                    &theme,
+                    cx,
+                ))
             })
             .into_any_element();
 
@@ -7617,7 +7850,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
-    let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
+    let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [--dump-chrome-tree[=<path>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
         std::process::exit(run_check_frames(raw_args[1..].to_vec()));
@@ -7680,6 +7913,7 @@ fn main() {
     let picker = raw_args.len() == 1 && raw_args[0] == "--recovery";
     let mut startup = Startup::Normal;
     let mut profile = None;
+    let mut dump_chrome_tree: Option<Option<std::path::PathBuf>> = None;
     for arg in raw_args {
         if picker {
             break;
@@ -7717,6 +7951,17 @@ fn main() {
             render_preference = RenderPreference::Accelerated;
         } else if arg == "--software" {
             render_preference = RenderPreference::Software;
+        } else if arg == "--dump-chrome-tree" {
+            dump_chrome_tree = Some(None);
+        } else if let Some(path) = arg
+            .to_str()
+            .and_then(|s| s.strip_prefix("--dump-chrome-tree="))
+        {
+            if path.trim().is_empty() {
+                eprintln!("omasium: --dump-chrome-tree=<path> requires a non-empty path");
+                std::process::exit(2);
+            }
+            dump_chrome_tree = Some(Some(std::path::PathBuf::from(path)));
         } else if let Some(raw) = arg.to_str().and_then(|s| s.strip_prefix("--app=")) {
             app_url = Some(raw.to_owned());
         } else if let Some(name) = arg.to_str().and_then(|s| s.strip_prefix("--profile=")) {
@@ -7840,6 +8085,7 @@ fn main() {
         && startup == Startup::Normal
         && (!positional.is_empty() || window_mode == WindowMode::Browser)
         && preview_passkey.is_none()
+        && dump_chrome_tree.is_none()
     {
         let forward_urls: Vec<String> = pages.iter().map(|p| p.address().to_owned()).collect();
         let sock = shell::broker_bridge::resolve_broker_socket_path();
@@ -7877,6 +8123,9 @@ fn main() {
                 std::process::exit(1);
             }
             gpui_base::init(cx);
+            if let Some(out_path) = dump_chrome_tree {
+                cx.set_global(DumpChromeTreeRequest(out_path));
+            }
             theme::init(cx);
             confirmation::install(cx);
             // Note: `ctrl-space` is deliberately left unbound for Wayland IME (Mozc).
@@ -8116,8 +8365,13 @@ fn ensure_app_broker_started(cx: &mut App) {
     .detach();
 }
 
+mod chrome_tree;
 mod web_app;
 use web_app::WebAppLaunch;
+
+#[derive(Clone, Debug)]
+struct DumpChromeTreeRequest(Option<std::path::PathBuf>);
+impl gpui::Global for DumpChromeTreeRequest {}
 mod updates;
 mod window_dispatch;
 mod window_moves;

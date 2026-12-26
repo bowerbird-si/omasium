@@ -151,6 +151,7 @@ fn exercise_dmabuf_modifier_roundtrip(
                 layout: ImageLayoutContract::General,
             },
             fd,
+            extra_planes: Vec::new(),
         });
         owned_slots.push(slot);
     }
@@ -837,6 +838,7 @@ fn invalid_modifier_mismatched_device_and_device_loss_are_rejected_honestly() {
                 layout: ImageLayoutContract::General,
             },
             fd: r,
+            extra_planes: Vec::new(),
         }],
     });
     assert!(matches!(bad_mod, Err(PoolAcceptError::Layout(_))));
@@ -872,6 +874,7 @@ fn invalid_modifier_mismatched_device_and_device_loss_are_rejected_honestly() {
                 layout: ImageLayoutContract::General,
             },
             fd: r2,
+            extra_planes: Vec::new(),
         }],
     });
     assert_eq!(
@@ -917,6 +920,7 @@ fn invalid_modifier_mismatched_device_and_device_loss_are_rejected_honestly() {
                     layout: ImageLayoutContract::General,
                 },
                 fd: r3,
+                extra_planes: Vec::new(),
             }],
         });
         assert!(matches!(

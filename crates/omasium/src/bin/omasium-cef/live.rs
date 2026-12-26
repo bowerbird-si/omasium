@@ -1628,20 +1628,7 @@ impl MultiTabAccel {
         if !extent_matches_layout_multi(visible_rect.width, visible_rect.height, layout) {
             return None;
         }
-        let borrowed = BorrowedDmaBufFrame {
-            format: GpuPixelFormat::Bgra8888,
-            coded_width,
-            coded_height,
-            visible_rect,
-            modifier: info.modifier,
-            plane_count: info.plane_count,
-            plane: BorrowedDmaBufPlane {
-                fd: info.planes[0].fd,
-                offset: info.planes[0].offset,
-                stride: info.planes[0].stride,
-                size: info.planes[0].size,
-            },
-        };
+        let borrowed = borrowed_frame_from_cef_multi(info, coded_width, coded_height, visible_rect);
 
         if let Err(err) = self.ensure_view_producer(view_id, coded_width, coded_height) {
             if let GpuError::Vulkan { code, .. } = err
@@ -1818,20 +1805,7 @@ impl MultiTabAccel {
         if !matches_logical && !matches_scaled {
             return;
         }
-        let borrowed = BorrowedDmaBufFrame {
-            format: GpuPixelFormat::Bgra8888,
-            coded_width,
-            coded_height,
-            visible_rect,
-            modifier: info.modifier,
-            plane_count: info.plane_count,
-            plane: BorrowedDmaBufPlane {
-                fd: info.planes[0].fd,
-                offset: info.planes[0].offset,
-                stride: info.planes[0].stride,
-                size: info.planes[0].size,
-            },
-        };
+        let borrowed = borrowed_frame_from_cef_multi(info, coded_width, coded_height, visible_rect);
         let Some(producer) = v.producer.as_mut() else {
             return;
         };
@@ -2140,6 +2114,41 @@ fn extent_matches_layout_multi(width: u32, height: u32, layout: PageLayout) -> b
 }
 
 #[cfg(target_os = "linux")]
+fn borrowed_frame_from_cef_multi(
+    info: &AcceleratedPaintInfo,
+    coded_width: u32,
+    coded_height: u32,
+    visible_rect: CropRect,
+) -> BorrowedDmaBufFrame {
+    let mut extra_planes = [None; 3];
+    let n = info.plane_count.clamp(0, info.planes.len() as i32) as usize;
+    for idx in 1..n.min(4) {
+        let p = &info.planes[idx];
+        extra_planes[idx - 1] = Some(BorrowedDmaBufPlane {
+            fd: p.fd,
+            offset: p.offset,
+            stride: p.stride,
+            size: p.size,
+        });
+    }
+    BorrowedDmaBufFrame {
+        format: GpuPixelFormat::Bgra8888,
+        coded_width,
+        coded_height,
+        visible_rect,
+        modifier: info.modifier,
+        plane_count: info.plane_count,
+        plane: BorrowedDmaBufPlane {
+            fd: info.planes[0].fd,
+            offset: info.planes[0].offset,
+            stride: info.planes[0].stride,
+            size: info.planes[0].size,
+        },
+        extra_planes,
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn to_wire_device_identity_multi(id: &GpuDeviceIdentity) -> DeviceIdentity {
     DeviceIdentity {
         vendor_id: id.vendor_id,
@@ -2174,6 +2183,7 @@ fn build_pool_allocation_multi(
                 layout: ImageLayoutContract::General,
             },
             fd,
+            extra_planes: Vec::new(),
         })
         .collect();
     Ok(PoolAllocation {
@@ -2210,6 +2220,7 @@ fn build_popup_pool_allocation_multi(
                 layout: ImageLayoutContract::General,
             },
             fd,
+            extra_planes: Vec::new(),
         })
         .collect();
     Ok(PoolAllocation {
@@ -3009,6 +3020,25 @@ wrap_life_span_handler! {
                 (window_info, client, browser.and_then(|b| b.main_frame())) else { return 1 };
             let current = CefString::from(&main.url()).to_string();
             let target = target_url.map(ToString::to_string).unwrap_or_default();
+            if user_gesture != 0
+                && self.state.ctx.extended_events.load(Ordering::Acquire)
+                && self.state.devtools_target.is_none()
+                && let Some(origin) = omasium::origin_from_http_url(&current)
+                && let Some(scheme) = omasium::extract_external_protocol_scheme(&target)
+            {
+                write_extension_event(
+                    &self.state.ctx.socket,
+                    &self.state.ctx.extended_events,
+                    &HelperExtensionEvent::ExternalProtocolRequested {
+                        view_id: self.state.view_id,
+                        origin,
+                        scheme,
+                        url: target,
+                        user_gesture: true,
+                    },
+                );
+                return 1;
+            }
             if user_gesture == 0 || !self.state.ctx.extended_events.load(Ordering::Acquire)
                 || self.state.devtools_target.is_some() || !omasium::is_valid_http_url(&current)
                 || !(target.is_empty() || target == "about:blank" || omasium::is_valid_http_url(&target))
@@ -3224,7 +3254,7 @@ wrap_request_handler! {
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
-            _gesture: i32,
+            user_gesture: i32,
             _redirect: i32,
         ) -> i32 {
             let Some(frame) = frame else { return 1; };
@@ -3251,6 +3281,47 @@ wrap_request_handler! {
                     || url.starts_with("data:")
             };
             if !allowed {
+                if self.state.ctx.extended_events.load(Ordering::Acquire)
+                    && let Some(scheme) = omasium::extract_external_protocol_scheme(&url)
+                {
+                    let main_url = browser
+                        .as_deref()
+                        .and_then(|b| b.main_frame())
+                        .map(|f| CefString::from(&f.url()).to_string())
+                        .unwrap_or_default();
+                    let frame_url = CefString::from(&frame.url()).to_string();
+                    let referrer_url = CefString::from(&request.referrer_url()).to_string();
+                    let child_target = self
+                        .state
+                        .child
+                        .as_ref()
+                        .map(|c| c.target.clone())
+                        .unwrap_or_default();
+                    let opener_url = self
+                        .state
+                        .child
+                        .as_ref()
+                        .and_then(|c| self.state.ctx.shield.current_url_for_view(c.opener_view_id))
+                        .unwrap_or_default();
+                    let origin = omasium::origin_from_http_url(&main_url)
+                        .or_else(|| omasium::origin_from_http_url(&frame_url))
+                        .or_else(|| omasium::origin_from_http_url(&referrer_url))
+                        .or_else(|| omasium::origin_from_http_url(&child_target))
+                        .or_else(|| omasium::origin_from_http_url(&opener_url));
+                    if let Some(origin) = origin {
+                        write_extension_event(
+                            &self.state.ctx.socket,
+                            &self.state.ctx.extended_events,
+                            &HelperExtensionEvent::ExternalProtocolRequested {
+                                view_id: self.state.view_id,
+                                origin,
+                                scheme,
+                                url,
+                                user_gesture: user_gesture != 0,
+                            },
+                        );
+                    }
+                }
                 return 1;
             }
             if let Some(cleaned_url) = self.state.ctx.shield.handle_before_browse(
@@ -3263,6 +3334,53 @@ wrap_request_handler! {
                 return 1;
             }
             0
+        }
+        fn on_open_urlfrom_tab(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            user_gesture: i32,
+        ) -> i32 {
+            if user_gesture == 0
+                || self.state.devtools_target.is_some()
+                || !self.state.ctx.extended_events.load(Ordering::Acquire)
+            {
+                return 0;
+            }
+            let Some(target) = target_url.map(ToString::to_string) else {
+                return 0;
+            };
+            let Some(scheme) = omasium::extract_external_protocol_scheme(&target) else {
+                return 0;
+            };
+            let main_url = browser
+                .as_deref()
+                .and_then(|b| b.main_frame())
+                .map(|f| CefString::from(&f.url()).to_string())
+                .unwrap_or_default();
+            let frame_url = frame
+                .as_deref()
+                .map(|f| CefString::from(&f.url()).to_string())
+                .unwrap_or_default();
+            let Some(origin) = omasium::origin_from_http_url(&main_url)
+                .or_else(|| omasium::origin_from_http_url(&frame_url))
+            else {
+                return 1;
+            };
+            write_extension_event(
+                &self.state.ctx.socket,
+                &self.state.ctx.extended_events,
+                &HelperExtensionEvent::ExternalProtocolRequested {
+                    view_id: self.state.view_id,
+                    origin,
+                    scheme,
+                    url: target,
+                    user_gesture: true,
+                },
+            );
+            1
         }
         fn resource_request_handler(
             &self,
