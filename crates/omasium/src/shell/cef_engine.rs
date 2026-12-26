@@ -4912,7 +4912,8 @@ impl ShellController {
             | HelperExtensionEvent::CdpResponse { .. }
             | HelperExtensionEvent::WebLifecycleStateApplied { .. }
             | HelperExtensionEvent::BeforeUnloadRequested { .. }
-            | HelperExtensionEvent::BeforeUnloadCancelled { .. } => {}
+            | HelperExtensionEvent::BeforeUnloadCancelled { .. }
+            | HelperExtensionEvent::ExternalProtocolRequested { .. } => {}
         }
     }
 

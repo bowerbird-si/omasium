@@ -387,6 +387,94 @@ pub fn is_valid_http_url(url: &str) -> bool {
     true
 }
 
+/// Extract a canonical lowercase `scheme://host[:port]` origin from a validated
+/// `http://` or `https://` URL.
+#[must_use]
+pub fn origin_from_http_url(url: &str) -> Option<String> {
+    if !is_valid_http_url(url) {
+        return None;
+    }
+    let (scheme, rest) = if let Some(r) = url.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", url.strip_prefix("http://")?)
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..end];
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}://{}", host_port.to_ascii_lowercase()))
+}
+
+/// Maximum byte length accepted for an external protocol URI forwarded to a
+/// desktop application handler (large enough for OAuth tokens/JWTs).
+pub const MAX_EXTERNAL_PROTOCOL_URL_BYTES: usize = 32 * 1024;
+
+/// Extract the lowercase RFC 3986 URI scheme when `url` is a candidate external
+/// application deep link (e.g. `claude://...`, `vscode://...`, `slack://...`,
+/// `mailto:...`).
+///
+/// Rejects built-in browser/web schemes (`http`, `https`, `about`, `blob`,
+/// `data`, `javascript`, `view-source`, `chrome*`, `devtools`, `omasium`, `ws`,
+/// `wss`, `ftp`) and dangerous local/shell schemes (`file`, `filesystem`,
+/// `vbscript`, `search`, `search-ms`, `ms-msdt`, `shell`, `rlogin`), as well as
+/// control characters, whitespace, or oversized payloads.
+#[must_use]
+pub fn extract_external_protocol_scheme(url: &str) -> Option<String> {
+    if url.is_empty()
+        || url.len() > MAX_EXTERNAL_PROTOCOL_URL_BYTES
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let raw_scheme = extract_explicit_scheme(url)?;
+    if raw_scheme.len() > 64 {
+        return None;
+    }
+    let body = url.get(raw_scheme.len() + 1..)?;
+    if body.is_empty() {
+        return None;
+    }
+    let scheme = raw_scheme.to_ascii_lowercase();
+    if matches!(
+        scheme.as_str(),
+        "http"
+            | "https"
+            | "ws"
+            | "wss"
+            | "ftp"
+            | "ftps"
+            | "file"
+            | "filesystem"
+            | "about"
+            | "blob"
+            | "data"
+            | "javascript"
+            | "vbscript"
+            | "view-source"
+            | "chrome"
+            | "chrome-extension"
+            | "chrome-devtools"
+            | "chrome-search"
+            | "chrome-untrusted"
+            | "devtools"
+            | "omasium"
+            | "search"
+            | "search-ms"
+            | "ms-msdt"
+            | "shell"
+            | "rlogin"
+    ) {
+        return None;
+    }
+    Some(scheme)
+}
+
 fn is_local_host_candidate(input: &str) -> bool {
     let authority_end = input.find(['/', '?', '#']).unwrap_or(input.len());
     let authority = &input[..authority_end];
@@ -1333,5 +1421,68 @@ mod address_preferences {
             Route::from_input_with_search("data:text/html,x", "https://example.org/{query}")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn external_protocol_scheme_accepts_desktop_deep_links_and_blocks_unsafe_schemes() {
+        assert_eq!(
+            extract_external_protocol_scheme(
+                "claude://claude.ai/login/callback?code=abc&state=123"
+            )
+            .as_deref(),
+            Some("claude")
+        );
+        assert_eq!(
+            extract_external_protocol_scheme("CLAUDE-CLI://auth?token=xyz").as_deref(),
+            Some("claude-cli")
+        );
+        assert_eq!(
+            extract_external_protocol_scheme("vscode://vscode.github-authentication/did-auth")
+                .as_deref(),
+            Some("vscode")
+        );
+        assert_eq!(
+            extract_external_protocol_scheme("mailto:hello@example.com").as_deref(),
+            Some("mailto")
+        );
+        assert_eq!(
+            extract_external_protocol_scheme("slack://open?team=T123").as_deref(),
+            Some("slack")
+        );
+
+        for rejected in [
+            "",
+            "claude:",
+            "http://example.com",
+            "https://claude.ai/chat",
+            "file:///etc/passwd",
+            "FILE:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<h1>hi</h1>",
+            "blob:https://claude.ai/123",
+            "about:blank",
+            "omasium://journal/",
+            "chrome-devtools://devtools/bundled/inspector.html",
+            "view-source:https://example.com",
+            "claude://bad\nnewline",
+            "claude://has space",
+            "localhost:3000/callback",
+        ] {
+            assert_eq!(
+                extract_external_protocol_scheme(rejected),
+                None,
+                "expected scheme rejection for {rejected:?}"
+            );
+        }
+
+        assert_eq!(
+            origin_from_http_url("https://Claude.AI/chat/123?foo=bar").as_deref(),
+            Some("https://claude.ai")
+        );
+        assert_eq!(
+            origin_from_http_url("http://localhost:3000/callback").as_deref(),
+            Some("http://localhost:3000")
+        );
+        assert_eq!(origin_from_http_url("claude://open"), None);
     }
 }

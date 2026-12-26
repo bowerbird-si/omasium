@@ -547,7 +547,8 @@ pub(crate) fn capture_chrome_tree(
             devtools_open: shell.devtools_drawer.is_some(),
             passkey_modal: shell.passkey_session.is_some(),
             vault_picker: shell.vault_session.is_some(),
-            permission_prompts: shell.pending_permissions.len(),
+            permission_prompts: shell.pending_permissions.len()
+                + shell.pending_external_protocols.len(),
             before_unload_prompt: shell.pending_before_unload.is_some(),
             private_step_active: shell.is_private_step_active(),
             context_menu_open: shell.chrome.context_menu.is_some(),
