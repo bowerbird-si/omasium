@@ -102,7 +102,7 @@ vary about as much as in GPUI (1,200 to 1,760 px in 19 of 20 swipes, one of 749)
 
 On 2026-12-26, with the merged source on ARM64 in private Sway sessions:
 
-- 583 unit and integration tests, the ones that drive Chromium included.
+- 584 unit and integration tests, the ones that drive Chromium included.
 - Every live suite CI runs, in software mode: pages, popups, passkeys, moves between windows, approvals, automation, inspection,
   recovery, start-up, presentation, reliability, keyboard, screen reader tree, media and desktop integration.
 - On the GPU: pages, popups, moves between windows, recovery, start-up, presentation and keyboard. These suites compare what the compositor
@@ -115,6 +115,8 @@ On 2026-12-26, with the merged source on ARM64 in private Sway sessions:
   before it was drawn stopped the session from being saved, and that a stalled Chromium process could hold up quitting. Those are fixed too.
 - Typing right after Ctrl+T, Ctrl+L or Ctrl+K. Under load, 17 of 72 addresses lost their first letters, because the field wasn't on screen
   yet (draft 16). None did after the fix.
+- Dragging a tab with a keyboard attached, as every real seat has. On compositors built on wlroots the drop did nothing (draft 17). The tests had
+  missed it because their keyboards come and go. Now one stays attached.
 
 The GPU suites ran before the second pass. During a later run of the unit tests this laptop's GPU driver hung, in the test that copies 1000 DMA-BUF
 frames (`gpu_ownership`, which uses neither Rune nor the shell), and the desktop froze. Everything was repeated after the second pass, but with
@@ -324,6 +326,15 @@ Each draft says how it was checked: **traced** (seen in a run), **read** (from R
   nowhere, and the first key press also drops the request (`el/tx/focus.rs:87`). A fast typist loses a letter or two, more when frames are slow.
 - **Workaround:** the app holds the keys back, asks again before each frame, and types them once the field reports the focus.
 - **Suggestion:** keep key presses that insert text while such a request waits, and give them to the field.
+
+### 17. Linux/Wayland: a drop within the app is cancelled when the focus blinks as the button is let go
+
+*Traced on Sway 1.12.*
+
+- **What happens:** for `on_drag_payload` Rune starts a Wayland drag. When it ends, wlroots sends `wl_keyboard.leave` and `enter` for the same surface, and
+  then `wl_data_device.drop`. Rune cancels the drag on the first, so `on_payload_drop` never runs. Without a keyboard on the seat it works.
+- **Workaround:** the app treats a cancelled drag as dropped when its window lost the focus and has it back already.
+- **Suggestion:** while a Wayland drag is on, leave its end to the data device.
 
 ### Notes too small for an issue
 

@@ -125,6 +125,8 @@ def exercise(index, out, env):
         def title(text):
             return text.encode() in run("swaymsg", "-r", "-t", "get_tree")
 
+        # Real seats have a keyboard. One that comes and goes hides what the focus does during a drag.
+        keyboard = sp.Popen(["wtype", "-k", "Shift_L", "-s", "180000"], env=env)
         app = sp.Popen(
             [live["APP"], url + "seed"], env=env, stdout=stream, stderr=sp.STDOUT, start_new_session=True
         )
@@ -279,6 +281,8 @@ def exercise(index, out, env):
                     app.wait(timeout=6)
         pointer.close()
         server.shutdown()
+        keyboard.terminate()
+        keyboard.wait(timeout=4)
     return dict(
         offline_restored_favicon=True,
         cookies=True,

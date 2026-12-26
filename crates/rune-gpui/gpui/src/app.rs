@@ -11,6 +11,7 @@ use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use futures::channel::oneshot;
@@ -338,6 +339,10 @@ pub struct App {
     foreground: Arc<Foreground>,
     pub(crate) propagate: bool,
     pub(crate) drag: Option<crate::elements::Drag>,
+    /// What the drag is over: the window, and the node that takes the drop.
+    pub(crate) drag_target: Option<(WindowId, usize)>,
+    /// The window that lost the focus during the drag, and when.
+    pub(crate) drag_unfocused: Option<(WindowId, Instant)>,
     pub(crate) prompt_builder: Option<PromptBuilder>,
     pub(crate) ops: RefCell<Vec<Op>>,
     /// What the system clipboard held when it last changed; Wayland only reads it asynchronously.
@@ -374,6 +379,8 @@ impl App {
                 foreground: Arc::default(),
                 propagate: true,
                 drag: None,
+                drag_target: None,
+                drag_unfocused: None,
                 prompt_builder: None,
                 ops: RefCell::default(),
                 clipboard: None,
@@ -814,6 +821,20 @@ impl App {
     }
     pub fn propagate(&mut self) {
         self.propagate = true;
+    }
+    /// Notes the focus of window `id`, for [`Self::drag_blinked`].
+    pub(crate) fn drag_focus(&mut self, id: WindowId, focused: bool) {
+        if self.drag.is_some() && !focused {
+            self.drag_unfocused = Some((id, Instant::now()));
+        }
+    }
+    /// Whether a window lost the focus during this drag and got it straight back. wlroots does that
+    /// when the button is let go, and Rune takes the loss for a reason to cancel the drag, just
+    /// before it hears of the drop. A drag that ends while the window is still without focus was
+    /// really interrupted.
+    pub(crate) fn drag_blinked(&self, focused: impl Fn(WindowId) -> bool) -> bool {
+        self.drag_unfocused
+            .is_some_and(|(id, at)| at.elapsed() < Duration::from_secs(1) && focused(id))
     }
     pub fn has_active_drag(&self) -> bool {
         self.drag.is_some()
@@ -1405,6 +1426,25 @@ mod tests {
         assert!(!app.borrow().is_opening() && !app.borrow().is_unbuilt(second));
         assert!(AnyWindowHandle::new(second).downcast::<View>().is_none());
         assert!(AnyWindowHandle::new(first).downcast::<View>().is_some());
+    }
+
+    #[test]
+    fn a_drag_is_let_go_only_when_the_focus_comes_straight_back() {
+        let app = App::new_cell(Rc::new(Nothing));
+        let id = open(&app);
+        let mut cx = app.borrow_mut();
+        cx.drag_focus(id, false);
+        assert!(!cx.drag_blinked(|_| true), "nothing is dragged");
+        let view = cx.new(|_| View).into();
+        cx.drag = Some(crate::elements::Drag {
+            value: Rc::new(()),
+            view,
+        });
+        assert!(!cx.drag_blinked(|_| true), "the focus stayed");
+        cx.drag_focus(id, false);
+        assert!(!cx.drag_blinked(|_| false), "the focus is elsewhere");
+        cx.drag_focus(id, true);
+        assert!(cx.drag_blinked(|other| other == id));
     }
 
     #[test]

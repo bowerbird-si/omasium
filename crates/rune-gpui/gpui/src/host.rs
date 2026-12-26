@@ -362,6 +362,17 @@ impl Host {
         self.settle(Some(id), tx)
     }
 
+    fn drag_blinked(&self) -> bool {
+        let app = self.app.borrow();
+        let active = |id| matches!(app.windows.get(&id), Some(Some(w)) if w.active);
+        app.drag_blinked(active)
+    }
+    /// Where a drag was let go that Rune says was cancelled, if it was.
+    fn dropped_on(&self) -> Option<(WindowId, usize)> {
+        let target = self.app.borrow().drag_target;
+        target.filter(|_| self.drag_blinked())
+    }
+
     fn focused(&mut self, focused: bool, tx: &mut Tx) {
         let Some(id) = window_id(tx.window_key()) else {
             return;
@@ -371,6 +382,7 @@ impl Host {
         }
         self.event(id, tx, |window, cx| {
             window.active = focused;
+            cx.drag_focus(id, focused);
             window.signal(WindowSignal::Activation, cx);
         });
     }
@@ -713,10 +725,16 @@ pub(crate) fn drag_source(e: El, window: WindowId, node: usize, source: DragSour
                     value: source.value.clone(),
                     view,
                 });
+                (cx.drag_target, cx.drag_unfocused) = (None, None);
                 window.dirty = true;
             });
         })
-        .on_payload_drag_end(move |h: &mut Host, _, tx| {
+        .on_payload_drag_end(move |h: &mut Host, outcome, tx| {
+            if outcome == rune::PayloadDragOutcome::Cancelled
+                && let Some((id, node)) = h.dropped_on()
+            {
+                h.event(id, tx, |window, cx| window.drop_on(node, cx));
+            }
             h.event(window, tx, |window, cx| {
                 cx.drag = None;
                 window.drag_over = None;
@@ -770,7 +788,13 @@ pub(crate) fn drop_target(
     };
     e.on_payload_hover(move |h: &mut Host, hover: &rune::PayloadHover, tx| {
         let over = hover.over();
+        let blinked = h.drag_blinked();
         h.event(window, tx, |window, cx| {
+            if over && takes(cx) {
+                cx.drag_target = Some((window.id(), node));
+            } else if cx.drag_target == Some((window.id(), node)) && !blinked {
+                cx.drag_target = None;
+            }
             let now = if over && takes(cx) {
                 Some(key)
             } else if window.drag_over == Some(key) {

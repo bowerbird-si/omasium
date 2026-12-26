@@ -1054,6 +1054,10 @@ impl Interactivity {
                 bounds: Cell::default(),
             });
             cx.node = node;
+            if cx.window.drag_over == Some(key) && cx.app.drag_target.is_some() {
+                // The same place, in the frame being drawn.
+                cx.app.drag_target = Some((window, node));
+            }
             e = listen(e, window, node, key, &on, &self, pointer, scroll_view);
             if self.focus.is_some() && !on.click.is_empty() {
                 let node = cx.window.next_nodes.nodes.borrow()[node].clone();

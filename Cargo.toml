@@ -46,3 +46,8 @@ opt-level = 3
 # Keep adblock-rust fast even in dev builds.
 [profile.dev.package.adblock]
 opt-level = 3
+
+# Without a GPU, as in CI, Rune paints on the CPU. Unoptimized, opening the
+# palette blocks the window for about half a second.
+[profile.dev.package.rune-cpu-boot]
+opt-level = 3
