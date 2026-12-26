@@ -179,7 +179,7 @@ lock = tomllib.loads(lock_bytes.decode("utf-8"))
 deps = {
     p["name"]: p["version"]
     for p in lock.get("package", [])
-    if p.get("name") in ("gpui", "gpui_renderer_wgpu", "cef", "cef-dll-sys", "adblock", "mlua", "ring")
+    if p.get("name") in ("rune", "cef", "cef-dll-sys", "adblock", "mlua", "ring")
 }
 git_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
 rustc = subprocess.check_output(["rustc", "-V"], text=True).strip()

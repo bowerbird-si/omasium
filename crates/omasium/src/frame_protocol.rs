@@ -159,13 +159,13 @@ impl ConsumerCapabilities {
         }
         if self.is_software_emulated {
             return Some(format!(
-                "GPUI is using software adapter ({}); hardware DMA-BUF presentation unavailable",
+                "The shell is using software adapter ({}); hardware DMA-BUF presentation unavailable",
                 self.device_name
             ));
         }
         if !self.backend.is_empty() && !self.backend.eq_ignore_ascii_case("Vulkan") {
             return Some(format!(
-                "GPUI renderer is using {} backend ({}) instead of Vulkan; hardware DMA-BUF presentation requires Vulkan",
+                "The shell is using {} backend ({}) instead of Vulkan; hardware DMA-BUF presentation requires Vulkan",
                 self.backend, self.device_name
             ));
         }
@@ -184,13 +184,13 @@ impl ConsumerCapabilities {
                 missing.push("VK_EXT_image_drm_format_modifier");
             }
             return Some(format!(
-                "GPUI Vulkan device ({}) lacks required DMA-BUF import extensions ({})",
+                "The shell's Vulkan device ({}) lacks required DMA-BUF import extensions ({})",
                 self.device_name,
                 missing.join(", ")
             ));
         }
         Some(format!(
-            "GPUI Vulkan device ({}) reports no importable single-plane BGRA8888 DRM modifiers",
+            "The shell's Vulkan device ({}) reports no importable single-plane BGRA8888 DRM modifiers",
             self.device_name
         ))
     }

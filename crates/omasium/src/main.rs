@@ -8,6 +8,7 @@ mod engine;
 mod favicons;
 mod host_router;
 mod inspect_agent;
+mod look;
 mod media_details;
 mod page_input;
 mod presentation;
@@ -6366,7 +6367,7 @@ impl Shell {
             },
         );
         let gpu_surface = self.surface_registry.as_ref().map_or_else(
-            || "Unavailable · no wgpu registry".to_string(),
+            || "Unavailable · no GPU surface registry".to_string(),
             |registry| {
                 let caps = to_consumer_capabilities(&registry.capabilities());
                 if caps.supports_dmabuf_import() {
@@ -6378,7 +6379,7 @@ impl Shell {
                     let sync_note = if caps.has_external_semaphore_fd {
                         "sync-fd GPU wait"
                     } else {
-                        "sync-fd via off-UI poll (wgpu-hal lacks VK_KHR_external_semaphore_fd)"
+                        "sync-fd via off-UI poll"
                     };
                     format!("DMA-BUF single-plane BGRA8 ({count} modifiers · {sync_note})")
                 } else {
@@ -6393,7 +6394,7 @@ impl Shell {
         let hz = frame_rate_from_interval(window.refresh_interval(cx));
         let rows = [
             ("Engine", self.engine.clone().unwrap_or_default()),
-            ("GPUI", renderer),
+            ("Rune", renderer),
             ("GPU Surface", gpu_surface),
             (
                 "Window",
@@ -6447,7 +6448,7 @@ impl Shell {
         let target_h =
             (((layout.page_bounds.height - 34.0).max(64.0) * scale).round() as u32).max(64);
 
-        let mut counters_text = String::from("No wgpu registry");
+        let mut counters_text = String::from("No GPU surface registry");
         let surface_registry = self.surface_registry.clone();
         if let Some(state) = &mut self.synthetic_surface {
             if let Some(registry) = surface_registry {
@@ -6489,7 +6490,7 @@ impl Shell {
                     counters.cpu_upload_bytes, counters.frames_submitted, counters.gpu_completions
                 );
             } else {
-                state.error = Some("GPUI wgpu external surface registry unavailable".into());
+                state.error = Some("GPU surface registry unavailable".into());
             }
         }
 
@@ -6602,7 +6603,7 @@ impl Shell {
                                 .child(
                                     div()
                                         .font_weight(FontWeight::SEMIBOLD)
-                                        .child("GPUI Overlay Above GPU Surface"),
+                                        .child("Overlay Above GPU Surface"),
                                 )
                                 .child(div().text_color(rgb(theme.secondary)).child(counters_text)),
                         )
@@ -7850,6 +7851,7 @@ fn parse_render_preference_env() -> RenderPreference {
 }
 
 fn main() {
+    look::install();
     let usage = "Usage: omasium [--safe-mode | --recovery | --list-backups | --backup-profile | --restore-backup=ID | --list-recovery | --recover-session[=WINDOW_ID,...] | --fresh-session] [--software | --accelerated] [--peek | --pip | --app=<url> [--profile=<name>]] [--dump-chrome-tree[=<path>]] [URL | omasium://journal/ | omasium://draft/ | omasium://geometry/ | omasium://controls/ | omasium://start | omasium://about | omasium://surface-test | --check-updates | --check-engine | --check-fixture | --check-frames | --check-surface]";
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if raw_args.first().map(|a| a.as_os_str()) == Some(std::ffi::OsStr::new("--check-frames")) {
@@ -8033,19 +8035,12 @@ fn main() {
             return;
         }
         [arg] if arg == "--check-surface" => {
-            match omasium::surface_check::run_synthetic_checkerboard_check() {
-                Ok(report) => {
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&report).unwrap_or_default()
-                    );
-                    return;
-                }
-                Err(error) => {
-                    eprintln!("omasium: surface check failed: {error}");
-                    std::process::exit(1);
-                }
-            }
+            let report = omasium::surface_check::run_surface_check();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            return;
         }
         [address] => {
             let Some(page) = address
@@ -8249,6 +8244,7 @@ fn main() {
                 cx,
             );
         });
+    engine::finish();
 }
 
 fn vault_placeholder_summary(kind: VaultBackend) -> String {

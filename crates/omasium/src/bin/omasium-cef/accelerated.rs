@@ -808,7 +808,7 @@ impl AcceleratedBridge {
         if !caps.supports_dmabuf_import() {
             let reason = caps
                 .unavailable_reason()
-                .unwrap_or_else(|| "GPUI consumer does not support DMA-BUF import".into());
+                .unwrap_or_else(|| "The shell does not support DMA-BUF import".into());
             self.fail_closed(reason, caps.missing_guarantees.clone());
             return;
         }
@@ -857,13 +857,12 @@ impl AcceleratedBridge {
         if common_mods.is_empty() {
             let mut missing = caps.missing_guarantees.clone();
             missing.push(
-                "No common single-plane BGRA8888 DRM format modifier between helper producer and GPUI consumer"
+                "No common single-plane BGRA8888 DRM format modifier between helper producer and shell"
                     .into(),
             );
             self.producer.take();
             self.fail_closed(
-                "Producer and GPUI consumer share no compatible single-plane BGRA8888 DRM modifier"
-                    .into(),
+                "Producer and shell share no compatible single-plane BGRA8888 DRM modifier".into(),
                 missing,
             );
             return;
@@ -947,7 +946,7 @@ fn recv_initial_capabilities(
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
-            return Err("Timed out waiting for GPUI ConsumerCapabilities handshake".into());
+            return Err("Timed out waiting for the shell's ConsumerCapabilities handshake".into());
         }
         let mut pfd = libc::pollfd {
             fd: channel.as_raw_fd(),
@@ -965,7 +964,7 @@ fn recv_initial_capabilities(
             return Err(format!("poll on frame channel failed: {err}"));
         }
         if rc == 0 {
-            return Err("Timed out waiting for GPUI ConsumerCapabilities handshake".into());
+            return Err("Timed out waiting for the shell's ConsumerCapabilities handshake".into());
         }
         match channel.recv_consumer() {
             Ok(ConsumerMessage::Capabilities(caps)) => return Ok(caps),

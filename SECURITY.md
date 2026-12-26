@@ -1,6 +1,6 @@
 # Security Policy
 
-Omasium is a desktop web browser combining a Rust/GPUI shell with a sandboxed Chromium Embedded Framework (CEF) engine, native ad/tracker Shield, WebAuthn/Passkey stack, and local automation broker. We take security disclosures seriously.
+Omasium is a desktop web browser combining a native Rust shell with a sandboxed Chromium Embedded Framework (CEF) engine, native ad/tracker Shield, WebAuthn/Passkey stack, and local automation broker. We take security disclosures seriously.
 
 ## Reporting a Vulnerability
 

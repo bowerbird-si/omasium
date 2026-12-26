@@ -1,4 +1,4 @@
-//! Narrow typed GPU frame consumer adapter bridging GPUI's patched
+//! Narrow typed GPU frame consumer adapter bridging the shell's
 //! `ExternalSurfaceRegistry` and the bounded `SlotPool`.
 //!
 //! Application view code (`web.rs`, `main.rs`) interacts only with opaque
@@ -10,17 +10,16 @@ use std::time::Duration;
 
 use gpui::RenderImage;
 use gpui_renderer_wgpu::{
-    DmabufPlaneImport, ExternalImageLayout, ExternalSurfaceCounters, ExternalSurfaceRegistry,
-    GpuSurfaceCapabilities, ImportedGpuTexture, MultiPlaneDmabufImport, SinglePlaneDmabufImport,
-    SurfaceImportError, SurfaceReleaseReason,
+    DmabufImport, DmabufPlaneImport, ExternalSurfaceCounters, ExternalSurfaceRegistry,
+    GpuSurfaceCapabilities, ImportedGpuTexture, SurfaceImportError, SurfaceReleaseReason,
 };
 
 use crate::frame_channel::{SyncWaitError, wait_sync_file};
 use crate::frame_protocol::{
     ConsumerCapabilities, ConsumerMessage, DeviceIdentity, DocumentId, FramePublication,
-    FrameSequence, GeometryRevision, ImageLayoutContract, MAX_SLOT_COUNT, ModifierCapability,
-    PoolAllocation, PoolGeneration, PoolRebuildReason, ProducerMessage, ProducerSync, SessionId,
-    SlotIndex, SurfaceKind,
+    FrameSequence, GeometryRevision, MAX_SLOT_COUNT, ModifierCapability, PoolAllocation,
+    PoolGeneration, PoolRebuildReason, ProducerMessage, ProducerSync, SessionId, SlotIndex,
+    SurfaceKind,
 };
 use crate::slot_pool::{PresentedFrame, PublishOutcome, RejectReason, SlotPool, SlotPoolStats};
 
@@ -522,53 +521,24 @@ impl GpuFrameConsumer for OwnedFrameConsumer {
         let expected_uuid = allocation.device.map(|d| d.device_uuid);
         let mut imported: Vec<Option<Arc<ImportedGpuTexture>>> = vec![None; slot_count];
         for desc in allocation.slots {
-            let layout = match desc.plane.layout {
-                ImageLayoutContract::General => ExternalImageLayout::General,
-                ImageLayoutContract::ShaderReadOnlyOptimal => {
-                    ExternalImageLayout::ShaderReadOnlyOptimal
-                }
+            let first = DmabufPlaneImport {
+                fd: desc.fd,
+                stride: desc.plane.stride,
+                offset: desc.plane.offset,
             };
-            let tex = if desc.extra_planes.is_empty() {
-                self.registry
-                    .import_single_plane_dmabuf(SinglePlaneDmabufImport {
-                        fd: desc.fd,
-                        width: desc.plane.width,
-                        height: desc.plane.height,
-                        drm_modifier: desc.plane.drm_modifier,
-                        stride: desc.plane.stride,
-                        offset: desc.plane.offset,
-                        size_bytes: desc.plane.size_bytes,
-                        layout,
-                        expected_device_uuid: expected_uuid,
-                    })
-            } else {
-                let mut planes = Vec::with_capacity(1 + desc.extra_planes.len());
-                planes.push(DmabufPlaneImport {
-                    fd: desc.fd,
-                    stride: desc.plane.stride,
-                    offset: desc.plane.offset,
-                    size_bytes: desc.plane.size_bytes,
-                });
-                for extra in desc.extra_planes {
-                    planes.push(DmabufPlaneImport {
-                        fd: extra.fd,
-                        stride: extra.layout.stride,
-                        offset: extra.layout.offset,
-                        size_bytes: extra.layout.size_bytes,
-                    });
-                }
-                self.registry
-                    .import_multi_plane_dmabuf(MultiPlaneDmabufImport {
-                        planes,
-                        width: desc.plane.width,
-                        height: desc.plane.height,
-                        drm_modifier: desc.plane.drm_modifier,
-                        layout,
-                        expected_device_uuid: expected_uuid,
-                        acquire_fence: None,
-                    })
-            }
-            .map_err(|err| {
+            let extra = desc.extra_planes.into_iter().map(|p| DmabufPlaneImport {
+                fd: p.fd,
+                stride: p.layout.stride,
+                offset: p.layout.offset,
+            });
+            let import = DmabufImport {
+                planes: std::iter::once(first).chain(extra).collect(),
+                width: desc.plane.width,
+                height: desc.plane.height,
+                drm_modifier: desc.plane.drm_modifier,
+                expected_device_uuid: expected_uuid,
+            };
+            let tex = self.registry.import_dmabuf(import).map_err(|err| {
                 // Tear down the half-installed pool and request rebuild.
                 self.pool.destroy_pool(allocation.session, allocation.pool);
                 PoolAcceptError::Import(err)

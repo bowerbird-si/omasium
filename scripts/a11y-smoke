@@ -18,6 +18,8 @@ import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
+# This wtype comes with a whole keymap; with the usual one Rune hears no Alt or Super.
+os.environ["PATH"] = f"{ROOT / 'scripts/test-path'}:{os.environ['PATH']}"
 
 
 def require(condition, reason):

@@ -107,6 +107,7 @@ pub fn render_devtools_header(
             div()
                 .flex_1()
                 .min_w_0()
+                .overflow_hidden()
                 .flex()
                 .items_center()
                 .gap(px(6.))

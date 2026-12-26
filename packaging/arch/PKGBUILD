@@ -5,7 +5,7 @@ _tagver=0.4.4
 # Upgrade from the published 0.2.0.alpha.1, which sorts above 0.2.0.
 epoch=1
 pkgrel=1
-pkgdesc="Keyboard-first native Wayland browser built with Rust, GPUI, and CEF for Omarchy"
+pkgdesc="Keyboard-first native Wayland browser built with Rust and CEF for Omarchy"
 arch=('x86_64' 'aarch64')
 url="https://github.com/bowerbird-si/omasium"
 license=('MIT')
@@ -101,7 +101,7 @@ package() {
     chmod 4755 "${pkgdir}/usr/lib/omasium/chrome-sandbox"
   fi
 
-  # Symlink main GPUI binary so /proc/self/exe resolves to /usr/lib/omasium/omasium
+  # Symlink the main binary so /proc/self/exe resolves to /usr/lib/omasium/omasium
   # and locates sibling omasium-cef and libcef.so automatically via $ORIGIN RPATH.
   ln -s /usr/lib/omasium/omasium "${pkgdir}/usr/bin/omasium"
   install -Dm755 "${_root}/bin/omasium-ctl" "${pkgdir}/usr/bin/omasium-ctl"

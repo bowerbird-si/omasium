@@ -665,7 +665,7 @@ const SHELL_COMMANDS: &[ShellCommandDef] = &[
     ShellCommandDef {
         id: "vault.autofill",
         title: "Vault: Autofill login",
-        subtitle: "Open zero-storage GPUI Vault picker for this origin",
+        subtitle: "Open zero-storage Vault picker for this origin",
         shortcut: Some("Ctrl+Shift+\\"),
     },
     ShellCommandDef {

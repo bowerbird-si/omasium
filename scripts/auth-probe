@@ -155,7 +155,7 @@ def main() -> int:
         "dependencies": {
             p["name"]: p["version"]
             for p in lock["package"]
-            if p["name"] in ("gpui", "cef", "cef-dll-sys")
+            if p["name"] in ("rune", "cef", "cef-dll-sys")
         },
         "lock_sha256": sha256(ROOT / "Cargo.lock"),
         "fixture_sha256": fixture_hashes(),

@@ -228,6 +228,18 @@ impl HostSender {
     }
 }
 
+/// The threads that see closed helpers off and then remove their temporary profiles.
+static REAPERS: Mutex<Vec<thread::JoinHandle<()>>> = Mutex::new(Vec::new());
+
+/// Waits, up to a few seconds, until every closed helper is gone. Goes last in `main`: a process
+/// that ends first leaves its helper's files behind.
+pub fn finish() {
+    let reapers = std::mem::take(&mut *REAPERS.lock().unwrap_or_else(|e| e.into_inner()));
+    for reaper in reapers {
+        let _ = reaper.join();
+    }
+}
+
 /// Single shared `omasium-cef` helper process hosting multiple live browser views.
 pub struct HostSession {
     socket: Arc<Mutex<UnixStream>>,
@@ -481,8 +493,8 @@ impl Drop for HostSession {
         };
         let profile = self._profile.take();
         // Reap the CEF helper asynchronously so switching render modes or closing a window
-        // never blocks GPUI's UI thread for up to 4 seconds while Chromium flushes/exits.
-        let _ = thread::Builder::new()
+        // never blocks the UI thread for up to 4 seconds while Chromium flushes/exits.
+        let reaper = thread::Builder::new()
             .name("omasium-cef-reaper".into())
             .spawn(move || {
                 let deadline = Instant::now() + Duration::from_secs(4);
@@ -502,6 +514,11 @@ impl Drop for HostSession {
                 }
                 drop(profile);
             });
+        if let Ok(reaper) = reaper {
+            let mut reapers = REAPERS.lock().unwrap_or_else(|e| e.into_inner());
+            reapers.retain(|earlier| !earlier.is_finished());
+            reapers.push(reaper);
+        }
     }
 }
 

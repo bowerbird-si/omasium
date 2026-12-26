@@ -791,7 +791,7 @@ fn render_privacy_section(
             vec![
                 setting_row(
                     "Password vault backend",
-                    "External password manager invoked by the native GPUI Vault picker.",
+                    "External password manager invoked by the native Vault picker.",
                     snap.source_of("vault.backend"),
                     segmented_str_control(
                         "set-vault-backend",

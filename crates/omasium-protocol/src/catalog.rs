@@ -387,10 +387,10 @@ fn register_window_and_tab_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "shell.ui_tree",
             ActionDomain::Window,
-            "Inspect a structured JSON snapshot of the live GPUI browser chrome tree",
+            "Inspect a structured JSON snapshot of the live browser chrome tree",
             AuthorityRequirement::OwnerOnly,
         )
-        .desc("Returns deterministic window layout geometry, active overlays/modals, tab summaries, and a hierarchical GPUI chrome node tree for owner-only testing and diagnostics.")
+        .desc("Returns deterministic window layout geometry, active overlays/modals, tab summaries, and a hierarchical chrome node tree for owner-only testing and diagnostics.")
         .targets(&[TargetKind::Window, TargetKind::Browser])
         .param(
             "include_tabs",
@@ -1042,7 +1042,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "reader.toggle",
             ActionDomain::Reader,
-            "Toggle native GPUI Reader Mode for a tab",
+            "Toggle native Reader Mode for a tab",
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Tab])
@@ -1365,7 +1365,7 @@ fn register_reader_bookmark_note_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "reading_list.open",
             ActionDomain::Reader,
-            "Open the Reading List or a specific saved article in GPUI Reader Mode",
+            "Open the Reading List or a specific saved article in Reader Mode",
             AuthorityRequirement::OwnerOnly,
         )
         .targets(&[TargetKind::Browser, TargetKind::ReadingItem])
@@ -2103,7 +2103,7 @@ fn register_auth_and_extension_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "auth.vault_autofill",
             ActionDomain::Auth,
-            "Human-only exact-origin GPUI Vault Picker credential autofill",
+            "Human-only exact-origin Vault Picker credential autofill",
             AuthorityRequirement::HumanDecisionOnly,
         )
         .targets(&[TargetKind::Tab])

@@ -65,7 +65,7 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
 
-      - name: Install Linux native GPUI & CEF build dependencies
+      - name: Install Linux native shell & CEF build dependencies
         run: |
           scripts/ci-apt update
           scripts/ci-apt install -y --no-install-recommends \

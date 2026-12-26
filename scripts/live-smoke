@@ -13,6 +13,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+# This wtype comes with a whole keymap; with the usual one Rune hears no Alt or Super.
+os.environ["PATH"] = f"{ROOT / 'scripts/test-path'}:{os.environ['PATH']}"
 APP = Path(os.environ.get("OMASIUM_TEST_BIN_DIR", ROOT / "target/debug")) / "omasium"
 
 
@@ -216,20 +218,20 @@ def exercise(index, out, env):
                     run("grim", "-s", "1", "-t", "ppm", "-").split(b"\n", 2)[1] == b"780 520",
                     "resize did not reach compositor",
                 )
-                # CEF receives the content area after the docked rail and top bar.
-                width, height = (780 - 232), (520 - 30)
+                # CEF receives what the rail, the top bar and the frame around the page leave.
+                width, height = (780 - 232 - 6 - 6), (520 - 32 - 6)
                 until(
                     lambda: any(
                         f"document 2 · first frame {width * s}×{height * s}"
                         in log.read_text()[before_resize:]
                         for s in (1, 2)
                     ),
-                    "resized content frame did not reach GPUI",
+                    "resized content frame did not reach the shell",
                 )
                 before_fractional = len(log.read_text())
                 run("swaymsg", "output HEADLESS-1 mode 1440x960 scale 1.5")
                 until(
-                    lambda: "document 2 · first frame 1092×915" in log.read_text()[before_fractional:],
+                    lambda: "document 2 · first frame 1074×903" in log.read_text()[before_fractional:],
                     "missing fractional-scale content frame",
                 )
                 shot("fractional")

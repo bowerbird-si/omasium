@@ -357,7 +357,7 @@ impl Shell {
         let Some(request) = self.reader_snapshots.expire_request(request_id) else {
             return;
         };
-        eprintln!("omasium: live DOM snapshot timed out in GPUI");
+        eprintln!("omasium: live DOM snapshot timed out");
         self.complete_snapshot_fallback(request, window, cx);
     }
 

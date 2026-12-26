@@ -125,7 +125,7 @@ def collect_host_metadata() -> dict:
         "dependencies": {
             p["name"]: p["version"]
             for p in lock["package"]
-            if p["name"] in ("gpui", "cef", "cef-dll-sys")
+            if p["name"] in ("rune", "cef", "cef-dll-sys")
         },
         "cef_version": cef_version,
         "arch": platform.machine(),

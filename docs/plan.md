@@ -2,6 +2,8 @@
 
 **Product plan · Omarchy 4.6 · Rust and GPUI · Phase 1**
 
+> The shell moved from GPUI to [Rune](rune.md) in December 2026. This plan keeps the reasoning of its time.
+
 [Implementation plan](implementation.md) · [Feature tree](features.md) · [CLI](cli.md) · [Lua configuration](configuration.md) · [Arc research](arc-research.md) · [Screen guide](../mockups/index.html) · [Decision record](decisions.md) · [Original brief](brief.md)
 
 A browser that fits into the desktop you already have. Keep the web page in front. Know which profile you are using, who can see the page and who has control. Hand work back and forth without handing over your browser profile.

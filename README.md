@@ -4,7 +4,7 @@
 
 <h1>Omasium</h1>
 
-<p><strong>A keyboard-first Wayland browser for Omarchy: a native Rust and GPUI shell around an isolated Chromium 158 engine.</strong></p>
+<p><strong>A keyboard-first Wayland browser for Omarchy: a native Rust shell drawn by Rune, around an isolated Chromium 158 engine.</strong></p>
 
 <p>
   <a href="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml"><img src="https://github.com/bowerbird-si/omasium/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI status" /></a>
@@ -30,16 +30,16 @@
 
 <img src="https://raw.githubusercontent.com/bowerbird-si/omasium/c526a4f41df0a37136a98e080652fae9427dbaeb/pr-31/01-main-shell.png" width="100%" alt="Omasium main shell on Wayland: collapsible tab rail with the workspace switcher on the left, centered address pill, page content rendered by Chromium" />
 
-<sub>The main shell, captured live on Wayland (Asahi ARM64, Omarchy theme). The chrome is GPUI; the page is Chromium.</sub>
+<sub>The main shell, captured live on Wayland (Asahi ARM64, Omarchy theme). The page is Chromium. Taken before the shell moved to Rune; <a href="docs/rune.md">how it looks now</a>.</sub>
 
 </div>
 
 <br />
 
-Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust on [GPUI](https://www.gpui.rs/). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
+Omasium is a browser for people who live in Hyprland. The window, tab rail, palette, panels and reader are native Rust, drawn by [Rune](https://github.com/anomalyco/rune). Web pages run in a separate `omasium-cef` process and arrive in the compositor as GPU buffers, so the browser looks and behaves like the rest of an Omarchy desktop while sites still get a current Chromium.
 
 > [!NOTE]
-> **Pre-1.0 and moving fast.** Omasium is open source under the [MIT License](LICENSE), shipping Linux `x86_64` and `aarch64` builds on [GitHub Releases](https://github.com/bowerbird-si/omasium/releases) alongside [building from source](#install--build). Every one of the 21 workspace crates is linked live into the shipped binaries; see the [crate map](#crate-map).
+> **Pre-1.0 and moving fast.** Omasium is open source under the [MIT License](LICENSE), shipping Linux `x86_64` and `aarch64` builds on [GitHub Releases](https://github.com/bowerbird-si/omasium/releases) alongside [building from source](#install--build). Every workspace crate is linked live into the shipped binaries; see the [crate map](#crate-map).
 
 ## Features
 
@@ -57,7 +57,7 @@ See the [v0.4.4 implementation status](docs/implementation-status.md) for what h
 
 **Native shell, zero-copy pages**
 
-`omasium` is a GPUI 0.3 window. Pages render in `omasium-cef` (CEF 158.1.1 with the Chromium sandbox enabled) and cross the process boundary as DMA-BUFs over a private `SOCK_SEQPACKET` channel. A [small patch](patches/gpui_renderer_wgpu-0.3.0.patch) to GPUI's wgpu renderer imports them on the existing device, so no full frame is copied through the CPU (`cpu_upload_bytes=0`, [measured on an Apple M1 Pro](docs/phase-2-4-results.md)). Without DMA-BUF import it falls back to software paint.
+`omasium` is a [Rune](docs/rune.md) window. Pages render in `omasium-cef` (CEF 158.1.1 with the Chromium sandbox enabled) and cross the process boundary as DMA-BUFs over a private `SOCK_SEQPACKET` channel. Rune imports them on the device it draws with, so no full frame is copied through the CPU (`cpu_upload_bytes=0`). Without DMA-BUF import it falls back to software paint.
 
 </td>
 <td width="50%" valign="top">
@@ -83,7 +83,7 @@ News coverage includes VRT NWS, De Tijd, L’Echo, De Morgen, HLN, NOS, NU.nl, T
 
 In the **About** panel, cycle each site preference through **Use global**, **Always** and **Never**. Reader checks suitability on navigation. A manual toggle lasts for the current document. Private site choices expire with the session.
 
-Reader mode is drawn by GPUI from a Markdown AST. `omasium-extract` converts page HTML to Markdown with dedicated Wikipedia and Hacker News adapters and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
+Reader mode is drawn by the shell from a Markdown AST. `omasium-extract` converts page HTML to Markdown with dedicated Wikipedia and Hacker News adapters and pruning tuned for single-page apps, then the shell renders it with an outline, Article and Full scopes, and one-chord Markdown copy. The redesigned right panel holds a two-line semantic tile deck (`About · Note · Read · Saved · History · Downloads · Agent`) and maximizes into a single-row workspace.
 
 </td>
 <td width="50%" valign="top">
@@ -198,10 +198,10 @@ flowchart LR
     mcp["omasium-mcp<br/>MCP over stdio"]
     agent["Agent tab<br/>PTY"]
   end
-  subgraph shell["omasium · GPUI shell"]
+  subgraph shell["omasium · Rune shell"]
     broker["Broker socket<br/>0600 · SO_PEERCRED"]
     ui["Rail · palette · panel · reader"]
-    comp["wgpu compositor<br/>DMA-BUF import"]
+    comp["Rune compositor<br/>DMA-BUF import"]
   end
   subgraph helper["omasium-cef · Chromium 158"]
     cef["CEF browser<br/>sandboxed renderers"]
@@ -220,11 +220,12 @@ CEF-specific code stays inside `crates/omasium/src/bin/omasium-cef/` behind a ty
 
 ### Crate map
 
-A workspace of 21 crates, Rust 1.100.1, Edition 2024. **Linked into** shows which shipped binary uses the crate today.
+A workspace of 26 crates, Rust 1.100.1, Edition 2024. **Linked into** shows which shipped binary uses the crate today.
 
 | Crate | What it does | Linked into |
 | --- | --- | --- |
-| `omasium` | GPUI shell, compositor, input, accessibility; also builds the `omasium-cef` helper (feature `cef`) | `omasium`, `omasium-cef` |
+| `omasium` | The shell, compositor, input, accessibility; also builds the `omasium-cef` helper (feature `cef`) | `omasium`, `omasium-cef` |
+| `rune-gpui/*` | Five crates that offer GPUI's interface to the views and draw it with [Rune](docs/rune.md) | `omasium` |
 | `omasium-cli` | The `omasium-ctl` client: catalog discovery, live calls, config, extract, notes, diagnostics | `omasium-ctl` |
 | `omasium-mcp` | Optional MCP stdio adapter over the action catalog and broker | `omasium-mcp` |
 | `omasium-engine` | Engine-neutral contract and a fake engine for tests | all |
@@ -380,7 +381,7 @@ target/debug/omasium --check-frames --output target/frame-diagnostics.json
 target/debug/omasium --check-surface
 ```
 
-`--check-frames` runs the embedded [frame fixture](fixtures/frames.html) offscreen in software and shared-texture sessions at 1×, 1.25× and 2×. `--check-surface` verifies GPU import, overlay order and zero CPU upload with a synthetic checkerboard. [Phase 2](docs/phase-2.md#21-make-frame-production-observable) explains how to read the results.
+`--check-frames` runs the embedded [frame fixture](fixtures/frames.html) offscreen in software and shared-texture sessions at 1×, 1.25× and 2×. `--check-surface` reports the GPU the shell and the engine can use. [Phase 2](docs/phase-2.md#21-make-frame-production-observable) explains how to read the results.
 
 ### Reproduce the smoke test
 
