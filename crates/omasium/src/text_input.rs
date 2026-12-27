@@ -235,6 +235,10 @@ pub struct KeyInput {
     /// True only when the helper should synthesize a `CHAR` event from `text`.
     /// Suppressed whenever the platform text handler supplies the text.
     pub emit_char: bool,
+    /// Layout-independent Linux XKB/X11 hardware keycode (`evdev + 8`) so Chromium
+    /// populates W3C `KeyboardEvent.code` for KVM consoles, web terminals, and games.
+    #[serde(default)]
+    pub native_key_code: i32,
 }
 
 impl fmt::Debug for KeyInput {
@@ -246,6 +250,7 @@ impl fmt::Debug for KeyInput {
             .field("text_len", &self.text.len())
             .field("modifiers", &self.modifiers)
             .field("emit_char", &self.emit_char)
+            .field("native_key_code", &self.native_key_code)
             .finish()
     }
 }
@@ -1167,8 +1172,19 @@ pub enum KeyDownPlan {
 pub fn plan_key_down(
     key: &str,
     key_char: Option<&str>,
+    modifiers: KeyModifiers,
+    input_handler_active: bool,
+) -> KeyDownPlan {
+    plan_key_down_with_code(key, key_char, modifiers, input_handler_active, 0)
+}
+
+/// Route a keydown event carrying a physical XKB/X11 `native_key_code` (`evdev + 8`).
+pub fn plan_key_down_with_code(
+    key: &str,
+    key_char: Option<&str>,
     mut modifiers: KeyModifiers,
     input_handler_active: bool,
+    native_key_code: i32,
 ) -> KeyDownPlan {
     if is_reserved_browser_shortcut(key, modifiers) {
         return KeyDownPlan::Ignore;
@@ -1218,11 +1234,17 @@ pub fn plan_key_down(
         text,
         modifiers: modifiers.to_cef_flags(),
         emit_char,
+        native_key_code,
     })
 }
 
 /// Route a keyup transition (never synthesizes characters).
 pub fn plan_key_up(key: &str, modifiers: KeyModifiers) -> KeyInput {
+    plan_key_up_with_code(key, modifiers, 0)
+}
+
+/// Route a keyup transition carrying a physical XKB/X11 `native_key_code` (`evdev + 8`).
+pub fn plan_key_up_with_code(key: &str, modifiers: KeyModifiers, native_key_code: i32) -> KeyInput {
     KeyInput {
         down: false,
         repeat: false,
@@ -1230,6 +1252,7 @@ pub fn plan_key_up(key: &str, modifiers: KeyModifiers) -> KeyInput {
         text: String::new(),
         modifiers: modifiers.to_cef_flags(),
         emit_char: false,
+        native_key_code,
     }
 }
 
@@ -1532,6 +1555,7 @@ mod tests {
                 text: secret.into(),
                 modifiers: 0,
                 emit_char: false,
+                native_key_code: 0,
             }
         );
         let sel_dbg = format!(

@@ -58,6 +58,7 @@ pub fn run(assets: Rc<dyn AssetSource>, start: impl FnOnce(&mut App) + 'static) 
     // dropped, such as noting that the session ended well.
     rune::orderly_exit();
     app.windowless()
+        .modifier_keys()
         // Rune has flags for development, and these are the browser's.
         .args([])
         .on_clipboard_change(read_clipboard)
@@ -391,13 +392,25 @@ impl Host {
         let Some(id) = window_id(tx.window_key()) else {
             return false;
         };
-        let Some(keystroke) = Keystroke::from_rune(&event.key, event.mods, tx.key_base()) else {
+        let is_down = match &event.key {
+            rune::Key::Modifier { pressed, .. } => {
+                // Rune delivers standalone modifier transitions through `on_key` with `pressed`.
+                if !down {
+                    return false;
+                }
+                *pressed
+            }
+            _ => down,
+        };
+        let Some(keystroke) = Keystroke::from_rune(&event.key, event.mods, tx.key_base())
+            .map(|k| k.with_physical(tx.physical_key()))
+        else {
             return false;
         };
         let is_held = tx.key_repeat();
         let rune_event = event;
         self.event(id, tx, |window, cx| {
-            if down {
+            if is_down {
                 let event = KeyDownEvent {
                     keystroke,
                     is_held,

@@ -2112,12 +2112,14 @@ impl Shell {
                 ))
         {
             if matches!(action_name.as_str(), "tab.activate" | "tab.focus") {
+                // Never steal OS window focus or warp the user's mouse cursor unless the
+                // caller explicitly requests desktop foregrounding (`raise_window: true`).
                 let raise_window = envelope
                     .request
                     .args
                     .get("raise_window")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(true);
+                    .unwrap_or(false);
                 if raise_window {
                     let title_hint = self.controller.active_tab().map(|t| t.title.clone());
                     window_dispatch::raise_window_to_foreground(window, title_hint);
@@ -4579,6 +4581,11 @@ impl Shell {
         {
             self.cancel_held_ctrl_hints(cx);
             return;
+        }
+
+        if self.active_view().is_some() && !self.is_active_tab_in_reader() {
+            self.page_input
+                .update(cx, |p, _| p.handle_modifiers_changed(m, window));
         }
 
         match self.held_ctrl.on_modifiers_changed(
