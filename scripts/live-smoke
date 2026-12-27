@@ -819,6 +819,16 @@ def approval(out, env):
             click_and_type("session")
             close(app)
             app = launch(stream)
+            # "Approve session" persists across restarts for 24h until explicitly disconnected.
+            require(len(agent("tab.list")["tabs"]) >= 1, "24h session approval did not survive restart")
+            state = agent("supervision.status")
+            require(
+                state["scope"] == "session" and state["approved"] and not state["remembered"],
+                "missing persisted session scope after restart",
+            )
+            key("-M", "ctrl", "-k", "k", "-m", "ctrl")
+            key(">Disconnect all external sessions")
+            key("-k", "Return")
             agent("tab.list", status="approval_required")
             request()
             choose(630)
