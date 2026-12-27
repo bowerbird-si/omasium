@@ -59,6 +59,10 @@ pub struct Keystroke {
     /// Shift was held for a symbol, which `modifiers` leave out: `>` says so by itself.
     #[doc(hidden)]
     pub shifted: bool,
+    /// Layout-independent Linux XKB/X11 hardware keycode (`evdev + 8`) when reported
+    /// by Rune's physical key layer.
+    #[doc(hidden)]
+    pub physical_key: Option<u32>,
 }
 impl Keystroke {
     /// Parses `ctrl-shift-t`; the key itself may be `-`.
@@ -128,6 +132,26 @@ impl Keystroke {
             K::BrowserForward => named("forward")?,
             K::ContextMenu => named("menu")?,
             K::Function(n) => (format!("f{n}"), None),
+            K::Modifier { modifier, .. } => {
+                let name = match modifier {
+                    rune::Modifier::ShiftLeft | rune::Modifier::ShiftRight => "shift",
+                    rune::Modifier::ControlLeft | rune::Modifier::ControlRight => "control",
+                    rune::Modifier::AltLeft | rune::Modifier::AltRight => "alt",
+                    rune::Modifier::AltGraph => "altgraph",
+                    rune::Modifier::SuperLeft
+                    | rune::Modifier::SuperRight
+                    | rune::Modifier::MetaLeft
+                    | rune::Modifier::MetaRight => "meta",
+                    _ => return None,
+                };
+                return Some(Self {
+                    shifted: false,
+                    modifiers,
+                    key: name.to_owned(),
+                    key_char: None,
+                    physical_key: modifier_to_xkb_keycode(*modifier),
+                });
+            }
             _ => return None,
         };
         Some(Self {
@@ -136,7 +160,15 @@ impl Keystroke {
             key,
             key_char: key_char
                 .filter(|_| !modifiers.control && !modifiers.alt && !modifiers.platform),
+            physical_key: None,
         })
+    }
+
+    pub(crate) fn with_physical(mut self, code: Option<rune::PhysicalKeyCode>) -> Self {
+        if let Some(xkb) = code.and_then(physical_key_to_xkb_keycode) {
+            self.physical_key = Some(xkb);
+        }
+        self
     }
 
     pub(crate) fn matches(&self, binding: &Self) -> bool {
@@ -160,6 +192,167 @@ impl Keystroke {
                 }
             && self.key_char.as_deref() == Some(binding.key.as_str())
     }
+}
+
+fn modifier_to_xkb_keycode(modifier: rune::Modifier) -> Option<u32> {
+    let evdev: u32 = match modifier {
+        rune::Modifier::ShiftLeft => 42,
+        rune::Modifier::ShiftRight => 54,
+        rune::Modifier::ControlLeft => 29,
+        rune::Modifier::ControlRight => 97,
+        rune::Modifier::AltLeft => 56,
+        rune::Modifier::AltRight | rune::Modifier::AltGraph => 100,
+        rune::Modifier::SuperLeft | rune::Modifier::MetaLeft => 125,
+        rune::Modifier::SuperRight | rune::Modifier::MetaRight => 126,
+        _ => return None,
+    };
+    Some(evdev + 8)
+}
+
+/// Convert Rune's layout-independent [`rune::PhysicalKeyCode`] to its Linux XKB/X11
+/// hardware keycode (`evdev + 8`) so Chromium populates `KeyboardEvent.code`.
+pub(crate) fn physical_key_to_xkb_keycode(code: rune::PhysicalKeyCode) -> Option<u32> {
+    use rune::PhysicalKeyCode as P;
+    let evdev: u32 = match code {
+        P::Escape => 1,
+        P::Digit1 => 2,
+        P::Digit2 => 3,
+        P::Digit3 => 4,
+        P::Digit4 => 5,
+        P::Digit5 => 6,
+        P::Digit6 => 7,
+        P::Digit7 => 8,
+        P::Digit8 => 9,
+        P::Digit9 => 10,
+        P::Digit0 => 11,
+        P::Minus => 12,
+        P::Equal => 13,
+        P::Backspace => 14,
+        P::Tab => 15,
+        P::KeyQ => 16,
+        P::KeyW => 17,
+        P::KeyE => 18,
+        P::KeyR => 19,
+        P::KeyT => 20,
+        P::KeyY => 21,
+        P::KeyU => 22,
+        P::KeyI => 23,
+        P::KeyO => 24,
+        P::KeyP => 25,
+        P::BracketLeft => 26,
+        P::BracketRight => 27,
+        P::Enter => 28,
+        P::ControlLeft => 29,
+        P::KeyA => 30,
+        P::KeyS => 31,
+        P::KeyD => 32,
+        P::KeyF => 33,
+        P::KeyG => 34,
+        P::KeyH => 35,
+        P::KeyJ => 36,
+        P::KeyK => 37,
+        P::KeyL => 38,
+        P::Semicolon => 39,
+        P::Quote => 40,
+        P::Backquote => 41,
+        P::ShiftLeft => 42,
+        P::Backslash => 43,
+        P::KeyZ => 44,
+        P::KeyX => 45,
+        P::KeyC => 46,
+        P::KeyV => 47,
+        P::KeyB => 48,
+        P::KeyN => 49,
+        P::KeyM => 50,
+        P::Comma => 51,
+        P::Period => 52,
+        P::Slash => 53,
+        P::ShiftRight => 54,
+        P::NumpadMultiply => 55,
+        P::AltLeft => 56,
+        P::Space => 57,
+        P::CapsLock => 58,
+        P::F1 => 59,
+        P::F2 => 60,
+        P::F3 => 61,
+        P::F4 => 62,
+        P::F5 => 63,
+        P::F6 => 64,
+        P::F7 => 65,
+        P::F8 => 66,
+        P::F9 => 67,
+        P::F10 => 68,
+        P::NumLock => 69,
+        P::ScrollLock => 70,
+        P::Numpad7 => 71,
+        P::Numpad8 => 72,
+        P::Numpad9 => 73,
+        P::NumpadSubtract => 74,
+        P::Numpad4 => 75,
+        P::Numpad5 => 76,
+        P::Numpad6 => 77,
+        P::NumpadAdd => 78,
+        P::Numpad1 => 79,
+        P::Numpad2 => 80,
+        P::Numpad3 => 81,
+        P::Numpad0 => 82,
+        P::NumpadDecimal => 83,
+        P::Lang5 => 85,
+        P::IntlBackslash => 86,
+        P::F11 => 87,
+        P::F12 => 88,
+        P::IntlRo => 89,
+        P::Lang3 => 90,
+        P::Lang4 => 91,
+        P::Convert => 92,
+        P::KanaMode => 93,
+        P::NonConvert => 94,
+        P::NumpadEnter => 96,
+        P::ControlRight => 97,
+        P::NumpadDivide => 98,
+        P::PrintScreen => 99,
+        P::AltRight => 100,
+        P::Home => 102,
+        P::ArrowUp => 103,
+        P::PageUp => 104,
+        P::ArrowLeft => 105,
+        P::ArrowRight => 106,
+        P::End => 107,
+        P::ArrowDown => 108,
+        P::PageDown => 109,
+        P::Insert => 110,
+        P::Delete => 111,
+        P::AudioVolumeMute => 113,
+        P::AudioVolumeDown => 114,
+        P::AudioVolumeUp => 115,
+        P::NumpadEqual => 117,
+        P::Pause => 119,
+        P::NumpadComma => 121,
+        P::Lang1 => 122,
+        P::Lang2 => 123,
+        P::IntlYen => 124,
+        P::SuperLeft => 125,
+        P::SuperRight => 126,
+        P::ContextMenu => 127,
+        P::MediaTrackNext => 163,
+        P::MediaPlayPause => 164,
+        P::MediaTrackPrevious => 165,
+        P::MediaStop => 166,
+        P::F13 => 183,
+        P::F14 => 184,
+        P::F15 => 185,
+        P::F16 => 186,
+        P::F17 => 187,
+        P::F18 => 188,
+        P::F19 => 189,
+        P::F20 => 190,
+        P::F21 => 191,
+        P::F22 => 192,
+        P::F23 => 193,
+        P::F24 => 194,
+        _ => return None,
+    };
+    Some(evdev + 8)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -517,5 +710,46 @@ mod tests {
         assert!(hits(typed('.', true), "ctrl-shift-."));
         assert!(hits(typed('=', false), "ctrl-="));
         assert!(!hits(typed('T', false), "ctrl-shift-t") && hits(typed('T', true), "ctrl-shift-t"));
+    }
+
+    #[test]
+    fn physical_keys_and_standalone_modifiers_carry_xkb_keycodes() {
+        let a = Keystroke::from_rune(&Key::Text("a".into()), Mods::default(), Some('a'))
+            .unwrap()
+            .with_physical(Some(rune::PhysicalKeyCode::KeyA));
+        assert_eq!(a.physical_key, Some(38));
+
+        let slash = Keystroke::from_rune(&Key::Text("/".into()), Mods::default(), Some('/'))
+            .unwrap()
+            .with_physical(Some(rune::PhysicalKeyCode::Slash));
+        assert_eq!(slash.physical_key, Some(61));
+
+        let ctrl_l = Keystroke::from_rune(
+            &Key::Modifier {
+                modifier: rune::Modifier::ControlLeft,
+                pressed: true,
+            },
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(ctrl_l.key, "control");
+        assert_eq!(ctrl_l.key_char, None);
+        assert_eq!(ctrl_l.physical_key, Some(37));
+
+        let shift_r = Keystroke::from_rune(
+            &Key::Modifier {
+                modifier: rune::Modifier::ShiftRight,
+                pressed: false,
+            },
+            Mods::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(shift_r.key, "shift");
+        assert_eq!(shift_r.physical_key, Some(62));
     }
 }

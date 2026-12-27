@@ -489,6 +489,8 @@ pub struct HyprlandWorkspace {
 struct HyprlandOptionReply {
     #[serde(default)]
     int: Option<i64>,
+    #[serde(default, rename = "bool")]
+    bool_val: Option<bool>,
     #[serde(default)]
     set: bool,
 }
@@ -818,6 +820,15 @@ impl<T: HyprlandTransport> HyprlandClient<T> {
         Ok(opt.int.unwrap_or(0).clamp(0, 32) as u32)
     }
 
+    /// Query `cursor:no_warps` from Hyprland (`j/getoption cursor:no_warps`).
+    pub fn cursor_no_warps(&self) -> Result<bool, OmarchyError> {
+        let raw = self.transport.request("j/getoption cursor:no_warps")?;
+        let opt: HyprlandOptionReply = serde_json::from_str(&raw).map_err(|e| {
+            OmarchyError::HyprlandProtocol(format!("invalid cursor:no_warps JSON: {e}"))
+        })?;
+        Ok(opt.bool_val.unwrap_or_else(|| opt.int.unwrap_or(0) != 0))
+    }
+
     /// Focus an exact Hyprland window address via `dispatch focuswindow address:<addr>`.
     pub fn focus_window_by_address(&self, address: &str) -> Result<(), OmarchyError> {
         let addr = validate_hyprland_address(address)?;
@@ -825,6 +836,20 @@ impl<T: HyprlandTransport> HyprlandClient<T> {
             .transport
             .request(&format!("dispatch focuswindow address:{addr}"))?;
         check_dispatch_ok(&reply)
+    }
+
+    /// Focus an exact Hyprland window address without warping the user's physical OS mouse
+    /// cursor. Temporarily enables `cursor:no_warps` around `dispatch focuswindow` inside a
+    /// single atomic Hyprland `[[BATCH]]` IPC request whenever `cursor:no_warps` is disabled.
+    pub fn focus_window_by_address_no_warp(&self, address: &str) -> Result<(), OmarchyError> {
+        let addr = validate_hyprland_address(address)?;
+        if self.cursor_no_warps().unwrap_or(false) {
+            return self.focus_window_by_address(&addr);
+        }
+        let reply = self.transport.request(&format!(
+            "[[BATCH]]keyword cursor:no_warps 1;dispatch focuswindow address:{addr};keyword cursor:no_warps 0"
+        ))?;
+        check_batch_dispatch_ok(&reply)
     }
 
     /// Focus a Hyprland workspace by numeric ID (`dispatch workspace <id>`).
@@ -845,6 +870,22 @@ impl<T: HyprlandTransport> HyprlandClient<T> {
     pub fn focus_omasium_window(
         &self,
         target: &WindowFocusTarget,
+    ) -> Result<FocusOutcome, OmarchyError> {
+        self.focus_omasium_window_inner(target, false)
+    }
+
+    /// Focus an existing Omasium window without warping the user's physical mouse cursor.
+    pub fn focus_omasium_window_no_warp(
+        &self,
+        target: &WindowFocusTarget,
+    ) -> Result<FocusOutcome, OmarchyError> {
+        self.focus_omasium_window_inner(target, true)
+    }
+
+    fn focus_omasium_window_inner(
+        &self,
+        target: &WindowFocusTarget,
+        no_warp: bool,
     ) -> Result<FocusOutcome, OmarchyError> {
         if !self.is_available() {
             return Ok(FocusOutcome::CompositorUnavailable);
@@ -881,7 +922,11 @@ impl<T: HyprlandTransport> HyprlandClient<T> {
         let Some(client) = matched else {
             return Ok(FocusOutcome::NotFound);
         };
-        self.focus_window_by_address(&client.address)?;
+        if no_warp {
+            self.focus_window_by_address_no_warp(&client.address)?;
+        } else {
+            self.focus_window_by_address(&client.address)?;
+        }
         Ok(FocusOutcome::Focused {
             address: normalize_address(&client.address),
             workspace_id: client.workspace.id,
@@ -1352,6 +1397,19 @@ fn check_dispatch_ok(reply: &str) -> Result<(), OmarchyError> {
         Ok(())
     } else {
         Err(OmarchyError::HyprlandCommandFailed(trimmed.to_owned()))
+    }
+}
+
+fn check_batch_dispatch_ok(reply: &str) -> Result<(), OmarchyError> {
+    let parts: Vec<&str> = reply
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    if !parts.is_empty() && parts.iter().all(|line| *line == "ok") {
+        Ok(())
+    } else {
+        Err(OmarchyError::HyprlandCommandFailed(reply.trim().to_owned()))
     }
 }
 

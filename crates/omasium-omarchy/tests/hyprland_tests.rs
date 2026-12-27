@@ -445,3 +445,71 @@ fn focus_not_found_and_event_line_parser_edge_cases() {
     );
     assert_eq!(parse_hyprland_event_line("not-an-event-line"), None);
 }
+
+#[test]
+fn focus_omasium_window_no_warp_batches_cursor_no_warps_when_disabled() {
+    let mock = MockHyprlandTransport::new();
+    mock.set_response(
+        "j/clients",
+        r#"[{
+            "address": "0xabc100", "mapped": true, "hidden": false,
+            "at": [10, 40], "size": [1200, 900],
+            "workspace": { "id": 2, "name": "2" },
+            "floating": false, "pinned": false, "monitor": 0,
+            "class": "omasium", "initialClass": "omasium",
+            "title": "Omasium", "pid": 9001, "focusHistoryID": 1
+        }]"#,
+    );
+    mock.set_response(
+        "j/getoption cursor:no_warps",
+        r#"{"option": "cursor:no_warps", "bool": false, "set": false}"#,
+    );
+    mock.set_response(
+        "[[BATCH]]keyword cursor:no_warps 1;dispatch focuswindow address:0xabc100;keyword cursor:no_warps 0",
+        "ok\n\n\nok\n\n\nok",
+    );
+
+    let client = HyprlandClient::new(mock);
+    assert!(!client.cursor_no_warps().unwrap());
+    let outcome = client
+        .focus_omasium_window_no_warp(&WindowFocusTarget::Address("0xabc100".to_owned()))
+        .unwrap();
+    assert_eq!(
+        outcome,
+        FocusOutcome::Focused {
+            address: "0xabc100".to_owned(),
+            workspace_id: 2,
+            monitor_id: 0,
+        }
+    );
+    assert!(
+        client
+            .transport()
+            .recorded_commands()
+            .iter()
+            .any(|cmd| cmd
+                == "[[BATCH]]keyword cursor:no_warps 1;dispatch focuswindow address:0xabc100;keyword cursor:no_warps 0")
+    );
+
+    // When the user already enabled `cursor:no_warps = true`, keep it untouched and issue a plain focuswindow.
+    client.transport().set_response(
+        "j/getoption cursor:no_warps",
+        r#"{"option": "cursor:no_warps", "bool": true, "set": true}"#,
+    );
+    assert!(client.cursor_no_warps().unwrap());
+    client.focus_window_by_address_no_warp("0xabc100").unwrap();
+    assert!(
+        client
+            .transport()
+            .recorded_commands()
+            .iter()
+            .any(|cmd| cmd == "dispatch focuswindow address:0xabc100")
+    );
+
+    // Injection attempts must still be rejected cleanly.
+    assert!(
+        client
+            .focus_window_by_address_no_warp("0xabc100; dispatch exec evil")
+            .is_err()
+    );
+}

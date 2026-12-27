@@ -17,8 +17,10 @@ use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
 const ONE_SHOT_CONSENT_TTL: Duration = Duration::from_secs(60);
+const SESSION_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) const PREF: &str = "supervision.trusted_clients.v1";
+pub(super) const SESSION_PREF: &str = "supervision.session_clients.v1";
 const ACTIONS: &[&str] = &[
     "tab.list",
     "tab.open",
@@ -316,11 +318,46 @@ impl Access {
 }
 
 type Saved = BTreeMap<String, String>;
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct PersistedSessionGrant {
+    label: String,
+    expires_at_ms: u64,
+}
+
+type SavedSessions = BTreeMap<String, PersistedSessionGrant>;
+
 fn load(store: &omasium_store::Store) -> Result<Saved, String> {
     match store.get_preference(PREF).map_err(|e| e.to_string())? {
         Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
         None => Ok(Saved::new()),
     }
+}
+
+fn load_sessions(store: &omasium_store::Store, now_ms: u64) -> Result<SavedSessions, String> {
+    let mut sessions: SavedSessions = match store
+        .get_preference(SESSION_PREF)
+        .map_err(|e| e.to_string())?
+    {
+        Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string())?,
+        None => SavedSessions::new(),
+    };
+    sessions.retain(|_, grant| grant.expires_at_ms > now_ms);
+    Ok(sessions)
+}
+
+fn save_sessions_at(
+    store: &mut omasium_store::Store,
+    now_ms: u64,
+    change: impl FnOnce(&mut SavedSessions),
+) -> Result<(), String> {
+    let mut sessions = load_sessions(store, now_ms)?;
+    change(&mut sessions);
+    sessions.retain(|_, grant| grant.expires_at_ms > now_ms);
+    let data = serde_json::to_string(&sessions).map_err(|e| e.to_string())?;
+    store
+        .set_preference(SESSION_PREF, Some(&data), now_ms as i64)
+        .map_err(|e| e.to_string())
 }
 
 struct ScopedConsentContext {
@@ -349,7 +386,20 @@ impl Shell {
             .map_err(|e| e.to_string())
     }
 
+    fn save_session_access(
+        &mut self,
+        change: impl FnOnce(&mut SavedSessions),
+    ) -> Result<(), String> {
+        let now = self.now_wall_ms();
+        let store = self
+            .controller
+            .store_mut()
+            .ok_or("Persistent storage unavailable")?;
+        save_sessions_at(store, now, change)
+    }
+
     pub(crate) fn review_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let now_ms = self.now_wall_ms();
         let saved = match self.controller.store().map(load).transpose() {
             Ok(saved) => saved.unwrap_or_default(),
             Err(err) => {
@@ -357,7 +407,19 @@ impl Shell {
                 return;
             }
         };
+        let persisted_sessions = self
+            .controller
+            .store()
+            .and_then(|s| load_sessions(s, now_ms).ok())
+            .unwrap_or_default();
         let bindings = book(cx).borrow();
+        let mut session_grants: Saved = persisted_sessions
+            .into_iter()
+            .map(|(k, v)| (k, v.label))
+            .collect();
+        for (k, v) in &bindings.transient {
+            session_grants.entry(k.clone()).or_insert_with(|| v.clone());
+        }
         let names = |grants: &Saved| {
             let names = grants
                 .iter()
@@ -376,8 +438,7 @@ impl Shell {
                 names
             }
         };
-        let session_count = bindings.transient.len();
-        if saved.is_empty() && session_count == 0 {
+        if saved.is_empty() && session_grants.is_empty() {
             drop(bindings);
             self.show_toast(
                 "No agent approvals. Start a request from your CLI or MCP client.",
@@ -387,8 +448,8 @@ impl Shell {
             return;
         }
         let details = format!(
-            "Session · {}\nAlways allowed · {}\n\nOrdinary tabs only · {}\n\nUse Take Over to pause and Hand Back to resume. Disconnect all removes approvals across profiles.",
-            names(&bindings.transient),
+            "Session (24h) · {}\nAlways allowed · {}\n\nOrdinary tabs only · {}\n\nUse Take Over to pause and Hand Back to resume. Disconnect all removes approvals across profiles.",
+            names(&session_grants),
             names(&saved),
             actions().join(", ")
         );
@@ -506,7 +567,7 @@ impl Shell {
         let p = self.access.pending.as_ref()?;
         let exe = p.executable.as_ref()?;
         Some(format!(
-            "Allow {exe} using the name {} to read, click, type and manage ordinary tabs across sites in {}. Approve session lasts until you quit Omasium. Always allow also applies after restart.",
+            "Allow {exe} using the name {} to read, click, type and manage ordinary tabs across sites in {}. Approve session lasts 24 hours (including restarts) unless disconnected. Always allow persists permanently.",
             p.label,
             self.controller.active_profile_name()
         ))
@@ -641,7 +702,19 @@ impl Shell {
             book(cx)
                 .borrow_mut()
                 .transient
-                .insert(p.key.clone(), grant_label);
+                .insert(p.key.clone(), grant_label.clone());
+            if p.executable.is_some() && self.controller.store().is_some() {
+                let expires_at_ms = self.now_wall_ms().saturating_add(SESSION_GRANT_TTL_MS);
+                let _ = self.save_session_access(|map| {
+                    map.insert(
+                        p.key.clone(),
+                        PersistedSessionGrant {
+                            label: grant_label,
+                            expires_at_ms,
+                        },
+                    );
+                });
+            }
         }
         self.access.sessions.insert(format!("sess-{}", p.id), p.key);
         self.access.pending = None;
@@ -676,14 +749,21 @@ impl Shell {
             None => None,
         };
         let remove = |k: &String| key.as_ref().is_none_or(|target| target == k);
-        if self.controller.store().is_some()
-            && let Err(e) = self.save_access(|saved| saved.retain(|k, _| !remove(k)))
-        {
-            if let Some(k) = key {
-                book(cx).borrow_mut().paused.insert(k);
+        if self.controller.store().is_some() {
+            if let Err(e) = self.save_access(|saved| saved.retain(|k, _| !remove(k))) {
+                if let Some(k) = key {
+                    book(cx).borrow_mut().paused.insert(k);
+                }
+                self.show_toast(format!("Could not forget access. {e}"), window, cx);
+                return false;
             }
-            self.show_toast(format!("Could not forget access. {e}"), window, cx);
-            return false;
+            if let Err(e) = self.save_session_access(|saved| saved.retain(|k, _| !remove(k))) {
+                if let Some(k) = key {
+                    book(cx).borrow_mut().paused.insert(k);
+                }
+                self.show_toast(format!("Could not forget session access. {e}"), window, cx);
+                return false;
+            }
         }
         let mut active = book(cx).borrow_mut();
         active.transient.retain(|k, _| !remove(k));
@@ -819,7 +899,15 @@ impl Shell {
                 .store()
                 .and_then(|s| load(s).ok())
                 .is_some_and(|saved| saved.contains_key(&key));
-        let granted = (remembered || transient) && !paused;
+        let now_ms = self.now_wall_ms();
+        let persisted_session = env.peer.is_some()
+            && self
+                .controller
+                .store()
+                .and_then(|s| load_sessions(s, now_ms).ok())
+                .is_some_and(|saved| saved.contains_key(&key));
+        let session_active = transient || persisted_session;
+        let granted = (remembered || session_active) && !paused;
         if action == "capabilities" {
             return Ok(granted && !private_step);
         }
@@ -883,7 +971,7 @@ impl Shell {
         };
         let requesting = action == "supervision.request_grant";
         let status = || {
-            let scope = match (remembered, transient, env.peer.is_some()) {
+            let scope = match (remembered, session_active, env.peer.is_some()) {
                 (true, _, _) => "always",
                 (_, true, true) => "session",
                 (_, true, false) => "connection",
@@ -1121,11 +1209,6 @@ impl Shell {
         }
         if requesting {
             return Err(Box::new(ActionResponse::ok(req, status())));
-        }
-        if selected_tab_id.is_some_and(|tid| tid != tab)
-            && matches!(action, "tab.reload" | "tab.back" | "tab.forward")
-        {
-            return Err(denied("inactive_target", "Select this tab first"));
         }
         if matches!(action, "tab.open" | "tab.navigate") {
             let dest = req
@@ -2094,6 +2177,53 @@ mod tests {
                 .take_matching_file_grant("client-a", tab1, "https://kvm.example", 5, "n1_9", now)
                 .is_none(),
             "single-file grant must be strictly one-shot"
+        );
+    }
+
+    #[test]
+    fn session_grants_persist_for_24h_expire_cleanly_and_revoke() {
+        let mut store = omasium_store::Store::open_in_memory("test").expect("in-memory store");
+        let peer = Peer {
+            executable: "/usr/bin/omasium-mcp".into(),
+            digest: "build1".into(),
+        };
+        let key = peer.key("bwb-helper", "Main");
+        let t0: u64 = 1_770_000_000_000;
+
+        save_sessions_at(&mut store, t0, |map| {
+            map.insert(
+                key.clone(),
+                PersistedSessionGrant {
+                    label: "bwb-helper · Main".into(),
+                    expires_at_ms: t0 + SESSION_GRANT_TTL_MS,
+                },
+            );
+        })
+        .expect("save session grant");
+
+        // Survives restart 2 hours later during a long provisioning wait.
+        let two_hours_later = t0 + 2 * 60 * 60 * 1000;
+        let loaded = load_sessions(&store, two_hours_later).expect("load session grants");
+        assert!(loaded.contains_key(&key));
+        assert_eq!(loaded[&key].label, "bwb-helper · Main");
+
+        // Expires strictly after 24 hours.
+        let after_24h = t0 + SESSION_GRANT_TTL_MS;
+        assert!(
+            load_sessions(&store, after_24h)
+                .expect("expired check")
+                .is_empty()
+        );
+
+        // Explicit revocation removes the grant immediately before expiry.
+        save_sessions_at(&mut store, two_hours_later, |map| {
+            map.remove(&key);
+        })
+        .expect("revoke session grant");
+        assert!(
+            load_sessions(&store, two_hours_later)
+                .expect("post-revoke check")
+                .is_empty()
         );
     }
 }

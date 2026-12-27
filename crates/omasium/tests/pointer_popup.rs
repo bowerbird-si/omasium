@@ -589,6 +589,7 @@ fn controls_fixture_targets_buttons_multiclick_hover_cursors_wheel_and_gestures(
             modifiers: 0,
             emit_char: false,
             repeat: false,
+            native_key_code: 0,
         }),
     });
     h.drain_for(Duration::from_millis(120));

@@ -3,35 +3,41 @@ use super::*;
 use omasium_protocol::{ActionResponse, ActionStatus};
 use serde_json::json;
 
-/// Raise an Omasium window to the desktop foreground via GPUI activation plus
-/// non-blocking Hyprland IPC `focuswindow` fallback so explicit handoffs
-/// (`tab.activate`, `tab.focus`, `window.focus`) surface across workspaces.
+/// Raise an Omasium window to the desktop foreground without warping the user's
+/// physical OS mouse cursor. On Hyprland, uses atomic `cursor:no_warps` batching
+/// via IPC instead of `xdg_activation_v1` (`window.activate_window()`), because
+/// `xdg_activation_v1` triggers Hyprland's cursor warp when `cursor:no_warps` is
+/// false. Falls back to `window.activate_window()` on other compositors.
 pub(crate) fn raise_window_to_foreground(window: &mut Window, title_hint: Option<String>) {
-    window.activate_window();
-    let pid = i64::from(std::process::id());
-    let _ = std::thread::Builder::new()
-        .name("omasium-window-raise".into())
-        .spawn(move || {
-            let hypr = omasium_omarchy::HyprlandClient::discover();
-            if !hypr.is_available() {
-                return;
-            }
-            if let Some(hint) = title_hint.as_deref().filter(|s| !s.is_empty())
-                && matches!(
-                    hypr.focus_omasium_window(&omasium_omarchy::WindowFocusTarget::PidAndTitle {
+    let hypr = omasium_omarchy::HyprlandClient::discover();
+    if hypr.is_available() {
+        let pid = i64::from(std::process::id());
+        let _ = std::thread::Builder::new()
+            .name("omasium-window-raise".into())
+            .spawn(move || {
+                if let Some(hint) = title_hint.as_deref().filter(|s| !s.is_empty())
+                    && matches!(
+                        hypr.focus_omasium_window_no_warp(
+                            &omasium_omarchy::WindowFocusTarget::PidAndTitle {
+                                pid,
+                                title_contains: Some(hint.to_owned()),
+                            }
+                        ),
+                        Ok(omasium_omarchy::FocusOutcome::Focused { .. })
+                    )
+                {
+                    return;
+                }
+                let _ = hypr.focus_omasium_window_no_warp(
+                    &omasium_omarchy::WindowFocusTarget::PidAndTitle {
                         pid,
-                        title_contains: Some(hint.to_owned()),
-                    }),
-                    Ok(omasium_omarchy::FocusOutcome::Focused { .. })
-                )
-            {
-                return;
-            }
-            let _ = hypr.focus_omasium_window(&omasium_omarchy::WindowFocusTarget::PidAndTitle {
-                pid,
-                title_contains: None,
+                        title_contains: None,
+                    },
+                );
             });
-        });
+    } else {
+        window.activate_window();
+    }
 }
 
 // A GPUI browser window owns one core window per visited workspace. Only
@@ -460,8 +466,8 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
         let _ = envelope.reply_tx.send(ActionResponse::ok(request, result));
         return;
     }
-    let activate = owner && matches!(action, "tab.activate" | "tab.focus" | "window.focus");
-    let switch_to = if activate {
+    let switch_workspace = owner && matches!(action, "tab.activate" | "tab.focus" | "window.focus");
+    let switch_to = if switch_workspace {
         let ctrl = &entity.read(cx).controller;
         requested_tab
             .and_then(|id| id.parse::<TabId>().ok())
@@ -474,9 +480,6 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
     let mut pending = Some(envelope);
     let updated = handle.update(cx, |_, window, cx| {
         if let Some(env) = pending.take() {
-            if activate {
-                window.activate_window();
-            }
             entity.update(cx, |shell, cx| {
                 if let Some(id) = switch_to {
                     let ctrl = &shell.controller;

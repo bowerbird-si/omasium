@@ -14,7 +14,7 @@ use omasium::text_input::{
     CompositionBoundary, CompositionRangeSnapshot, EditCommand, FocusController, FocusOwner,
     FocusTransition, KeyDownPlan, KeyModifiers, PageImeState, PageRect, SelectionSnapshot,
     TextDrag, TextInputModeState, Utf16Range, event_flags, is_reserved_browser_shortcut,
-    plan_key_down, plan_key_up, text_fits_message, window_point_to_view,
+    plan_key_down_with_code, plan_key_up_with_code, text_fits_message, window_point_to_view,
 };
 use omasium::{Control, Input};
 
@@ -84,6 +84,16 @@ pub fn gpui_modifiers(modifiers: Modifiers, repeat: bool) -> KeyModifiers {
     }
 }
 
+fn gpui_keystroke_modifiers(keystroke: &gpui::Keystroke, repeat: bool) -> KeyModifiers {
+    let mut mods = gpui_modifiers(keystroke.modifiers, repeat);
+    // Preserve Shift on shifted punctuation (`!`, `@`, `/`, `?`, `_`, etc.) that
+    // `Keystroke::from_rune` folds into `keystroke.shifted` for shortcut matching.
+    if keystroke.shifted {
+        mods.shift = true;
+    }
+    mods
+}
+
 pub fn gpui_pointer_modifiers(modifiers: Modifiers, pressed: bool) -> u32 {
     gpui_modifiers(modifiers, false).to_cef_flags()
         | if pressed {
@@ -125,6 +135,7 @@ pub struct PageInput {
     page_bounds: Bounds<Pixels>,
     layout_revision: u64,
     ready: bool,
+    last_modifiers: Modifiers,
     sink: Option<CommandSink>,
 }
 
@@ -137,6 +148,7 @@ impl PageInput {
             page_bounds: Bounds::default(),
             layout_revision: 0,
             ready: false,
+            last_modifiers: Modifiers::default(),
             sink: None,
         }
     }
@@ -191,6 +203,7 @@ impl PageInput {
         self.apply_transition(transition);
         self.ime.on_document_changed(0);
         self.ready = false;
+        self.last_modifiers = Modifiers::default();
         self.sink = None;
     }
 
@@ -317,6 +330,9 @@ impl PageInput {
     }
 
     pub fn set_window_active(&mut self, active: bool, cx: &mut Context<Self>) {
+        if !active {
+            self.last_modifiers = Modifiers::default();
+        }
         let transition = self
             .focus_controller
             .set_window_active(active, self.ime.is_composing());
@@ -407,13 +423,18 @@ impl PageInput {
         if !self.focus.is_focused(window) || !self.page_input_enabled() {
             return;
         }
-        let mods = gpui_modifiers(key.modifiers, false);
-        let mut down = plan_key_up(&key.key, mods);
+        let mods = gpui_keystroke_modifiers(key, false);
+        let native_code = key.physical_key.unwrap_or(0) as i32;
+        let mut down = plan_key_up_with_code(&key.key, mods, native_code);
         down.down = true;
         self.emit_page_input(Input::Key(down));
         // Normal key-up handling suppresses browser-reserved keys.
         if is_reserved_browser_shortcut(&key.key, mods) {
-            self.emit_page_input(Input::Key(plan_key_up(&key.key, mods)));
+            self.emit_page_input(Input::Key(plan_key_up_with_code(
+                &key.key,
+                mods,
+                native_code,
+            )));
         }
     }
 
@@ -433,13 +454,26 @@ impl PageInput {
             window.notify_text_input_changed(&self.focus);
             cx.notify();
         }
-        let mods = gpui_modifiers(event.keystroke.modifiers, event.is_held);
-        let input_handler_active = self.ready && self.focus.is_focused(window);
-        if let KeyDownPlan::SendKey(key) = plan_key_down(
+        let mods = gpui_keystroke_modifiers(&event.keystroke, event.is_held);
+        match event.keystroke.key.as_str() {
+            "shift" => self.last_modifiers.shift = true,
+            "control" => self.last_modifiers.control = true,
+            "alt" => self.last_modifiers.alt = true,
+            "meta" => self.last_modifiers.platform = true,
+            _ => {}
+        }
+        let native_code = event.keystroke.physical_key.unwrap_or(0) as i32;
+        // Only suppress synthetic CHAR when the focused page element is editable (IME will
+        // insert text via `replace_text_in_range`). Non-editable surfaces (`<video>`, `<canvas>`,
+        // HTML5 KVM consoles) need direct RAWKEYDOWN + CHAR delivery with physical key codes.
+        let input_handler_active =
+            self.ready && self.focus.is_focused(window) && self.ime.text_input_mode().is_editable();
+        if let KeyDownPlan::SendKey(key) = plan_key_down_with_code(
             &event.keystroke.key,
             event.keystroke.key_char.as_deref(),
             mods,
             input_handler_active,
+            native_code,
         ) {
             self.emit_page_input(Input::Key(key));
         }
@@ -449,9 +483,49 @@ impl PageInput {
         if !self.focus.is_focused(window) || !self.page_input_enabled() {
             return;
         }
-        let mods = gpui_modifiers(event.keystroke.modifiers, false);
+        let mods = gpui_keystroke_modifiers(&event.keystroke, false);
+        match event.keystroke.key.as_str() {
+            "shift" => self.last_modifiers.shift = false,
+            "control" => self.last_modifiers.control = false,
+            "alt" => self.last_modifiers.alt = false,
+            "meta" => self.last_modifiers.platform = false,
+            _ => {}
+        }
+        let native_code = event.keystroke.physical_key.unwrap_or(0) as i32;
         if !is_reserved_browser_shortcut(&event.keystroke.key, mods) {
-            self.emit_page_input(Input::Key(plan_key_up(&event.keystroke.key, mods)));
+            self.emit_page_input(Input::Key(plan_key_up_with_code(
+                &event.keystroke.key,
+                mods,
+                native_code,
+            )));
+        }
+    }
+
+    /// Forward standalone modifier press/release transitions from Rune's `on_mods`
+    /// to CEF with physical XKB keycodes (ShiftLeft=50, ControlLeft=37, AltLeft=64,
+    /// SuperLeft=133) so HTML5 KVM consoles and web apps receive bare modifier keys.
+    pub fn handle_modifiers_changed(&mut self, next: Modifiers, window: &Window) {
+        let prev = self.last_modifiers;
+        self.last_modifiers = next;
+        if !self.focus.is_focused(window) || !self.page_input_enabled() {
+            return;
+        }
+        let cef_mods = gpui_modifiers(next, false);
+        for (name, xkb, was, now) in [
+            ("shift", 50, prev.shift, next.shift),
+            ("control", 37, prev.control, next.control),
+            ("alt", 64, prev.alt, next.alt),
+            ("meta", 133, prev.platform, next.platform),
+        ] {
+            if !was && now {
+                if let KeyDownPlan::SendKey(key) =
+                    plan_key_down_with_code(name, None, cef_mods, false, xkb)
+                {
+                    self.emit_page_input(Input::Key(key));
+                }
+            } else if was && !now {
+                self.emit_page_input(Input::Key(plan_key_up_with_code(name, cef_mods, xkb)));
+            }
         }
     }
 
@@ -463,7 +537,8 @@ impl PageInput {
             shift: reverse,
             ..Default::default()
         };
-        if let KeyDownPlan::SendKey(key) = plan_key_down("tab", None, mods, true) {
+        // Linux XKB Tab keycode = evdev 15 + 8 = 23.
+        if let KeyDownPlan::SendKey(key) = plan_key_down_with_code("tab", None, mods, true, 23) {
             self.emit_page_input(Input::Key(key));
         }
     }
@@ -713,7 +788,7 @@ impl EntityInputHandler for PageInput {
     }
 
     fn accepts_text_input(&self, _window: &mut Window, _cx: &mut Context<Self>) -> bool {
-        self.page_input_enabled()
+        self.page_input_enabled() && self.ime.text_input_mode().is_editable()
     }
 
     fn text_input_configuration(
@@ -945,6 +1020,181 @@ mod tests {
                 }),
                 ..
             }
+        )));
+    }
+
+    #[test]
+    fn non_editable_surface_forwards_physical_keycodes_and_chars_for_kvm() {
+        let recorded: Rc<RefCell<Vec<Control>>> = Rc::new(RefCell::new(Vec::new()));
+        let sink_log = recorded.clone();
+        let ran = Rc::new(RefCell::new(false));
+        let ran_flag = ran.clone();
+
+        gpui_platform::headless().run(move |cx: &mut App| {
+            bind_page_keys(cx);
+            let opening = cx.open_window(WindowOptions::default(), move |_window, cx| {
+                let page_input = cx.new(|cx| {
+                    let mut input = PageInput::new(true, cx);
+                    let log = sink_log.clone();
+                    input.attach_sink(Rc::new(move |cmd| log.borrow_mut().push(cmd)));
+                    input
+                });
+                cx.new(|_| HostView(page_input))
+            });
+
+            cx.spawn(async move |cx| {
+                let window = opening.await.unwrap();
+                cx.update(|cx| {
+                    window
+                        .update(cx, |host, window, cx| {
+                            let page_input = host.0.clone();
+                            page_input.update(cx, |p, cx| {
+                                p.on_document_committed(1, window, cx);
+                                p.set_ready(true);
+                                p.focus_page(window, cx);
+                                // Non-editable `<video>` / `<canvas>` HTML5 KVM surface.
+                                p.on_text_input_mode_changed(
+                                    1,
+                                    TextInputModeState::None,
+                                    window,
+                                    cx,
+                                );
+                                assert!(!p.accepts_text_input(window, cx));
+
+                                // Plain key with physical XKB keycode emits RAWKEYDOWN + CHAR.
+                                p.handle_key_down(
+                                    &KeyDownEvent {
+                                        keystroke: Keystroke {
+                                            modifiers: Modifiers::default(),
+                                            key: "a".into(),
+                                            key_char: Some("a".into()),
+                                            shifted: false,
+                                            physical_key: Some(38),
+                                        },
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                // Shifted symbol keeps SHIFT_DOWN via `keystroke.shifted` + physical code.
+                                p.handle_key_down(
+                                    &KeyDownEvent {
+                                        keystroke: Keystroke {
+                                            modifiers: Modifiers::default(),
+                                            key: "?".into(),
+                                            key_char: Some("?".into()),
+                                            shifted: true,
+                                            physical_key: Some(61),
+                                        },
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                // Standalone modifier press + release carries physical XKB code.
+                                let shift_stroke = Keystroke {
+                                    modifiers: Modifiers::shift(),
+                                    key: "shift".into(),
+                                    key_char: None,
+                                    shifted: false,
+                                    physical_key: Some(50),
+                                };
+                                p.handle_key_down(
+                                    &KeyDownEvent {
+                                        keystroke: shift_stroke.clone(),
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                                p.handle_key_up(
+                                    &KeyUpEvent {
+                                        keystroke: shift_stroke,
+                                    },
+                                    window,
+                                );
+
+                                // Standalone modifier transitions via `on_mods` also emit Control down/up.
+                                p.handle_modifiers_changed(Modifiers::control(), window);
+                                p.handle_modifiers_changed(Modifiers::default(), window);
+
+                                // Returning to an editable `<input>` re-enables IME and suppresses CHAR.
+                                p.on_text_input_mode_changed(
+                                    1,
+                                    TextInputModeState::Text,
+                                    window,
+                                    cx,
+                                );
+                                assert!(p.accepts_text_input(window, cx));
+                                p.handle_key_down(
+                                    &KeyDownEvent {
+                                        keystroke: Keystroke {
+                                            modifiers: Modifiers::default(),
+                                            key: "b".into(),
+                                            key_char: Some("b".into()),
+                                            shifted: false,
+                                            physical_key: Some(56),
+                                        },
+                                        is_held: false,
+                                        prefer_character_input: false,
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                            *ran_flag.borrow_mut() = true;
+                        })
+                        .unwrap();
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+
+        assert!(*ran.borrow());
+        let commands = recorded.borrow();
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if k.down && k.key == "a" && k.emit_char && k.text == "a" && k.native_key_code == 38
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if k.down
+                    && k.key == "?"
+                    && k.emit_char
+                    && k.text == "?"
+                    && k.native_key_code == 61
+                    && (k.modifiers & event_flags::SHIFT_DOWN) != 0
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if k.down && k.key == "shift" && !k.emit_char && k.native_key_code == 50
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if !k.down && k.key == "shift" && k.native_key_code == 50
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if k.down && k.key == "control" && !k.emit_char && k.native_key_code == 37
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if !k.down && k.key == "control" && k.native_key_code == 37
+        )));
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            Control::Input { document: 1, input: Input::Key(k), .. }
+                if k.down && k.key == "b" && !k.emit_char && k.native_key_code == 56
         )));
     }
 }

@@ -474,6 +474,7 @@ mod cef_live {
             text: text.into(),
             modifiers,
             emit_char,
+            native_key_code: 0,
         }));
         helper.send_input(Input::Key(KeyInput {
             down: false,
@@ -482,6 +483,7 @@ mod cef_live {
             text: String::new(),
             modifiers: modifiers & !event_flags::IS_REPEAT,
             emit_char: false,
+            native_key_code: 0,
         }));
     }
 
