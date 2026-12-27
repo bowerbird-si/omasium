@@ -11,6 +11,7 @@ use omasium_omarchy::MprisCommand;
 use omasium_webauthn::{CeremonyContext, TrustedFrameContext, WebAuthnRequest};
 
 use crate::Shell;
+use crate::agent_access;
 use crate::shell::broker_bridge::BrokerUiEffects;
 use crate::shell::cef_engine::Page;
 use crate::shell::host_protocol::HostCommand;
@@ -20,7 +21,7 @@ use crate::shell::passkey_modal::{
     PasskeyKeyAction, PasskeyModalSession, PasskeyPreviewStage, classify_passkey_key,
 };
 use crate::shell::reader_view::ReaderTabState;
-use crate::shell::trust_surfaces::{LoanDuration, TrustModalState};
+use crate::shell::trust_surfaces::{GrantScope, LoanDuration, TrustModalState};
 use crate::shell::vault_picker::VaultPickerSession;
 use crate::shell::views::OverlayKind;
 use crate::web::LiveHost;
@@ -170,12 +171,14 @@ impl Shell {
         cx.notify();
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn open_pairing_consent_modal_for_tab(
         &mut self,
         target_tab: Option<TabId>,
         client_label: String,
         requested_action: String,
         reason: String,
+        grant_scope: GrantScope,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> String {
@@ -183,27 +186,41 @@ impl Shell {
         let tab_id = target_tab
             .or(active_tab_id)
             .unwrap_or_else(|| TabId::from_ulid(omasium_core::Ulid::from_u128(1)));
-        let (url, tab_title) = if let Some(tab) = self.controller.tab(tab_id) {
-            (tab.current_url.clone(), tab.title.clone())
-        } else {
-            (self.committed_address().to_owned(), String::new())
-        };
-        let safe_origin = omasium_automation::redact_url_origin(&url);
-        let host = host_from_url(&url);
-        let base_origin = if !host.is_empty() { host } else { safe_origin };
-        let origin = if active_tab_id.is_some_and(|active| active != tab_id) {
-            let label = tab_display_label(&tab_title, &base_origin);
-            format!("{base_origin} (background tab: {label})")
-        } else {
-            base_origin
+        let origin = match grant_scope {
+            GrantScope::Organize => {
+                let ws = self.controller.workspace_chip_label();
+                let profile = self.controller.active_profile_name();
+                if ws.eq_ignore_ascii_case(&profile) {
+                    profile
+                } else {
+                    format!("{ws} ({profile})")
+                }
+            }
+            GrantScope::Browse => {
+                let (url, tab_title) = if let Some(tab) = self.controller.tab(tab_id) {
+                    (tab.current_url.clone(), tab.title.clone())
+                } else {
+                    (self.committed_address().to_owned(), String::new())
+                };
+                let safe_origin = omasium_automation::redact_url_origin(&url);
+                let host = host_from_url(&url);
+                let base_origin = if !host.is_empty() { host } else { safe_origin };
+                if active_tab_id.is_some_and(|active| active != tab_id) {
+                    let label = tab_display_label(&tab_title, &base_origin);
+                    format!("{base_origin} (background tab: {label})")
+                } else {
+                    base_origin
+                }
+            }
         };
         self.access.pending = None;
-        let decision_id = self.supervision.request_grant_modal(
+        let decision_id = self.supervision.request_scoped_grant_modal(
             tab_id,
             client_label,
             requested_action,
             origin,
             reason,
+            grant_scope,
         );
         self.chrome.open_overlay(OverlayKind::TrustModal);
         self.suspend_page_interaction(window, cx);
@@ -498,11 +515,17 @@ impl Shell {
                     .or_else(|| req.args.get("tab_id").and_then(serde_json::Value::as_str))
                     .and_then(|raw| raw.parse::<TabId>().ok())
                     .filter(|&tid| self.controller.tab(tid).is_some());
+                let grant_scope = match req.args.get("scope").and_then(serde_json::Value::as_str) {
+                    Some("organize" | "organization") => GrantScope::Organize,
+                    _ if agent_access::is_organize_only(&requested_action) => GrantScope::Organize,
+                    _ => GrantScope::Browse,
+                };
                 let decision_id = self.open_pairing_consent_modal_for_tab(
                     target_tab,
                     client_label,
                     requested_action,
                     reason,
+                    grant_scope,
                     window,
                     cx,
                 );

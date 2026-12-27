@@ -205,12 +205,20 @@ pub enum OrgOp {
         folder_id: FolderId,
         new_parent: Option<FolderId>,
     },
+    ReorderFolder {
+        folder_id: FolderId,
+        new_index: usize,
+    },
     ToggleFolder {
         folder_id: FolderId,
         collapsed: bool,
     },
     DeleteFolder {
         folder_id: FolderId,
+    },
+    MoveTabToFolder {
+        tab_id: TabId,
+        target_folder: Option<FolderId>,
     },
     AddPin {
         scope: OrgScope,
@@ -242,6 +250,54 @@ pub enum OrgOp {
         window_id: WindowId,
         label: Option<String>,
     },
+}
+
+/// High-level batch step supporting intra-batch string references (`ref_name`)
+/// so a single atomic `organization.apply` transaction can create folders and
+/// immediately move tabs or nest/reorder folders inside them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OrgBatchStep {
+    CreateFolder {
+        scope: OrgScope,
+        parent_folder_id: Option<FolderId>,
+        parent_ref: Option<String>,
+        title: String,
+        kind: FolderKind,
+        collapsed: bool,
+        ref_name: Option<String>,
+    },
+    RenameFolder {
+        folder_id: Option<FolderId>,
+        folder_ref: Option<String>,
+        new_title: String,
+    },
+    MoveFolder {
+        folder_id: Option<FolderId>,
+        folder_ref: Option<String>,
+        new_parent: Option<FolderId>,
+        new_parent_ref: Option<String>,
+    },
+    ReorderFolder {
+        folder_id: Option<FolderId>,
+        folder_ref: Option<String>,
+        new_index: usize,
+    },
+    ToggleFolder {
+        folder_id: Option<FolderId>,
+        folder_ref: Option<String>,
+        collapsed: bool,
+    },
+    MoveTabToFolder {
+        tab_id: TabId,
+        target_folder: Option<FolderId>,
+        target_folder_ref: Option<String>,
+    },
+    ReorderTab {
+        window_id: WindowId,
+        tab_id: TabId,
+        new_index: usize,
+    },
+    Raw(OrgOp),
 }
 
 /// Outcome of applying (or dry-running) an atomic organization batch.
@@ -283,6 +339,12 @@ pub(crate) enum InverseOrgOp {
         old_parent: Option<FolderId>,
         old_index: usize,
     },
+    RestoreFolderOrder {
+        folder_id: FolderId,
+        scope: OrgScope,
+        parent: Option<FolderId>,
+        old_index: usize,
+    },
     RestoreFolderCollapsed {
         folder_id: FolderId,
         old_collapsed: bool,
@@ -290,6 +352,13 @@ pub(crate) enum InverseOrgOp {
     RestoreDeletedFolder {
         folders: Vec<(Folder, usize)>,
         pins: Vec<(Pin, usize)>,
+    },
+    RestoreTabFolder {
+        tab_id: TabId,
+        old_folder: Option<FolderId>,
+        old_folder_index: Option<usize>,
+        old_pin: Option<(Pin, usize)>,
+        created_pin_id: Option<PinId>,
     },
     RemoveCreatedPin {
         pin_id: PinId,

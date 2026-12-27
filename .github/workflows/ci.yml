@@ -263,6 +263,7 @@ jobs:
           scripts/live-smoke --passkey
           scripts/live-smoke --moves
           scripts/live-smoke --approval
+          scripts/live-smoke --organize
           scripts/live-smoke --automation
           scripts/live-smoke --inspect
 

@@ -191,6 +191,13 @@ impl Profile {
             .map_err(io::Error::other)?;
         Store::prepare_profile_restore(&stage.path().join(DB), super::agent_access::SESSION_PREF)
             .map_err(io::Error::other)?;
+        Store::prepare_profile_restore(&stage.path().join(DB), super::agent_access::ORGANIZE_PREF)
+            .map_err(io::Error::other)?;
+        Store::prepare_profile_restore(
+            &stage.path().join(DB),
+            super::agent_access::ORGANIZE_SESSION_PREF,
+        )
+        .map_err(io::Error::other)?;
         // Persist the staging directory before the atomic exchange. No failure
         // after exchange can accidentally drop the original profile.
         let previous = self.backups.join(&undo);
@@ -286,6 +293,20 @@ mod tests {
                 0,
             )
             .unwrap();
+        store
+            .set_preference(
+                super::super::agent_access::ORGANIZE_PREF,
+                Some("old-org"),
+                0,
+            )
+            .unwrap();
+        store
+            .set_preference(
+                super::super::agent_access::ORGANIZE_SESSION_PREF,
+                Some("old-org-session"),
+                0,
+            )
+            .unwrap();
         drop(store);
         let other = Profile::open(root.clone()).unwrap();
         assert!(other.exclusive().is_err());
@@ -316,6 +337,20 @@ mod tests {
             Store::open(root.join(DB), "test")
                 .unwrap()
                 .get_preference(super::super::agent_access::SESSION_PREF)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            Store::open(root.join(DB), "test")
+                .unwrap()
+                .get_preference(super::super::agent_access::ORGANIZE_PREF)
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            Store::open(root.join(DB), "test")
+                .unwrap()
+                .get_preference(super::super::agent_access::ORGANIZE_SESSION_PREF)
                 .unwrap(),
             None
         );

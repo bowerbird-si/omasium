@@ -82,7 +82,28 @@ If the chart exposes no useful elements, the same workflow can use pointer coord
 | Owner automation | A person pairs a local controller and chooses the windows, profiles and browser actions it can manage. This enables shell automation in an ordinary Main window. A process cannot claim owner status with a flag. |
 | External client | Starts in a fresh isolated session. Look-only access is the default. Approve an individual action or grant a named workflow the specific actions, sites and duration it needs. Keep active grants visible and revocable. |
 | Development automation | Explicitly authorize a dedicated, disposable test profile for programmable page logic and diagnostics. File inputs and artifact destinations are explicit. Use a separate worker when stronger privileges are needed. |
-| Organize grant | An explicit, scoped, revocable grant allowing an external agent (e.g. T3/Codex/Claude) or Lua workflow to inspect **tab/folder/bookmark metadata only** (IDs, titles, cleaned URLs, folder tree, split pairs, awake/cold RAM states — never cookies, page DOM/body, form drafts, owner-only `notes/`, or private windows) and reorganize a chosen workspace/window via CLI or `omasium run`. Every batch runs as an **atomic, one-chord undoable transaction (`organization.undo`)** with `--dry-run` preview support and automatic protection of unsaved drafts. |
+| Organize grant | An explicit, separate, revocable approval (**"Organize tabs and folders"**) requested via `supervision.request_grant` with `{"scope":"organize"}`. Strictly separated from browsing grants (neither silently grants the other) and bound to verified peer executable + SHA-256 + `--client-id` + profile. Allows metadata-only `organization.snapshot` and `tab.list` (never cookies, page DOM/body, form drafts, owner-only `notes/`, vault, or Private windows), non-destructive rail folder management (`folder.create`, `folder.rename`, `folder.move`, `folder.reorder`, `folder.toggle`, `tab.move` into a folder, `tab.reorder`; `folder.delete` excluded), and atomic `organization.apply` (with safe `--dry-run` preview and intra-batch folder `ref`s) + own-batch-only `organization.undo`. Moving a tab never reloads it, and folders + membership persist across restarts. |
+
+### Organizing tabs with an external client (`omasium-ctl`)
+
+```sh
+# Request the separate "Organize tabs and folders" approval in Omasium
+omasium-ctl --json call supervision.request_grant --auth-kind external --client-id tab-organizer \
+  --args '{"scope":"organize","reason":"Organize ordinary tabs into rail folders"}'
+omasium-ctl --json call supervision.status --auth-kind external --client-id tab-organizer
+
+# Inspect workspaces, folders and tabs (no page bodies, cookies, notes or Private windows)
+omasium-ctl --json call organization.snapshot --auth-kind external --client-id tab-organizer
+
+# Create a folder, move a tab into it without reloading, or apply + undo an atomic batch
+omasium-ctl --json call folder.create --auth-kind external --client-id tab-organizer \
+  --args '{"title":"Reading"}'
+omasium-ctl --json call tab.move --auth-kind external --client-id tab-organizer \
+  --tab tab_01... --args '{"folder_id":"fld_01..."}'
+omasium-ctl --json call organization.apply --auth-kind external --client-id tab-organizer \
+  --args '{"label":"Group reading","ops":[{"action":"folder.create","title":"Reading","ref":"reading"},{"action":"tab.move","tab_id":"tab_01...","folder_id":"reading"}]}'
+omasium-ctl --json call organization.undo --auth-kind external --client-id tab-organizer --batch batch_01...
+```
 | Loan | Only the chosen text or region is shared. No page control, evaluation, capture or profile transfer. |
 | Private step | Suspend outside commands, streams and capture. The person completes the step directly and chooses whether to resume. |
 

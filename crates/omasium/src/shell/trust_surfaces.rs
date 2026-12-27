@@ -61,6 +61,29 @@ impl LoanDuration {
     }
 }
 
+/// Distinct permission scope for a human-approved external agent grant.
+///
+/// Browsing access and rail organization access are strictly separated: approving
+/// one NEVER grants the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum GrantScope {
+    /// Ordinary browsing access (read/click/type/manage tabs).
+    #[default]
+    Browse,
+    /// Metadata-only tab & rail folder organization (no page content, cookies, notes, vault, or Private tabs).
+    Organize,
+}
+
+impl GrantScope {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Browse => "browse",
+            Self::Organize => "organize",
+        }
+    }
+}
+
 /// Active browser-owned Trust / Supervision modal sheet (Tier 2 Escape stack).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TrustModalState {
@@ -70,6 +93,7 @@ pub enum TrustModalState {
         requested_action: String,
         origin: String,
         reason: String,
+        grant_scope: GrantScope,
     },
     LendTab {
         tab_id: TabId,
@@ -219,6 +243,7 @@ impl SupervisionManager {
     }
 
     /// Open a **Pairing / Grant Consent** modal and record a `Waiting` session.
+    #[cfg(test)]
     pub fn request_grant_modal(
         &mut self,
         tab_id: TabId,
@@ -226,6 +251,26 @@ impl SupervisionManager {
         requested_action: impl Into<String>,
         origin: impl Into<String>,
         reason: impl Into<String>,
+    ) -> String {
+        self.request_scoped_grant_modal(
+            tab_id,
+            client_label,
+            requested_action,
+            origin,
+            reason,
+            GrantScope::Browse,
+        )
+    }
+
+    /// Open a **Pairing / Grant Consent** modal with an explicit [`GrantScope`].
+    pub fn request_scoped_grant_modal(
+        &mut self,
+        tab_id: TabId,
+        client_label: impl Into<String>,
+        requested_action: impl Into<String>,
+        origin: impl Into<String>,
+        reason: impl Into<String>,
+        grant_scope: GrantScope,
     ) -> String {
         let id = format!("dec-{}", self.next_seq);
         self.next_seq += 1;
@@ -240,8 +285,13 @@ impl SupervisionManager {
             requested_action: action.clone(),
             origin: orig.clone(),
             reason: rsn.clone(),
+            grant_scope,
         });
         let session_id = format!("sess-{id}");
+        let waiting_summary = match grant_scope {
+            GrantScope::Browse => format!("Requesting `{action}`"),
+            GrantScope::Organize => format!("Organize tabs and folders (`{action}`)"),
+        };
         self.upsert_session(ConnectedAgentSession {
             session_id,
             client_label: client,
@@ -249,7 +299,7 @@ impl SupervisionManager {
             origin: orig,
             state: SessionActivityState::Waiting {
                 reason: WaitingReason::ActionApproval,
-                summary: format!("Requesting `{action}`"),
+                summary: waiting_summary,
                 decision_id: Some(id.clone()),
             },
             loan_preview: None,
@@ -432,6 +482,7 @@ impl SupervisionManager {
                 client_label,
                 requested_action,
                 origin,
+                grant_scope,
                 ..
             } => {
                 let session_id = format!("sess-{decision_id}");
@@ -440,14 +491,16 @@ impl SupervisionManager {
                     .get(&session_id)
                     .map(|s| s.tab_id)
                     .unwrap_or_else(|| TabId::from_ulid(omasium_core::Ulid::from_u128(1)));
+                let summary = match grant_scope {
+                    GrantScope::Browse => format!("Approved `{requested_action}`"),
+                    GrantScope::Organize => "Organize tabs and folders".to_owned(),
+                };
                 let sess = ConnectedAgentSession {
                     session_id,
                     client_label,
                     tab_id,
                     origin,
-                    state: SessionActivityState::Working {
-                        summary: format!("Approved `{requested_action}`"),
-                    },
+                    state: SessionActivityState::Working { summary },
                     loan_preview: None,
                     loan_duration: None,
                 };
@@ -1059,115 +1112,159 @@ pub fn render_trust_modal(
             requested_action,
             origin,
             reason,
+            grant_scope,
             ..
-        } => div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon_svg(Icon::Lock, 16., theme.accent))
-                    .child(
-                        div()
-                            .text_size(px(theme.text_title()))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(theme.foreground))
-                            .child("Approve external agent access"),
-                    ),
-            )
-            .child(
-                div()
-                    .text_size(px(theme.text_ui()))
-                    .text_color(rgb(theme.muted))
-                    .child(format!(
-                        "{client_label} is requesting `{requested_action}` on {origin}."
-                    )),
-            )
-            .when(!reason.trim().is_empty(), |col| {
-                col.child(
-                    div()
-                        .p(px(10.))
-                        .rounded(px(6.))
-                        .bg(rgb(theme.field))
-                        .border_1()
-                        .border_color(rgb(theme.hairline))
-                        .text_size(px(theme.text_meta()))
-                        .text_color(rgb(theme.foreground))
-                        .child(reason.clone()),
+        } => {
+            let is_organize = *grant_scope == GrantScope::Organize;
+            let header_icon = if is_organize {
+                Icon::Folder
+            } else {
+                Icon::Lock
+            };
+            let header_title = if is_organize {
+                "Organize tabs and folders"
+            } else {
+                "Approve external agent access"
+            };
+            let subtitle = if is_organize {
+                format!(
+                    "{client_label} is requesting permission to organize tabs and folders (`{requested_action}`) in {origin}."
                 )
-            })
-            .child(
-                div()
-                    .text_size(px(theme.text_meta()))
-                    .text_color(rgb(theme.muted))
-                    .child(remember.clone().unwrap_or_else(||"This connection may read, type, click and manage ordinary tabs in the current profile.".into())),
-            )
-            .child(
-                div().text_size(px(theme.text_meta())).text_color(rgb(theme.muted))
-                    .child("Private tabs, notes, vault and passkeys stay protected. Disconnect to revoke access."),
-            )
-            .child(
-                div()
-                    .pt(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.))
-                    .child(
+            } else {
+                format!("{client_label} is requesting `{requested_action}` on {origin}.")
+            };
+            let fallback_body = if is_organize {
+                "This connection may inspect tab metadata and organize ordinary tabs and rail folders in the current profile."
+            } else {
+                "This connection may read, type, click and manage ordinary tabs in the current profile."
+            };
+            let protection_note = if is_organize {
+                "Page content, cookies, Private tabs, notes, vault and passkeys stay protected. Disconnect to revoke access."
+            } else {
+                "Private tabs, notes, vault and passkeys stay protected. Disconnect to revoke access."
+            };
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(icon_svg(header_icon, 16., theme.accent))
+                        .child(
+                            div()
+                                .text_size(px(theme.text_title()))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(theme.foreground))
+                                .child(header_title),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.text_ui()))
+                        .text_color(rgb(theme.muted))
+                        .child(subtitle),
+                )
+                .when(!reason.trim().is_empty(), |col| {
+                    col.child(
                         div()
-                            .id("trust-modal-deny")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .h(px(28.))
-                            .px(px(12.))
+                            .p(px(10.))
                             .rounded(px(6.))
+                            .bg(rgb(theme.field))
                             .border_1()
                             .border_color(rgb(theme.hairline))
-                            .hover(move |s| s.bg(rgb(hover_bg)))
-                            .flex()
-                            .items_center()
                             .text_size(px(theme.text_meta()))
-                            .text_color(rgb(theme.muted))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.deny_trust_modal(window, cx);
-                            }))
-                            .child("Deny (Esc)"),
-                    )
-                    .child(
-                        div()
-                            .id("trust-modal-approve")
-                            .role(Role::Button)
-                            .cursor_pointer()
-                            .h(px(28.))
-                            .px(px(12.))
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(rgb(theme.accent))
-                            .bg(rgb(theme.selection))
-                            .hover(move |s| s.bg(rgb(hover_bg)))
-                            .flex()
-                            .items_center()
-                            .text_size(px(theme.text_meta()))
-                            .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(theme.foreground))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.approve_trust_modal(window, cx);
-                            }))
-                            .child("Approve session"),
+                            .child(reason.clone()),
                     )
-                    .when(remember.is_some(),|row| row.child(
-                        div().id("trust-modal-remember").role(Role::Button).aria_label("Always allow")
-                            .cursor_pointer().h(px(28.)).px(px(10.)).rounded(px(6.))
-                            .bg(rgb(theme.accent)).text_color(rgb(theme.background))
-                            .text_size(px(theme.text_meta())).font_weight(FontWeight::MEDIUM)
-                            .flex().items_center()
-                            .on_click(cx.listener(|this,_,window,cx|this.remember_agent(window,cx)))
-                            .child("Always allow · Alt+A")
-                    )),
-            ),
+                })
+                .child(
+                    div()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(remember.clone().unwrap_or_else(|| fallback_body.into())),
+                )
+                .child(
+                    div()
+                        .text_size(px(theme.text_meta()))
+                        .text_color(rgb(theme.muted))
+                        .child(protection_note),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .id("trust-modal-deny")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme.hairline))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme.text_meta()))
+                                .text_color(rgb(theme.muted))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.deny_trust_modal(window, cx);
+                                }))
+                                .child("Deny (Esc)"),
+                        )
+                        .child(
+                            div()
+                                .id("trust-modal-approve")
+                                .role(Role::Button)
+                                .cursor_pointer()
+                                .h(px(28.))
+                                .px(px(12.))
+                                .rounded(px(6.))
+                                .border_1()
+                                .border_color(rgb(theme.accent))
+                                .bg(rgb(theme.selection))
+                                .hover(move |s| s.bg(rgb(hover_bg)))
+                                .flex()
+                                .items_center()
+                                .text_size(px(theme.text_meta()))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(theme.foreground))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.approve_trust_modal(window, cx);
+                                }))
+                                .child("Approve session"),
+                        )
+                        .when(remember.is_some(), |row| {
+                            row.child(
+                                div()
+                                    .id("trust-modal-remember")
+                                    .role(Role::Button)
+                                    .aria_label("Always allow")
+                                    .cursor_pointer()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .bg(rgb(theme.accent))
+                                    .text_color(rgb(theme.background))
+                                    .text_size(px(theme.text_meta()))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .flex()
+                                    .items_center()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.remember_agent(window, cx)
+                                    }))
+                                    .child("Always allow · Alt+A"),
+                            )
+                        }),
+                )
+        }
 
         TrustModalState::LendTab {
             client_label,
@@ -1925,6 +2022,37 @@ mod tests {
         ));
         mgr.deny_active_modal();
         assert!(mgr.active_modal.is_none());
+        assert_eq!(mgr.bar_chip_state(), BarChipState::Hidden);
+    }
+
+    #[test]
+    fn organize_grant_modal_uses_distinct_scope_and_revokes_via_disconnect() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut mgr = SupervisionManager::with_bar_chip_path(tmp.path().join("bar-org.json"));
+        let tid = TabId::from_ulid(omasium_core::Ulid::from_u128(77));
+
+        let dec_id = mgr.request_scoped_grant_modal(
+            tid,
+            "local-organizer",
+            "organization.snapshot",
+            "Main",
+            "Group open tabs into rail folders",
+            GrantScope::Organize,
+        );
+        assert!(matches!(
+            &mgr.active_modal,
+            Some(TrustModalState::PairingConsent {
+                decision_id,
+                grant_scope: GrantScope::Organize,
+                ..
+            }) if decision_id == &dec_id
+        ));
+        let approved = mgr.approve_active_modal().expect("approve organize modal");
+        assert_eq!(approved.state.summary(), "Organize tabs and folders");
+        assert_eq!(mgr.sessions().len(), 1);
+
+        mgr.disconnect_session(&approved.session_id);
+        assert!(mgr.sessions().is_empty());
         assert_eq!(mgr.bar_chip_state(), BarChipState::Hidden);
     }
 }

@@ -1393,7 +1393,9 @@ impl<E: Engine> BrokerHost<E> {
             "tab.split_ratio" => self.exec_tab_split_ratio(req),
             "tab.detach" => self.exec_tab_detach(req),
             "tab.attach" => self.exec_tab_attach(req),
-            "tab.move" if caller.is_owner() => self.exec_tab_attach(req),
+            "tab.move" if caller.is_owner() || req.args.get("folder_id").is_some() => {
+                self.exec_tab_attach(req)
+            }
 
             // --- Organization ---
             "organization.stash" | "workspace.stash_tabs" => {
@@ -1405,6 +1407,7 @@ impl<E: Engine> BrokerHost<E> {
             "folder.create" => self.exec_folder_create(req),
             "folder.rename" => self.exec_folder_rename(req),
             "folder.move" => self.exec_folder_move(req),
+            "folder.reorder" => self.exec_folder_reorder(req),
             "folder.toggle" => self.exec_folder_toggle(req),
             "folder.delete" => self.exec_folder_delete(req),
             "folder.reset_pins" => self.exec_folder_reset_pins(req),
@@ -2072,11 +2075,30 @@ impl<E: Engine> BrokerHost<E> {
             .filter(|w| include_private || !w.is_private())
             .filter(|w| filter_win.is_none_or(|fw| w.id == fw))
             .filter(|w| scoped_win.is_none_or(|sw| w.id == sw))
-            .flat_map(|w| w.tabs.iter().filter_map(|tid| self.state.tab(*tid)))
-            .map(|t| {
+            .flat_map(|w| {
+                let ws_name = if w.is_private() {
+                    "Private".to_owned()
+                } else if let Some(ws_id) = w.workspace_id {
+                    self.state
+                        .workspace(ws_id)
+                        .map(|ws| ws.name.clone())
+                        .unwrap_or_else(|| "Main".to_owned())
+                } else {
+                    "Main".to_owned()
+                };
+                w.tabs
+                    .iter()
+                    .filter_map(move |tid| self.state.tab(*tid).map(|t| (w, ws_name.clone(), t)))
+            })
+            .map(|(w, ws_name, t)| {
+                let folder_id = self.state.effective_tab_folder(t.id);
                 json!({
                     "tab_id": t.id.to_string(),
                     "window_id": t.window_id.to_string(),
+                    "workspace_id": w.workspace_id.map(|ws| ws.to_string()),
+                    "workspace_name": ws_name,
+                    "folder_id": folder_id.map(|f| f.to_string()),
+                    "pin_id": t.pin_id.map(|p| p.to_string()),
                     "profile_id": t.profile_id.to_string(),
                     "title": t.title,
                     "url": t.current_url,
@@ -2422,20 +2444,29 @@ impl<E: Engine> BrokerHost<E> {
                     "Choose one destination",
                 );
             }
-            let Some(id) = value.as_str().and_then(|id| id.parse::<FolderId>().ok()) else {
-                return ActionResponse::err(
-                    req,
-                    ActionStatus::StaleTarget,
-                    "invalid_folder_id",
-                    "Invalid destination folder",
-                );
+            let target_folder = if value.is_null() {
+                None
+            } else {
+                let Some(id) = value.as_str().and_then(|id| id.parse::<FolderId>().ok()) else {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::StaleTarget,
+                        "invalid_folder_id",
+                        "Invalid destination folder",
+                    );
+                };
+                Some(id)
             };
-            if let Err(e) = self.state.move_tab_to_folder(tab_id, Some(id)) {
+            if let Err(e) = self.state.move_tab_to_folder(tab_id, target_folder) {
                 return map_core_error(req, e);
             }
             return ActionResponse::ok(
                 req,
-                json!({"tab_id":tab_id.to_string(), "folder_id":id.to_string(), "moved":true}),
+                json!({
+                    "tab_id": tab_id.to_string(),
+                    "folder_id": target_folder.map(|id| id.to_string()),
+                    "moved": true,
+                }),
             );
         }
         let target_win_id = if let Some(value) = destination {
@@ -2582,6 +2613,8 @@ impl<E: Engine> BrokerHost<E> {
             _ => None,
         };
 
+        let mut folders: Vec<Value> = Vec::new();
+        let mut seen_scopes = std::collections::BTreeSet::new();
         let windows: Vec<Value> = self
             .state
             .windows()
@@ -2590,13 +2623,54 @@ impl<E: Engine> BrokerHost<E> {
             .filter(|w| scoped_win.is_none_or(|sw| w.id == sw))
             .filter(|w| scoped_ws.is_none_or(|sws| w.workspace_id == Some(sws)))
             .map(|w| {
+                let scope = w
+                    .workspace_id
+                    .map(OrgScope::Workspace)
+                    .unwrap_or(OrgScope::Window(w.id));
+                if seen_scopes.insert(scope) {
+                    for (idx, f) in self.state.top_level_folders(scope).into_iter().enumerate() {
+                        folders.push(json!({
+                            "folder_id": f.id.to_string(),
+                            "parent_folder_id": f.parent_folder_id.map(|p| p.to_string()),
+                            "window_id": w.id.to_string(),
+                            "workspace_id": w.workspace_id.map(|ws| ws.to_string()),
+                            "title": f.title,
+                            "kind": f.kind,
+                            "collapsed": f.collapsed,
+                            "depth": 1,
+                            "index": idx,
+                            "tab_ids": f.tabs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                            "pin_ids": f.pins.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                        }));
+                        for (cidx, &cid) in f.child_folders.iter().enumerate() {
+                            if let Some(cf) = self.state.folder(cid) {
+                                folders.push(json!({
+                                    "folder_id": cf.id.to_string(),
+                                    "parent_folder_id": cf.parent_folder_id.map(|p| p.to_string()),
+                                    "window_id": w.id.to_string(),
+                                    "workspace_id": w.workspace_id.map(|ws| ws.to_string()),
+                                    "title": cf.title,
+                                    "kind": cf.kind,
+                                    "collapsed": cf.collapsed,
+                                    "depth": 2,
+                                    "index": cidx,
+                                    "tab_ids": cf.tabs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                                    "pin_ids": cf.pins.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                                }));
+                            }
+                        }
+                    }
+                }
                 let tabs: Vec<Value> = w
                     .tabs
                     .iter()
                     .filter_map(|tid| self.state.tab(*tid))
                     .map(|t| {
+                        let folder_id = self.state.effective_tab_folder(t.id);
                         json!({
                             "tab_id": t.id.to_string(),
+                            "folder_id": folder_id.map(|f| f.to_string()),
+                            "pin_id": t.pin_id.map(|p| p.to_string()),
                             "title": t.title,
                             "url": t.current_url,
                             "profile_id": t.profile_id.to_string(),
@@ -2634,6 +2708,7 @@ impl<E: Engine> BrokerHost<E> {
             json!({
                 "workspaces": workspaces,
                 "windows": windows,
+                "folders": folders,
                 "global_pins": self.state.global_pins(),
             }),
         )
@@ -2768,6 +2843,28 @@ impl<E: Engine> BrokerHost<E> {
         };
         match self.state.move_folder(fid, parent) {
             Ok(()) => ActionResponse::ok(req, json!({ "folder_id": fid.to_string() })),
+            Err(e) => map_core_error(req, e),
+        }
+    }
+
+    fn exec_folder_reorder(&mut self, req: &ActionRequest) -> ActionResponse {
+        let fid = match resolve_folder_id(req) {
+            Ok(id) => id,
+            Err(resp) => return *resp,
+        };
+        let Some(index) = req.args.get("index").and_then(Value::as_u64) else {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "missing_parameter",
+                "folder.reorder requires integer parameter 'index'",
+            );
+        };
+        match self.state.reorder_folder(fid, index as usize) {
+            Ok(final_index) => ActionResponse::ok(
+                req,
+                json!({ "folder_id": fid.to_string(), "index": final_index }),
+            ),
             Err(e) => map_core_error(req, e),
         }
     }

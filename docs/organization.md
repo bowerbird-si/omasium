@@ -104,11 +104,12 @@ Every organization primitive — **workspaces, Global Pins, pins, Pinned Folders
 
 ### Scoped `organize` grant for external agents
 
-External agents in T3 or the terminal start isolated and cannot see human tabs. When the owner deliberately asks an agent to organize their browser (e.g., *"group my 25 open tabs in `shell` into topic folders, pin the active PRs, and hibernate the rest"*), Omasium offers an explicit, revocable **`organize` grant** scoped to a chosen workspace or window:
+External agents in T3 or the terminal start isolated and cannot see human tabs. When the owner deliberately asks an agent to organize their browser (e.g., *"group my 25 open tabs into topic folders"*), the client requests a dedicated **`organize` grant** via `supervision.request_grant` with `{"scope":"organize"}` (or calls an organize action with `--request-approval`). Omasium shows a distinct **"Organize tabs and folders"** approval sheet — separate from browsing access so existing browsing `"Approve session"` / `"Always allow"` grants never silently gain folder-organization access, and organize grants never gain page reads, clicks, cookies, or tab creation/closing:
 
-- **Metadata-only visibility:** The agent can read tab IDs, titles, cleaned URLs, folder hierarchy, split pairs, pin state, and awake/cold RAM status. It receives **no cookies, no page DOM/body content, no form input values, and zero visibility into Private windows**.
-- **Atomic, undoable batches (`organization.apply` / `organization.undo`):** Every multi-step agent or Lua reorganization executes inside a recorded `batch_id` transaction (supporting `--dry-run` preview first). Pressing `Ctrl+Z` or running `omasium call organization.undo --batch <id>` reverts the entire reorganization in one step.
-- **Hard safety invariants:** Even with an `organize` grant, an agent cannot close or discard tabs with unsaved drafts or active audio without explicit human confirmation, and cannot escalate into page content reads, site clicks, or profile transfers.
+- **Bound & revocable:** Bound to the verified peer executable (`omasium-ctl` / `omasium-mcp`) + SHA-256 digest + `--client-id` + browser profile, persisted separately from browsing grants, stripped on profile backup restore, and immediately revocable via **Disconnect** or **Disconnect all**.
+- **Metadata-only visibility:** The agent can call `organization.snapshot` and `tab.list` to read tab IDs, titles, redacted URLs/origins, workspace IDs/names (`workspace_id` is `null` for the default `Main` workspace window and `ws_<ULID>` for named workspaces), folder hierarchy, split pairs, pin state, and awake/cold lifecycle tiers. It receives **no cookies, no page DOM/body content, no form input values, no notes, no vault/passkey access, and zero visibility into Private windows or tabs**.
+- **Non-destructive rail organization:** With an approved organize grant, an external client can call `folder.create`, `folder.rename`, `folder.move`, `folder.reorder`, `folder.toggle`, `tab.move` (strictly into a folder or `null` to ungroup — cross-window moves remain owner-only), `tab.reorder`, `organization.apply` (including zero-mutation `--dry-run` preview and intra-batch folder `ref`s), and `organization.undo`. Moving a tab into or out of a folder (or undoing a move) preserves its live `ViewId` and page state without reloading, and folders + membership persist across browser restarts. `folder.delete` stays excluded from external organize grants because deleting a `Pinned` folder drops cold pins.
+- **Atomic, own-batch-only undo (`organization.apply` / `organization.undo`):** Every multi-step agent reorganization executes inside a recorded `batch_id` transaction (supporting `--dry-run` preview first; non-`organization.apply` calls with `--dry-run` fail clearly without mutating state). External `organization.undo` is strictly limited to batches created by that same client and reverts the entire batch in one step without reloading live tabs.
 
 ### Sync-ready Phase 4 tables (`omasium-store`)
 
@@ -133,25 +134,29 @@ Designed with ULIDs, HLC timestamps, and soft-delete tombstones so folders, glob
 ### CLI & Lua workflow examples
 
 ```sh
-# 1. Agent inspects metadata-only snapshot of a workspace (no page bodies/cookies)
-omasium call organization.snapshot --workspace shell --json
+# 1. Request explicit "Organize tabs and folders" approval for an external client
+omasium-ctl --json call supervision.request_grant --auth-kind external --client-id tab-organizer \
+  --args '{"scope":"organize","reason":"Group open tabs into rail folders"}'
+omasium-ctl --json call supervision.status --auth-kind external --client-id tab-organizer
 
-# 2. Direct folder, pin, split, overview & hibernation controls
-omasium call folder.create --workspace shell --title "Wayland & GPU"
-omasium call tab.move --tab t14 --folder fld_01jf9k
-omasium call tab.split --tabs t12,t15 --axis horizontal
-omasium call folder.reset_pins --folder fld_01jf9k
-omasium call folder.hibernate --folder fld_01jf9k
-omasium call global_pin.add --title "Linear" --url https://linear.app/ginger --profile Studio
-omasium call overview.toggle --window w1
+# 2. Inspect metadata-only snapshot (folders, workspaces, tabs; no page bodies/cookies/Private)
+omasium-ctl --json call organization.snapshot --auth-kind external --client-id tab-organizer
+omasium-ctl --json call tab.list --auth-kind external --client-id tab-organizer
 
-# 3. Preview and apply an atomic agent reorganization (one-step undoable)
-omasium call organization.apply --workspace shell --plan plan.json --dry-run
-omasium call organization.apply --workspace shell --plan plan.json --json
-omasium call organization.undo --batch batch_01jf9z
+# 3. Direct folder & tab organization (preserves live tabs without reloading; survives restart)
+omasium-ctl --json call folder.create --auth-kind external --client-id tab-organizer \
+  --args '{"title":"Docs"}'
+omasium-ctl --json call tab.move --auth-kind external --client-id tab-organizer \
+  --tab tab_01... --args '{"folder_id":"fld_01..."}'
+omasium-ctl --json call tab.reorder --auth-kind external --client-id tab-organizer \
+  --tab tab_01... --args '{"index":0}'
 
-# 4. Run a Lua organization workflow directly
-omasium run ~/.config/omasium/workflows/organize-shell.lua
+# 4. Preview and apply an atomic batch with intra-batch folder refs, then undo in one step
+omasium-ctl --json call organization.apply --auth-kind external --client-id tab-organizer --dry-run \
+  --args '{"label":"Group docs","ops":[{"action":"folder.create","title":"Docs","ref":"docs"},{"action":"tab.move","tab_id":"tab_01...","folder_id":"docs"}]}'
+omasium-ctl --json call organization.apply --auth-kind external --client-id tab-organizer \
+  --args '{"label":"Group docs","ops":[{"action":"folder.create","title":"Docs","ref":"docs"},{"action":"tab.move","tab_id":"tab_01...","folder_id":"docs"}]}'
+omasium-ctl --json call organization.undo --auth-kind external --client-id tab-organizer --batch batch_01...
 ```
 
 ```lua

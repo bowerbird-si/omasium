@@ -12,7 +12,7 @@ use shell::automation_bridge::{
     ValidatedLocalFile, attach_single_file_via_cdp, capture_canvas_in_memory, probe_canvas_region,
     probe_file_input, validate_regular_file_choice,
 };
-use shell::trust_surfaces::{ConnectedAgentSession, TrustModalState};
+use shell::trust_surfaces::{ConnectedAgentSession, GrantScope, TrustModalState};
 use std::cell::RefCell;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,9 @@ const SESSION_GRANT_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 pub(super) const PREF: &str = "supervision.trusted_clients.v1";
 pub(super) const SESSION_PREF: &str = "supervision.session_clients.v1";
+pub(super) const ORGANIZE_PREF: &str = "supervision.trusted_organize_clients.v1";
+pub(super) const ORGANIZE_SESSION_PREF: &str = "supervision.session_organize_clients.v1";
+
 const ACTIONS: &[&str] = &[
     "tab.list",
     "tab.open",
@@ -41,6 +44,32 @@ const ACTIONS: &[&str] = &[
     "page.extract_markdown",
 ];
 
+/// Metadata-only tab & rail folder organization actions gated behind the
+/// explicit "Organize tabs and folders" grant (`docs/organization.md` §6).
+///
+/// Intentionally excludes `folder.delete` (deleting a pinned folder drops cold
+/// pins), page content reads/clicks, cookies, notes, vault, and Private tabs.
+const ORGANIZE_ACTIONS: &[&str] = &[
+    "tab.list",
+    "organization.snapshot",
+    "folder.create",
+    "folder.rename",
+    "folder.move",
+    "folder.reorder",
+    "folder.toggle",
+    "tab.move",
+    "tab.reorder",
+    "organization.apply",
+    "organization.undo",
+];
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ExternalAccessOutcome {
+    pub browse: bool,
+    pub organize: bool,
+    pub client_key: Option<String>,
+}
+
 pub(crate) fn eligible(action: &str) -> bool {
     ACTIONS.contains(&action)
         && ActionCatalog::standard().describe(action).is_some_and(|s| {
@@ -56,12 +85,52 @@ pub(crate) fn eligible(action: &str) -> bool {
         })
 }
 
+pub(crate) fn eligible_organize(action: &str) -> bool {
+    ORGANIZE_ACTIONS.contains(&action)
+        && ActionCatalog::standard().describe(action).is_some_and(|s| {
+            !s.forbids_external_clients
+                && !s.human_decision_only
+                && s.authority == AuthorityRequirement::OwnerOrOrganizeGrant
+                && matches!(
+                    s.confirmation,
+                    ConfirmationRule::None | ConfirmationRule::ExternalApproval
+                )
+        })
+}
+
+pub(crate) fn is_organize_only(action: &str) -> bool {
+    eligible_organize(action) && !eligible(action)
+}
+
 pub(crate) fn actions() -> Vec<String> {
     ACTIONS
         .iter()
         .filter(|a| eligible(a))
         .map(|a| a.to_string())
         .collect()
+}
+
+pub(crate) fn organize_actions() -> Vec<String> {
+    ORGANIZE_ACTIONS
+        .iter()
+        .filter(|a| eligible_organize(a))
+        .map(|a| a.to_string())
+        .collect()
+}
+
+pub(crate) fn granted_actions_for(browse: bool, organize: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    if browse {
+        out.extend(actions());
+    }
+    if organize {
+        for act in organize_actions() {
+            if !out.contains(&act) {
+                out.push(act);
+            }
+        }
+    }
+    out
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +191,7 @@ impl Peer {
 #[derive(Default)]
 struct CurrentAccess {
     transient: BTreeMap<String, String>,
+    transient_organize: BTreeMap<String, String>,
     paused: BTreeSet<String>,
 }
 #[derive(Default)]
@@ -145,6 +215,7 @@ pub(crate) struct Pending {
     target_tab: TabId,
     label: String,
     executable: Option<String>,
+    grant_scope: GrantScope,
 }
 
 /// Strictly bound one-shot grant for a single region-limited in-memory `<canvas>` view.
@@ -251,6 +322,9 @@ pub(crate) struct Access {
     pub pending_file: Option<PendingFilePickerConsent>,
     pub file_grants: Vec<SingleFileGrant>,
     pub cancelled_file_pickers: BTreeSet<(String, TabId, String)>,
+    /// Tracks which external client key owns each `organization.apply` batch so
+    /// external `organization.undo` is strictly limited to the client's own batches.
+    pub client_org_batches: BTreeMap<omasium_core::BatchId, String>,
     sessions: BTreeMap<String, String>,
 }
 
@@ -327,18 +401,19 @@ struct PersistedSessionGrant {
 
 type SavedSessions = BTreeMap<String, PersistedSessionGrant>;
 
-fn load(store: &omasium_store::Store) -> Result<Saved, String> {
-    match store.get_preference(PREF).map_err(|e| e.to_string())? {
+fn load_pref(store: &omasium_store::Store, pref: &str) -> Result<Saved, String> {
+    match store.get_preference(pref).map_err(|e| e.to_string())? {
         Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string()),
         None => Ok(Saved::new()),
     }
 }
 
-fn load_sessions(store: &omasium_store::Store, now_ms: u64) -> Result<SavedSessions, String> {
-    let mut sessions: SavedSessions = match store
-        .get_preference(SESSION_PREF)
-        .map_err(|e| e.to_string())?
-    {
+fn load_sessions_pref(
+    store: &omasium_store::Store,
+    pref: &str,
+    now_ms: u64,
+) -> Result<SavedSessions, String> {
+    let mut sessions: SavedSessions = match store.get_preference(pref).map_err(|e| e.to_string())? {
         Some(s) => serde_json::from_str(&s).map_err(|e| e.to_string())?,
         None => SavedSessions::new(),
     };
@@ -346,18 +421,47 @@ fn load_sessions(store: &omasium_store::Store, now_ms: u64) -> Result<SavedSessi
     Ok(sessions)
 }
 
+fn save_sessions_pref_at(
+    store: &mut omasium_store::Store,
+    pref: &str,
+    now_ms: u64,
+    change: impl FnOnce(&mut SavedSessions),
+) -> Result<(), String> {
+    let mut sessions = load_sessions_pref(store, pref, now_ms)?;
+    change(&mut sessions);
+    sessions.retain(|_, grant| grant.expires_at_ms > now_ms);
+    let data = serde_json::to_string(&sessions).map_err(|e| e.to_string())?;
+    store
+        .set_preference(pref, Some(&data), now_ms as i64)
+        .map_err(|e| e.to_string())
+}
+
+fn load(store: &omasium_store::Store) -> Result<Saved, String> {
+    load_pref(store, PREF)
+}
+
+fn load_sessions(store: &omasium_store::Store, now_ms: u64) -> Result<SavedSessions, String> {
+    load_sessions_pref(store, SESSION_PREF, now_ms)
+}
+
+fn load_organize(store: &omasium_store::Store) -> Result<Saved, String> {
+    load_pref(store, ORGANIZE_PREF)
+}
+
+fn load_organize_sessions(
+    store: &omasium_store::Store,
+    now_ms: u64,
+) -> Result<SavedSessions, String> {
+    load_sessions_pref(store, ORGANIZE_SESSION_PREF, now_ms)
+}
+
+#[cfg(test)]
 fn save_sessions_at(
     store: &mut omasium_store::Store,
     now_ms: u64,
     change: impl FnOnce(&mut SavedSessions),
 ) -> Result<(), String> {
-    let mut sessions = load_sessions(store, now_ms)?;
-    change(&mut sessions);
-    sessions.retain(|_, grant| grant.expires_at_ms > now_ms);
-    let data = serde_json::to_string(&sessions).map_err(|e| e.to_string())?;
-    store
-        .set_preference(SESSION_PREF, Some(&data), now_ms as i64)
-        .map_err(|e| e.to_string())
+    save_sessions_pref_at(store, SESSION_PREF, now_ms, change)
 }
 
 struct ScopedConsentContext {
@@ -372,22 +476,23 @@ struct ScopedConsentContext {
 }
 
 impl Shell {
-    fn save_access(&mut self, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
+    fn save_pref(&mut self, pref: &str, change: impl FnOnce(&mut Saved)) -> Result<(), String> {
         let now = self.now_wall_ms() as i64;
         let store = self
             .controller
             .store_mut()
             .ok_or("Persistent storage unavailable")?;
-        let mut saved = load(store)?;
+        let mut saved = load_pref(store, pref)?;
         change(&mut saved);
         let data = serde_json::to_string(&saved).map_err(|e| e.to_string())?;
         store
-            .set_preference(PREF, Some(&data), now)
+            .set_preference(pref, Some(&data), now)
             .map_err(|e| e.to_string())
     }
 
-    fn save_session_access(
+    fn save_sessions_pref(
         &mut self,
+        pref: &str,
         change: impl FnOnce(&mut SavedSessions),
     ) -> Result<(), String> {
         let now = self.now_wall_ms();
@@ -395,7 +500,7 @@ impl Shell {
             .controller
             .store_mut()
             .ok_or("Persistent storage unavailable")?;
-        save_sessions_at(store, now, change)
+        save_sessions_pref_at(store, pref, now, change)
     }
 
     pub(crate) fn review_access(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -407,10 +512,22 @@ impl Shell {
                 return;
             }
         };
+        let saved_org = match self.controller.store().map(load_organize).transpose() {
+            Ok(saved) => saved.unwrap_or_default(),
+            Err(err) => {
+                self.show_toast(format!("Cannot list organize approvals. {err}"), window, cx);
+                return;
+            }
+        };
         let persisted_sessions = self
             .controller
             .store()
             .and_then(|s| load_sessions(s, now_ms).ok())
+            .unwrap_or_default();
+        let persisted_org_sessions = self
+            .controller
+            .store()
+            .and_then(|s| load_organize_sessions(s, now_ms).ok())
             .unwrap_or_default();
         let bindings = book(cx).borrow();
         let mut session_grants: Saved = persisted_sessions
@@ -419,6 +536,15 @@ impl Shell {
             .collect();
         for (k, v) in &bindings.transient {
             session_grants.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+        let mut org_session_grants: Saved = persisted_org_sessions
+            .into_iter()
+            .map(|(k, v)| (k, v.label))
+            .collect();
+        for (k, v) in &bindings.transient_organize {
+            org_session_grants
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
         let names = |grants: &Saved| {
             let names = grants
@@ -438,7 +564,11 @@ impl Shell {
                 names
             }
         };
-        if saved.is_empty() && session_grants.is_empty() {
+        if saved.is_empty()
+            && session_grants.is_empty()
+            && saved_org.is_empty()
+            && org_session_grants.is_empty()
+        {
             drop(bindings);
             self.show_toast(
                 "No agent approvals. Start a request from your CLI or MCP client.",
@@ -448,10 +578,11 @@ impl Shell {
             return;
         }
         let details = format!(
-            "Session (24h) · {}\nAlways allowed · {}\n\nOrdinary tabs only · {}\n\nUse Take Over to pause and Hand Back to resume. Disconnect all removes approvals across profiles.",
+            "Browsing · Session (24h): {}\nBrowsing · Always allowed: {}\nOrganize tabs & folders · Session (24h): {}\nOrganize tabs & folders · Always allowed: {}\n\nUse Take Over to pause and Hand Back to resume. Disconnect all removes all approvals across profiles.",
             names(&session_grants),
             names(&saved),
-            actions().join(", ")
+            names(&org_session_grants),
+            names(&saved_org),
         );
         drop(bindings);
         let prompt = window.prompt(
@@ -476,8 +607,13 @@ impl Shell {
 
     fn pending_target_still_valid(&self, p: &Pending) -> bool {
         let profile = self.controller.active_profile_id();
-        if profile.as_ulid().to_string() != p.profile {
+        if profile.as_ulid().to_string() != p.profile
+            || self.controller.is_private_workspace_active()
+        {
             return false;
+        }
+        if p.grant_scope == GrantScope::Organize {
+            return true;
         }
         let target_ok = self.controller.tab(p.target_tab).is_some_and(|t| {
             t.window_id == self.controller.window_id() && !t.is_private && t.profile_id == profile
@@ -566,11 +702,18 @@ impl Shell {
     pub(crate) fn permission_description(&self) -> Option<String> {
         let p = self.access.pending.as_ref()?;
         let exe = p.executable.as_ref()?;
-        Some(format!(
-            "Allow {exe} using the name {} to read, click, type and manage ordinary tabs across sites in {}. Approve session lasts 24 hours (including restarts) unless disconnected. Always allow persists permanently.",
-            p.label,
-            self.controller.active_profile_name()
-        ))
+        Some(match p.grant_scope {
+            GrantScope::Browse => format!(
+                "Allow {exe} using the name {} to read, click, type and manage ordinary tabs across sites in {}. Approve session lasts 24 hours (including restarts) unless disconnected. Always allow persists permanently.",
+                p.label,
+                self.controller.active_profile_name()
+            ),
+            GrantScope::Organize => format!(
+                "Allow {exe} using the name {} to inspect tab metadata and organize ordinary tabs and rail folders in {} (no page content, cookies, notes, vault or Private tabs). Approve session lasts 24 hours (including restarts) unless disconnected. Always allow persists permanently.",
+                p.label,
+                self.controller.active_profile_name()
+            ),
+        })
     }
 
     /// Keep a browser-owned decision bound to the displayed client and tab.
@@ -688,24 +831,37 @@ impl Shell {
             return false;
         }
         let grant_label = format!("{} · {}", p.label, self.controller.active_profile_name());
+        let (perm_pref, sess_pref) = match p.grant_scope {
+            GrantScope::Browse => (PREF, SESSION_PREF),
+            GrantScope::Organize => (ORGANIZE_PREF, ORGANIZE_SESSION_PREF),
+        };
         if remember {
             if p.executable.is_none() {
                 return false;
             }
-            if let Err(e) = self.save_access(|map| {
+            if let Err(e) = self.save_pref(perm_pref, |map| {
                 map.insert(p.key.clone(), grant_label);
             }) {
                 self.show_toast(format!("Could not remember access. {e}"), window, cx);
                 return false;
             }
         } else {
-            book(cx)
-                .borrow_mut()
-                .transient
-                .insert(p.key.clone(), grant_label.clone());
+            {
+                let mut grants = book(cx).borrow_mut();
+                match p.grant_scope {
+                    GrantScope::Browse => {
+                        grants.transient.insert(p.key.clone(), grant_label.clone());
+                    }
+                    GrantScope::Organize => {
+                        grants
+                            .transient_organize
+                            .insert(p.key.clone(), grant_label.clone());
+                    }
+                }
+            }
             if p.executable.is_some() && self.controller.store().is_some() {
                 let expires_at_ms = self.now_wall_ms().saturating_add(SESSION_GRANT_TTL_MS);
-                let _ = self.save_session_access(|map| {
+                let _ = self.save_sessions_pref(sess_pref, |map| {
                     map.insert(
                         p.key.clone(),
                         PersistedSessionGrant {
@@ -750,23 +906,30 @@ impl Shell {
         };
         let remove = |k: &String| key.as_ref().is_none_or(|target| target == k);
         if self.controller.store().is_some() {
-            if let Err(e) = self.save_access(|saved| saved.retain(|k, _| !remove(k))) {
-                if let Some(k) = key {
-                    book(cx).borrow_mut().paused.insert(k);
+            for pref in [PREF, ORGANIZE_PREF] {
+                if let Err(e) = self.save_pref(pref, |saved| saved.retain(|k, _| !remove(k))) {
+                    if let Some(k) = key {
+                        book(cx).borrow_mut().paused.insert(k);
+                    }
+                    self.show_toast(format!("Could not forget access. {e}"), window, cx);
+                    return false;
                 }
-                self.show_toast(format!("Could not forget access. {e}"), window, cx);
-                return false;
             }
-            if let Err(e) = self.save_session_access(|saved| saved.retain(|k, _| !remove(k))) {
-                if let Some(k) = key {
-                    book(cx).borrow_mut().paused.insert(k);
+            for pref in [SESSION_PREF, ORGANIZE_SESSION_PREF] {
+                if let Err(e) =
+                    self.save_sessions_pref(pref, |saved| saved.retain(|k, _| !remove(k)))
+                {
+                    if let Some(k) = key {
+                        book(cx).borrow_mut().paused.insert(k);
+                    }
+                    self.show_toast(format!("Could not forget session access. {e}"), window, cx);
+                    return false;
                 }
-                self.show_toast(format!("Could not forget session access. {e}"), window, cx);
-                return false;
             }
         }
         let mut active = book(cx).borrow_mut();
         active.transient.retain(|k, _| !remove(k));
+        active.transient_organize.retain(|k, _| !remove(k));
         active.paused.retain(|k| !remove(k));
         self.access.sessions.retain(|_, k| !remove(k));
         self.access.invalidate_scoped_grants_for(key.as_deref());
@@ -845,19 +1008,19 @@ impl Shell {
         .detach();
     }
 
-    /// Return a grant flag for the sync tab dispatcher or a complete response.
+    /// Return granted browse/organize flags and verified client key, or a complete response.
     pub(crate) fn external_access(
         &mut self,
         env: &BrokerRequestEnvelope,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Result<bool, Box<ActionResponse>> {
+    ) -> Result<ExternalAccessOutcome, Box<ActionResponse>> {
         let CallerIdentity::ExternalClient {
             session_id,
             client_id,
         } = &env.caller
         else {
-            return Ok(false);
+            return Ok(ExternalAccessOutcome::default());
         };
         let req = &env.request;
         let action = req.action.as_str();
@@ -865,13 +1028,13 @@ impl Shell {
             Box::new(ActionResponse::err(req, ActionStatus::Denied, code, why))
         };
         if matches!(action, "commands" | "describe") {
-            return Ok(false);
+            return Ok(ExternalAccessOutcome::default());
         }
         let private_window = self.controller.is_private_workspace_active()
             || self.controller.active_tab().is_some_and(|t| t.is_private);
         if private_window {
             if action == "capabilities" {
-                return Ok(false);
+                return Ok(ExternalAccessOutcome::default());
             }
             return Err(denied(
                 "private_window_forbidden",
@@ -886,30 +1049,52 @@ impl Shell {
             .as_ref()
             .map(|p| p.key(client_id, &profile_key))
             .unwrap_or_else(|| format!("{session_id}/{profile_key}"));
-        let (paused, transient) = {
+        let (paused, transient_browse, transient_organize) = {
             let grants = book(cx).borrow();
             (
                 grants.paused.contains(&key),
                 grants.transient.contains_key(&key),
+                grants.transient_organize.contains_key(&key),
             )
         };
+        let now_ms = self.now_wall_ms();
         let remembered = env.peer.is_some()
             && self
                 .controller
                 .store()
                 .and_then(|s| load(s).ok())
                 .is_some_and(|saved| saved.contains_key(&key));
-        let now_ms = self.now_wall_ms();
         let persisted_session = env.peer.is_some()
             && self
                 .controller
                 .store()
                 .and_then(|s| load_sessions(s, now_ms).ok())
                 .is_some_and(|saved| saved.contains_key(&key));
-        let session_active = transient || persisted_session;
-        let granted = (remembered || session_active) && !paused;
+        let browse_session_active = transient_browse || persisted_session;
+        let browse_granted = (remembered || browse_session_active) && !paused;
+
+        let organize_remembered = env.peer.is_some()
+            && self
+                .controller
+                .store()
+                .and_then(|s| load_organize(s).ok())
+                .is_some_and(|saved| saved.contains_key(&key));
+        let persisted_organize_session = env.peer.is_some()
+            && self
+                .controller
+                .store()
+                .and_then(|s| load_organize_sessions(s, now_ms).ok())
+                .is_some_and(|saved| saved.contains_key(&key));
+        let organize_session_active = transient_organize || persisted_organize_session;
+        let organize_granted = (organize_remembered || organize_session_active) && !paused;
+        let any_granted = browse_granted || organize_granted;
+
         if action == "capabilities" {
-            return Ok(granted && !private_step);
+            return Ok(ExternalAccessOutcome {
+                browse: browse_granted && !private_step,
+                organize: organize_granted && !private_step,
+                client_key: Some(key),
+            });
         }
         let pending = self
             .access
@@ -971,11 +1156,28 @@ impl Shell {
         };
         let requesting = action == "supervision.request_grant";
         let status = || {
-            let scope = match (remembered, session_active, env.peer.is_some()) {
+            let browse_scope = match (remembered, browse_session_active, env.peer.is_some()) {
                 (true, _, _) => "always",
                 (_, true, true) => "session",
                 (_, true, false) => "connection",
                 _ => "none",
+            };
+            let organize_scope = match (
+                organize_remembered,
+                organize_session_active,
+                env.peer.is_some(),
+            ) {
+                (true, _, _) => "always",
+                (_, true, true) => "session",
+                (_, true, false) => "connection",
+                _ => "none",
+            };
+            let scope = if browse_granted {
+                browse_scope
+            } else if organize_granted {
+                organize_scope
+            } else {
+                "none"
             };
             let any_pending = pending.is_some() || pending_scoped.is_some();
             let pending_decision_id = pending
@@ -984,6 +1186,7 @@ impl Shell {
             let pending_action = pending
                 .map(|(_, action)| action.as_str())
                 .or_else(|| pending_scoped.as_ref().map(|(_, a, _)| a.as_str()));
+            let pending_scope = pending.map(|(p, _)| p.grant_scope.as_str());
             let pending_tab = pending
                 .map(|(p, _)| p.target_tab.to_string())
                 .or_else(|| pending_scoped.as_ref().map(|(_, _, tid)| tid.to_string()));
@@ -993,10 +1196,10 @@ impl Shell {
                 "Wait for the owner to choose Hand Back in Omasium."
             } else if pending_scoped.is_some() {
                 "Complete or cancel the pending consent dialog in Omasium, then retry with the same client ID."
-            } else if granted {
-                "Check the target and refresh the page snapshot before continuing with the same client ID, executable and profile."
             } else if pending.is_some() {
                 "Choose Approve session or Always allow in Omasium, then retry with the same client ID."
+            } else if any_granted {
+                "Check the target and refresh the page snapshot before continuing with the same client ID, executable and profile."
             } else {
                 "Call supervision.request_grant or retry with --request-approval using the same client ID."
             };
@@ -1006,20 +1209,43 @@ impl Shell {
                 "paused"
             } else if any_pending {
                 "pending"
-            } else if granted {
+            } else if any_granted {
                 "ready"
             } else {
                 "unapproved"
             };
             serde_json::json!({
-                "handoff_state":state,"refresh_snapshot":granted && !private_step && !any_pending && req.args.get("wait_ms").is_some(),
-                "client_id":client_id, "window_id":self.controller.window_id().to_string(),
-                "profile_id":profile_key, "scope":scope, "approved":granted,
-                "remembered":remembered, "paused":paused, "pending_decision":any_pending,
-                "decision_id":pending_decision_id, "requested_action":pending_action,
-                "target_tab_id":pending_tab,
-                "private_step_active":private_step, "next_step":next_step,
-                "granted_actions":if granted && !private_step {actions()} else {Vec::new()}
+                "handoff_state": state,
+                "refresh_snapshot": any_granted && !private_step && !any_pending && req.args.get("wait_ms").is_some(),
+                "client_id": client_id,
+                "window_id": self.controller.window_id().to_string(),
+                "profile_id": profile_key,
+                "scope": scope,
+                "approved": any_granted,
+                "remembered": remembered || organize_remembered,
+                "browse_approved": browse_granted,
+                "browse_scope": browse_scope,
+                "organize_approved": organize_granted,
+                "organize_scope": organize_scope,
+                "organize_remembered": organize_remembered,
+                "paused": paused,
+                "pending_decision": any_pending,
+                "decision_id": pending_decision_id,
+                "requested_action": pending_action,
+                "requested_scope": pending_scope,
+                "target_tab_id": pending_tab,
+                "private_step_active": private_step,
+                "next_step": next_step,
+                "granted_actions": if !private_step {
+                    granted_actions_for(browse_granted, organize_granted)
+                } else {
+                    Vec::new()
+                },
+                "organize_actions": if organize_granted && !private_step {
+                    organize_actions()
+                } else {
+                    Vec::new()
+                },
             })
         };
         if action == "supervision.status" {
@@ -1031,7 +1257,7 @@ impl Shell {
             if paused {
                 return Err(denied("agent_paused", "The browser owner took over"));
             }
-            if origin_only_read && granted {
+            if origin_only_read && browse_granted {
                 let target = req
                     .target
                     .tab_id
@@ -1054,7 +1280,11 @@ impl Shell {
                         ));
                     }
                 }
-                return Ok(true);
+                return Ok(ExternalAccessOutcome {
+                    browse: true,
+                    organize: false,
+                    client_key: Some(key),
+                });
             }
             return Err(denied(
                 "private_step_suspended",
@@ -1075,22 +1305,82 @@ impl Shell {
             ));
         }
         if action == "supervision.request_loan" || action == "loan.read" {
-            return Ok(false);
+            return Ok(ExternalAccessOutcome::default());
         }
-        let requested = if requesting {
-            req.args
-                .get("requested_action")
-                .and_then(|a| a.as_str())
-                .unwrap_or("page.snapshot")
+
+        // Determine the exact required permission scope (`Browse` vs `Organize`) without ever
+        // letting one silently satisfy the other.
+        let (required_scope, requested) = if requesting {
+            match req.args.get("scope").and_then(|s| s.as_str()) {
+                Some("organize" | "organization") => {
+                    let act = req
+                        .args
+                        .get("requested_action")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("organization.snapshot");
+                    if !eligible_organize(act) {
+                        return Err(denied(
+                            "owner_only",
+                            "This action is outside agent tab and folder organization access",
+                        ));
+                    }
+                    (GrantScope::Organize, act)
+                }
+                Some("browse") | None => {
+                    let act = req
+                        .args
+                        .get("requested_action")
+                        .and_then(|a| a.as_str())
+                        .unwrap_or("page.snapshot");
+                    if is_organize_only(act) {
+                        (GrantScope::Organize, act)
+                    } else if eligible(act) {
+                        (GrantScope::Browse, act)
+                    } else {
+                        return Err(denied(
+                            "owner_only",
+                            "This action is outside agent browsing or organize access",
+                        ));
+                    }
+                }
+                Some(other) => {
+                    return Err(Box::new(ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "invalid_scope",
+                        format!("unknown grant scope '{other}' (expected 'browse' or 'organize')"),
+                    )));
+                }
+            }
+        } else if action == "tab.list" {
+            if browse_granted || organize_granted {
+                (
+                    if browse_granted {
+                        GrantScope::Browse
+                    } else {
+                        GrantScope::Organize
+                    },
+                    action,
+                )
+            } else {
+                (GrantScope::Browse, action)
+            }
+        } else if is_organize_only(action) {
+            (GrantScope::Organize, action)
+        } else if eligible(action) {
+            (GrantScope::Browse, action)
         } else {
-            action
-        };
-        if !eligible(requested) {
             return Err(denied(
                 "owner_only",
-                "This action is outside agent browsing access",
+                "This action is outside agent browsing or organize access",
             ));
-        }
+        };
+
+        let has_required_grant = match required_scope {
+            GrantScope::Browse => browse_granted,
+            GrantScope::Organize => organize_granted,
+        };
+
         let tab = self
             .controller
             .active_tab_id()
@@ -1106,9 +1396,9 @@ impl Shell {
                 .ok()
                 .and_then(|tid| self.controller.tab(tid))
                 .filter(|t| {
-                    t.window_id == self.controller.window_id()
-                        && !t.is_private
-                        && t.profile_id == profile
+                    let same_scope_window = required_scope == GrantScope::Organize
+                        || t.window_id == self.controller.window_id();
+                    same_scope_window && !t.is_private && t.profile_id == profile
                 })
                 .ok_or_else(|| {
                     denied("wrong_profile", "The selected tab is outside this profile")
@@ -1118,7 +1408,7 @@ impl Shell {
             None
         };
         let target_tab_id = selected_tab_id.unwrap_or(tab);
-        if !granted {
+        if !has_required_grant {
             let window_id = self.controller.window_id().to_string();
             let target_tab_str = target_tab_id.to_string();
             let target_active = target_tab_id == tab;
@@ -1129,11 +1419,13 @@ impl Shell {
                     "window_id": window_id,
                     "can_remember": env.peer.is_some(),
                     "handoff_state": handoff_state,
+                    "requested_scope": required_scope.as_str(),
                     "requested_action": requested,
                     "target_tab_id": target_tab_str,
                     "target_active": target_active,
                     "approval_flow": {
                         "action": "supervision.request_grant",
+                        "scope": required_scope.as_str(),
                         "requested_action": requested,
                         "target_tab_id": target_tab_str,
                         "retry_flag": "--request-approval",
@@ -1141,11 +1433,15 @@ impl Shell {
                 })
             };
             let waiting = |id: String| {
-                let mut response = ActionResponse::pending_decision(
-                    req,
-                    id,
-                    "Choose Approve session or Always allow in Omasium. Check supervision.status and retry with the same client ID.",
-                );
+                let msg = match required_scope {
+                    GrantScope::Browse => {
+                        "Choose Approve session or Always allow in Omasium. Check supervision.status and retry with the same client ID."
+                    }
+                    GrantScope::Organize => {
+                        "Approve 'Organize tabs and folders' (Approve session or Always allow) in Omasium. Check supervision.status and retry with the same client ID."
+                    }
+                };
+                let mut response = ActionResponse::pending_decision(req, id, msg);
                 response.target.window_id = Some(window_id.clone());
                 response.target.tab_id = Some(target_tab_str.clone());
                 if let Some(error) = response.error.as_mut() {
@@ -1153,16 +1449,22 @@ impl Shell {
                 }
                 Box::new(response)
             };
-            if let Some((p, _)) = pending {
+            if let Some((p, _)) = pending
+                && p.grant_scope == required_scope
+            {
                 return Err(waiting(p.id.clone()));
             }
             if !requesting && req.approval_mode != ApprovalMode::RequestApproval {
-                let mut response = ActionResponse::err(
-                    req,
-                    ActionStatus::Denied,
-                    "approval_required",
-                    "Call supervision.request_grant for this target tab or retry with --request-approval. Check supervision.status using the same client ID.",
-                );
+                let msg = match required_scope {
+                    GrantScope::Browse => {
+                        "Call supervision.request_grant for this target tab or retry with --request-approval. Check supervision.status using the same client ID."
+                    }
+                    GrantScope::Organize => {
+                        "Organize tabs and folders requires explicit approval. Call supervision.request_grant with {\"scope\":\"organize\"} or retry with --request-approval. Check supervision.status using the same client ID."
+                    }
+                };
+                let mut response =
+                    ActionResponse::err(req, ActionStatus::Denied, "approval_required", msg);
                 response.target.window_id = Some(window_id.clone());
                 response.target.tab_id = Some(target_tab_str.clone());
                 if let Some(error) = response.error.as_mut() {
@@ -1193,6 +1495,7 @@ impl Shell {
                 client_id.clone(),
                 requested.to_owned(),
                 reason,
+                required_scope,
                 window,
                 cx,
             );
@@ -1204,6 +1507,7 @@ impl Shell {
                 target_tab: target_tab_id,
                 label: client_id.clone(),
                 executable: env.peer.as_ref().map(|p| p.executable.clone()),
+                grant_scope: required_scope,
             });
             return Err(waiting(id));
         }
@@ -1239,8 +1543,22 @@ impl Shell {
         {
             return Err(denied("internal_page", "Choose a web page"));
         }
-        self.show_agent_banner(&key, client_id, target_tab_id, remembered);
-        Ok(true)
+        let active_remembered = match required_scope {
+            GrantScope::Browse => remembered,
+            GrantScope::Organize => organize_remembered,
+        };
+        self.show_agent_banner(
+            &key,
+            client_id,
+            target_tab_id,
+            active_remembered,
+            required_scope,
+        );
+        Ok(ExternalAccessOutcome {
+            browse: browse_granted,
+            organize: organize_granted,
+            client_key: Some(key),
+        })
     }
 
     fn check_agent_view(
@@ -1267,7 +1585,14 @@ impl Shell {
         }
     }
 
-    fn show_agent_banner(&mut self, key: &str, label: &str, tab: TabId, remembered: bool) {
+    fn show_agent_banner(
+        &mut self,
+        key: &str,
+        label: &str,
+        tab: TabId,
+        remembered: bool,
+        grant_scope: GrantScope,
+    ) {
         let id = self
             .access
             .sessions
@@ -1289,18 +1614,19 @@ impl Shell {
             .map(|t| host_from_url(&t.current_url))
             .filter(|h| !h.is_empty())
             .unwrap_or_else(|| host_from_url(self.committed_address()));
+        let summary = match (grant_scope, remembered) {
+            (GrantScope::Organize, true) => "Organize · Always allowed",
+            (GrantScope::Organize, false) => "Organize · Session approved",
+            (GrantScope::Browse, true) => "Always allowed",
+            (GrantScope::Browse, false) => "Session approved",
+        };
         self.supervision.upsert_session(ConnectedAgentSession {
             session_id: id,
             client_label: label.into(),
             tab_id: tab,
             origin: tab_origin,
             state: omasium_omarchy::SessionActivityState::Working {
-                summary: if remembered {
-                    "Always allowed"
-                } else {
-                    "Session approved"
-                }
-                .into(),
+                summary: summary.into(),
             },
             loan_preview: None,
             loan_duration: None,
@@ -2224,6 +2550,125 @@ mod tests {
             load_sessions(&store, two_hours_later)
                 .expect("post-revoke check")
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn organize_grants_are_strictly_separate_from_browsing_grants_and_revocable() {
+        for action in ORGANIZE_ACTIONS {
+            assert!(
+                eligible_organize(action),
+                "expected '{action}' to be organize-eligible"
+            );
+        }
+        // Browsing grants must NEVER silently include organize-only actions.
+        for action in [
+            "organization.snapshot",
+            "folder.create",
+            "folder.rename",
+            "folder.move",
+            "folder.reorder",
+            "folder.toggle",
+            "tab.move",
+            "tab.reorder",
+            "organization.apply",
+            "organization.undo",
+        ] {
+            assert!(
+                !eligible(action),
+                "browsing grant must NOT include organize action '{action}'"
+            );
+            assert!(
+                is_organize_only(action),
+                "'{action}' must be classified as organize-only"
+            );
+        }
+        // Organize grants must NEVER include folder.delete or wider page/private/owner actions.
+        for forbidden in [
+            "folder.delete",
+            "tab.open",
+            "tab.close",
+            "tab.navigate",
+            "page.snapshot",
+            "page.click",
+            "page.fill",
+            "page.read_text",
+            "page.eval",
+            "note.read",
+            "vault.pick",
+            "auth.passkey_check",
+            "window.open_private",
+        ] {
+            assert!(
+                !eligible_organize(forbidden),
+                "organize grant must NOT include '{forbidden}'"
+            );
+        }
+
+        // Browsing and Organize persisted storage keys are strictly disjoint.
+        let mut store = omasium_store::Store::open_in_memory("org-sep").expect("in-memory store");
+        let peer = Peer {
+            executable: "/usr/bin/omasium-ctl".into(),
+            digest: "build1".into(),
+        };
+        let key = peer.key("organizer-agent", "Main");
+        let t0: u64 = 1_780_000_000_000;
+
+        // Saving a browsing session grant does NOT grant organize.
+        save_sessions_at(&mut store, t0, |map| {
+            map.insert(
+                key.clone(),
+                PersistedSessionGrant {
+                    label: "organizer-agent · Main".into(),
+                    expires_at_ms: t0 + SESSION_GRANT_TTL_MS,
+                },
+            );
+        })
+        .unwrap();
+        assert!(load_sessions(&store, t0).unwrap().contains_key(&key));
+        assert!(
+            !load_organize_sessions(&store, t0)
+                .unwrap()
+                .contains_key(&key),
+            "browsing session grant must NOT populate organize session grants"
+        );
+        assert!(
+            !load_organize(&store).unwrap().contains_key(&key),
+            "browsing grant must NOT populate permanent organize grants"
+        );
+
+        // Saving an organize session grant stays isolated from browsing grants, expires after 24h,
+        // and clears cleanly on revocation.
+        save_sessions_pref_at(&mut store, ORGANIZE_SESSION_PREF, t0, |map| {
+            map.insert(
+                key.clone(),
+                PersistedSessionGrant {
+                    label: "organizer-agent · Main".into(),
+                    expires_at_ms: t0 + SESSION_GRANT_TTL_MS,
+                },
+            );
+        })
+        .unwrap();
+        assert!(
+            load_organize_sessions(&store, t0 + 1000)
+                .unwrap()
+                .contains_key(&key)
+        );
+        assert!(
+            load_organize_sessions(&store, t0 + SESSION_GRANT_TTL_MS)
+                .unwrap()
+                .is_empty(),
+            "organize session grant must expire after 24h"
+        );
+        save_sessions_pref_at(&mut store, ORGANIZE_SESSION_PREF, t0 + 1000, |map| {
+            map.remove(&key);
+        })
+        .unwrap();
+        assert!(
+            load_organize_sessions(&store, t0 + 1000)
+                .unwrap()
+                .is_empty(),
+            "revoking organize session grant must remove it immediately"
         );
     }
 }

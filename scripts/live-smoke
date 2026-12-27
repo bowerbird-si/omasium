@@ -754,6 +754,188 @@ def approval(out, env):
     with (out / "approval.log").open("wb") as stream:
         try:
             app = launch(stream)
+            if "--organize" in os.sys.argv:
+                broker(env, "tab.open", "--args", json.dumps({"url": url + "docs", "background": True}))
+                time.sleep(0.35)
+                # 1. Denied without approval.
+                agent("organization.snapshot", client="agent-org", status="approval_required")
+                agent(
+                    "folder.create",
+                    "--args",
+                    json.dumps({"title": "Denied"}),
+                    client="agent-org",
+                    status="approval_required",
+                )
+                # 2. Browsing-only grant does NOT gain organize actions.
+                agent(
+                    "supervision.request_grant",
+                    "--args",
+                    json.dumps({"requested_action": "tab.open"}),
+                    client="agent-browse",
+                    status="pending_decision",
+                )
+                time.sleep(0.25)
+                choose(505)
+                require(len(agent("tab.list", client="agent-browse")["tabs"]) == 2, "browse tab.list failed")
+                agent("organization.snapshot", client="agent-browse", status="approval_required")
+                agent(
+                    "folder.create",
+                    "--args",
+                    json.dumps({"title": "DeniedFromBrowse"}),
+                    client="agent-browse",
+                    status="approval_required",
+                )
+                # 3. Separate explicit Organize approval ("Organize tabs and folders").
+                dec_org = agent(
+                    "supervision.request_grant",
+                    "--args",
+                    json.dumps({"scope": "organize", "reason": "Group open tabs into rail folders"}),
+                    client="agent-org",
+                    status="pending_decision",
+                )
+                time.sleep(0.25)
+                st_pending = agent("supervision.status", client="agent-org")
+                require(
+                    st_pending["pending_decision"]
+                    and st_pending["decision_id"] == dec_org
+                    and st_pending["requested_scope"] == "organize"
+                    and not st_pending["organize_approved"]
+                    and not st_pending["browse_approved"],
+                    f"unexpected pending organize status: {st_pending}",
+                )
+                choose(505)
+                st_ok = agent("supervision.status", client="agent-org")
+                require(
+                    st_ok["organize_approved"]
+                    and st_ok["organize_scope"] == "session"
+                    and not st_ok["browse_approved"],
+                    f"unexpected approved organize status: {st_ok}",
+                )
+                # 4. Organize-only grant CANNOT access page actions, tab.open/close, or folder.delete.
+                agent("page.snapshot", client="agent-org", status="approval_required")
+                agent(
+                    "tab.open",
+                    "--args",
+                    json.dumps({"url": url + "nope"}),
+                    client="agent-org",
+                    status="approval_required",
+                )
+                agent("folder.delete", client="agent-org", status="owner_only")
+                # 5. Inspect metadata + live folder/tab operations without reloading ViewId.
+                snap = agent("organization.snapshot", client="agent-org")
+                require(len(snap["windows"]) >= 1 and snap["active_workspace_name"], f"bad snapshot: {snap}")
+                tabs = agent("tab.list", client="agent-org")["tabs"]
+                require(len(tabs) == 2, f"expected 2 tabs: {tabs}")
+                t1, t2 = tabs[0]["tab_id"], tabs[1]["tab_id"]
+                v1_before = tabs[0]["view_id"]
+                require(tabs[0]["workspace_name"], f"missing workspace_name: {tabs[0]}")
+                # Non-apply dry-run fails cleanly without mutating state.
+                agent(
+                    "folder.create",
+                    "--dry-run",
+                    "--args",
+                    json.dumps({"title": "DryNoCreate"}),
+                    client="agent-org",
+                    status="dry_run_unavailable",
+                )
+                f_docs = agent(
+                    "folder.create", "--args", json.dumps({"title": "Docs"}), client="agent-org"
+                )["folder_id"]
+                agent(
+                    "folder.rename",
+                    "--folder",
+                    f_docs,
+                    "--args",
+                    json.dumps({"title": "Docs Live"}),
+                    client="agent-org",
+                )
+                f_sub = agent(
+                    "folder.create", "--args", json.dumps({"title": "Sub"}), client="agent-org"
+                )["folder_id"]
+                agent("folder.reorder", "--folder", f_sub, "--args", json.dumps({"index": 0}), client="agent-org")
+                agent(
+                    "folder.move",
+                    "--folder",
+                    f_sub,
+                    "--args",
+                    json.dumps({"parent_folder_id": f_docs}),
+                    client="agent-org",
+                )
+                agent("folder.toggle", "--folder", f_docs, "--args", json.dumps({"collapsed": False}), client="agent-org")
+                agent(
+                    "tab.move",
+                    "--tab",
+                    t1,
+                    "--args",
+                    json.dumps({"folder_id": f_docs}),
+                    client="agent-org",
+                )
+                agent("tab.reorder", "--tab", t2, "--args", json.dumps({"index": 0}), client="agent-org")
+                after_move = {row["tab_id"]: row for row in agent("tab.list", client="agent-org")["tabs"]}
+                require(after_move[t1]["folder_id"] == f_docs, f"tab not in folder: {after_move[t1]}")
+                require(after_move[t1]["view_id"] == v1_before, "tab.move reloaded live view")
+                # 6. Atomic organization.apply (--dry-run + real apply) + own-batch organization.undo.
+                batch_args = json.dumps(
+                    {
+                        "label": "Live batch",
+                        "ops": [
+                            {"action": "folder.create", "title": "BatchGroup", "ref": "bg"},
+                            {"action": "tab.move", "tab_id": t1, "folder_id": "bg"},
+                        ],
+                    }
+                )
+                dry_res = agent(
+                    "organization.apply", "--dry-run", "--args", batch_args, client="agent-org"
+                )
+                require(dry_res["dry_run"] and dry_res["batch_id"] is None, f"bad dry-run: {dry_res}")
+                check_dry = {row["tab_id"]: row for row in agent("tab.list", client="agent-org")["tabs"]}
+                require(check_dry[t1]["folder_id"] == f_docs, "dry-run mutated folder membership")
+                applied = agent("organization.apply", "--args", batch_args, client="agent-org")
+                batch_id = applied["batch_id"]
+                bg_id = applied["folder_refs"]["bg"]
+                after_apply = {row["tab_id"]: row for row in agent("tab.list", client="agent-org")["tabs"]}
+                require(after_apply[t1]["folder_id"] == bg_id, "batch did not move tab")
+                require(after_apply[t1]["view_id"] == v1_before, "batch move reloaded live view")
+                undone = agent("organization.undo", "--batch", batch_id, client="agent-org")
+                require(undone["undone_batch_id"] == batch_id, f"bad undo: {undone}")
+                after_undo = {row["tab_id"]: row for row in agent("tab.list", client="agent-org")["tabs"]}
+                require(after_undo[t1]["folder_id"] == f_docs, "undo did not restore previous folder")
+                require(after_undo[t1]["view_id"] == v1_before, "undo reloaded live view")
+                # 7. Restart persistence: folders, depth-2 hierarchy, tab membership, and 24h session grant survive.
+                close(app)
+                app = launch(stream)
+                st_restart = agent("supervision.status", client="agent-org")
+                require(
+                    st_restart["organize_approved"] and not st_restart["browse_approved"],
+                    f"organize session grant lost on restart: {st_restart}",
+                )
+                snap_after = agent("organization.snapshot", client="agent-org")
+                by_title = {f["title"]: f for f in snap_after["folders"]}
+                require("Docs Live" in by_title and "Sub" in by_title, f"folders lost on restart: {snap_after}")
+                require(
+                    by_title["Sub"]["parent_folder_id"] == by_title["Docs Live"]["folder_id"],
+                    f"depth-2 hierarchy lost on restart: {by_title}",
+                )
+                tabs_after = agent("tab.list", client="agent-org")["tabs"]
+                require(
+                    any(row["folder_id"] == by_title["Docs Live"]["folder_id"] for row in tabs_after),
+                    f"tab membership lost on restart: {tabs_after}",
+                )
+                # 8. Revocation via Disconnect all revokes both organize and browse grants immediately.
+                key("-M", "ctrl", "-k", "k", "-m", "ctrl")
+                key(">Disconnect all external sessions")
+                key("-k", "Return")
+                agent("organization.snapshot", client="agent-org", status="approval_required")
+                agent("tab.list", client="agent-browse", status="approval_required")
+                close(app)
+                return {
+                    "organize": True,
+                    "separated": True,
+                    "no_reload": True,
+                    "undo": True,
+                    "persisted": True,
+                    "revoked": True,
+                }
             if "--automation" in os.sys.argv:
                 checks = automation_checks()
                 close(app)
@@ -1849,7 +2031,7 @@ def main(exercise=exercise, indices=(1, 2, 3)):
             )
             env.update(SWAYSOCK=str(ipc), WAYLAND_DISPLAY="wayland-1")
             runs = []
-            if any(case in os.sys.argv for case in ("--approval", "--inspect", "--automation")):
+            if any(case in os.sys.argv for case in ("--approval", "--inspect", "--automation", "--organize")):
                 print(approval(out, env), flush=True)
                 return
             if "--moves" in os.sys.argv:

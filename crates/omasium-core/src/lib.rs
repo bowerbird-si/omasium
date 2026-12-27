@@ -29,8 +29,8 @@ pub use lifecycle::{
 };
 pub use organization::{
     BatchOutcome, CleanupMode, CleanupPolicy, ColdFolderRestoreResult, ColdFolderRestoreSpec,
-    ColdPinSpec, DEFAULT_GLOBAL_PINS_MAX, Folder, FolderKind, GlobalPin, MAX_FOLDER_DEPTH, OrgOp,
-    OrgScope, OrgTransaction, Pin, StashOutcome,
+    ColdPinSpec, DEFAULT_GLOBAL_PINS_MAX, Folder, FolderKind, GlobalPin, MAX_FOLDER_DEPTH,
+    OrgBatchStep, OrgOp, OrgScope, OrgTransaction, Pin, StashOutcome,
 };
 pub use profile::{
     DEFAULT_PROFILE_NAME, DesktopMapping, Profile, ProfileKind, ProjectLink, Workspace,

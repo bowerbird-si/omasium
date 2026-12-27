@@ -503,3 +503,132 @@ fn quick_stash_and_atomic_organization_batch_undo() {
     assert_eq!(state.pin(sub_pin).unwrap().title, "Nested Spec");
     state.validate_invariants().unwrap();
 }
+
+#[test]
+fn folder_reorder_and_batch_move_tab_to_folder_preserve_view_id_and_undo() {
+    let clock = Arc::new(FakeClock::new(1_800_000_000_000));
+    let mut engine = FakeEngine::new();
+    let mut state = BrowserState::with_clock(clock);
+
+    let win = state.create_window(None).unwrap();
+    let scope = OrgScope::Window(win);
+    let t1 = state
+        .open_tab(
+            win,
+            "https://docs.rs/omasium",
+            OpenTabOptions {
+                activate: true,
+                ..Default::default()
+            },
+            &mut engine,
+        )
+        .unwrap();
+    let t2 = state
+        .open_tab(
+            win,
+            "https://github.com/bowerbird-si/omasium",
+            OpenTabOptions {
+                activate: false,
+                ..Default::default()
+            },
+            &mut engine,
+        )
+        .unwrap();
+    let v1_before = state.tab(t1).unwrap().view_id.expect("live view t1");
+    let v2_before = state.tab(t2).unwrap().view_id.expect("live view t2");
+
+    let f_first = state
+        .create_folder(scope, None, "First", FolderKind::Dynamic, false)
+        .unwrap();
+    let f_second = state
+        .create_folder(scope, None, "Second", FolderKind::Dynamic, false)
+        .unwrap();
+    assert_eq!(state.reorder_folder(f_second, 0).unwrap(), 0);
+    assert_eq!(
+        state
+            .top_level_folders(scope)
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![f_second, f_first]
+    );
+
+    let steps = vec![
+        omasium_core::OrgBatchStep::CreateFolder {
+            scope,
+            parent_folder_id: None,
+            parent_ref: None,
+            title: "Docs".into(),
+            kind: FolderKind::Dynamic,
+            collapsed: false,
+            ref_name: Some("docs".into()),
+        },
+        omasium_core::OrgBatchStep::CreateFolder {
+            scope,
+            parent_folder_id: None,
+            parent_ref: Some("docs".into()),
+            title: "Rust".into(),
+            kind: FolderKind::Dynamic,
+            collapsed: false,
+            ref_name: Some("rust".into()),
+        },
+        omasium_core::OrgBatchStep::MoveTabToFolder {
+            tab_id: t1,
+            target_folder: None,
+            target_folder_ref: Some("rust".into()),
+        },
+        omasium_core::OrgBatchStep::ReorderFolder {
+            folder_id: None,
+            folder_ref: Some("docs".into()),
+            new_index: 0,
+        },
+        omasium_core::OrgBatchStep::ReorderTab {
+            window_id: win,
+            tab_id: t2,
+            new_index: 0,
+        },
+    ];
+
+    // Dry-run mutates zero state.
+    let (dry, dry_refs) = state
+        .apply_organization_steps("dry", &steps, true, None)
+        .unwrap();
+    assert!(dry.dry_run);
+    assert_eq!(dry.batch_id, None);
+    assert!(dry_refs.contains_key("docs"));
+    assert!(dry_refs.contains_key("rust"));
+    assert_eq!(state.effective_tab_folder(t1), None);
+    assert_eq!(state.top_level_folders(scope).len(), 2);
+
+    // Live apply groups t1 into newly created depth-2 folder without reloading its ViewId.
+    let (applied, refs) = state
+        .apply_organization_steps("group-docs", &steps, false, Some(&mut engine))
+        .unwrap();
+    let batch_id = applied.batch_id.expect("batch_id");
+    let docs_id = refs["docs"];
+    let rust_id = refs["rust"];
+    assert_eq!(state.effective_tab_folder(t1), Some(rust_id));
+    assert_eq!(state.tab(t1).unwrap().view_id, Some(v1_before));
+    assert_eq!(state.tab(t2).unwrap().view_id, Some(v2_before));
+    assert_eq!(state.top_level_folders(scope)[0].id, docs_id);
+    assert_eq!(state.window(win).unwrap().tab_index(t2), Some(0));
+
+    // One-step undo restores exact folder order, ungroups t1, removes created folders,
+    // and STILL preserves both ViewIds without reloading.
+    state.undo_organization(batch_id).unwrap();
+    assert!(state.folder(docs_id).is_none());
+    assert!(state.folder(rust_id).is_none());
+    assert_eq!(state.effective_tab_folder(t1), None);
+    assert_eq!(state.tab(t1).unwrap().view_id, Some(v1_before));
+    assert_eq!(state.tab(t2).unwrap().view_id, Some(v2_before));
+    assert_eq!(state.window(win).unwrap().tab_index(t2), Some(1));
+    assert_eq!(
+        state
+            .top_level_folders(scope)
+            .iter()
+            .map(|f| f.id)
+            .collect::<Vec<_>>(),
+        vec![f_second, f_first]
+    );
+    state.validate_invariants().unwrap();
+}
