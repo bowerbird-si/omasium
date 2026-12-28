@@ -65,7 +65,7 @@ use shell::automation_bridge::{
     LiveCdpBridge, LiveTabTarget, is_live_automation_action, spawn_live_automation_action,
 };
 use shell::broker_bridge::{
-    BrokerBridgeServer, BrokerRequestEnvelope, dispatch_broker_action_with_private_step,
+    BrokerBridgeServer, BrokerRequestEnvelope, dispatch_broker_action_with_access,
 };
 use shell::cef_engine::{
     DetachedTabTransfer, Page, ShellController, open_default_store, store_to_wire_shield_mode,
@@ -1762,8 +1762,8 @@ impl Shell {
             return;
         }
 
-        let approved_browser_access = match self.external_access(&envelope, window, cx) {
-            Ok(allowed) => allowed,
+        let external_access = match self.external_access(&envelope, window, cx) {
+            Ok(outcome) => outcome,
             Err(response) => {
                 let _ = envelope.reply_tx.send(*response);
                 return;
@@ -1943,7 +1943,7 @@ impl Shell {
                 | "pip.toggle"
                 | "pip.close"
         ) {
-            self.handle_window_broker_action(envelope, window, cx);
+            self.handle_window_broker_action(envelope, external_access.organize, window, cx);
             cx.notify();
             return;
         }
@@ -2051,7 +2051,7 @@ impl Shell {
         }
 
         let previous_tab = self.controller.active_tab_id();
-        let (resp, ui_fx) = dispatch_broker_action_with_private_step(
+        let (resp, ui_fx) = dispatch_broker_action_with_access(
             &envelope.caller,
             &envelope.request,
             &mut self.controller,
@@ -2060,7 +2060,8 @@ impl Shell {
             &cfg,
             &cfg_dir,
             private_step_suspended,
-            approved_browser_access,
+            &external_access,
+            &mut self.access.client_org_batches,
         );
         self.apply_broker_ui_effects(ui_fx, window, cx);
         let is_background_op = resp

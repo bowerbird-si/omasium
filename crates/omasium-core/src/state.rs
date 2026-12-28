@@ -14,8 +14,8 @@ use crate::lifecycle::{
 };
 use crate::organization::{
     BatchOutcome, CleanupPolicy, ColdFolderRestoreResult, ColdFolderRestoreSpec,
-    DEFAULT_GLOBAL_PINS_MAX, Folder, FolderKind, GlobalPin, InverseOrgOp, MAX_FOLDER_DEPTH, OrgOp,
-    OrgScope, OrgTransaction, Pin, StashOutcome, StashedTabRestore,
+    DEFAULT_GLOBAL_PINS_MAX, Folder, FolderKind, GlobalPin, InverseOrgOp, MAX_FOLDER_DEPTH,
+    OrgBatchStep, OrgOp, OrgScope, OrgTransaction, Pin, StashOutcome, StashedTabRestore,
 };
 use crate::profile::{
     DEFAULT_PROFILE_NAME, DesktopMapping, Profile, ProfileKind, ProjectLink, Workspace,
@@ -1608,6 +1608,37 @@ impl BrowserState {
             .unwrap_or_default()
     }
 
+    /// List all pins belonging to `scope` in deterministic rail order
+    /// (top-level pins first, then pins inside top-level folders and depth-2 subfolders).
+    #[must_use]
+    pub fn pins_in_scope(&self, scope: OrgScope) -> Vec<&Pin> {
+        let mut out = Vec::new();
+        if let Some(ids) = self.top_level_pins.get(&scope) {
+            for id in ids {
+                if let Some(pin) = self.pins.get(id) {
+                    out.push(pin);
+                }
+            }
+        }
+        for folder in self.top_level_folders(scope) {
+            for pid in &folder.pins {
+                if let Some(pin) = self.pins.get(pid) {
+                    out.push(pin);
+                }
+            }
+            for &child_id in &folder.child_folders {
+                if let Some(child) = self.folders.get(&child_id) {
+                    for pid in &child.pins {
+                        if let Some(pin) = self.pins.get(pid) {
+                            out.push(pin);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// Whether the active focused tab of `window_id` lives inside `folder_id`
     /// (including depth-2 subfolders), so a collapsed folder shows active focus.
     #[must_use]
@@ -1778,6 +1809,48 @@ impl BrowserState {
             f.parent_folder_id = new_parent;
         }
         Ok(())
+    }
+
+    /// Effective folder containing `tab_id`: either its open tab-group folder
+    /// (`tab.folder_id`) or the pinned folder owning its linked pin (`pin.folder_id`).
+    #[must_use]
+    pub fn effective_tab_folder(&self, tab_id: TabId) -> Option<FolderId> {
+        let tab = self.tabs.get(&tab_id)?;
+        tab.folder_id
+            .or_else(|| tab.pin_id.and_then(|pid| self.pins.get(&pid)?.folder_id))
+    }
+
+    /// Reorder `folder_id` within its parent folder (depth 2) or top-level scope (depth 1).
+    pub fn reorder_folder(
+        &mut self,
+        folder_id: FolderId,
+        new_index: usize,
+    ) -> Result<usize, CoreError> {
+        let (scope, parent) = {
+            let folder = self
+                .folders
+                .get(&folder_id)
+                .ok_or(CoreError::UnknownFolder(folder_id))?;
+            (folder.scope, folder.parent_folder_id)
+        };
+        let list = if let Some(pid) = parent {
+            &mut self
+                .folders
+                .get_mut(&pid)
+                .ok_or(CoreError::UnknownFolder(pid))?
+                .child_folders
+        } else {
+            self.top_level_folders
+                .get_mut(&scope)
+                .ok_or(CoreError::UnknownFolder(folder_id))?
+        };
+        let Some(pos) = list.iter().position(|&id| id == folder_id) else {
+            return Err(CoreError::UnknownFolder(folder_id));
+        };
+        let id = list.remove(pos);
+        let clamped = new_index.min(list.len());
+        list.insert(clamped, id);
+        Ok(clamped)
     }
 
     pub fn toggle_folder(&mut self, folder_id: FolderId) -> Result<bool, CoreError> {
@@ -2656,6 +2729,250 @@ impl BrowserState {
         Ok(outcome)
     }
 
+    /// Atomically validate and apply a batch of [`OrgBatchStep`] operations
+    /// supporting intra-batch folder references (`ref_name`) in one undoable transaction.
+    pub fn apply_organization_steps<'e>(
+        &mut self,
+        label: impl Into<String>,
+        steps: &[OrgBatchStep],
+        dry_run: bool,
+        mut engine: Option<&mut (dyn Engine + 'e)>,
+    ) -> Result<(BatchOutcome, BTreeMap<String, FolderId>), CoreError> {
+        let mut scratch = self.clone();
+        let mut preview_outcome = BatchOutcome {
+            batch_id: None,
+            dry_run,
+            ..BatchOutcome::default()
+        };
+        let mut preview_inverse = Vec::new();
+        let mut preview_refs = BTreeMap::new();
+        for step in steps {
+            scratch.execute_org_step(
+                step,
+                None,
+                &mut preview_outcome,
+                &mut preview_inverse,
+                &mut preview_refs,
+            )?;
+        }
+        if dry_run {
+            return Ok((preview_outcome, preview_refs));
+        }
+
+        let mut outcome = BatchOutcome {
+            batch_id: None,
+            dry_run: false,
+            ..BatchOutcome::default()
+        };
+        let mut inverse_ops = Vec::new();
+        let mut refs = BTreeMap::new();
+        for step in steps {
+            self.execute_org_step(
+                step,
+                engine.as_deref_mut(),
+                &mut outcome,
+                &mut inverse_ops,
+                &mut refs,
+            )?;
+        }
+        let batch_id = self.push_transaction(label.into(), inverse_ops);
+        outcome.batch_id = Some(batch_id);
+        Ok((outcome, refs))
+    }
+
+    fn resolve_step_folder_ref(
+        folder_id: Option<FolderId>,
+        folder_ref: Option<&str>,
+        refs: &BTreeMap<String, FolderId>,
+    ) -> Result<FolderId, CoreError> {
+        if let Some(id) = folder_id {
+            return Ok(id);
+        }
+        if let Some(name) = folder_ref {
+            if let Some(&id) = refs.get(name) {
+                return Ok(id);
+            }
+            return Err(CoreError::InvalidName(format!(
+                "unknown intra-batch folder ref '{name}'"
+            )));
+        }
+        Err(CoreError::InvalidName("missing folder_id".into()))
+    }
+
+    fn execute_org_step<'e>(
+        &mut self,
+        step: &OrgBatchStep,
+        engine: Option<&mut (dyn Engine + 'e)>,
+        outcome: &mut BatchOutcome,
+        inverse_ops: &mut Vec<InverseOrgOp>,
+        refs: &mut BTreeMap<String, FolderId>,
+    ) -> Result<(), CoreError> {
+        match step {
+            OrgBatchStep::CreateFolder {
+                scope,
+                parent_folder_id,
+                parent_ref,
+                title,
+                kind,
+                collapsed,
+                ref_name,
+            } => {
+                let resolved_parent = if parent_folder_id.is_some() || parent_ref.is_some() {
+                    Some(Self::resolve_step_folder_ref(
+                        *parent_folder_id,
+                        parent_ref.as_deref(),
+                        refs,
+                    )?)
+                } else {
+                    None
+                };
+                if let Some(name) = ref_name
+                    && (name.trim().is_empty() || refs.contains_key(name))
+                {
+                    return Err(CoreError::InvalidName(format!(
+                        "invalid or duplicate folder ref '{name}'"
+                    )));
+                }
+                let before = outcome.created_folders.len();
+                self.execute_org_op(
+                    &OrgOp::CreateFolder {
+                        scope: *scope,
+                        parent_folder_id: resolved_parent,
+                        title: title.clone(),
+                        kind: *kind,
+                        collapsed: *collapsed,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+                if let Some(name) = ref_name
+                    && let Some(&fid) = outcome.created_folders.get(before)
+                {
+                    refs.insert(name.clone(), fid);
+                }
+            }
+            OrgBatchStep::RenameFolder {
+                folder_id,
+                folder_ref,
+                new_title,
+            } => {
+                let fid = Self::resolve_step_folder_ref(*folder_id, folder_ref.as_deref(), refs)?;
+                self.execute_org_op(
+                    &OrgOp::RenameFolder {
+                        folder_id: fid,
+                        new_title: new_title.clone(),
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::MoveFolder {
+                folder_id,
+                folder_ref,
+                new_parent,
+                new_parent_ref,
+            } => {
+                let fid = Self::resolve_step_folder_ref(*folder_id, folder_ref.as_deref(), refs)?;
+                let parent = if new_parent.is_some() || new_parent_ref.is_some() {
+                    Some(Self::resolve_step_folder_ref(
+                        *new_parent,
+                        new_parent_ref.as_deref(),
+                        refs,
+                    )?)
+                } else {
+                    None
+                };
+                self.execute_org_op(
+                    &OrgOp::MoveFolder {
+                        folder_id: fid,
+                        new_parent: parent,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::ReorderFolder {
+                folder_id,
+                folder_ref,
+                new_index,
+            } => {
+                let fid = Self::resolve_step_folder_ref(*folder_id, folder_ref.as_deref(), refs)?;
+                self.execute_org_op(
+                    &OrgOp::ReorderFolder {
+                        folder_id: fid,
+                        new_index: *new_index,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::ToggleFolder {
+                folder_id,
+                folder_ref,
+                collapsed,
+            } => {
+                let fid = Self::resolve_step_folder_ref(*folder_id, folder_ref.as_deref(), refs)?;
+                self.execute_org_op(
+                    &OrgOp::ToggleFolder {
+                        folder_id: fid,
+                        collapsed: *collapsed,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::MoveTabToFolder {
+                tab_id,
+                target_folder,
+                target_folder_ref,
+            } => {
+                let target = if target_folder.is_some() || target_folder_ref.is_some() {
+                    Some(Self::resolve_step_folder_ref(
+                        *target_folder,
+                        target_folder_ref.as_deref(),
+                        refs,
+                    )?)
+                } else {
+                    None
+                };
+                self.execute_org_op(
+                    &OrgOp::MoveTabToFolder {
+                        tab_id: *tab_id,
+                        target_folder: target,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::ReorderTab {
+                window_id,
+                tab_id,
+                new_index,
+            } => {
+                self.execute_org_op(
+                    &OrgOp::ReorderTab {
+                        window_id: *window_id,
+                        tab_id: *tab_id,
+                        new_index: *new_index,
+                    },
+                    engine,
+                    outcome,
+                    inverse_ops,
+                )?;
+            }
+            OrgBatchStep::Raw(op) => {
+                self.execute_org_op(op, engine, outcome, inverse_ops)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Undo the most recent atomic organization transaction (`Ctrl+Z`).
     pub fn undo_last_organization(&mut self) -> Result<BatchId, CoreError> {
         let tx = self.undo_stack.pop().ok_or(CoreError::NothingToUndo)?;
@@ -2747,6 +3064,26 @@ impl BrowserState {
                     old_index,
                 });
             }
+            OrgOp::ReorderFolder {
+                folder_id,
+                new_index,
+            } => {
+                let (scope, parent) = {
+                    let f = self
+                        .folders
+                        .get(folder_id)
+                        .ok_or(CoreError::UnknownFolder(*folder_id))?;
+                    (f.scope, f.parent_folder_id)
+                };
+                let old_index = self.folder_index_in_parent(*folder_id, scope, parent);
+                self.reorder_folder(*folder_id, *new_index)?;
+                inverse_ops.push(InverseOrgOp::RestoreFolderOrder {
+                    folder_id: *folder_id,
+                    scope,
+                    parent,
+                    old_index,
+                });
+            }
             OrgOp::ToggleFolder {
                 folder_id,
                 collapsed,
@@ -2768,6 +3105,41 @@ impl BrowserState {
                 self.snapshot_folder_tree(*folder_id, &mut folders, &mut pins)?;
                 self.delete_folder(*folder_id)?;
                 inverse_ops.push(InverseOrgOp::RestoreDeletedFolder { folders, pins });
+            }
+            OrgOp::MoveTabToFolder {
+                tab_id,
+                target_folder,
+            } => {
+                let (old_folder, old_pin_id) = {
+                    let tab = self
+                        .tabs
+                        .get(tab_id)
+                        .ok_or(CoreError::UnknownTab(*tab_id))?;
+                    (tab.folder_id, tab.pin_id)
+                };
+                let old_folder_index = old_folder.and_then(|fid| {
+                    self.folders
+                        .get(&fid)
+                        .and_then(|f| f.tabs.iter().position(|&id| id == *tab_id))
+                });
+                let old_pin = old_pin_id.and_then(|pid| {
+                    let pin = self.pins.get(&pid)?.clone();
+                    let idx = self.pin_index_in_container(pid, pin.scope, pin.folder_id);
+                    Some((pin, idx))
+                });
+                self.move_tab_to_folder(*tab_id, *target_folder)?;
+                let new_pin_id = self.tabs.get(tab_id).and_then(|t| t.pin_id);
+                let created_pin_id = new_pin_id.filter(|pid| Some(*pid) != old_pin_id);
+                if let Some(pid) = created_pin_id {
+                    outcome.created_pins.push(pid);
+                }
+                inverse_ops.push(InverseOrgOp::RestoreTabFolder {
+                    tab_id: *tab_id,
+                    old_folder,
+                    old_folder_index,
+                    old_pin,
+                    created_pin_id,
+                });
             }
             OrgOp::AddPin {
                 scope,
@@ -3004,6 +3376,16 @@ impl BrowserState {
                         }
                     }
                 }
+                InverseOrgOp::RestoreFolderOrder {
+                    folder_id,
+                    scope,
+                    parent,
+                    old_index,
+                } => {
+                    if self.folders.contains_key(&folder_id) {
+                        self.reposition_folder_in_parent(folder_id, scope, parent, old_index);
+                    }
+                }
                 InverseOrgOp::RestoreFolderCollapsed {
                     folder_id,
                     old_collapsed,
@@ -3035,6 +3417,57 @@ impl BrowserState {
                     }
                     for (pin, idx) in pins {
                         self.restore_pin_at(pin, idx);
+                    }
+                }
+                InverseOrgOp::RestoreTabFolder {
+                    tab_id,
+                    old_folder,
+                    old_folder_index,
+                    old_pin,
+                    created_pin_id,
+                } => {
+                    if !self.tabs.contains_key(&tab_id) {
+                        continue;
+                    }
+                    if let Some(cur_fid) = self.tabs.get(&tab_id).and_then(|t| t.folder_id) {
+                        if let Some(f) = self.folders.get_mut(&cur_fid) {
+                            f.tabs.retain(|&id| id != tab_id);
+                        }
+                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                            tab.folder_id = None;
+                        }
+                    }
+                    if let Some(new_pid) = created_pin_id
+                        && self.pins.contains_key(&new_pid)
+                    {
+                        let _ = self.unpin(new_pid)?;
+                    }
+                    if let Some((mut pin, old_idx)) = old_pin {
+                        let pid = pin.id;
+                        if self.pins.contains_key(&pid) {
+                            let scope = pin.scope;
+                            let target_folder = pin.folder_id;
+                            let _ = self.move_pin(pid, target_folder);
+                            self.reposition_pin_in_container(pid, scope, target_folder, old_idx);
+                        } else {
+                            pin.tab_id = Some(tab_id);
+                            self.restore_pin_at(pin, old_idx);
+                            if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                                tab.pin_id = Some(pid);
+                            }
+                        }
+                    }
+                    if let Some(prev_fid) = old_folder
+                        && let Some(folder) = self.folders.get_mut(&prev_fid)
+                    {
+                        folder.tabs.retain(|&id| id != tab_id);
+                        let pos = old_folder_index
+                            .unwrap_or(folder.tabs.len())
+                            .min(folder.tabs.len());
+                        folder.tabs.insert(pos, tab_id);
+                        if let Some(tab) = self.tabs.get_mut(&tab_id) {
+                            tab.folder_id = Some(prev_fid);
+                        }
                     }
                 }
                 InverseOrgOp::RemoveCreatedPin { pin_id } => {

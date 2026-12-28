@@ -87,7 +87,8 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
         return;
     }
     // A live request must never perform a real action when asked for a preview.
-    if request.dry_run {
+    // Only `organization.apply` implements a safe scratch-clone `--dry-run` preview.
+    if request.dry_run && request.action.as_str() != "organization.apply" {
         let _ = envelope.reply_tx.send(ActionResponse::err(
             request,
             ActionStatus::Unsupported,
@@ -327,9 +328,26 @@ pub(super) fn dispatch(mut envelope: BrokerRequestEnvelope, cx: &mut App) {
                 "window.list" | "tabs.list" | "tab.list" | "capabilities" | "shell.ui_tree" => true,
                 _ => explicit || mode == WindowMode::Browser,
             };
-            let cross_workspace = owner
+            let org_action = matches!(
+                action,
+                "organization.snapshot"
+                    | "organization.apply"
+                    | "organization.undo"
+                    | "folder.create"
+                    | "folder.rename"
+                    | "folder.move"
+                    | "folder.reorder"
+                    | "folder.toggle"
+                    | "tab.move"
+                    | "tab.reorder"
+                    | "tab.list"
+                    | "tabs.list"
+            );
+            let cross_workspace = (owner
                 && (matches!(action, "tab.list" | "tabs.list")
-                    || (requested_tab.is_some() && matches!(action, "tab.activate" | "tab.focus")));
+                    || (requested_tab.is_some()
+                        && matches!(action, "tab.activate" | "tab.focus"))))
+                || org_action;
             let matches_window = |id: omasium_core::WindowId| {
                 requested_window.is_none_or(|raw| raw == id.to_string())
                     && (id == ctrl.window_id() || (cross_workspace && discoverable(shell, id)))

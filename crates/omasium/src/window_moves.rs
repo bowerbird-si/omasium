@@ -396,72 +396,270 @@ impl Shell {
     fn broker_move(
         &mut self,
         req: &omasium_protocol::ActionRequest,
+        caller: &omasium_broker::CallerIdentity,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Option<Value> {
+    ) -> Result<Value, Box<ActionResponse>> {
+        let err = |status: ActionStatus, code: &str, msg: String| {
+            Box::new(ActionResponse::err(req, status, code, msg))
+        };
         // Moves require an explicit source tab. An invalid destination must not
         // fall through to a different window, even when focus has changed.
         let args = &req.args;
-        let tab: TabId = req
+        let Some(tab) = req
             .target
             .tab_id
             .as_deref()
-            .or_else(|| args["tab_id"].as_str())?
-            .parse()
-            .ok()?;
-        if req.action.as_str() == "tab.reorder" {
-            let index = usize::try_from(args["index"].as_u64()?).ok()?;
-            let undo = self.return_slot(tab);
-            self.controller.reorder_tab(tab, index).ok()?;
-            self.remember_local(undo, cx);
-            let id = self.controller.window_id();
-            return Some(
-                json!({"tab_id":tab.to_string(), "window_id":id.to_string(), "index":self.controller.state().window(id)?.tab_index(tab)}),
-            );
-        }
-        let view = self.controller.tab(tab)?.view_id.map(ViewId::raw);
-        if let Some(folder) = args.get("folder_id") {
-            if req.action.as_str() != "tab.move" || args.get("window_id").is_some() {
-                return None;
+            .or_else(|| args.get("tab_id").and_then(Value::as_str))
+            .and_then(|raw| raw.parse::<TabId>().ok())
+        else {
+            return Err(err(
+                ActionStatus::StaleTarget,
+                "invalid_tab_id",
+                "Specify a valid target tab_id".into(),
+            ));
+        };
+        let Some(tab_meta) = self.controller.tab(tab).map(|t| {
+            (
+                t.window_id,
+                t.is_private,
+                t.profile_id,
+                t.view_id.map(ViewId::raw),
+            )
+        }) else {
+            return Err(err(
+                ActionStatus::StaleTarget,
+                "unknown_tab",
+                format!("tab {tab} does not exist"),
+            ));
+        };
+        let (tab_window_id, tab_is_private, tab_profile_id, view) = tab_meta;
+        if !caller.is_owner() {
+            if tab_is_private
+                || self
+                    .controller
+                    .state()
+                    .window(tab_window_id)
+                    .is_some_and(|w| w.is_private())
+            {
+                return Err(err(
+                    ActionStatus::Denied,
+                    "private_tab_forbidden",
+                    "Private tabs cannot be moved or reordered by external clients".into(),
+                ));
             }
-            let folder = folder.as_str()?.parse().ok()?;
-            let undo = self.return_slot(tab);
-            self.controller.move_tab_to_folder(tab, Some(folder)).ok()?;
-            self.remember_local(undo, cx);
-            return Some(
-                json!({"tab_id":tab.to_string(), "folder_id":folder.to_string(), "moved":true}),
-            );
+            if tab_profile_id != self.controller.active_profile_id() {
+                return Err(err(
+                    ActionStatus::Denied,
+                    "wrong_profile",
+                    "Target tab is outside the approved profile".into(),
+                ));
+            }
         }
-        let destination: WindowId = args["window_id"].as_str()?.parse().ok()?;
+        if req.action.as_str() == "tab.reorder" {
+            let Some(index) = args
+                .get("index")
+                .and_then(Value::as_u64)
+                .and_then(|v| usize::try_from(v).ok())
+            else {
+                return Err(err(
+                    ActionStatus::Unsupported,
+                    "missing_parameter",
+                    "tab.reorder requires integer parameter 'index'".into(),
+                ));
+            };
+            let undo = self.return_slot(tab);
+            let final_index = self
+                .controller
+                .reorder_tab_in_window(tab_window_id, tab, index)
+                .map_err(|e| {
+                    err(
+                        ActionStatus::Unsupported,
+                        "tab_reorder_failed",
+                        e.to_string(),
+                    )
+                })?;
+            self.remember_local(undo, cx);
+            return Ok(json!({
+                "tab_id": tab.to_string(),
+                "window_id": tab_window_id.to_string(),
+                "index": final_index,
+            }));
+        }
+
+        let explicit_folder_arg = args.get("folder_id").or_else(|| args.get("folder"));
+        let target_folder_ref = req.target.folder_id.as_deref();
+        if explicit_folder_arg.is_some() || target_folder_ref.is_some() {
+            if req.action.as_str() != "tab.move" || args.get("window_id").is_some() {
+                return Err(err(
+                    ActionStatus::Unsupported,
+                    "invalid_destination",
+                    "Specify a tab and one compatible destination".into(),
+                ));
+            }
+            let target_folder: Option<FolderId> = match explicit_folder_arg {
+                Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.parse::<FolderId>().map_err(|_| {
+                    err(
+                        ActionStatus::StaleTarget,
+                        "invalid_folder_id",
+                        format!("malformed folder_id '{s}'"),
+                    )
+                })?),
+                Some(_) => {
+                    return Err(err(
+                        ActionStatus::Unsupported,
+                        "invalid_folder_id",
+                        "folder_id must be a FolderId string or null".into(),
+                    ));
+                }
+                None => Some(
+                    target_folder_ref
+                        .expect("checked above")
+                        .parse::<FolderId>()
+                        .map_err(|_| {
+                            err(
+                                ActionStatus::StaleTarget,
+                                "invalid_folder_id",
+                                "malformed target folder_id".into(),
+                            )
+                        })?,
+                ),
+            };
+            if let Some(fid) = target_folder {
+                let Some(folder) = self.controller.folder(fid) else {
+                    return Err(err(
+                        ActionStatus::StaleTarget,
+                        "unknown_folder",
+                        format!("folder {fid} does not exist"),
+                    ));
+                };
+                if !caller.is_owner() {
+                    let allowed_scope = match folder.scope {
+                        omasium_core::OrgScope::Window(wid) => self
+                            .controller
+                            .state()
+                            .window(wid)
+                            .is_some_and(|w| !w.is_private()),
+                        omasium_core::OrgScope::Workspace(ws_id) => {
+                            self.controller.state().workspace(ws_id).is_some_and(|ws| {
+                                ws.assigned_profile_id
+                                    .is_none_or(|p| p == self.controller.active_profile_id())
+                            })
+                        }
+                    };
+                    if !allowed_scope {
+                        return Err(err(
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Destination folder is Private or outside the approved profile".into(),
+                        ));
+                    }
+                }
+            }
+            let undo = self.return_slot(tab);
+            self.controller
+                .move_tab_to_folder(tab, target_folder)
+                .map_err(|e| err(ActionStatus::Unsupported, "tab_move_failed", e.to_string()))?;
+            self.remember_local(undo, cx);
+            return Ok(json!({
+                "tab_id": tab.to_string(),
+                "folder_id": target_folder.map(|f| f.to_string()),
+                "moved": true,
+            }));
+        }
+
+        if !caller.is_owner() {
+            return Err(err(
+                ActionStatus::Denied,
+                "owner_only_action",
+                "External organize grants may only move tabs into folders (supply folder_id), not across windows".into(),
+            ));
+        }
+
+        let Some(destination) = args
+            .get("window_id")
+            .and_then(Value::as_str)
+            .and_then(|s| s.parse::<WindowId>().ok())
+        else {
+            return Err(err(
+                ActionStatus::Unsupported,
+                "window_action_failed",
+                "Specify a tab and one compatible destination. A split needs an unpaired active tab.".into(),
+            ));
+        };
         let split = match args.get("mode") {
             None => None,
             Some(mode) if mode == "tab" => None,
             Some(mode) if mode == "split" && req.action.as_str() == "tab.attach" => {
-                Some(split_options(args)?)
+                match split_options(args) {
+                    Some(opts) => Some(opts),
+                    None => {
+                        return Err(err(
+                            ActionStatus::Unsupported,
+                            "window_action_failed",
+                            "Invalid split options".into(),
+                        ));
+                    }
+                }
             }
-            _ => return None,
+            _ => {
+                return Err(err(
+                    ActionStatus::Unsupported,
+                    "window_action_failed",
+                    "Invalid attach mode".into(),
+                ));
+            }
         };
         if split.is_none() && (args.get("axis").is_some() || args.get("ratio").is_some()) {
-            return None;
+            return Err(err(
+                ActionStatus::Unsupported,
+                "window_action_failed",
+                "axis/ratio require split mode".into(),
+            ));
         }
-        self.move_to_browser(tab, Some(destination), split, None, window, cx)
-            .then(|| {
-                json!({
-                    "tab_id":tab.to_string(), "view_id":view, "window_id":destination.to_string(),
-                    "moved":true, "attached":true, "split":split.is_some(),
-                })
-            })
+        if self.move_to_browser(tab, Some(destination), split, None, window, cx) {
+            Ok(json!({
+                "tab_id": tab.to_string(),
+                "view_id": view,
+                "window_id": destination.to_string(),
+                "moved": true,
+                "attached": true,
+                "split": split.is_some(),
+            }))
+        } else {
+            Err(err(
+                ActionStatus::Unsupported,
+                "window_action_failed",
+                "Specify a tab and one compatible destination. A split needs an unpaired active tab.".into(),
+            ))
+        }
     }
 
     pub(super) fn handle_window_broker_action(
         &mut self,
         env: BrokerRequestEnvelope,
+        approved_organize: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         use omasium_protocol::ActionResponse;
         let req = &env.request;
-        if !env.caller.is_owner() {
+        if req.dry_run {
+            let _ = env.reply_tx.send(ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "dry_run_unsupported",
+                format!(
+                    "--dry-run is only supported for organization.apply (not '{}')",
+                    req.action
+                ),
+            ));
+            return;
+        }
+        let external_org_allowed =
+            approved_organize && matches!(req.action.as_str(), "tab.move" | "tab.reorder");
+        if !env.caller.is_owner() && !external_org_allowed {
             let _ = env.reply_tx.send(ActionResponse::err(
                 req,
                 ActionStatus::Denied,
@@ -480,13 +678,13 @@ impl Shell {
             "tab.attach" | "tab.move" | "tab.reorder"
                 if self.window_mode == WindowMode::Browser =>
             {
-                if let Some(result) = self.broker_move(req, window, cx) {
-                    let _ = env.reply_tx.send(ActionResponse::ok(req, result));
-                } else {
-                    fail(
-                        Some(env),
-                        "Specify a tab and one compatible destination. A split needs an unpaired active tab.",
-                    );
+                match self.broker_move(req, &env.caller, window, cx) {
+                    Ok(result) => {
+                        let _ = env.reply_tx.send(ActionResponse::ok(req, result));
+                    }
+                    Err(resp) => {
+                        let _ = env.reply_tx.send(*resp);
+                    }
                 }
             }
             "tab.split" | "tab.swap_panes" | "tab.flip_split" | "tab.unsplit"

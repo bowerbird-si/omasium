@@ -801,10 +801,11 @@ fn cmd_call<W1: Write, W2: Write>(
         use_focused: args.focused,
     };
 
-    // With an explicit destination in --args, --window remains a source guard.
+    // With an explicit destination in --args (or --folder), --window remains a source guard.
     if matches!(action_id.as_str(), "tab.move" | "tab.attach")
         && parsed_args.get("window_id").is_none()
         && parsed_args.get("folder_id").is_none()
+        && target.folder_id.is_none()
         && let Some(destination) = target.window_id.take()
     {
         parsed_args["window_id"] = Value::String(destination);

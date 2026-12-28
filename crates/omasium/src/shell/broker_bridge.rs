@@ -8,6 +8,7 @@
 //! `async_channel` so `omasium-ctl`, `BrokerClient`, and the embedded `Agent` tab
 //! can drive the live browser safely.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, BufRead, BufReader, Write};
@@ -27,7 +28,9 @@ use omasium_broker::{
     WireServerMessage, default_socket_path,
 };
 use omasium_config::{OmasiumConfig, PanelTab};
-use omasium_core::TabId;
+use omasium_core::{
+    BatchId, FolderId, FolderKind, OrgBatchStep, OrgOp, OrgScope, TabId, WindowId, WorkspaceId,
+};
 use omasium_engine::{EngineCapabilities, ViewId};
 use omasium_library::ReadingListFilter;
 use omasium_omarchy::{HyprlandClient, MprisController};
@@ -897,14 +900,7 @@ pub fn dispatch_broker_action(
     )
 }
 
-/// Execute an authenticated [`ActionRequest`] with explicit Private Step suspension
-/// enforcement (`docs/auth-extensions.md` §4.3).
-///
-/// While `private_step_suspended` is `true` (for example while the GPUI Passkey
-/// Modal is active), ALL external CLI / MCP / Agent actions other than
-/// `capabilities` are halted immediately with `ActionStatus::Denied`
-/// (`"private_step_suspended"`), and any attempt to drive or invoke passkey
-/// modals over the broker socket is unconditionally denied.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn dispatch_broker_action_with_private_step(
     caller: &CallerIdentity,
@@ -917,6 +913,44 @@ pub fn dispatch_broker_action_with_private_step(
     private_step_suspended: bool,
     approved_browser_access: bool,
 ) -> (ActionResponse, BrokerUiEffects) {
+    let access = crate::agent_access::ExternalAccessOutcome {
+        browse: approved_browser_access,
+        organize: false,
+        client_key: None,
+    };
+    let mut batches = BTreeMap::new();
+    dispatch_broker_action_with_access(
+        caller,
+        req,
+        controller,
+        panel,
+        mpris,
+        config,
+        config_dir,
+        private_step_suspended,
+        &access,
+        &mut batches,
+    )
+}
+
+/// Execute an authenticated [`ActionRequest`] with explicit Private Step suspension
+/// enforcement (`docs/auth-extensions.md` §4.3) and separated Browse vs Organize
+/// external grants (`docs/organization.md` §6).
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_broker_action_with_access(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    panel: &mut RightPanelState,
+    mpris: Option<&MprisController>,
+    config: &OmasiumConfig,
+    config_dir: &Path,
+    private_step_suspended: bool,
+    external_access: &crate::agent_access::ExternalAccessOutcome,
+    client_org_batches: &mut BTreeMap<BatchId, String>,
+) -> (ActionResponse, BrokerUiEffects) {
+    let approved_browser_access = external_access.browse;
+    let approved_organize_access = external_access.organize;
     let mut effects = BrokerUiEffects::default();
 
     if req.protocol_version != PROTOCOL_VERSION {
@@ -967,12 +1001,15 @@ pub fn dispatch_broker_action_with_private_step(
             SessionCapabilities {
                 caller_kind: caller.summary().kind,
                 can_access_private_windows: false,
-                can_mutate_organization: false,
+                can_mutate_organization: approved_organize_access && !private_step_suspended,
                 can_mutate_tabs: approved_browser_access && !private_step_suspended,
                 can_access_owner_only: false,
                 private_step_suspended,
-                granted_actions: if approved_browser_access && !private_step_suspended {
-                    crate::agent_access::actions()
+                granted_actions: if !private_step_suspended {
+                    crate::agent_access::granted_actions_for(
+                        approved_browser_access,
+                        approved_organize_access,
+                    )
                 } else {
                     vec![]
                 },
@@ -1079,7 +1116,17 @@ pub fn dispatch_broker_action_with_private_step(
 
     // 2. Enforce strict authority boundary: non-owner external clients cannot mutate
     //    or inspect owner tabs, notes, extensions, vault, shield, or Private windows.
-    if !caller.is_owner() && !(approved_browser_access && crate::agent_access::eligible(action)) {
+    //    Browsing grants and Organize grants are strictly separate and never escalate.
+    let external_allowed = if caller.is_owner() {
+        true
+    } else if matches!(action, "tab.list" | "tabs.list") {
+        approved_browser_access || approved_organize_access
+    } else if crate::agent_access::is_organize_only(action) {
+        approved_organize_access
+    } else {
+        approved_browser_access && crate::agent_access::eligible(action)
+    };
+    if !external_allowed {
         return (
             ActionResponse::err(
                 req,
@@ -1090,6 +1137,19 @@ pub fn dispatch_broker_action_with_private_step(
                     action,
                     caller.summary().kind
                 ),
+            ),
+            effects,
+        );
+    }
+
+    // Refuse `--dry-run` cleanly without mutating state for actions that do not support it.
+    if req.dry_run && action != "organization.apply" {
+        return (
+            ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "dry_run_unsupported",
+                format!("--dry-run is only supported for organization.apply (not '{action}')"),
             ),
             effects,
         );
@@ -1113,7 +1173,107 @@ pub fn dispatch_broker_action_with_private_step(
         }
         "tab.list" | "tabs.list" => {
             let active_id = controller.active_tab_id();
-            let mut tabs = tab_summaries(controller);
+            let filter_window = req
+                .target
+                .window_id
+                .as_deref()
+                .or_else(|| req.args.get("window_id").and_then(Value::as_str));
+            let filter_workspace = req
+                .target
+                .workspace_id
+                .as_deref()
+                .or_else(|| req.args.get("workspace_id").and_then(Value::as_str))
+                .or_else(|| req.args.get("workspace").and_then(Value::as_str));
+            if !caller.is_owner()
+                && filter_workspace.is_some_and(|w| w.eq_ignore_ascii_case("private"))
+            {
+                return (
+                    ActionResponse::err(
+                        req,
+                        ActionStatus::Denied,
+                        "private_window_forbidden",
+                        "Private windows are strictly excluded from tab.list",
+                    ),
+                    effects,
+                );
+            }
+            let mut tabs = if caller.is_owner() || approved_organize_access {
+                let filter_win_id = match filter_window {
+                    Some(raw) => match WindowId::from_str(raw) {
+                        Ok(wid) => {
+                            if !caller.is_owner()
+                                && controller
+                                    .state()
+                                    .window(wid)
+                                    .is_some_and(|w| w.is_private())
+                            {
+                                return (
+                                    ActionResponse::err(
+                                        req,
+                                        ActionStatus::Denied,
+                                        "private_window_forbidden",
+                                        "Private windows are strictly excluded from tab.list",
+                                    ),
+                                    effects,
+                                );
+                            }
+                            Some(wid)
+                        }
+                        Err(_) => {
+                            return (
+                                ActionResponse::err(
+                                    req,
+                                    ActionStatus::StaleTarget,
+                                    "invalid_window_id",
+                                    format!("malformed window_id '{raw}'"),
+                                ),
+                                effects,
+                            );
+                        }
+                    },
+                    None => None,
+                };
+                let mut rows = Vec::new();
+                for win in controller.state().windows() {
+                    if !caller.is_owner() && !window_visible_to_organize(caller, controller, win) {
+                        continue;
+                    }
+                    if filter_win_id.is_some_and(|fw| win.id != fw) {
+                        continue;
+                    }
+                    if let Some(fws) = filter_workspace {
+                        let matches = if let Ok(ws_id) = WorkspaceId::from_str(fws) {
+                            win.workspace_id == Some(ws_id)
+                        } else {
+                            window_workspace_name(controller, win).eq_ignore_ascii_case(fws)
+                                || (win.workspace_id.is_none()
+                                    && (fws.eq_ignore_ascii_case("main")
+                                        || fws.eq_ignore_ascii_case("default")))
+                        };
+                        if !matches {
+                            continue;
+                        }
+                    }
+                    rows.extend(workspace_tabs(controller, win.id));
+                }
+                rows
+            } else {
+                // Browse-only external clients stay strictly scoped to the active window.
+                if let Some(raw) = filter_window
+                    && raw != controller.window_id().to_string()
+                {
+                    return (
+                        ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_window",
+                            "Browse-only grants are scoped to the active workspace window",
+                        ),
+                        effects,
+                    );
+                }
+                tab_summaries(controller)
+            };
             if !caller.is_owner() {
                 tabs.retain(|row| {
                     row["tab_id"]
@@ -1940,6 +2100,30 @@ pub fn dispatch_broker_action_with_private_step(
                 json!({ "rules": serde_json::to_value(rules).unwrap_or_else(|_| json!([])) }),
             )
         }
+        // --- Tab & Rail Folder Organization (`organization.snapshot`, `folder.*`, `organization.apply`, `organization.undo`) ---
+        "organization.snapshot" => dispatch_live_organization_snapshot(caller, req, controller),
+        "folder.create" => dispatch_live_folder_create(caller, req, controller, &mut effects),
+        "folder.rename" => dispatch_live_folder_rename(caller, req, controller, &mut effects),
+        "folder.move" => dispatch_live_folder_move(caller, req, controller, &mut effects),
+        "folder.reorder" => dispatch_live_folder_reorder(caller, req, controller, &mut effects),
+        "folder.toggle" => dispatch_live_folder_toggle(caller, req, controller, &mut effects),
+        "organization.apply" => dispatch_live_organization_apply(
+            caller,
+            external_access.client_key.as_deref(),
+            req,
+            controller,
+            client_org_batches,
+            &mut effects,
+        ),
+        "organization.undo" => dispatch_live_organization_undo(
+            caller,
+            external_access.client_key.as_deref(),
+            req,
+            controller,
+            client_org_batches,
+            &mut effects,
+        ),
+
         "auth.passkey_check" => {
             let env = omasium_webauthn::check_linux_passkey_environment();
             ActionResponse::ok(req, serde_json::to_value(env).unwrap_or_else(|_| json!({})))
@@ -1988,10 +2172,22 @@ pub(crate) fn workspace_tabs(
     id: omasium_core::WindowId,
 ) -> Vec<Value> {
     let active_id = controller.active_tab_id();
+    let default_ws_name = controller.active_profile_name();
     controller
         .state()
         .window(id)
         .map(|w| {
+            let workspace_name = if w.is_private() {
+                "Private".to_owned()
+            } else if let Some(ws_id) = w.workspace_id {
+                controller
+                    .state()
+                    .workspace(ws_id)
+                    .map(|ws| ws.name.clone())
+                    .unwrap_or_else(|| default_ws_name.clone())
+            } else {
+                default_ws_name.clone()
+            };
             w.tabs
                 .iter()
                 .enumerate()
@@ -2004,12 +2200,16 @@ pub(crate) fn workspace_tabs(
                     let shield = tab
                         .view_id
                         .and_then(|vid| controller.view_shield_status(vid));
+                    let folder_id = controller.state().effective_tab_folder(tid);
                     Some(json!({
                         "index": idx,
                         "tab_id": tid.to_string(),
                         "window_id": tab.window_id.to_string(),
                         "workspace_id": w.workspace_id.map(|ws| ws.to_string()),
+                        "workspace_name": workspace_name,
                         "workspace_active": id == controller.window_id(),
+                        "folder_id": folder_id.map(|f| f.to_string()),
+                        "pin_id": tab.pin_id.map(|p| p.to_string()),
                         "url": tab.current_url,
                         "title": tab.title,
                         "is_active": active_id == Some(tid),
@@ -2026,6 +2226,1648 @@ pub(crate) fn workspace_tabs(
                 .collect()
         })
         .unwrap_or_default()
+}
+
+fn sanitize_external_url(raw: &str) -> String {
+    omasium_automation::redact_url_origin_path(raw)
+}
+
+fn sanitize_external_title(raw: &str) -> String {
+    if raw.starts_with("http://") || raw.starts_with("https://") {
+        omasium_automation::redact_url_origin_path(raw)
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn folder_kind_str(kind: FolderKind) -> &'static str {
+    match kind {
+        FolderKind::Pinned => "pinned",
+        FolderKind::Stashed => "stashed",
+        FolderKind::Dynamic => "dynamic",
+    }
+}
+
+fn window_visible_to_organize(
+    caller: &CallerIdentity,
+    controller: &ShellController,
+    win: &omasium_core::Window,
+) -> bool {
+    if win.is_private() {
+        return false;
+    }
+    if caller.is_owner() {
+        return true;
+    }
+    let active_profile = controller.active_profile_id();
+    if let Some(ws_id) = win.workspace_id
+        && let Some(ws) = controller.state().workspace(ws_id)
+        && let Some(assigned) = ws.assigned_profile_id
+    {
+        return assigned == active_profile;
+    }
+    win.tabs.is_empty()
+        || win.tabs.iter().any(|tid| {
+            controller
+                .tab(*tid)
+                .is_some_and(|t| !t.is_private && t.profile_id == active_profile)
+        })
+}
+
+fn window_workspace_name(controller: &ShellController, win: &omasium_core::Window) -> String {
+    if win.is_private() {
+        "Private".to_owned()
+    } else if let Some(ws_id) = win.workspace_id {
+        controller
+            .state()
+            .workspace(ws_id)
+            .map(|ws| ws.name.clone())
+            .unwrap_or_else(|| controller.active_profile_name())
+    } else {
+        controller.active_profile_name()
+    }
+}
+
+fn scope_visible_to_organize(
+    caller: &CallerIdentity,
+    controller: &ShellController,
+    scope: OrgScope,
+) -> bool {
+    match scope {
+        OrgScope::Window(wid) => controller
+            .state()
+            .window(wid)
+            .is_some_and(|w| window_visible_to_organize(caller, controller, w)),
+        OrgScope::Workspace(ws_id) => {
+            if caller.is_owner() {
+                return controller.state().workspace(ws_id).is_some();
+            }
+            let Some(ws) = controller.state().workspace(ws_id) else {
+                return false;
+            };
+            let active_profile = controller.active_profile_id();
+            if let Some(assigned) = ws.assigned_profile_id {
+                return assigned == active_profile;
+            }
+            controller.state().windows().into_iter().any(|w| {
+                w.workspace_id == Some(ws_id) && window_visible_to_organize(caller, controller, w)
+            })
+        }
+    }
+}
+
+fn resolve_live_org_scope(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+    window_override: Option<&str>,
+    workspace_override: Option<&str>,
+) -> Result<OrgScope, Box<ActionResponse>> {
+    if let Some(ws_raw) = workspace_override
+        .or(req.target.workspace_id.as_deref())
+        .or_else(|| req.args.get("workspace_id").and_then(Value::as_str))
+        .or_else(|| req.args.get("workspace").and_then(Value::as_str))
+    {
+        if ws_raw.eq_ignore_ascii_case("private") {
+            return Err(Box::new(ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "private_window_forbidden",
+                "Private windows and tabs cannot be organized by external clients",
+            )));
+        }
+        let ws_id = if let Ok(id) = WorkspaceId::from_str(ws_raw) {
+            Some(id)
+        } else {
+            controller
+                .state()
+                .workspaces()
+                .into_iter()
+                .find(|ws| ws.name.eq_ignore_ascii_case(ws_raw))
+                .map(|ws| ws.id)
+        };
+        if let Some(id) = ws_id {
+            let scope = OrgScope::Workspace(id);
+            if !scope_visible_to_organize(caller, controller, scope) {
+                return Err(Box::new(ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "wrong_profile",
+                    "Requested workspace is outside the approved profile",
+                )));
+            }
+            return Ok(scope);
+        }
+        if (ws_raw.eq_ignore_ascii_case(&controller.active_profile_name())
+            || ws_raw.eq_ignore_ascii_case("main")
+            || ws_raw.eq_ignore_ascii_case("default"))
+            && let Some(win) = controller
+                .state()
+                .windows()
+                .into_iter()
+                .find(|w| w.workspace_id.is_none() && !w.is_private())
+        {
+            let scope = OrgScope::Window(win.id);
+            if !scope_visible_to_organize(caller, controller, scope) {
+                return Err(Box::new(ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "wrong_profile",
+                    "Requested workspace is outside the approved profile",
+                )));
+            }
+            return Ok(scope);
+        }
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "unknown_workspace",
+            format!("unknown workspace '{ws_raw}'"),
+        )));
+    }
+
+    if let Some(win_raw) = window_override
+        .or(req.target.window_id.as_deref())
+        .or_else(|| req.args.get("window_id").and_then(Value::as_str))
+    {
+        let Ok(wid) = WindowId::from_str(win_raw) else {
+            return Err(Box::new(ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "invalid_window_id",
+                format!("malformed window_id '{win_raw}'"),
+            )));
+        };
+        let Some(win) = controller.state().window(wid) else {
+            return Err(Box::new(ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "unknown_window",
+                format!("window {wid} does not exist"),
+            )));
+        };
+        if win.is_private() {
+            return Err(Box::new(ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "private_window_forbidden",
+                "Private windows cannot be organized",
+            )));
+        }
+        if !window_visible_to_organize(caller, controller, win) {
+            return Err(Box::new(ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "wrong_profile",
+                "Target window is outside the approved profile",
+            )));
+        }
+        return Ok(win
+            .workspace_id
+            .map(OrgScope::Workspace)
+            .unwrap_or(OrgScope::Window(wid)));
+    }
+
+    if controller.is_private_workspace_active() {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "private_window_forbidden",
+            "Private windows cannot be organized",
+        )));
+    }
+    Ok(controller.active_org_scope())
+}
+
+fn resolve_live_folder_id(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+) -> Result<FolderId, Box<ActionResponse>> {
+    let raw = req
+        .target
+        .folder_id
+        .as_deref()
+        .or_else(|| req.args.get("folder_id").and_then(Value::as_str))
+        .ok_or_else(|| {
+            Box::new(ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "missing_parameter",
+                "missing target folder_id",
+            ))
+        })?;
+    let fid = FolderId::from_str(raw).map_err(|_| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "invalid_folder_id",
+            format!("malformed folder_id '{raw}'"),
+        ))
+    })?;
+    let folder = controller.folder(fid).ok_or_else(|| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "unknown_folder",
+            format!("folder {fid} does not exist"),
+        ))
+    })?;
+    if !scope_visible_to_organize(caller, controller, folder.scope) {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "wrong_profile",
+            "Target folder is outside the approved profile",
+        )));
+    }
+    Ok(fid)
+}
+
+fn folder_metadata_json(
+    controller: &ShellController,
+    folder: &omasium_core::Folder,
+    depth: u8,
+    index: usize,
+    window_id: Option<WindowId>,
+    workspace_id: Option<WorkspaceId>,
+    workspace_name: &str,
+) -> Value {
+    json!({
+        "folder_id": folder.id.to_string(),
+        "window_id": window_id.map(|w| w.to_string()),
+        "workspace_id": workspace_id.map(|w| w.to_string()),
+        "workspace_name": workspace_name,
+        "parent_folder_id": folder.parent_folder_id.map(|p| p.to_string()),
+        "title": folder.title,
+        "kind": folder_kind_str(folder.kind),
+        "collapsed": folder.collapsed,
+        "depth": depth,
+        "index": index,
+        "child_folder_ids": folder.child_folders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "tab_ids": folder.tabs.iter().filter(|tid| controller.tab(**tid).is_some_and(|t| !t.is_private)).map(ToString::to_string).collect::<Vec<_>>(),
+        "pin_ids": folder.pins.iter().map(ToString::to_string).collect::<Vec<_>>(),
+    })
+}
+
+fn dispatch_live_organization_snapshot(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+) -> ActionResponse {
+    let filter_window = req
+        .target
+        .window_id
+        .as_deref()
+        .or_else(|| req.args.get("window_id").and_then(Value::as_str));
+    let filter_workspace = req
+        .target
+        .workspace_id
+        .as_deref()
+        .or_else(|| req.args.get("workspace_id").and_then(Value::as_str))
+        .or_else(|| req.args.get("workspace").and_then(Value::as_str));
+
+    if filter_workspace.is_some_and(|w| w.eq_ignore_ascii_case("private")) {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "private_window_forbidden",
+            "Private windows are strictly excluded from organization.snapshot",
+        );
+    }
+    let filter_win_id = if let Some(raw) = filter_window {
+        let Ok(wid) = WindowId::from_str(raw) else {
+            return ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "invalid_window_id",
+                format!("malformed window_id '{raw}'"),
+            );
+        };
+        if controller
+            .state()
+            .window(wid)
+            .is_some_and(|w| w.is_private())
+        {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "private_window_forbidden",
+                "Private windows are strictly excluded from organization.snapshot",
+            );
+        }
+        Some(wid)
+    } else {
+        None
+    };
+
+    let active_profile = controller.active_profile_id();
+    let active_win_id = controller.window_id();
+    let is_external = !caller.is_owner();
+
+    let visible_windows: Vec<&omasium_core::Window> = controller
+        .state()
+        .windows()
+        .into_iter()
+        .filter(|w| window_visible_to_organize(caller, controller, w))
+        .filter(|w| filter_win_id.is_none_or(|fw| w.id == fw))
+        .filter(|w| {
+            let Some(fws) = filter_workspace else {
+                return true;
+            };
+            if let Ok(ws_id) = WorkspaceId::from_str(fws) {
+                w.workspace_id == Some(ws_id)
+            } else {
+                window_workspace_name(controller, w).eq_ignore_ascii_case(fws)
+                    || (w.workspace_id.is_none()
+                        && (fws.eq_ignore_ascii_case("main")
+                            || fws.eq_ignore_ascii_case("default")))
+            }
+        })
+        .collect();
+
+    let mut windows_json = Vec::new();
+    let mut workspaces_json = Vec::new();
+    let mut folders_json = Vec::new();
+    let mut pins_json = Vec::new();
+    let mut seen_scopes = std::collections::BTreeSet::new();
+
+    for win in &visible_windows {
+        let ws_name = window_workspace_name(controller, win);
+        let scope = win
+            .workspace_id
+            .map(OrgScope::Workspace)
+            .unwrap_or(OrgScope::Window(win.id));
+
+        let mut tabs = Vec::new();
+        for (idx, &tid) in win.tabs.iter().enumerate() {
+            let Some(tab) = controller.tab(tid) else {
+                continue;
+            };
+            if tab.is_private || (is_external && tab.profile_id != active_profile) {
+                continue;
+            }
+            let folder_id = controller.state().effective_tab_folder(tid);
+            let url = if is_external {
+                sanitize_external_url(&tab.current_url)
+            } else {
+                tab.current_url.clone()
+            };
+            let title = if is_external {
+                sanitize_external_title(&tab.title)
+            } else {
+                tab.title.clone()
+            };
+            tabs.push(json!({
+                "index": idx,
+                "tab_id": tid.to_string(),
+                "window_id": win.id.to_string(),
+                "workspace_id": win.workspace_id.map(|ws| ws.to_string()),
+                "workspace_name": ws_name,
+                "folder_id": folder_id.map(|f| f.to_string()),
+                "pin_id": tab.pin_id.map(|p| p.to_string()),
+                "title": title,
+                "url": url,
+                "origin": omasium_automation::redact_url_origin(&tab.current_url),
+                "is_active": controller.active_tab_id() == Some(tid),
+                "is_pinned": tab.is_pinned(),
+                "tier": tab.tier(),
+                "split_pair_id": tab.split_pair_id.map(|p| p.to_string()),
+            }));
+        }
+
+        workspaces_json.push(json!({
+            "workspace_id": win.workspace_id.map(|ws| ws.to_string()),
+            "name": ws_name,
+            "window_id": win.id.to_string(),
+            "is_active": win.id == active_win_id,
+            "tab_count": tabs.len(),
+        }));
+
+        windows_json.push(json!({
+            "window_id": win.id.to_string(),
+            "workspace_id": win.workspace_id.map(|ws| ws.to_string()),
+            "workspace_name": ws_name,
+            "is_active": win.id == active_win_id,
+            "tabs": tabs,
+        }));
+
+        if seen_scopes.insert(scope) {
+            for (idx, folder) in controller
+                .state()
+                .top_level_folders(scope)
+                .into_iter()
+                .enumerate()
+            {
+                folders_json.push(folder_metadata_json(
+                    controller,
+                    folder,
+                    1,
+                    idx,
+                    Some(win.id),
+                    win.workspace_id,
+                    &ws_name,
+                ));
+                for (cidx, &child_id) in folder.child_folders.iter().enumerate() {
+                    if let Some(child) = controller.folder(child_id) {
+                        folders_json.push(folder_metadata_json(
+                            controller,
+                            child,
+                            2,
+                            cidx,
+                            Some(win.id),
+                            win.workspace_id,
+                            &ws_name,
+                        ));
+                    }
+                }
+            }
+            for pin in controller.state().pins_in_scope(scope) {
+                if is_external && pin.profile_id != active_profile {
+                    continue;
+                }
+                pins_json.push(json!({
+                    "pin_id": pin.id.to_string(),
+                    "folder_id": pin.folder_id.map(|f| f.to_string()),
+                    "window_id": win.id.to_string(),
+                    "workspace_id": win.workspace_id.map(|ws| ws.to_string()),
+                    "title": if is_external { sanitize_external_title(&pin.title) } else { pin.title.clone() },
+                    "home_url": if is_external { sanitize_external_url(&pin.home_url) } else { pin.home_url.clone() },
+                    "current_url": if is_external { sanitize_external_url(&pin.current_url) } else { pin.current_url.clone() },
+                    "tab_id": pin.tab_id.map(|t| t.to_string()),
+                    "is_cold": pin.is_cold(),
+                }));
+            }
+        }
+    }
+
+    // Also include any non-private workspaces in scope that do not yet have an open Window.
+    if filter_win_id.is_none() {
+        for ws in controller.state().workspaces() {
+            if is_external && ws.assigned_profile_id.is_some_and(|p| p != active_profile) {
+                continue;
+            }
+            let scope = OrgScope::Workspace(ws.id);
+            if seen_scopes.contains(&scope) {
+                continue;
+            }
+            if let Some(fws) = filter_workspace {
+                let matches = if let Ok(ws_id) = WorkspaceId::from_str(fws) {
+                    ws.id == ws_id
+                } else {
+                    ws.name.eq_ignore_ascii_case(fws)
+                };
+                if !matches {
+                    continue;
+                }
+            }
+            seen_scopes.insert(scope);
+            workspaces_json.push(json!({
+                "workspace_id": ws.id.to_string(),
+                "name": ws.name,
+                "window_id": Value::Null,
+                "is_active": false,
+                "tab_count": 0,
+            }));
+            for (idx, folder) in controller
+                .state()
+                .top_level_folders(scope)
+                .into_iter()
+                .enumerate()
+            {
+                folders_json.push(folder_metadata_json(
+                    controller,
+                    folder,
+                    1,
+                    idx,
+                    None,
+                    Some(ws.id),
+                    &ws.name,
+                ));
+                for (cidx, &child_id) in folder.child_folders.iter().enumerate() {
+                    if let Some(child) = controller.folder(child_id) {
+                        folders_json.push(folder_metadata_json(
+                            controller,
+                            child,
+                            2,
+                            cidx,
+                            None,
+                            Some(ws.id),
+                            &ws.name,
+                        ));
+                    }
+                }
+            }
+            for pin in controller.state().pins_in_scope(scope) {
+                if is_external && pin.profile_id != active_profile {
+                    continue;
+                }
+                pins_json.push(json!({
+                    "pin_id": pin.id.to_string(),
+                    "folder_id": pin.folder_id.map(|f| f.to_string()),
+                    "window_id": Value::Null,
+                    "workspace_id": ws.id.to_string(),
+                    "title": if is_external { sanitize_external_title(&pin.title) } else { pin.title.clone() },
+                    "home_url": if is_external { sanitize_external_url(&pin.home_url) } else { pin.home_url.clone() },
+                    "current_url": if is_external { sanitize_external_url(&pin.current_url) } else { pin.current_url.clone() },
+                    "tab_id": pin.tab_id.map(|t| t.to_string()),
+                    "is_cold": pin.is_cold(),
+                }));
+            }
+        }
+    }
+
+    let global_pins: Vec<Value> = controller
+        .state()
+        .global_pins()
+        .iter()
+        .filter(|gp| !is_external || gp.profile_id == active_profile)
+        .map(|gp| {
+            json!({
+                "pin_id": gp.id.to_string(),
+                "title": if is_external { sanitize_external_title(&gp.title) } else { gp.title.clone() },
+                "home_url": if is_external { sanitize_external_url(&gp.home_url) } else { gp.home_url.clone() },
+                "current_url": if is_external { sanitize_external_url(&gp.current_url) } else { gp.current_url.clone() },
+                "tab_id": gp.tab_id.map(|t| t.to_string()),
+                "is_cold": gp.is_cold(),
+            })
+        })
+        .collect();
+
+    let active_ws_id = controller.active_workspace_id();
+    let active_ws_name = controller.workspace_chip_label();
+    ActionResponse::ok(
+        req,
+        json!({
+            "active_window_id": active_win_id.to_string(),
+            "active_workspace_id": active_ws_id.map(|w| w.to_string()),
+            "active_workspace_name": active_ws_name,
+            "workspaces": workspaces_json,
+            "windows": windows_json,
+            "folders": folders_json,
+            "pins": pins_json,
+            "global_pins": global_pins,
+        }),
+    )
+}
+
+fn parse_folder_kind(args: &Value, inherited: Option<FolderKind>) -> Result<FolderKind, String> {
+    if let Some(raw) = args.get("kind").and_then(Value::as_str) {
+        return match raw.trim().to_ascii_lowercase().as_str() {
+            "dynamic" | "tabs" | "tab" => Ok(FolderKind::Dynamic),
+            "pinned" => Ok(FolderKind::Pinned),
+            "stashed" => Ok(FolderKind::Stashed),
+            other => Err(format!(
+                "unknown folder kind '{other}' (expected 'dynamic', 'pinned', or 'stashed')"
+            )),
+        };
+    }
+    if let Some(pinned) = args.get("pinned").and_then(Value::as_bool) {
+        return Ok(if pinned {
+            FolderKind::Pinned
+        } else {
+            FolderKind::Dynamic
+        });
+    }
+    Ok(inherited.unwrap_or(FolderKind::Dynamic))
+}
+
+fn dispatch_live_folder_create(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let Some(title) = req.args.get("title").and_then(Value::as_str) else {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "missing_parameter",
+            "folder.create requires string parameter 'title'",
+        );
+    };
+    let parent = match req.args.get("parent_folder_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match FolderId::from_str(raw) {
+            Ok(id) => Some(id),
+            Err(_) => {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "invalid_folder_id",
+                    format!("malformed parent_folder_id '{raw}'"),
+                );
+            }
+        },
+        Some(_) => {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "invalid_parameter",
+                "parent_folder_id must be a FolderId string or null",
+            );
+        }
+    };
+    let (scope, inherited_kind) = if let Some(pid) = parent {
+        let Some(pf) = controller.folder(pid) else {
+            return ActionResponse::err(
+                req,
+                ActionStatus::StaleTarget,
+                "unknown_folder",
+                format!("parent folder {pid} does not exist"),
+            );
+        };
+        if !scope_visible_to_organize(caller, controller, pf.scope) {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "wrong_profile",
+                "Parent folder is outside the approved profile",
+            );
+        }
+        (pf.scope, Some(pf.kind))
+    } else {
+        match resolve_live_org_scope(caller, req, controller, None, None) {
+            Ok(s) => (s, None),
+            Err(resp) => return *resp,
+        }
+    };
+    let kind = match parse_folder_kind(&req.args, inherited_kind) {
+        Ok(k) => k,
+        Err(msg) => {
+            return ActionResponse::err(req, ActionStatus::Unsupported, "invalid_parameter", msg);
+        }
+    };
+    let collapsed = req
+        .args
+        .get("collapsed")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match controller.create_folder_in_scope(scope, parent, title, kind, collapsed) {
+        Ok(fid) => {
+            effects.save_session = true;
+            let folder = controller.folder(fid).expect("created folder exists");
+            let depth = controller.state().folder_depth(fid).unwrap_or(1);
+            let index = if let Some(pid) = parent {
+                controller
+                    .folder(pid)
+                    .and_then(|p| p.child_folders.iter().position(|&id| id == fid))
+                    .unwrap_or(0)
+            } else {
+                controller
+                    .state()
+                    .top_level_folders(scope)
+                    .iter()
+                    .position(|f| f.id == fid)
+                    .unwrap_or(0)
+            };
+            let (win_id, ws_id, ws_name) = match scope {
+                OrgScope::Window(wid) => {
+                    let name = controller
+                        .state()
+                        .window(wid)
+                        .map(|w| window_workspace_name(controller, w))
+                        .unwrap_or_else(|| controller.active_profile_name());
+                    (Some(wid), None, name)
+                }
+                OrgScope::Workspace(ws) => {
+                    let wid = controller
+                        .state()
+                        .windows()
+                        .into_iter()
+                        .find(|w| w.workspace_id == Some(ws))
+                        .map(|w| w.id);
+                    let name = controller
+                        .state()
+                        .workspace(ws)
+                        .map(|w| w.name.clone())
+                        .unwrap_or_else(|| controller.active_profile_name());
+                    (wid, Some(ws), name)
+                }
+            };
+            ActionResponse::ok(
+                req,
+                folder_metadata_json(controller, folder, depth, index, win_id, ws_id, &ws_name),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "folder_create_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn dispatch_live_folder_rename(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let fid = match resolve_live_folder_id(caller, req, controller) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let Some(title) = req.args.get("title").and_then(Value::as_str) else {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "missing_parameter",
+            "folder.rename requires string parameter 'title'",
+        );
+    };
+    match controller.rename_folder(fid, title) {
+        Ok(()) => {
+            effects.save_session = true;
+            let actual = controller
+                .folder(fid)
+                .map(|f| f.title.clone())
+                .unwrap_or_else(|| title.trim().to_owned());
+            ActionResponse::ok(
+                req,
+                json!({ "folder_id": fid.to_string(), "title": actual }),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "folder_rename_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn dispatch_live_folder_move(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let fid = match resolve_live_folder_id(caller, req, controller) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let parent = match req.args.get("parent_folder_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => match FolderId::from_str(raw) {
+            Ok(pid) => {
+                let Some(pf) = controller.folder(pid) else {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::StaleTarget,
+                        "unknown_folder",
+                        format!("parent folder {pid} does not exist"),
+                    );
+                };
+                if !scope_visible_to_organize(caller, controller, pf.scope) {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::Denied,
+                        "wrong_profile",
+                        "Target parent folder is outside the approved profile",
+                    );
+                }
+                Some(pid)
+            }
+            Err(_) => {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "invalid_folder_id",
+                    format!("malformed parent_folder_id '{raw}'"),
+                );
+            }
+        },
+        Some(_) => {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Unsupported,
+                "invalid_parameter",
+                "parent_folder_id must be a FolderId string or null",
+            );
+        }
+    };
+    match controller.move_folder(fid, parent) {
+        Ok(()) => {
+            effects.save_session = true;
+            ActionResponse::ok(
+                req,
+                json!({
+                    "folder_id": fid.to_string(),
+                    "parent_folder_id": parent.map(|p| p.to_string()),
+                    "depth": controller.state().folder_depth(fid).unwrap_or(1),
+                }),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "folder_move_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn dispatch_live_folder_reorder(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let fid = match resolve_live_folder_id(caller, req, controller) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let Some(index) = req.args.get("index").and_then(Value::as_u64) else {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "missing_parameter",
+            "folder.reorder requires integer parameter 'index'",
+        );
+    };
+    match controller.reorder_folder(fid, index as usize) {
+        Ok(final_index) => {
+            effects.save_session = true;
+            ActionResponse::ok(
+                req,
+                json!({ "folder_id": fid.to_string(), "index": final_index }),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "folder_reorder_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn dispatch_live_folder_toggle(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let fid = match resolve_live_folder_id(caller, req, controller) {
+        Ok(id) => id,
+        Err(resp) => return *resp,
+    };
+    let res = match req.args.get("collapsed").and_then(Value::as_bool) {
+        Some(c) => controller.set_folder_collapsed(fid, c).map(|()| c),
+        None => controller.toggle_folder(fid),
+    };
+    match res {
+        Ok(collapsed) => {
+            effects.save_session = true;
+            ActionResponse::ok(
+                req,
+                json!({ "folder_id": fid.to_string(), "collapsed": collapsed }),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "folder_toggle_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn parse_folder_or_ref(
+    val: &Value,
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+    known_refs: &std::collections::BTreeSet<String>,
+) -> Result<(Option<FolderId>, Option<String>), Box<ActionResponse>> {
+    if val.is_null() {
+        return Ok((None, None));
+    }
+    let Some(raw) = val.as_str() else {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "invalid_folder_id",
+            "folder reference must be a FolderId string, intra-batch ref, or null",
+        )));
+    };
+    if let Some(stripped) = raw.strip_prefix("ref:") {
+        if known_refs.contains(stripped) {
+            return Ok((None, Some(stripped.to_owned())));
+        }
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "unknown_folder_ref",
+            format!("unknown intra-batch folder ref '{raw}'"),
+        )));
+    }
+    if known_refs.contains(raw) {
+        return Ok((None, Some(raw.to_owned())));
+    }
+    let fid = FolderId::from_str(raw).map_err(|_| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "invalid_folder_id",
+            format!("malformed folder_id or unknown ref '{raw}'"),
+        ))
+    })?;
+    let folder = controller.folder(fid).ok_or_else(|| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "unknown_folder",
+            format!("folder {fid} does not exist"),
+        ))
+    })?;
+    if !scope_visible_to_organize(caller, controller, folder.scope) {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "wrong_profile",
+            "Target folder is outside the approved profile",
+        )));
+    }
+    Ok((Some(fid), None))
+}
+
+fn validate_organize_tab(
+    caller: &CallerIdentity,
+    req: &ActionRequest,
+    controller: &ShellController,
+    raw: &str,
+) -> Result<(TabId, WindowId), Box<ActionResponse>> {
+    let tid = TabId::from_str(raw).map_err(|_| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "invalid_tab_id",
+            format!("malformed tab_id '{raw}'"),
+        ))
+    })?;
+    let tab = controller.tab(tid).ok_or_else(|| {
+        Box::new(ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "unknown_tab",
+            format!("tab {tid} does not exist"),
+        ))
+    })?;
+    if tab.is_private
+        || controller
+            .state()
+            .window(tab.window_id)
+            .is_some_and(|w| w.is_private())
+    {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "private_tab_forbidden",
+            "Private tabs cannot be organized",
+        )));
+    }
+    if !caller.is_owner() && tab.profile_id != controller.active_profile_id() {
+        return Err(Box::new(ActionResponse::err(
+            req,
+            ActionStatus::Denied,
+            "wrong_profile",
+            "Target tab is outside the approved profile",
+        )));
+    }
+    Ok((tid, tab.window_id))
+}
+
+fn dispatch_live_organization_apply(
+    caller: &CallerIdentity,
+    client_key: Option<&str>,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    client_org_batches: &mut BTreeMap<BatchId, String>,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let label = req
+        .args
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or("organization.apply")
+        .to_owned();
+    let dry_run = req.dry_run
+        || req
+            .args
+            .get("dry_run")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    let Some(ops_arr) = req.args.get("ops").and_then(Value::as_array) else {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "missing_parameter",
+            "organization.apply requires array parameter 'ops'",
+        );
+    };
+    if ops_arr.is_empty() {
+        return ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "empty_ops",
+            "organization.apply requires at least one operation in 'ops'",
+        );
+    }
+
+    let default_scope = match resolve_live_org_scope(caller, req, controller, None, None) {
+        Ok(s) => s,
+        Err(resp) => return *resp,
+    };
+    let mut steps = Vec::with_capacity(ops_arr.len());
+    let mut known_refs = std::collections::BTreeSet::new();
+    let mut ref_kinds: BTreeMap<String, FolderKind> = BTreeMap::new();
+    let mut ref_scopes: BTreeMap<String, OrgScope> = BTreeMap::new();
+
+    for op_val in ops_arr {
+        if let Some(act) = op_val.get("action").and_then(Value::as_str) {
+            match act {
+                "folder.create" => {
+                    let Some(title) = op_val.get("title").and_then(Value::as_str) else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.create op requires 'title'",
+                        );
+                    };
+                    let (parent_id, parent_ref) = match op_val.get("parent_folder_id") {
+                        None | Some(Value::Null) => (None, None),
+                        Some(v) => {
+                            match parse_folder_or_ref(v, caller, req, controller, &known_refs) {
+                                Ok(pair) => pair,
+                                Err(resp) => return *resp,
+                            }
+                        }
+                    };
+                    let (scope, inherited_kind) = if let Some(pid) = parent_id {
+                        let pf = controller.folder(pid).expect("validated parent folder");
+                        (pf.scope, Some(pf.kind))
+                    } else if let Some(pref) = &parent_ref {
+                        (
+                            ref_scopes.get(pref).copied().unwrap_or(default_scope),
+                            ref_kinds.get(pref).copied(),
+                        )
+                    } else if op_val.get("window_id").is_some()
+                        || op_val.get("workspace_id").is_some()
+                        || op_val.get("workspace").is_some()
+                    {
+                        match resolve_live_org_scope(
+                            caller,
+                            req,
+                            controller,
+                            op_val.get("window_id").and_then(Value::as_str),
+                            op_val
+                                .get("workspace_id")
+                                .or_else(|| op_val.get("workspace"))
+                                .and_then(Value::as_str),
+                        ) {
+                            Ok(s) => (s, None),
+                            Err(resp) => return *resp,
+                        }
+                    } else {
+                        (default_scope, None)
+                    };
+                    let kind = match parse_folder_kind(op_val, inherited_kind) {
+                        Ok(k) => k,
+                        Err(msg) => {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "invalid_parameter",
+                                msg,
+                            );
+                        }
+                    };
+                    let collapsed = op_val
+                        .get("collapsed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let ref_name = op_val
+                        .get("ref")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    if let Some(ref r) = ref_name {
+                        if !known_refs.insert(r.clone()) {
+                            return ActionResponse::err(
+                                req,
+                                ActionStatus::Unsupported,
+                                "duplicate_folder_ref",
+                                format!("duplicate folder ref '{r}' in organization.apply batch"),
+                            );
+                        }
+                        ref_kinds.insert(r.clone(), kind);
+                        ref_scopes.insert(r.clone(), scope);
+                    }
+                    steps.push(OrgBatchStep::CreateFolder {
+                        scope,
+                        parent_folder_id: parent_id,
+                        parent_ref,
+                        title: title.to_owned(),
+                        kind,
+                        collapsed,
+                        ref_name,
+                    });
+                }
+                "folder.rename" => {
+                    let Some(fval) = op_val.get("folder_id").or_else(|| op_val.get("folder"))
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.rename op requires 'folder_id'",
+                        );
+                    };
+                    let (folder_id, folder_ref) =
+                        match parse_folder_or_ref(fval, caller, req, controller, &known_refs) {
+                            Ok(pair) if pair.0.is_some() || pair.1.is_some() => pair,
+                            Ok(_) => {
+                                return ActionResponse::err(
+                                    req,
+                                    ActionStatus::Unsupported,
+                                    "missing_parameter",
+                                    "folder.rename op requires non-null 'folder_id'",
+                                );
+                            }
+                            Err(resp) => return *resp,
+                        };
+                    let Some(title) = op_val.get("title").and_then(Value::as_str) else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.rename op requires 'title'",
+                        );
+                    };
+                    steps.push(OrgBatchStep::RenameFolder {
+                        folder_id,
+                        folder_ref,
+                        new_title: title.to_owned(),
+                    });
+                }
+                "folder.move" => {
+                    let Some(fval) = op_val.get("folder_id").or_else(|| op_val.get("folder"))
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.move op requires 'folder_id'",
+                        );
+                    };
+                    let (folder_id, folder_ref) =
+                        match parse_folder_or_ref(fval, caller, req, controller, &known_refs) {
+                            Ok(pair) if pair.0.is_some() || pair.1.is_some() => pair,
+                            Ok(_) => {
+                                return ActionResponse::err(
+                                    req,
+                                    ActionStatus::Unsupported,
+                                    "missing_parameter",
+                                    "folder.move op requires non-null 'folder_id'",
+                                );
+                            }
+                            Err(resp) => return *resp,
+                        };
+                    let (new_parent, new_parent_ref) = match op_val.get("parent_folder_id") {
+                        None | Some(Value::Null) => (None, None),
+                        Some(v) => {
+                            match parse_folder_or_ref(v, caller, req, controller, &known_refs) {
+                                Ok(pair) => pair,
+                                Err(resp) => return *resp,
+                            }
+                        }
+                    };
+                    steps.push(OrgBatchStep::MoveFolder {
+                        folder_id,
+                        folder_ref,
+                        new_parent,
+                        new_parent_ref,
+                    });
+                }
+                "folder.reorder" => {
+                    let Some(fval) = op_val.get("folder_id").or_else(|| op_val.get("folder"))
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.reorder op requires 'folder_id'",
+                        );
+                    };
+                    let (folder_id, folder_ref) =
+                        match parse_folder_or_ref(fval, caller, req, controller, &known_refs) {
+                            Ok(pair) if pair.0.is_some() || pair.1.is_some() => pair,
+                            Ok(_) => {
+                                return ActionResponse::err(
+                                    req,
+                                    ActionStatus::Unsupported,
+                                    "missing_parameter",
+                                    "folder.reorder op requires non-null 'folder_id'",
+                                );
+                            }
+                            Err(resp) => return *resp,
+                        };
+                    let Some(idx) = op_val.get("index").and_then(Value::as_u64) else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.reorder op requires integer 'index'",
+                        );
+                    };
+                    steps.push(OrgBatchStep::ReorderFolder {
+                        folder_id,
+                        folder_ref,
+                        new_index: idx as usize,
+                    });
+                }
+                "folder.toggle" => {
+                    let Some(fval) = op_val.get("folder_id").or_else(|| op_val.get("folder"))
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "folder.toggle op requires 'folder_id'",
+                        );
+                    };
+                    let (folder_id, folder_ref) =
+                        match parse_folder_or_ref(fval, caller, req, controller, &known_refs) {
+                            Ok(pair) if pair.0.is_some() || pair.1.is_some() => pair,
+                            Ok(_) => {
+                                return ActionResponse::err(
+                                    req,
+                                    ActionStatus::Unsupported,
+                                    "missing_parameter",
+                                    "folder.toggle op requires non-null 'folder_id'",
+                                );
+                            }
+                            Err(resp) => return *resp,
+                        };
+                    let collapsed = op_val
+                        .get("collapsed")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(true);
+                    steps.push(OrgBatchStep::ToggleFolder {
+                        folder_id,
+                        folder_ref,
+                        collapsed,
+                    });
+                }
+                "tab.move" => {
+                    if !caller.is_owner() && op_val.get("window_id").is_some() {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "owner_only_action",
+                            "External organize grants may only move tabs into folders, not across windows",
+                        );
+                    }
+                    let Some(tab_raw) = op_val
+                        .get("tab_id")
+                        .or_else(|| op_val.get("tab"))
+                        .and_then(Value::as_str)
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "tab.move op requires 'tab_id'",
+                        );
+                    };
+                    let (tab_id, _) = match validate_organize_tab(caller, req, controller, tab_raw)
+                    {
+                        Ok(pair) => pair,
+                        Err(resp) => return *resp,
+                    };
+                    let Some(fval) = op_val.get("folder_id").or_else(|| op_val.get("folder"))
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "tab.move op requires 'folder_id' (FolderId, intra-batch ref, or null)",
+                        );
+                    };
+                    let (target_folder, target_folder_ref) =
+                        match parse_folder_or_ref(fval, caller, req, controller, &known_refs) {
+                            Ok(pair) => pair,
+                            Err(resp) => return *resp,
+                        };
+                    steps.push(OrgBatchStep::MoveTabToFolder {
+                        tab_id,
+                        target_folder,
+                        target_folder_ref,
+                    });
+                }
+                "tab.reorder" => {
+                    let Some(tab_raw) = op_val
+                        .get("tab_id")
+                        .or_else(|| op_val.get("tab"))
+                        .and_then(Value::as_str)
+                    else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "tab.reorder op requires 'tab_id'",
+                        );
+                    };
+                    let (tab_id, window_id) =
+                        match validate_organize_tab(caller, req, controller, tab_raw) {
+                            Ok(pair) => pair,
+                            Err(resp) => return *resp,
+                        };
+                    let Some(idx) = op_val.get("index").and_then(Value::as_u64) else {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Unsupported,
+                            "missing_parameter",
+                            "tab.reorder op requires integer 'index'",
+                        );
+                    };
+                    steps.push(OrgBatchStep::ReorderTab {
+                        window_id,
+                        tab_id,
+                        new_index: idx as usize,
+                    });
+                }
+                other => {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::Denied,
+                        "disallowed_batch_op",
+                        format!("operation '{other}' is not permitted inside organization.apply"),
+                    );
+                }
+            }
+        } else {
+            let raw_op: OrgOp = match serde_json::from_value(op_val.clone()) {
+                Ok(op) => op,
+                Err(err) => {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::Unsupported,
+                        "invalid_ops",
+                        format!("failed to decode organization op: {err}"),
+                    );
+                }
+            };
+            // Validate scope, privacy, profile, and external allowlist for raw `OrgOp` values.
+            match &raw_op {
+                OrgOp::CreateFolder {
+                    scope,
+                    parent_folder_id,
+                    ..
+                } => {
+                    if !scope_visible_to_organize(caller, controller, *scope) {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Folder scope is Private or outside the approved profile",
+                        );
+                    }
+                    if let Some(pid) = parent_folder_id
+                        && controller
+                            .folder(*pid)
+                            .is_none_or(|f| !scope_visible_to_organize(caller, controller, f.scope))
+                    {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Parent folder is unavailable or outside the approved profile",
+                        );
+                    }
+                }
+                OrgOp::RenameFolder { folder_id, .. }
+                | OrgOp::ReorderFolder { folder_id, .. }
+                | OrgOp::ToggleFolder { folder_id, .. } => {
+                    if controller
+                        .folder(*folder_id)
+                        .is_none_or(|f| !scope_visible_to_organize(caller, controller, f.scope))
+                    {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Target folder is unavailable or outside the approved profile",
+                        );
+                    }
+                }
+                OrgOp::MoveFolder {
+                    folder_id,
+                    new_parent,
+                } => {
+                    if controller
+                        .folder(*folder_id)
+                        .is_none_or(|f| !scope_visible_to_organize(caller, controller, f.scope))
+                    {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Target folder is unavailable or outside the approved profile",
+                        );
+                    }
+                    if let Some(pid) = new_parent
+                        && controller
+                            .folder(*pid)
+                            .is_none_or(|f| !scope_visible_to_organize(caller, controller, f.scope))
+                    {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Target parent folder is unavailable or outside the approved profile",
+                        );
+                    }
+                }
+                OrgOp::MoveTabToFolder {
+                    tab_id,
+                    target_folder,
+                } => {
+                    if let Err(resp) =
+                        validate_organize_tab(caller, req, controller, &tab_id.to_string())
+                    {
+                        return *resp;
+                    }
+                    if let Some(fid) = target_folder
+                        && controller
+                            .folder(*fid)
+                            .is_none_or(|f| !scope_visible_to_organize(caller, controller, f.scope))
+                    {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::Denied,
+                            "wrong_profile",
+                            "Target folder is unavailable or outside the approved profile",
+                        );
+                    }
+                }
+                OrgOp::ReorderTab {
+                    window_id, tab_id, ..
+                } => {
+                    let (_, tab_win) =
+                        match validate_organize_tab(caller, req, controller, &tab_id.to_string()) {
+                            Ok(pair) => pair,
+                            Err(resp) => return *resp,
+                        };
+                    if tab_win != *window_id {
+                        return ActionResponse::err(
+                            req,
+                            ActionStatus::StaleTarget,
+                            "window_mismatch",
+                            "Tab does not belong to the specified window",
+                        );
+                    }
+                }
+                OrgOp::DeleteFolder { .. }
+                | OrgOp::AddPin { .. }
+                | OrgOp::RemovePin { .. }
+                | OrgOp::MovePin { .. }
+                | OrgOp::PinTab { .. }
+                | OrgOp::UnpinTab { .. }
+                | OrgOp::QuickStash { .. }
+                    if !caller.is_owner() =>
+                {
+                    return ActionResponse::err(
+                        req,
+                        ActionStatus::Denied,
+                        "disallowed_batch_op",
+                        "This organization batch operation requires owner authority",
+                    );
+                }
+                _ => {}
+            }
+            steps.push(OrgBatchStep::Raw(raw_op));
+        }
+    }
+
+    match controller.apply_organization_steps(&label, &steps, dry_run) {
+        Ok((outcome, refs, fx)) => {
+            effects.engine_effects.extend(fx);
+            if !dry_run {
+                effects.save_session = true;
+                if let (Some(bid), Some(ck)) = (outcome.batch_id, client_key) {
+                    client_org_batches.insert(bid, ck.to_owned());
+                }
+            }
+            let refs_json: BTreeMap<String, String> =
+                refs.into_iter().map(|(k, v)| (k, v.to_string())).collect();
+            ActionResponse::ok(
+                req,
+                json!({
+                    "batch_id": outcome.batch_id.map(|b| b.to_string()),
+                    "dry_run": outcome.dry_run,
+                    "applied_ops": steps.len(),
+                    "created_folders": outcome.created_folders.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    "folder_refs": refs_json,
+                }),
+            )
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::Unsupported,
+            "organization_apply_failed",
+            err.to_string(),
+        ),
+    }
+}
+
+fn dispatch_live_organization_undo(
+    caller: &CallerIdentity,
+    client_key: Option<&str>,
+    req: &ActionRequest,
+    controller: &mut ShellController,
+    client_org_batches: &mut BTreeMap<BatchId, String>,
+    effects: &mut BrokerUiEffects,
+) -> ActionResponse {
+    let explicit_batch = match req
+        .target
+        .batch_id
+        .as_deref()
+        .or_else(|| req.args.get("batch_id").and_then(Value::as_str))
+    {
+        Some(raw) => match BatchId::from_str(raw) {
+            Ok(bid) => Some(bid),
+            Err(_) => {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::StaleTarget,
+                    "invalid_batch_id",
+                    format!("malformed batch_id '{raw}'"),
+                );
+            }
+        },
+        None => None,
+    };
+
+    let target_batch = if caller.is_owner() {
+        explicit_batch
+    } else {
+        let Some(ck) = client_key else {
+            return ActionResponse::err(
+                req,
+                ActionStatus::Denied,
+                "owner_authority_required",
+                "External undo requires an approved client identity",
+            );
+        };
+        if let Some(bid) = explicit_batch {
+            if client_org_batches.get(&bid).map(String::as_str) != Some(ck) {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "batch_not_owned",
+                    "External clients may only undo their own organization batches",
+                );
+            }
+            Some(bid)
+        } else {
+            let owned_latest = controller
+                .state()
+                .undo_stack()
+                .iter()
+                .rev()
+                .find(|tx| client_org_batches.get(&tx.batch_id).map(String::as_str) == Some(ck))
+                .map(|tx| tx.batch_id);
+            let Some(bid) = owned_latest else {
+                return ActionResponse::err(
+                    req,
+                    ActionStatus::Denied,
+                    "nothing_to_undo",
+                    "No organization batch owned by this client is available to undo",
+                );
+            };
+            Some(bid)
+        }
+    };
+
+    match controller.undo_organization_batch(target_batch) {
+        Ok(undone) => {
+            client_org_batches.remove(&undone);
+            effects.save_session = true;
+            ActionResponse::ok(req, json!({ "undone_batch_id": undone.to_string() }))
+        }
+        Err(err) => ActionResponse::err(
+            req,
+            ActionStatus::StaleTarget,
+            "organization_undo_failed",
+            err.to_string(),
+        ),
+    }
 }
 
 fn panel_tab_key(tab: PanelTab) -> &'static str {
@@ -2789,5 +4631,677 @@ mod tests {
                 "{action} must not steal owner's active tab focus"
             );
         }
+    }
+
+    #[test]
+    fn external_organize_grant_enforces_separation_privacy_dry_run_own_undo_no_reload_and_restart_persistence()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("omasium-org.sqlite");
+        let store = Store::open(&db, "org-test").unwrap();
+
+        let (mut ctrl, _) = ShellController::new_with_initial_page(
+            Page::Web(Route::Web("https://docs.rs/omasium".into())),
+            Some(store),
+        );
+        let t1 = ctrl.active_tab_id().unwrap();
+        let (t2, _) = ctrl
+            .open_new_tab(
+                Page::Web(Route::Web("https://github.com/bowerbird-si/omasium".into())),
+                Some(t1),
+                false,
+            )
+            .unwrap();
+        let t1_view_before = ctrl.tab(t1).unwrap().view_id.expect("live view t1");
+        let main_win = ctrl.window_id();
+
+        // Create a named workspace ("Work") with an ordinary tab, AND a Private window with a private tab.
+        let (work_ws_id, _, _) = ctrl.create_and_activate_workspace("Work").unwrap();
+        let work_tab = ctrl.active_tab_id().unwrap();
+        let work_win = ctrl.window_id();
+
+        let _ = ctrl.switch_or_create_private_workspace(Some(Page::Web(Route::Web(
+            "https://secret.private.example/token=abc".into(),
+        ))));
+        let priv_win = ctrl.window_id();
+        let priv_tab = ctrl.active_tab_id().unwrap();
+
+        let _ = ctrl.switch_to_workspace_index(0);
+        assert_eq!(ctrl.window_id(), main_win);
+
+        let mut panel = RightPanelState::default();
+        let cfg = OmasiumConfig::default();
+        let cfg_dir = dir.path().to_path_buf();
+        let mut client_batches: BTreeMap<BatchId, String> = BTreeMap::new();
+
+        let owner = CallerIdentity::Owner {
+            pairing_id: "owner-1".into(),
+            label: "owner".into(),
+        };
+        let ext_a = CallerIdentity::ExternalClient {
+            session_id: "ext-a".into(),
+            client_id: "agent-a".into(),
+        };
+        let ext_b = CallerIdentity::ExternalClient {
+            session_id: "ext-b".into(),
+            client_id: "agent-b".into(),
+        };
+        let no_access = crate::agent_access::ExternalAccessOutcome::default();
+        let browse_only = crate::agent_access::ExternalAccessOutcome {
+            browse: true,
+            organize: false,
+            client_key: Some("key-a".into()),
+        };
+        let org_only_a = crate::agent_access::ExternalAccessOutcome {
+            browse: false,
+            organize: true,
+            client_key: Some("key-a".into()),
+        };
+        let org_only_b = crate::agent_access::ExternalAccessOutcome {
+            browse: false,
+            organize: true,
+            client_key: Some("key-b".into()),
+        };
+
+        // 1. Denied without approval.
+        for act in [
+            "organization.snapshot",
+            "folder.create",
+            "organization.apply",
+            "tab.list",
+        ] {
+            let (resp, _) = dispatch_broker_action_with_access(
+                &ext_a,
+                &req("unapproved", act),
+                &mut ctrl,
+                &mut panel,
+                None,
+                &cfg,
+                &cfg_dir,
+                false,
+                &no_access,
+                &mut client_batches,
+            );
+            assert_eq!(resp.status, ActionStatus::Denied, "unapproved {act}");
+        }
+
+        // 2. Browsing-only grant is DENIED all organize actions and cross-workspace tab.list.
+        for act in [
+            "organization.snapshot",
+            "folder.create",
+            "folder.rename",
+            "folder.move",
+            "folder.reorder",
+            "folder.toggle",
+            "organization.apply",
+            "organization.undo",
+        ] {
+            let (resp, _) = dispatch_broker_action_with_access(
+                &ext_a,
+                &req("browse-denied", act),
+                &mut ctrl,
+                &mut panel,
+                None,
+                &cfg,
+                &cfg_dir,
+                false,
+                &browse_only,
+                &mut client_batches,
+            );
+            assert_eq!(
+                resp.status,
+                ActionStatus::Denied,
+                "browse-only must be denied {act}"
+            );
+        }
+        let mut browse_other_win = req("browse-w", "tab.list");
+        browse_other_win.target.window_id = Some(work_win.to_string());
+        let (browse_w_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &browse_other_win,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &browse_only,
+            &mut client_batches,
+        );
+        assert_eq!(browse_w_resp.status, ActionStatus::Denied);
+
+        // 3. Organize-only grant is DENIED wider page/tab actions and `folder.delete`.
+        for act in [
+            "page.snapshot",
+            "page.click",
+            "tab.open",
+            "tab.close",
+            "folder.delete",
+            "note.read",
+            "auth.passkey_check",
+        ] {
+            let (resp, _) = dispatch_broker_action_with_access(
+                &ext_a,
+                &req("org-denied", act),
+                &mut ctrl,
+                &mut panel,
+                None,
+                &cfg,
+                &cfg_dir,
+                false,
+                &org_only_a,
+                &mut client_batches,
+            );
+            assert_eq!(
+                resp.status,
+                ActionStatus::Denied,
+                "organize-only must be denied {act}"
+            );
+        }
+
+        // Capabilities reflect exact separated scope.
+        let (cap_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &req("cap", "capabilities"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(cap_resp.status, ActionStatus::Ok);
+        let sess_cap = &cap_resp.result.as_ref().unwrap()["session"];
+        assert_eq!(sess_cap["can_mutate_organization"], json!(true));
+        assert_eq!(sess_cap["can_mutate_tabs"], json!(false));
+        assert_eq!(sess_cap["can_access_private_windows"], json!(false));
+
+        // 4. Metadata inspection (`organization.snapshot` & `tab.list`) includes workspaces & folders
+        //    and STRICTLY excludes Private windows/tabs.
+        let (snap_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &req("snap", "organization.snapshot"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(snap_resp.status, ActionStatus::Ok, "{snap_resp:?}");
+        let snap_str = serde_json::to_string(snap_resp.result.as_ref().unwrap()).unwrap();
+        assert!(!snap_str.contains(&priv_win.to_string()));
+        assert!(!snap_str.contains(&priv_tab.to_string()));
+        assert!(!snap_str.contains("secret.private.example"));
+        assert!(snap_str.contains(&work_ws_id.to_string()));
+        assert!(snap_str.contains(&work_tab.to_string()));
+
+        let mut priv_snap = req("priv-snap", "organization.snapshot");
+        priv_snap.args = json!({ "workspace": "Private" });
+        let (priv_snap_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &priv_snap,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(priv_snap_resp.status, ActionStatus::Denied);
+
+        let (tl_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &req("tl", "tab.list"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(tl_resp.status, ActionStatus::Ok);
+        let listed = tl_resp.result.as_ref().unwrap()["tabs"].as_array().unwrap();
+        assert!(
+            listed
+                .iter()
+                .all(|row| row["tab_id"] != json!(priv_tab.to_string()))
+        );
+        let t1_row = listed
+            .iter()
+            .find(|r| r["tab_id"] == json!(t1.to_string()))
+            .expect("t1 in tab.list");
+        assert_eq!(t1_row["workspace_id"], Value::Null);
+        assert_eq!(t1_row["workspace_name"], json!("Main"));
+        assert_eq!(t1_row["folder_id"], Value::Null);
+        let work_row = listed
+            .iter()
+            .find(|r| r["tab_id"] == json!(work_tab.to_string()))
+            .expect("work tab in tab.list");
+        assert_eq!(work_row["workspace_id"], json!(work_ws_id.to_string()));
+        assert_eq!(work_row["workspace_name"], json!("Work"));
+
+        // 5. Non-apply `--dry-run` fails clearly without mutating state.
+        let mut dry_create = req("dry-fc", "folder.create").with_dry_run(true);
+        dry_create.args = json!({ "title": "ShouldNotExist" });
+        let (dry_fc_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &dry_create,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(dry_fc_resp.status, ActionStatus::Unsupported);
+        assert!(
+            ctrl.state()
+                .top_level_folders(OrgScope::Window(main_win))
+                .is_empty()
+        );
+
+        // 6. Direct folder CRUD (`create`, `rename`, `move`, `reorder`, `toggle`).
+        let mut fc1 = req("fc1", "folder.create");
+        fc1.args = json!({ "title": "Alpha" });
+        let (fc1_resp, fc1_fx) = dispatch_broker_action_with_access(
+            &ext_a,
+            &fc1,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(fc1_resp.status, ActionStatus::Ok, "{fc1_resp:?}");
+        assert!(fc1_fx.save_session);
+        let alpha_id = fc1_resp.result.as_ref().unwrap()["folder_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut fc2 = req("fc2", "folder.create");
+        fc2.args = json!({ "title": "Beta" });
+        let (fc2_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &fc2,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(fc2_resp.status, ActionStatus::Ok);
+        let beta_id = fc2_resp.result.as_ref().unwrap()["folder_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut reord = req("fr", "folder.reorder");
+        reord.target.folder_id = Some(beta_id.clone());
+        reord.args = json!({ "index": 0 });
+        let (reord_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &reord,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(reord_resp.status, ActionStatus::Ok);
+        assert_eq!(reord_resp.result.as_ref().unwrap()["index"], json!(0));
+
+        let mut ren = req("fren", "folder.rename");
+        ren.target.folder_id = Some(beta_id.clone());
+        ren.args = json!({ "title": "Beta Renamed" });
+        let (ren_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &ren,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(ren_resp.status, ActionStatus::Ok);
+        assert_eq!(
+            ren_resp.result.as_ref().unwrap()["title"],
+            json!("Beta Renamed")
+        );
+
+        let mut tog = req("ftog", "folder.toggle");
+        tog.target.folder_id = Some(beta_id.clone());
+        tog.args = json!({ "collapsed": true });
+        let (tog_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &tog,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(tog_resp.status, ActionStatus::Ok);
+        assert_eq!(tog_resp.result.as_ref().unwrap()["collapsed"], json!(true));
+
+        let mut mv_sub = req("fmv", "folder.move");
+        mv_sub.target.folder_id = Some(alpha_id.clone());
+        mv_sub.args = json!({ "parent_folder_id": beta_id });
+        let (mv_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &mv_sub,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(mv_resp.status, ActionStatus::Ok);
+        assert_eq!(mv_resp.result.as_ref().unwrap()["depth"], json!(2));
+
+        // 7. `organization.apply` dry-run + live apply + non-reload + own-batch-only `organization.undo`.
+        let apply_args = json!({
+            "label": "Group Rust docs",
+            "ops": [
+                { "action": "folder.create", "title": "Docs", "ref": "docs" },
+                { "action": "tab.move", "tab_id": t1.to_string(), "folder_id": "docs" },
+                { "action": "tab.reorder", "tab_id": t2.to_string(), "index": 0 }
+            ]
+        });
+        let mut dry_apply = req("dry-apply", "organization.apply").with_dry_run(true);
+        dry_apply.args = apply_args.clone();
+        let (dry_apply_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &dry_apply,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(
+            dry_apply_resp.status,
+            ActionStatus::Ok,
+            "{dry_apply_resp:?}"
+        );
+        assert_eq!(
+            dry_apply_resp.result.as_ref().unwrap()["dry_run"],
+            json!(true)
+        );
+        assert_eq!(
+            dry_apply_resp.result.as_ref().unwrap()["batch_id"],
+            Value::Null
+        );
+        assert_eq!(ctrl.state().effective_tab_folder(t1), None);
+
+        let mut live_apply = req("live-apply", "organization.apply");
+        live_apply.args = apply_args;
+        let (live_apply_resp, live_apply_fx) = dispatch_broker_action_with_access(
+            &ext_a,
+            &live_apply,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(
+            live_apply_resp.status,
+            ActionStatus::Ok,
+            "{live_apply_resp:?}"
+        );
+        assert!(live_apply_fx.save_session);
+        let batch_a = live_apply_resp.result.as_ref().unwrap()["batch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let docs_fid = live_apply_resp.result.as_ref().unwrap()["folder_refs"]["docs"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            ctrl.state().effective_tab_folder(t1).map(|f| f.to_string()),
+            Some(docs_fid.clone())
+        );
+        // Moving tab into folder MUST NOT reload it or replace its ViewId.
+        assert_eq!(ctrl.tab(t1).unwrap().view_id, Some(t1_view_before));
+
+        // External client CANNOT smuggle `folder.delete` or Private tab in `organization.apply`.
+        let mut smuggle_del = req("smuggle-del", "organization.apply");
+        smuggle_del.args = json!({
+            "ops": [{ "action": "folder.delete", "folder_id": docs_fid }]
+        });
+        let (smuggle_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &smuggle_del,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(smuggle_resp.status, ActionStatus::Denied);
+
+        let mut smuggle_priv = req("smuggle-priv", "organization.apply");
+        smuggle_priv.args = json!({
+            "ops": [{ "action": "tab.move", "tab_id": priv_tab.to_string(), "folder_id": docs_fid }]
+        });
+        let (smuggle_priv_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &smuggle_priv,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(smuggle_priv_resp.status, ActionStatus::Denied);
+
+        // Create a batch as owner and a batch as client B -> client A CANNOT undo either!
+        let mut owner_apply = req("own-apply", "organization.apply");
+        owner_apply.args = json!({
+            "ops": [{ "action": "folder.create", "title": "OwnerFolder" }]
+        });
+        let (owner_apply_resp, _) = dispatch_broker_action_with_access(
+            &owner,
+            &owner_apply,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &no_access,
+            &mut client_batches,
+        );
+        let owner_batch = owner_apply_resp.result.as_ref().unwrap()["batch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        let mut b_apply = req("b-apply", "organization.apply");
+        b_apply.args = json!({
+            "ops": [{ "action": "folder.create", "title": "ClientBFolder" }]
+        });
+        let (b_apply_resp, _) = dispatch_broker_action_with_access(
+            &ext_b,
+            &b_apply,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_b,
+            &mut client_batches,
+        );
+        let batch_b = b_apply_resp.result.as_ref().unwrap()["batch_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+
+        for foreign in [&owner_batch, &batch_b] {
+            let mut undo_foreign = req("undo-foreign", "organization.undo");
+            undo_foreign.target.batch_id = Some(foreign.clone());
+            let (resp, _) = dispatch_broker_action_with_access(
+                &ext_a,
+                &undo_foreign,
+                &mut ctrl,
+                &mut panel,
+                None,
+                &cfg,
+                &cfg_dir,
+                false,
+                &org_only_a,
+                &mut client_batches,
+            );
+            assert_eq!(resp.status, ActionStatus::Denied);
+            assert_eq!(
+                resp.error.as_ref().map(|e| e.code.as_str()),
+                Some("batch_not_owned")
+            );
+        }
+
+        // Client A undoes its own batch cleanly (even without explicit batch_id, picks its own latest).
+        let (undo_a_resp, undo_a_fx) = dispatch_broker_action_with_access(
+            &ext_a,
+            &req("undo-a", "organization.undo"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(undo_a_resp.status, ActionStatus::Ok, "{undo_a_resp:?}");
+        assert!(undo_a_fx.save_session);
+        assert_eq!(
+            undo_a_resp.result.as_ref().unwrap()["undone_batch_id"],
+            json!(batch_a)
+        );
+        assert_eq!(ctrl.state().effective_tab_folder(t1), None);
+        assert_eq!(ctrl.tab(t1).unwrap().view_id, Some(t1_view_before));
+
+        // Calling undo again as client A fails (`nothing_to_undo`), never touching owner or client B's batches.
+        let (undo_again, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &req("undo-a2", "organization.undo"),
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(undo_again.status, ActionStatus::Denied);
+        assert_eq!(
+            undo_again.error.as_ref().map(|e| e.code.as_str()),
+            Some("nothing_to_undo")
+        );
+
+        // 8. Persistence across browser restart: create folder + group t1, save, drop, reopen DB.
+        let mut persist_apply = req("persist-apply", "organization.apply");
+        persist_apply.args = json!({
+            "label": "Persist folders",
+            "ops": [
+                { "action": "folder.create", "title": "Persisted Group", "ref": "pg" },
+                { "action": "tab.move", "tab_id": t1.to_string(), "folder_id": "pg" }
+            ]
+        });
+        let (persist_resp, _) = dispatch_broker_action_with_access(
+            &ext_a,
+            &persist_apply,
+            &mut ctrl,
+            &mut panel,
+            None,
+            &cfg,
+            &cfg_dir,
+            false,
+            &org_only_a,
+            &mut client_batches,
+        );
+        assert_eq!(persist_resp.status, ActionStatus::Ok);
+        ctrl.save_session_snapshot();
+        drop(ctrl);
+
+        let store2 = Store::open(&db, "org-test").unwrap();
+        let (restored, _) =
+            ShellController::new_restoring_or_default(Page::Start, Some(store2), true);
+        let restored_scope = OrgScope::Window(restored.window_id());
+        let restored_top = restored.state().top_level_folders(restored_scope);
+        let restored_group = restored_top
+            .iter()
+            .find(|f| f.title == "Persisted Group")
+            .expect("created folder must survive browser restart");
+        let restored_tab = restored
+            .state()
+            .windows()
+            .into_iter()
+            .flat_map(|w| w.tabs.iter())
+            .filter_map(|&tid| restored.tab(tid))
+            .find(|t| t.current_url.contains("docs.rs/omasium"))
+            .expect("tab t1 must survive restart");
+        assert_eq!(
+            restored.state().effective_tab_folder(restored_tab.id),
+            Some(restored_group.id),
+            "tab folder membership must survive browser restart"
+        );
+        // Depth-2 folder structure (`Beta Renamed` -> `Alpha`) and collapsed state also survived restart.
+        let restored_beta = restored_top
+            .iter()
+            .find(|f| f.title == "Beta Renamed")
+            .expect("renamed parent folder must survive restart");
+        assert!(restored_beta.collapsed);
+        assert_eq!(restored_beta.child_folders.len(), 1);
+        let restored_alpha = restored
+            .folder(restored_beta.child_folders[0])
+            .expect("depth-2 child folder must survive restart");
+        assert_eq!(restored_alpha.title, "Alpha");
+        assert_eq!(restored_alpha.parent_folder_id, Some(restored_beta.id));
     }
 }

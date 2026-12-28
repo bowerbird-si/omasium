@@ -56,6 +56,13 @@ use super::origin::{canonical_url, host_from_url, tab_display_label};
 /// Maximum entries retained in the per-window `Ctrl+Shift+T` recently-closed tab stack.
 pub const MAX_CLOSED_TAB_STACK: usize = 32;
 
+/// Return type of [`ShellController::apply_organization_steps`].
+pub type OrgBatchApplyResult = (
+    omasium_core::BatchOutcome,
+    std::collections::BTreeMap<String, FolderId>,
+    Vec<EngineEffect>,
+);
+
 /// Duration the transient Top Bar Download Pill lingers after completion (`docs/downloads-media.md` §1).
 #[allow(dead_code)]
 pub const DOWNLOAD_PILL_LINGER: Duration = Duration::from_secs(15);
@@ -2231,11 +2238,102 @@ impl ShellController {
         Ok(fid)
     }
 
+    /// Create a folder in a specific ordinary [`OrgScope`] and persist session snapshot.
+    pub fn create_folder_in_scope(
+        &mut self,
+        scope: OrgScope,
+        parent: Option<FolderId>,
+        raw_title: &str,
+        kind: FolderKind,
+        collapsed: bool,
+    ) -> Result<FolderId, CoreError> {
+        let fid = self
+            .state
+            .create_folder(scope, parent, raw_title, kind, collapsed)?;
+        self.save_session_snapshot();
+        Ok(fid)
+    }
+
     /// Rename an existing tab or pinned folder.
     pub fn rename_folder(&mut self, folder_id: FolderId, new_title: &str) -> Result<(), CoreError> {
         self.state.rename_folder(folder_id, new_title)?;
         self.save_session_snapshot();
         Ok(())
+    }
+
+    /// Move a folder under `new_parent` (`None` = top-level), enforcing depth <= 2 and acyclicity.
+    pub fn move_folder(
+        &mut self,
+        folder_id: FolderId,
+        new_parent: Option<FolderId>,
+    ) -> Result<(), CoreError> {
+        self.state.move_folder(folder_id, new_parent)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Reorder a folder within its parent folder (depth 2) or top-level scope (depth 1).
+    pub fn reorder_folder(
+        &mut self,
+        folder_id: FolderId,
+        new_index: usize,
+    ) -> Result<usize, CoreError> {
+        let idx = self.state.reorder_folder(folder_id, new_index)?;
+        self.save_session_snapshot();
+        Ok(idx)
+    }
+
+    /// Toggle a folder's collapsed state and persist session snapshot.
+    pub fn toggle_folder(&mut self, folder_id: FolderId) -> Result<bool, CoreError> {
+        let collapsed = self.state.toggle_folder(folder_id)?;
+        self.save_session_snapshot();
+        Ok(collapsed)
+    }
+
+    /// Set a folder's collapsed state explicitly and persist session snapshot.
+    pub fn set_folder_collapsed(
+        &mut self,
+        folder_id: FolderId,
+        collapsed: bool,
+    ) -> Result<(), CoreError> {
+        self.state.set_folder_collapsed(folder_id, collapsed)?;
+        self.save_session_snapshot();
+        Ok(())
+    }
+
+    /// Atomically validate and apply (or dry-run) an organization batch, saving session snapshot
+    /// when `dry_run == false`.
+    pub fn apply_organization_steps(
+        &mut self,
+        label: &str,
+        steps: &[omasium_core::OrgBatchStep],
+        dry_run: bool,
+    ) -> Result<OrgBatchApplyResult, CoreError> {
+        let (outcome, refs) =
+            self.state
+                .apply_organization_steps(label, steps, dry_run, Some(&mut self.engine))?;
+        let _ = self.state.process_engine_events(&mut self.engine);
+        let effects = self.engine.drain_effects();
+        if !dry_run {
+            self.save_session_snapshot();
+        }
+        Ok((outcome, refs, effects))
+    }
+
+    /// Undo a recorded atomic organization batch (by ID or latest) and persist session snapshot.
+    pub fn undo_organization_batch(
+        &mut self,
+        batch_id: Option<omasium_core::BatchId>,
+    ) -> Result<omasium_core::BatchId, CoreError> {
+        let undone = match batch_id {
+            Some(bid) => {
+                self.state.undo_organization(bid)?;
+                bid
+            }
+            None => self.state.undo_last_organization()?,
+        };
+        self.save_session_snapshot();
+        Ok(undone)
     }
 
     /// Pin or unpin a folder (seamlessly converting grouped tabs <-> persistent pins).
@@ -2253,6 +2351,21 @@ impl ShellController {
         self.state.reorder_tab(self.window_id, tab, index)?;
         self.save_session_snapshot();
         Ok(())
+    }
+
+    pub fn reorder_tab_in_window(
+        &mut self,
+        window_id: WindowId,
+        tab: TabId,
+        index: usize,
+    ) -> Result<usize, CoreError> {
+        self.state.reorder_tab(window_id, tab, index)?;
+        self.save_session_snapshot();
+        Ok(self
+            .state
+            .window(window_id)
+            .and_then(|w| w.tab_index(tab))
+            .unwrap_or(0))
     }
 
     /// Move an open tab into `target_folder` (or back to ungrouped tabs when `None`).

@@ -532,6 +532,74 @@ fn authority_enforcement_denies_forbidden_and_private_and_queues_pending_decisio
         .unwrap();
     assert_eq!(org_undo.status, ActionStatus::Ok);
 
+    // Allowed: create folders, reorder folder, move tab into folder, inspect snapshot + tab.list.
+    let f_a = org
+        .send(
+            &ActionRequest::new("org-fa", ActionId::new("folder.create"))
+                .with_target(TargetRef::window(win1.to_string()))
+                .with_args(json!({ "title": "Alpha", "kind": "dynamic" })),
+        )
+        .unwrap();
+    assert_eq!(f_a.status, ActionStatus::Ok, "{f_a:?}");
+    let f_b = org
+        .send(
+            &ActionRequest::new("org-fb", ActionId::new("folder.create"))
+                .with_target(TargetRef::window(win1.to_string()))
+                .with_args(json!({ "title": "Beta", "kind": "dynamic" })),
+        )
+        .unwrap();
+    assert_eq!(f_b.status, ActionStatus::Ok, "{f_b:?}");
+    let fb_id = f_b.result.as_ref().unwrap()["folder_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let reordered = org
+        .send(
+            &ActionRequest::new("org-reord", ActionId::new("folder.reorder"))
+                .with_target(TargetRef {
+                    folder_id: Some(fb_id.clone()),
+                    ..TargetRef::default()
+                })
+                .with_args(json!({ "index": 0 })),
+        )
+        .unwrap();
+    assert_eq!(reordered.status, ActionStatus::Ok, "{reordered:?}");
+    assert_eq!(reordered.result.as_ref().unwrap()["index"], json!(0));
+
+    let moved_tab = org
+        .send(
+            &ActionRequest::new("org-mv", ActionId::new("tab.move"))
+                .with_target(TargetRef::tab(t1.to_string()))
+                .with_args(json!({ "folder_id": fb_id })),
+        )
+        .unwrap();
+    assert_eq!(moved_tab.status, ActionStatus::Ok, "{moved_tab:?}");
+    let org_snap = org
+        .send(&ActionRequest::new(
+            "org-snap",
+            ActionId::new("organization.snapshot"),
+        ))
+        .unwrap();
+    assert_eq!(org_snap.status, ActionStatus::Ok);
+    assert!(
+        org_snap.result.as_ref().unwrap()["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["folder_id"] == json!(fb_id))
+    );
+    let org_tabs = org
+        .send(&ActionRequest::new("org-tl", ActionId::new("tab.list")))
+        .unwrap();
+    assert_eq!(org_tabs.status, ActionStatus::Ok);
+    assert!(
+        org_tabs.result.as_ref().unwrap()["tabs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["tab_id"] == json!(t1.to_string()) && t["folder_id"] == json!(fb_id))
+    );
+
     // Denied: `note.*`, `ext.*`, `setup.vault`, `auth.*`, Private window, out-of-scope `win2`, unapproved `tab.open`/`tab.close`.
     for (act, target) in [
         ("note.read", TargetRef::tab(t1.to_string())),

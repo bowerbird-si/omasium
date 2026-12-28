@@ -525,12 +525,17 @@ fn register_window_and_tab_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "tab.move",
             ActionDomain::Tab,
-            "Move a tab into a folder or another window",
+            "Move a tab into a folder (or null to ungroup) or another window",
             AuthorityRequirement::OwnerOrOrganizeGrant,
         )
         .targets(&[TargetKind::Tab])
-        .param("folder_id", ParamType::String, false, "Optional target folder ID")
-        .param("window_id", ParamType::String, false, "Optional target window ID")
+        .param(
+            "folder_id",
+            ParamType::String,
+            false,
+            "Optional target folder ID (or null to ungroup from folder)",
+        )
+        .param("window_id", ParamType::String, false, "Optional target window ID (owner-only)")
         .events(&["tab.moved"])
         .build(),
         SpecBuilder::new(
@@ -772,13 +777,18 @@ fn register_organization_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "folder.create",
             ActionDomain::Organization,
-            "Create a Pinned Folder (enforcing hard depth <= 2)",
+            "Create a rail folder (enforcing hard depth <= 2)",
             AuthorityRequirement::OwnerOrOrganizeGrant,
         )
         .targets(&[TargetKind::Workspace, TargetKind::Window])
         .param("title", ParamType::String, true, "Folder title")
         .param("parent_folder_id", ParamType::String, false, "Optional depth-1 parent FolderId")
-        .param("kind", ParamType::String, false, "'pinned' (default), 'stashed', or 'dynamic'")
+        .param(
+            "kind",
+            ParamType::String,
+            false,
+            "'dynamic' (default rail tab folder), 'pinned', or 'stashed'",
+        )
         .param("collapsed", ParamType::Boolean, false, "Initial collapsed state")
         .events(&["folder.created"])
         .build(),
@@ -805,12 +815,11 @@ fn register_organization_actions() -> Vec<ActionSpec> {
         SpecBuilder::new(
             "folder.reorder",
             ActionDomain::Organization,
-            "Reorder a Pinned Folder within its parent scope",
+            "Reorder a rail folder within its parent scope",
             AuthorityRequirement::OwnerOrOrganizeGrant,
         )
         .targets(&[TargetKind::Folder])
         .param("index", ParamType::Integer, true, "New zero-based index")
-        .availability(ActionAvailability::Planned)
         .events(&["folder.reordered"])
         .build(),
         SpecBuilder::new(
@@ -2217,7 +2226,8 @@ fn register_sync_and_supervision_actions() -> Vec<ActionSpec> {
             AuthorityRequirement::OwnerOrApprovedGrant,
         )
         .targets(&[TargetKind::Session, TargetKind::Window, TargetKind::Tab, TargetKind::Workspace])
-        .param("requested_action", ParamType::String, true, "Action ID being requested")
+        .param("scope", ParamType::String, false, "Permission scope: 'browse' (default) or 'organize'")
+        .param("requested_action", ParamType::String, false, "Action ID being requested")
         .param("reason", ParamType::String, false, "Human-readable rationale shown in chrome")
         .events(&["decision.pending"])
         .build(),
