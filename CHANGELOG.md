@@ -1,10 +1,13 @@
 # Omasium changelog
 
-## Unreleased
+## v0.5.1 (2026-12-28)
 
 - Add a separate, explicit **"Organize tabs and folders"** approval scope for local external CLI/MCP clients via `supervision.request_grant` (`{"scope":"organize"}`). Existing browsing approvals (`Approve session` / `Always allow`) never silently gain folder-organization actions, and organize approvals never gain page content access, cookies, notes, vault, Private windows, or `folder.delete`. Grants remain bound to verified peer executable + SHA-256 + client ID + profile, strip cleanly on profile backup restore, and revoke via **Disconnect** / **Disconnect all**.
 - Wire live external & owner organization commands in the browser shell: `organization.snapshot`, `folder.create`, `folder.rename`, `folder.move`, `folder.reorder`, `folder.toggle`, `tab.move` into/out of folders (preserving live `ViewId` without reloading), `tab.reorder`, atomic `organization.apply` (supporting zero-mutation `--dry-run` preview and intra-batch folder `ref`s), and own-batch-only `organization.undo`.
 - Enrich `tab.list` and `organization.snapshot` with `workspace_name`, `folder_id`, and `pin_id` alongside `workspace_id` (`null` for the default `Main` workspace window, `ws_<ULID>` for named workspaces) while keeping Private windows and tabs strictly excluded from external callers.
+- Add background agent tab control without stealing focus, hidden-space click fallback, iframe/OOPIF automation support, a visual tab-rail indicator for agent-controlled tabs, and explicit foreground window raise on human handoff.
+- Stop Hyprland OS cursor warping and window focus stealing during background automation, fix HTML5 KVM `<video>`/`<canvas>` keyboard scancodes, and persist 24-hour agent session approvals across restarts.
+- Update dependencies: `adblock` 0.14.0, `accesskit` 0.25.2 (avoids disclosing password input contents), `libc`, `rustix`, `notify`, and `thiserror`.
 
 ## v0.5.0 (2026-12-26)
 
