@@ -360,3 +360,29 @@ fn offline_update_manifest_request_xml_parsing_and_version_comparison() {
         }
     );
 }
+
+#[test]
+fn limit_xml_namespace_declarations() {
+    let declarations = (0..256)
+        .map(|i| format!(" xmlns:p{i}='urn:{i}'"))
+        .collect::<String>();
+    let bytes = " ".repeat(1024 * 1024 - "<gupdate/>".len());
+    let nodes = "<x/>".repeat(9998);
+    for (accepted, refused) in [
+        (
+            format!("<gupdate{declarations}/>"),
+            format!("<gupdate{declarations} xmlns:q='q'/>"),
+        ),
+        (format!("<gupdate{bytes}/>"), format!("<gupdate{bytes} />")),
+        (
+            format!("<gupdate>{nodes}</gupdate>"),
+            format!("<gupdate>{nodes}<x/></gupdate>"),
+        ),
+    ] {
+        assert!(parse_update_manifest_xml(&accepted).is_ok());
+        assert!(matches!(
+            parse_update_manifest_xml(&refused),
+            Err(ExtensionsError::InvalidUpdateManifest { .. })
+        ));
+    }
+}

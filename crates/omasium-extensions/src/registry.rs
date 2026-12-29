@@ -1061,10 +1061,21 @@ pub enum UpdateAvailability {
 
 /// Parse an Omaha / Chrome Web Store `<gupdate protocol="2.0">` XML document (pure offline parser).
 pub fn parse_update_manifest_xml(xml: &str) -> Result<Vec<UpdateManifestEntry>, ExtensionsError> {
-    let doc =
-        roxmltree::Document::parse(xml).map_err(|err| ExtensionsError::InvalidUpdateManifest {
-            detail: format!("failed to parse update XML: {err}"),
-        })?;
+    if xml.len() > 1024 * 1024 || xml.matches("xmlns").nth(256).is_some() {
+        return Err(ExtensionsError::InvalidUpdateManifest {
+            detail: "update XML exceeds input limits".to_owned(),
+        });
+    }
+    let doc = roxmltree::Document::parse_with_options(
+        xml,
+        roxmltree::ParsingOptions {
+            nodes_limit: 10_000,
+            ..Default::default()
+        },
+    )
+    .map_err(|err| ExtensionsError::InvalidUpdateManifest {
+        detail: format!("failed to parse update XML: {err}"),
+    })?;
     let root = doc.root_element();
     if root.tag_name().name() != "gupdate" {
         return Err(ExtensionsError::InvalidUpdateManifest {
