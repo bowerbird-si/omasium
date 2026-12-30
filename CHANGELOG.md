@@ -1,5 +1,10 @@
 # Omasium changelog
 
+## v0.5.2 (2026-12-30)
+
+- Update the optional Linux media engine to [Magnetite 160.1.0-9](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-9) with Chromium 160.0.8195.86. Stock downloads still use CEF 158.0.7.
+- Report the newest stable CEF build for each Linux architecture even when the upstream index lists an older branch first.
+
 ## v0.5.1 (2026-12-28)
 
 - Add a separate, explicit **"Organize tabs and folders"** approval scope for local external CLI/MCP clients via `supervision.request_grant` (`{"scope":"organize"}`). Existing browsing approvals (`Approve session` / `Always allow`) never silently gain folder-organization actions, and organize approvals never gain page content access, cookies, notes, vault, Private windows, or `folder.delete`. Grants remain bound to verified peer executable + SHA-256 + client ID + profile, strip cleanly on profile backup restore, and revoke via **Disconnect** / **Disconnect all**.

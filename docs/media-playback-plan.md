@@ -6,7 +6,7 @@
 
 ## Using the optional media engine
 
-The v0.4.2 stock downloads include CEF 158. For H.264 and AAC, choose the [Magnetite CEF 160.1.0-3 build](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-3) at install time. Omasium downloads the engine separately when requested. All tabs run on this third-party Chromium build. It uses [CEF’s versioned API](https://github.com/chromiumembedded/cef/blob/master/docs/api_versioning.md) at 15800. It requires working user namespaces for the Chromium sandbox and does not install a setuid helper. The local verification step needs Python 3.11 or newer and FFmpeg with x264, VP9, AV1, Opus and AAC support.
+The v0.5.2 stock downloads include CEF 158. For H.264 and AAC, choose the [Magnetite CEF 160.1.0-9 build](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-9) at install time. Omasium downloads the engine separately when requested. All tabs run on this third-party Chromium build. It uses [CEF’s versioned API](https://github.com/chromiumembedded/cef/blob/master/docs/api_versioning.md) at 15800. It requires working user namespaces for the Chromium sandbox and does not install a setuid helper. The local verification step needs Python 3.11 or newer and FFmpeg with x264, VP9, AV1, Opus and AAC support.
 
 **Before switching**, quit every Omasium window and back up your profile, including `$XDG_DATA_HOME/omasium` (usually `~/.local/share/omasium`). Chromium 160 can migrate stored data. Keep the backup for rollback. To go back to Chromium 158, use a fresh profile or the pre-upgrade backup. The Arch recipe and portable installer each remember their own choice. Other distribution packages include stock CEF.
 

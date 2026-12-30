@@ -56,26 +56,26 @@ jobs:
 
           # Query official Spotify CEF CDN index for latest linux64 & linuxarm64 stable builds
           latest_spotify = {}
-          try:
-              cdn_req = urllib.request.Request(
-                  "https://cef-builds.spotifycdn.com/index.json",
-                  headers={"User-Agent": "omasium-cef-freshness-monitor"},
-              )
-              with urllib.request.urlopen(cdn_req, timeout=60) as resp:
-                  index = json.loads(resp.read().decode("utf-8"))
-              for plat in ("linux64", "linuxarm64"):
-                  versions = index.get(plat, {}).get("versions", [])
-                  stable = next((v for v in versions if v.get("channel") == "stable"), None)
-                  if stable:
-                      latest_spotify[plat] = {
-                          "cef": stable.get("cef_version", "unknown"),
-                          "chromium": stable.get("chromium_version", "unknown"),
-                      }
-          except Exception as exc:
-              latest_spotify["error"] = str(exc)
-
           def parse_nums(s: str):
               return tuple(int(x) for x in re.findall(r"\d+", s))
+
+          cdn_req = urllib.request.Request(
+              "https://cef-builds.spotifycdn.com/index.json",
+              headers={"User-Agent": "omasium-cef-freshness-monitor"},
+          )
+          with urllib.request.urlopen(cdn_req, timeout=60) as resp:
+              index = json.load(resp)
+          for plat in ("linux64", "linuxarm64"):
+              # The CDN also publishes maintenance builds of older branches.
+              # Missing stable data must fail the check before it closes an issue.
+              stable = max(
+                  (v for v in index[plat]["versions"] if v["channel"] == "stable"),
+                  key=lambda v: (parse_nums(v["chromium_version"]), parse_nums(v["cef_version"].split("+")[0])),
+              )
+              latest_spotify[plat] = {
+                  "cef": stable["cef_version"],
+                  "chromium": stable["chromium_version"],
+              }
 
           def parse_cef_crate_ver(v: str):
               # e.g. "158.1.1+158.0.7" -> ((158, 1, 1), (158, 0, 7))
@@ -84,7 +84,6 @@ jobs:
 
           pinned_semver, pinned_build = parse_cef_crate_ver(pinned_crate)
           latest_semver, latest_build = parse_cef_crate_ver(latest_crate)
-          pinned_major = pinned_semver[0] if pinned_semver else 0
           crate_behind = (latest_semver > pinned_semver) or (
               latest_semver == pinned_semver
               and bool(latest_build)
@@ -92,15 +91,13 @@ jobs:
               and latest_build > pinned_build
           )
 
-          chromium_versions = {
-              plat: info.get("chromium", "unknown")
-              for plat, info in latest_spotify.items()
-              if isinstance(info, dict)
-          }
-          upstream_chromium_majors = [
-              parse_nums(v)[0] for v in chromium_versions.values() if parse_nums(v)
-          ]
-          chromium_behind = any(m > pinned_major for m in upstream_chromium_majors)
+          runtime = pathlib.Path("scripts/cef-runtime").read_text()
+          pinned_chromium = re.search(r'^CHROMIUM = "([0-9.]+)"$', runtime, re.M)[1]
+          chromium_behind = any(
+              parse_nums(info["chromium"]) > parse_nums(pinned_chromium)
+              or parse_nums(info["cef"].split("+")[0]) > pinned_build
+              for info in latest_spotify.values()
+          )
 
           media = pathlib.Path("scripts/media-engine").read_text()
           magnetite_pin = re.search(r'^TAG = "([0-9.-]+)"$', media, re.M)[1]
@@ -133,8 +130,8 @@ jobs:
           | Magnetite optional media engine | `{magnetite_pin}` | `{magnetite_latest}` |
           | `cef` crate (`Cargo.lock`) | `{pinned_crate}` | `{latest_crate}` |
           | `cef-dll-sys` (`Cargo.lock`) | `{pinned_sys}` | — |
-          | Spotify CEF `linux64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linux64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linux64', {}).get('chromium', 'n/a')}`) |
-          | Spotify CEF `linuxarm64` (Chromium) | branch `{pinned_major}` | `{latest_spotify.get('linuxarm64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linuxarm64', {}).get('chromium', 'n/a')}`) |
+          | Spotify CEF `linux64` (Chromium) | `{pinned_crate.split("+")[1]}` (`{pinned_chromium}`) | `{latest_spotify.get('linux64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linux64', {}).get('chromium', 'n/a')}`) |
+          | Spotify CEF `linuxarm64` (Chromium) | `{pinned_crate.split("+")[1]}` (`{pinned_chromium}`) | `{latest_spotify.get('linuxarm64', {}).get('cef', 'n/a')}` (`{latest_spotify.get('linuxarm64', {}).get('chromium', 'n/a')}`) |
 
           ### Security Update Checklist (Phase 12.3 / `SECURITY.md`)
           - [ ] Check the optional Magnetite build, attestations and H.264/AAC on both architectures
