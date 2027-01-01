@@ -43,7 +43,7 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 ## Features
 
-**New in v0.5.2** · The optional H.264 and AAC engine now uses Magnetite 160.1.0-9. Stock installations stay on CEF 158.0.7.
+**New in v0.5.3** · The optional H.264 and AAC engine now uses Magnetite 160.1.0-11. Stock installations stay on CEF 158.0.7.
 
 **New in v0.5.0** · A new window drawn with [Rune](docs/rune.md): framed pages, gliding tab highlight, real switches · Asks before a link opens another app
 
@@ -53,7 +53,7 @@ Omasium is a browser for people who live in Hyprland. The window, tab rail, pale
 
 **New in v0.4.2** · [Keep windows and restore profiles](docs/implementation-status.md#updates-and-profile-rollback) · [Tab icons, drag and undo, site data](docs/implementation-status.md#tab-icons-moves-and-site-data) · [Recover after a crash](docs/implementation-status.md#recover-windows)
 
-See the [v0.5.2 implementation status](docs/implementation-status.md) for what has been tested since v0.3.0 and what still needs work.
+See the [v0.5.3 implementation status](docs/implementation-status.md) for what has been tested since v0.3.0 and what still needs work.
 
 <table>
 <tr>
@@ -264,32 +264,32 @@ Choose one installation method for daily use. Installing a portable copy alongsi
 Until the AUR listing is live, download the checksummed recipe from a release in an empty directory. Review it before running `makepkg`.
 
 ```sh
-gh release download v0.5.2 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
+gh release download v0.5.3 -R bowerbird-si/omasium -p PKGBUILD -p SHA256SUMS.txt
 gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
   grep '  PKGBUILD$' SHA256SUMS.txt | sha256sum -c - &&
   makepkg -si
 ```
 
-**Native H.264 and AAC, including X videos.** To use [Magnetite CEF 160](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-9), replace the final `makepkg -si` above with `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si`. The recipe downloads a separately maintained Chromium build and checks its pinned SHA-256, sandbox, and playback before packaging. The choice applies to all tabs. The recipe retains the engine choice from the installed Arch package on upgrades. Use `OMASIUM_MEDIA_ENGINE=stock` to explicitly select stock CEF. Back up your closed browser profile before switching engines. See the [media guide](docs/media-playback-plan.md#using-the-optional-media-engine) for requirements and profile precautions.
+**Native H.264 and AAC, including X videos.** To use [Magnetite CEF 160](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-11), replace the final `makepkg -si` above with `OMASIUM_MEDIA_ENGINE=magnetite makepkg -si`. The recipe downloads a separately maintained Chromium build and checks its pinned SHA-256, sandbox, and playback before packaging. The choice applies to all tabs. The recipe retains the engine choice from the installed Arch package on upgrades. Use `OMASIUM_MEDIA_ENGINE=stock` to explicitly select stock CEF. Back up your closed browser profile before switching engines. See the [media guide](docs/media-playback-plan.md#using-the-optional-media-engine) for requirements and profile precautions.
 
 Once published, install from the AUR with `yay -S omasium-bin`.
 
 ### Debian, Ubuntu and Fedora
 
-Choose the v0.5.2 package for your distribution.
+Choose the v0.5.3 package for your distribution.
 
 ```sh
 # Debian / Ubuntu
-file="omasium-0.5.2-linux-$(uname -m).deb"
-gh release download v0.5.2 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.5.3-linux-$(uname -m).deb"
+gh release download v0.5.3 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo apt install "./$file"
 ```
 
 ```sh
 # Fedora / Nobara
-file="omasium-0.5.2-linux-$(uname -m).rpm"
-gh release download v0.5.2 -R bowerbird-si/omasium -p "$file" &&
+file="omasium-0.5.3-linux-$(uname -m).rpm"
+gh release download v0.5.3 -R bowerbird-si/omasium -p "$file" &&
   gh attestation verify "$file" -R bowerbird-si/omasium &&
   sudo dnf install "./$file"
 ```
@@ -309,7 +309,7 @@ nix run github:bowerbird-si/omasium
 Use GitHub CLI and GNU tar with zstd support. Verify the checksum list and the matching archive before extracting.
 
 ```sh
-version=0.5.2
+version=0.5.3
 bundle="omasium-$version-linux-$(uname -m)"
 gh release download "v$version" -R bowerbird-si/omasium -p "$bundle.tar.zst" -p SHA256SUMS.txt &&
   gh attestation verify SHA256SUMS.txt -R bowerbird-si/omasium &&
