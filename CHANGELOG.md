@@ -1,5 +1,9 @@
 # Omasium changelog
 
+## v0.5.3 (2027-01-02)
+
+- Update the optional Linux media engine to [Magnetite 160.1.0-11](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-11) with Chromium 160.0.8195.91. Stock downloads still use CEF 158.0.7.
+
 ## v0.5.2 (2026-12-30)
 
 - Update the optional Linux media engine to [Magnetite 160.1.0-9](https://github.com/magnetite-browser/magnetite-cef/releases/tag/160.1.0-9) with Chromium 160.0.8195.86. Stock downloads still use CEF 158.0.7.
