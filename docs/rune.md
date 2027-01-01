@@ -8,7 +8,7 @@ of GPUI. This page says how that works, what changed for users, what is worked a
 - The views in `crates/omasium/src` are still written against GPUI's interface. `crates/rune-gpui` provides that interface: stand-ins
   for `gpui`, `gpui-base`, `gpui_platform`, `gpui_renderer_wgpu` and `gpui-macros`, about 9,000 lines that offer the part of GPUI the
   shell uses and draw it with Rune. GPUI itself is no longer a dependency, and neither are Omasium's patches to it.
-- Rune has no releases yet, so `crates/rune-gpui/gpui/Cargo.toml` pins a commit of its `dev` branch: `080b6271e3f0d3e15b2d7c0a718265217a6a8084`.
+- Rune has no releases yet, so `crates/rune-gpui/gpui/Cargo.toml` pins a commit of its `dev` branch: `ad6c8efa4500baf3ee9897347b91a380248993f2`.
 - Pages go from Chromium to Rune's `NativeSurface` as DMA-BUFs in one to four planes, with no copy. Without a usable GPU they go as pixels.
 - Rune keeps every Wayland seat apart by itself, so extra seats, such as those of automation plugins, don't take over the mouse.
 - `omasium --check-surface` reports the GPU found. It no longer draws a test pattern, since Rune has no renderer without a window. Open
